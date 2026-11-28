@@ -948,7 +948,7 @@ mod tests {
     #[test]
     fn el_probe_acepta_un_ejecutable_sano() {
         let script = guion_falso("probe-sano", "#!/bin/sh\necho v22.1.0\n");
-        let out = probe_run(&script, "-v", Duration::from_secs(5));
+        let out = probe_del_guion(&script);
         assert_eq!(out, Ok("v22.1.0".to_string()));
         let _ = std::fs::remove_dir_all(script.parent().unwrap());
     }
@@ -959,9 +959,25 @@ mod tests {
     #[test]
     fn el_probe_rechaza_un_node_roto() {
         let script = guion_falso("probe-roto", "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 134\n");
-        let out = probe_run(&script, "-v", Duration::from_secs(5));
+        let out = probe_del_guion(&script);
         assert!(out.as_ref().is_err_and(|e| e.contains("dyld")), "{out:?}");
         let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    /// El probe de un guion recién escrito. En Linux, `exec` falla con «Text file busy» si otro
+    /// hilo hizo `fork` mientras el guion seguía abierto para escribir (los tests corren en
+    /// paralelo): se reintenta un momento, sin cambiar lo que se prueba.
+    #[cfg(unix)]
+    fn probe_del_guion(script: &Path) -> Result<String, String> {
+        let mut out = probe_run(script, "-v", Duration::from_secs(5));
+        for _ in 0..20 {
+            if !out.as_ref().is_err_and(|e| e.contains("Text file busy")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            out = probe_run(script, "-v", Duration::from_secs(5));
+        }
+        out
     }
 
     /// Un guion ejecutable en una carpeta temporal: sin depender de lo que
