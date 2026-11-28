@@ -4,8 +4,9 @@
 //! grabar (`capture.rs`): una ventana, una zona arrastrada o, con Espacio, la
 //! pantalla, con las opciones de `RecordOptions` (M, A y P en la mira). Tras
 //! una cuenta de tres empieza; el tab muestra el punto rojo con el reloj (el de
-//! Reuniones), y un clic en él o el mismo atajo la detienen; el vistazo de
-//! Capturas la pausa o la descarta (`peeks.rs`). El MP4, con el
+//! Reuniones), y un clic en él la detiene y la guarda. El atajo de Capturas ya
+//! no la detiene: saca fotos normales mientras graba. El vistazo de Capturas
+//! la pausa, la detiene o la descarta (`peeks.rs`). El MP4, con el
 //! micrófono y el sonido del sistema (`screen_audio.rs`), queda en
 //! `Videos\Atic` y vuela al estante con su primer cuadro (`shelf.rs`).
 
@@ -141,6 +142,10 @@ pub struct ScreenRecording {
     recording: Option<screen_record::Recording>,
     /// El mouse mientras graba, para el editor (`screen_cursor.rs`).
     cursor: Option<crate::screen_cursor::CursorTrack>,
+    /// Cómo se ve la pill en el video en curso (`RecordOptions::show_pill`):
+    /// con ella adentro, la ventana no se excluye de las capturas mientras
+    /// graba (`set_capture_excluded`).
+    show_pill: bool,
     /// Se graba sin cursor: al guardar se dibuja (`bake_cursor`).
     smooth: bool,
     /// Dibujando el cursor después de grabar: cuánto va (0–1, en bits de `f64`).
@@ -156,6 +161,12 @@ pub struct ScreenRecording {
 impl ScreenRecording {
     pub fn active(&self) -> bool {
         self.recording.is_some()
+    }
+
+    /// La ventana sale excluida de las capturas ahora: grabando sin la pill
+    /// (`show_pill:false`), sí, para que no entre al video; si no, no.
+    pub fn capture_excluded(&self) -> bool {
+        capture_exclusion(self.active(), self.show_pill)
     }
 
     pub fn paused(&self) -> bool {
@@ -205,7 +216,31 @@ impl ScreenRecording {
     }
 }
 
+/// Si la ventana de la pill sale excluida de las capturas con una grabación
+/// como la descrita: grabando sin la pill (`show_pill:false`), sí; con ella
+/// adentro o sin grabación, no. Las fotos y la pizarra usan
+/// `Pill::set_capture_excluded` para no alterar lo que ve el stream.
+pub(crate) fn capture_exclusion(recording_active: bool, show_pill: bool) -> bool {
+    recording_active && !show_pill
+}
+
 impl crate::Pill {
+    /// La exclusión de la ventana que toca ahora: la de la grabación en curso,
+    /// si hay una; si no, la que se pide. Así, con la pill en el video
+    /// (`show_pill:true`), abrir la mira o la pizarra no la saca del video, y
+    /// sin ella no la mete.
+    pub(crate) fn set_capture_excluded(&self, exclude: bool) {
+        // Grabando, manda el modo de la grabación; si no, lo que se pide.
+        let exclude = if self.screen_rec.active() {
+            self.screen_rec.capture_excluded()
+        } else {
+            exclude
+        };
+        if let Some(overlay) = self.overlay.as_ref() {
+            overlay.exclude_from_capture(exclude);
+        }
+    }
+
     /// Mantener el atajo de Capturas: la mira abierta (o por abrir) pasa a grabar.
     pub(crate) fn capture_held(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.capture.as_ref() {
@@ -216,6 +251,13 @@ impl crate::Pill {
     }
 
     pub(crate) fn start_screen_recording(&mut self, region: PhysRect, options: RecordOptions, cx: &mut Context<Self>) {
+        // Ya hay una en curso: la mira no ofrece grabar (`record_locked`), pero
+        // por si llegara otra petición, se ignora en vez de pisarla (perdería
+        // el video anterior a medio guardar).
+        if self.screen_rec.active() {
+            tracing::warn!("grabar: ya hay una grabación en curso; se ignora la petición");
+            return;
+        }
         let Some(dir) = screen_record::videos_dir() else {
             eprintln!("grabar: no se encontró la carpeta de Videos");
             return;
@@ -241,6 +283,7 @@ impl crate::Pill {
             Ok(recording) => {
                 self.screen_rec.notices.clear();
                 self.screen_rec.notice_since = None;
+                self.screen_rec.show_pill = options.show_pill;
                 println!(
                     "grabar: {}×{} en ({}, {}), {options:?}",
                     region.width, region.height, region.x, region.y
@@ -269,11 +312,13 @@ impl crate::Pill {
         cx.notify();
     }
 
-    pub(crate) fn stop_screen_recording(&mut self, cx: &mut Context<Self>) {
+    /// Detener y guardar (`reason`: quién la detuvo: «botón», «reloj del tab»…).
+    pub(crate) fn stop_screen_recording(&mut self, reason: &'static str, cx: &mut Context<Self>) {
         if let Some(cursor) = self.screen_rec.cursor.as_ref() {
             cursor.halt();
         }
         if let Some(recording) = self.screen_rec.recording.as_ref() {
+            tracing::info!("grabar: detenida por {reason}");
             recording.stop();
             self.rec_clock = None;
             cx.notify();
@@ -287,10 +332,11 @@ impl crate::Pill {
         }
     }
 
-    /// Termina sin guardar.
-    pub(crate) fn discard_screen_recording(&mut self, cx: &mut Context<Self>) {
+    /// Termina sin guardar (`reason`: quién la descartó).
+    pub(crate) fn discard_screen_recording(&mut self, reason: &'static str, cx: &mut Context<Self>) {
         self.screen_rec.cursor = None;
         if let Some(recording) = self.screen_rec.recording.as_ref() {
+            tracing::info!("grabar: descartada por {reason}");
             recording.discard();
             self.rec_clock = None;
             cx.notify();
@@ -331,6 +377,9 @@ impl crate::Pill {
             }
             return;
         };
+        // Pedida (`stop`/`discard`) o sola: sin aviso previo es que el stream se
+        // cortó (en Windows, el hilo que graba murió).
+        let requested = recording.stopping();
         let Some(result) = recording.finished() else {
             let clock = self.screen_rec.clock();
             if clock != self.rec_clock {
@@ -339,11 +388,12 @@ impl crate::Pill {
             }
             return;
         };
+        if !requested {
+            tracing::warn!("grabar: terminó sola");
+        }
         self.screen_rec.recording = None;
         self.rec_clock = None;
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(false);
-        }
+        self.set_capture_excluded(false);
         let cursor = self.screen_rec.cursor.take();
         match result {
             Ok(None) => println!("grabar: descartada"),
@@ -613,6 +663,21 @@ fn open_video(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_ventana_solo_se_excluye_grabando_sin_ella() {
+        // Sin grabación, lo que se pide vale tal cual.
+        assert!(!capture_exclusion(false, false));
+        assert!(!capture_exclusion(false, true));
+        // Grabando con la pill en el video, la ventana no se excluye: las
+        // fotos y la pizarra no la sacan del stream.
+        assert!(!capture_exclusion(true, true));
+        // Grabando sin ella, sí: que no entre al video.
+        assert!(capture_exclusion(true, false));
+        // Y el estado dice lo mismo que la función.
+        let idle = ScreenRecording::default();
+        assert!(!idle.active() && !idle.capture_excluded());
+    }
 
     #[test]
     fn opciones_sin_audio_no_piden_pistas() {

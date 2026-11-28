@@ -45,6 +45,8 @@ pub(super) enum Step {
 pub(super) struct Report {
     pub node: Option<PathBuf>,
     pub npm: Option<PathBuf>,
+    /// Hay Node, pero ninguno arranca: se ofrece repararlo igual que si faltara.
+    pub broken_node: bool,
     /// El CLI está instalado.
     pub cli: bool,
     /// Está la app de escritorio, pero no el CLI.
@@ -222,11 +224,17 @@ pub(super) fn inspect(cli: &str, login: bool) -> Report {
 /// `inspect` sin refrescar el PATH: para revisar varios agentes a la vez, que lo
 /// refresque una vez quien los lanza.
 pub(super) fn inspect_fresh(cli: &str, login: bool) -> Report {
-    let node = sidecar::node_path();
+    // `node_pick` ya comprueba que arranque (`node -v`): un Node roto no cuenta
+    // como Node, y queda marcado para ofrecer repararlo.
+    let (node, broken_node) = match sidecar::node_pick() {
+        Ok(path) => (Some(path), false),
+        Err(sidecar::NodeFault::Broken(_)) => (None, true),
+        Err(sidecar::NodeFault::Missing) => (None, false),
+    };
     let npm = sidecar::npm_path(node.as_deref());
     let found = if cli == "claude" { sidecar::claude_path().is_some() } else { crate::agents::on_path(cli) };
     let signed_in = if login && found { signed_in(cli) } else { None };
-    Report { node, npm, cli: found, desktop: !found && desktop_app(cli), signed_in }
+    Report { node, npm, broken_node, cli: found, desktop: !found && desktop_app(cli), signed_in }
 }
 
 fn signed_in(cli: &str) -> Option<bool> {
@@ -253,7 +261,9 @@ fn sh_quote(text: &str) -> String {
 /// Lo que corre un paso, sin el envoltorio.
 fn body(step: Step, cli: &str, report: &Report) -> Option<String> {
     match step {
-        Step::Node => Some(node_body(report.node.is_some())),
+        // Roto o ausente se arregla igual: instalar el Node propio en
+        // `~/.local/node`, que el selector prefiere si el otro no arranca.
+        Step::Node => Some(node_body(report.node.is_some() || report.broken_node)),
         Step::Cli => install_body(cli, report.npm.as_deref()),
         Step::SignIn => login_line(cli).map(|login| agents_tab::with_resolved_cli(cli, login)),
     }
@@ -408,6 +418,7 @@ fn read_marker(marker: &Path) -> Option<i32> {
 /// Qué decir cuando un paso terminó sin quedar listo.
 fn failure(step: Step, cli: &'static str, report: &Report, code: Option<i32>) -> Failure {
     let (message, node_download) = match step {
+        Step::Node if report.broken_node => (tr("pill.code.agentSetup.failNodeBroken").to_string(), true),
         Step::Node if report.node.is_some() => (tr("pill.code.agentSetup.failNpm").to_string(), true),
         Step::Node if code == Some(0) => (tr("pill.code.agentSetup.failNodeRestart").to_string(), false),
         Step::Node if cfg!(windows) => (tr("pill.code.agentSetup.failNodeWin").to_string(), true),
@@ -644,7 +655,7 @@ impl CodeView {
                 .child(text);
             if !done && !is_running {
                 let label = match step {
-                    Step::Node if report.node.is_some() => tr("pill.code.agentSetup.repair"),
+                    Step::Node if report.node.is_some() || report.broken_node => tr("pill.code.agentSetup.repair"),
                     Step::SignIn => tr("pill.code.setup.signIn"),
                     _ if error.is_some() => tr("pill.code.agentSetup.retry"),
                     _ => tr("pill.code.setup.install"),
@@ -687,6 +698,7 @@ fn step_title(step: Step, cli: &str) -> String {
 
 fn step_desc(step: Step, cli: &str, report: &Report) -> String {
     match step {
+        Step::Node if report.broken_node => tr("pill.code.agentSetup.nodeBroken").to_string(),
         Step::Node if report.npm_missing(cli) => tf("pill.code.agentSetup.nodeNoNpm", &[("cli", &cli_name(cli))]),
         Step::Node if needs_npm(cli) => tf("pill.code.agentSetup.nodeDescNpm", &[("cli", &cli_name(cli))]),
         Step::Node => tr("pill.code.agentSetup.nodeDesc").to_string(),
@@ -714,6 +726,7 @@ mod tests {
         Report {
             node: node.then(|| PathBuf::from("/x/node")),
             npm: npm.then(|| PathBuf::from("/x/npm")),
+            broken_node: false,
             cli,
             desktop: false,
             signed_in,
@@ -778,5 +791,18 @@ mod tests {
     fn las_comillas_no_se_rompen() {
         assert_eq!(ps_quote("C:\\Users\\O'Brien"), "'C:\\Users\\O''Brien'");
         assert_eq!(sh_quote("/Users/o'brien"), "'/Users/o'\\''brien'");
+    }
+
+    #[test]
+    fn un_node_roto_pide_repararlo() {
+        let mut broken = report(false, false, false, None);
+        broken.broken_node = true;
+        // Cuenta como que falta Node: el paso sale y no se marca listo.
+        assert!(!broken.done(Step::Node, "claude"));
+        assert_eq!(next_step(&broken, "claude", false), Some(Step::Node));
+        // Y se arregla reinstalando el propio, igual que si faltara npm.
+        let script = body(Step::Node, "claude", &broken).unwrap();
+        assert!(script.contains(if cfg!(windows) { "Install-AticNode" } else { ".local/node" }), "{script}");
+        assert_eq!(failure(Step::Node, "claude", &broken, Some(1)).message, tr("pill.code.agentSetup.failNodeBroken"));
     }
 }

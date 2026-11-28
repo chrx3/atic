@@ -515,9 +515,10 @@ impl CodeView {
                     .child(star)
                     .child(div().invisible().group_hover(group, |el| el.visible()).flex().items_center().gap(px(2.)).child(edit_here).child(new_here)),
             )
+            .focusable(false)
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.toggle_project(id, cx)));
         // Con Tab llega el foco a la fila y Enter o Espacio la pliegan (`Sidebar.tsx:207`).
-        // `NavItem` no toma foco: la envuelve un contenedor que sí.
+        // El contenedor es la parada de foco; el NavItem va con focusable(false).
         let focus_id = ElementId::from(("project-focus", id as usize));
         let (focus, handle, ring_visible) = use_focus(&focus_id, window, cx);
         let ring = focus_ring(&focus_id, ring_visible, Corners::all(px(17.)), window, cx);
@@ -565,7 +566,7 @@ impl CodeView {
             list = list.child(if super::view::expressive() {
                 let toggle = std::rc::Rc::new(toggle);
                 let key_toggle = toggle.clone();
-                let item = NavItem::new("loose-all", label).dense(true).muted(true).on_click(move |e, w, cx| toggle(e, w, cx));
+                let item = NavItem::new("loose-all", label).dense(true).muted(true).focusable(false).on_click(move |e, w, cx| toggle(e, w, cx));
                 keyboard_row(div().id("loose-all-focus"), "loose-all-focus", 17., move |e, w, cx| key_toggle(e, w, cx), window, cx).child(item).into_any_element()
             } else {
                 super::view::flat_more("loose-all", label, toggle)
@@ -606,7 +607,7 @@ impl CodeView {
             list = list.child(if super::view::expressive() {
                 let all = std::rc::Rc::new(all);
                 let key_all = all.clone();
-                let item = NavItem::new("list-all", label).dense(true).muted(true).on_click(move |e, w, cx| all(e, w, cx));
+                let item = NavItem::new("list-all", label).dense(true).muted(true).focusable(false).on_click(move |e, w, cx| all(e, w, cx));
                 keyboard_row(div().id("list-all-focus"), "list-all-focus", 17., move |e, w, cx| key_all(e, w, cx), window, cx).child(item).into_any_element()
             } else {
                 super::view::flat_more("list-all", label, all)
@@ -968,7 +969,7 @@ impl CodeView {
             let chevron = gpui_m3::Icon::new("chevron-down").size(px(14.)).color(ink).rotate(turn);
             let toggle = std::rc::Rc::new(toggle);
             let key_toggle = toggle.clone();
-            let item = NavItem::new(id.clone(), label).dense(true).muted(true).trailing(chevron).on_click(move |e, w, cx| toggle(e, w, cx));
+            let item = NavItem::new(id.clone(), label).dense(true).muted(true).focusable(false).trailing(chevron).on_click(move |e, w, cx| toggle(e, w, cx));
             let focus_id = SharedString::from(format!("{id}-focus"));
             keyboard_row(div().id(focus_id.clone()), focus_id, 17., move |e, w, cx| key_toggle(e, w, cx), window, cx).child(item).into_any_element()
         } else {
@@ -1021,7 +1022,7 @@ impl CodeView {
             list = list.child(if m3 {
                 let all = std::rc::Rc::new(all);
                 let key_all = all.clone();
-                let item = NavItem::new(("project-all", workspace as usize), label).dense(true).muted(true).on_click(move |e, w, cx| all(e, w, cx));
+                let item = NavItem::new(("project-all", workspace as usize), label).dense(true).muted(true).focusable(false).on_click(move |e, w, cx| all(e, w, cx));
                 let focus_id = ElementId::from(("project-all-focus", workspace as usize));
                 keyboard_row(div().id(focus_id.clone()), focus_id, 17., move |e, w, cx| key_all(e, w, cx), window, cx).child(item).into_any_element()
             } else {
@@ -1112,6 +1113,7 @@ impl CodeView {
             .muted(!on && !unread && !running)
             .emphasized(unread)
             .selected(on)
+            .focusable(false)
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.pick_chat(open_key.clone(), open_session.clone(), workspace, window, cx)));
         if running {
             // En la capa de indicadores (`spinners.rs`): girar no rehace la barra.
@@ -1150,10 +1152,27 @@ impl CodeView {
         let drop_line = self.side_drop.as_ref().filter(|(row, _)| self.dragging_chat && Some(row) == drop_id.as_ref()).map(|(_, before)| *before);
         // La entrada se ata a la conversación abierta si la hay (su clave no cambia cuando le
         // llega el id de sesión) y, si no, al id de la sesión guardada.
-        let entering = Enter::new(SharedString::from(format!("conv-in-{enter_key}")))
-            .from(-12., 0.)
-            .delay(stagger(index, 0.03, 6))
-            .apply(self.chat_drag(div().id(SharedString::from(format!("drag-{row_id}"))), drag, cx), window, cx);
+        let drag_el = self.chat_drag(div().id(SharedString::from(format!("drag-{row_id}"))), drag, cx);
+        // Llegada a Hechas tras migrar (paso 6): la original, ya marcada como
+        // hecha, entra en su sitio al final del tramo A, una sola vez. El id es
+        // nuevo (la `conv-in` estable no reanima, regla 4) y con movimiento
+        // reducido no se envuelve: aparece en su sitio. Es una sola entrada
+        // (regla 1): cuando hay retardo de asentamiento sustituye a la
+        // `conv-in` en vez de apilarse sobre ella.
+        let settle_sid = info.map(|i| i.session_id.clone()).or_else(|| chat.and_then(|c| c.session_id.clone()));
+        let settle = settle_sid.as_deref().and_then(|sid| {
+            self.migrate_settle_delay(Some(sid), gpui_m3::MotionSettings::get(cx).reduced, std::time::Instant::now())
+        });
+        let entering = match settle {
+            Some(delay) => Enter::new(SharedString::from(format!("migrate-settle-{}", settle_sid.as_deref().unwrap_or_default())))
+                .from(0., 6.)
+                .delay(delay)
+                .apply(drag_el, window, cx),
+            None => Enter::new(SharedString::from(format!("conv-in-{enter_key}")))
+                .from(-12., 0.)
+                .delay(stagger(index, 0.03, 6))
+                .apply(drag_el, window, cx),
+        };
         // Tab o las flechas llegan a la fila y Enter o Espacio la abren, como el clic.
         let key_open = cx.listener(move |view, _: &ClickEvent, window, cx| view.pick_chat(key_key.clone(), key_session.clone(), workspace, window, cx));
         keyboard_row(entering, SharedString::from(format!("{row_id}-focus")), 12., key_open, window, cx)

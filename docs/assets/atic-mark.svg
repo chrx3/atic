@@ -1,7 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Atic">
+  <!-- La «a» con ojos: el cuadrado negro y la «a» crema de siempre, con los ojos de la cara de la pill. -->
   <rect width="128" height="128" rx="28" fill="#111110"/>
   <g fill="none" stroke="#F4F1EA" stroke-width="6.5" stroke-linecap="butt">
     <circle cx="64" cy="64" r="29"/>
     <path d="M93 35v58"/>
+  </g>
+  <!-- Los ojos salen de la pose en reposo de `face.rs`: en la retícula de 24 van en
+    (MID_X ± REST_SPREAD, MID_Y) = (10,12; 11,15) y (13,88; 11,15), de rx 0,88 y ry 1,32.
+    A la escala del SVG (128/24) y centrados en el círculo (64,64): cx 53,97/74,03,
+    cy 59,47, rx 4,69, ry 7,04. Rellenos crema, sin trazo, con aire a los lados y sin tocar el asta. -->
+  <g fill="#F4F1EA">
+    <ellipse cx="53.97" cy="59.47" rx="4.69" ry="7.04"/>
+    <ellipse cx="74.03" cy="59.47" rx="4.69" ry="7.04"/>
   </g>
 </svg>

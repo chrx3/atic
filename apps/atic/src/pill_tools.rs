@@ -92,8 +92,8 @@ pub(crate) const CATALOG: [ToolDef; 14] = [
 pub(crate) const COUNT: usize = CATALOG.len();
 
 /// Cuántas fichas caben en la tira como mucho: el nivel a la vista entero más
-/// la puerta a «Más».
-pub(crate) const STRIP_MAX: usize = COUNT + 1;
+/// la puerta a «Más», más el control de detener la grabación cuando hay una.
+pub(crate) const STRIP_MAX: usize = COUNT + 2;
 
 /// Las que tapan toda la pantalla al abrirse (y se cierran con Esc): quien no
 /// las conoce tiene que saberlo antes de apretar.
@@ -286,13 +286,16 @@ pub(crate) fn hidden_index(layout: &Layout, id: usize) -> usize {
 }
 
 /// Lo que puede ocupar una ficha de la tira: una herramienta, la puerta al
-/// segundo nivel, la vuelta, o el editor.
+/// segundo nivel, la vuelta, el editor, o detener la grabación en curso (que
+/// solo existe mientras se graba la pantalla, primera en el nivel a la vista:
+/// donde estaba el reloj del tab, que la tira tapa).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StripId {
     Tool(usize),
     More,
     Back,
     Customize,
+    StopRecording,
 }
 
 impl StripId {
@@ -310,6 +313,7 @@ impl StripId {
             StripId::More => crate::i18n::t("pill.more"),
             StripId::Back => crate::i18n::t("pill.tools.back"),
             StripId::Customize => crate::i18n::t("pill.customize"),
+            StripId::StopRecording => crate::i18n::t("pill.strip.stopRecording"),
         }
     }
 
@@ -325,6 +329,7 @@ impl StripId {
             StripId::More => crate::i18n::t("pill.tools.moreHint").to_string(),
             StripId::Back => crate::i18n::t("pill.tools.backHint").to_string(),
             StripId::Customize => crate::i18n::t("pill.customize").to_string(),
+            StripId::StopRecording => crate::i18n::t("pill.strip.stopRecording").to_string(),
         }
     }
 
@@ -334,6 +339,8 @@ impl StripId {
             StripId::More => "icons/ellipsis.svg",
             StripId::Back => "icons/chevron-left.svg",
             StripId::Customize => "icons/layout-grid.svg",
+            // El cuadrado de siempre, teñido del rojo de grabar al pintarlo.
+            StripId::StopRecording => "icons/square.svg",
         }
     }
 }
@@ -349,11 +356,17 @@ pub(crate) enum Page {
 ///
 /// Las herramientas siguen el escalón elegido en el editor. Sin nada detrás de
 /// «Más», la puerta llevaría a un paso con solo «Atrás» y el editor: en su
-/// lugar va el editor directo.
-pub(crate) fn strip_page(layout: &Layout, page: Page) -> Vec<StripId> {
+/// lugar va el editor directo. Grabando la pantalla, el primer paso arranca
+/// con detener la grabación (donde estaba su reloj): el único control que
+/// para ese caso trae la tira.
+pub(crate) fn strip_page(layout: &Layout, page: Page, recording: bool) -> Vec<StripId> {
     match page {
         Page::Ring => {
-            let mut ids: Vec<StripId> = layout.ring.iter().map(|&tool| StripId::Tool(tool)).collect();
+            let mut ids: Vec<StripId> = Vec::with_capacity(layout.ring.len() + 2);
+            if recording {
+                ids.push(StripId::StopRecording);
+            }
+            ids.extend(layout.ring.iter().map(|&tool| StripId::Tool(tool)));
             ids.push(if more_open(layout) {
                 StripId::More
             } else {
@@ -487,7 +500,7 @@ mod tests {
     fn el_primer_paso_repite_el_nivel_y_abre_el_segundo() {
         let layout = layout(&[0, 5], &[7]);
         assert_eq!(
-            strip_page(&layout, Page::Ring),
+            strip_page(&layout, Page::Ring, false),
             vec![
                 StripId::Tool(0),
                 StripId::Tool(5),
@@ -500,7 +513,7 @@ mod tests {
     fn el_segundo_paso_arranca_con_la_vuelta() {
         let layout = layout(&[0], &[7, 1]);
         assert_eq!(
-            strip_page(&layout, Page::More),
+            strip_page(&layout, Page::More, false),
             vec![
                 StripId::Back,
                 StripId::Tool(7),
@@ -514,16 +527,53 @@ mod tests {
     fn el_primer_paso_nunca_pasa_de_la_cantidad_maxima() {
         // El nivel a la vista entero más el editor, que ocupa el lugar de la puerta.
         let layout = layout(&[], &[]);
-        assert_eq!(strip_page(&layout, Page::Ring).len(), STRIP_MAX);
+        assert_eq!(strip_page(&layout, Page::Ring, false).len(), STRIP_MAX - 1);
         assert!(!more_open(&layout));
+        // Grabando, el control de detener va primero y llena la tira.
+        assert_eq!(strip_page(&layout, Page::Ring, true).len(), STRIP_MAX);
     }
 
     #[test]
     fn sin_nada_detras_de_mas_el_editor_va_en_su_lugar() {
         let layout = layout(&[0, 5], &[]);
         assert_eq!(
-            strip_page(&layout, Page::Ring),
+            strip_page(&layout, Page::Ring, false),
             vec![StripId::Tool(0), StripId::Tool(5), StripId::Customize]
+        );
+    }
+
+    #[test]
+    fn grabando_el_primer_paso_arranca_deteniendo() {
+        let layout = layout(&[0, 5], &[7]);
+        assert_eq!(
+            strip_page(&layout, Page::Ring, true),
+            vec![
+                StripId::StopRecording,
+                StripId::Tool(0),
+                StripId::Tool(5),
+                StripId::More
+            ]
+        );
+    }
+
+    #[test]
+    fn sin_grabar_no_hay_como_detener_en_la_tira() {
+        let layout = layout(&[0, 5], &[7]);
+        assert!(!strip_page(&layout, Page::Ring, false).contains(&StripId::StopRecording));
+        assert!(!strip_page(&layout, Page::More, false).contains(&StripId::StopRecording));
+    }
+
+    #[test]
+    fn el_segundo_paso_no_trae_como_detener() {
+        let layout = layout(&[0], &[7, 1]);
+        assert_eq!(
+            strip_page(&layout, Page::More, true),
+            vec![
+                StripId::Back,
+                StripId::Tool(7),
+                StripId::Tool(1),
+                StripId::Customize
+            ]
         );
     }
 
@@ -601,7 +651,7 @@ mod tests {
         let solo = Prefs { ring: ring.clone(), more: Vec::new(), offered: OFFER_IN_RING.to_vec() };
         let layout = offer_newcomers(&solo);
         assert_eq!(layout.more, vec![nueva]);
-        assert_eq!(strip_page(&layout, Page::Ring).len(), ring.len() + 1);
+        assert_eq!(strip_page(&layout, Page::Ring, false).len(), ring.len() + 1);
         // Ya ofrecida y sacada en el editor: no vuelve.
         let after = Prefs { ring: ring.clone(), more: vec![0, 2], offered: offered_all() };
         assert!(offer_newcomers(&after).hidden.contains(&nueva));

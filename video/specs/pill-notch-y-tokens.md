@@ -338,6 +338,10 @@ Comportamiento de la cara viva (`MARK:63-78,181-187,231-248,382-444`):
     <circle cx="64" cy="64" r="29"/>
     <path d="M93 35v58"/>
   </g>
+  <g fill="#F4F1EA">
+    <ellipse cx="53.97" cy="59.47" rx="4.69" ry="7.04"/>
+    <ellipse cx="74.03" cy="59.47" rx="4.69" ry="7.04"/>
+  </g>
 </svg>
 ```
 

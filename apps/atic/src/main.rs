@@ -1894,9 +1894,11 @@ impl Pill {
     fn strip_open_now(&self, now: Instant) -> f32 {
         // El largo de la página más larga, en las dos: entrar a «Más» (casi
         // siempre con menos herramientas) achicaba el tab, el cursor quedaba
-        // fuera sobre los «…» y la tira se recogía.
+        // fuera sobre los «…» y la tira se recogía. Grabando, la principal
+        // trae además el control de detener.
+        let recording = self.screen_rec.active();
         let pages = if pill_tools::more_open(&self.layout) {
-            [Page::Ring, Page::More].map(|page| pill_tools::strip_page(&self.layout, page).len()).into_iter().max().unwrap_or(0)
+            [Page::Ring, Page::More].map(|page| pill_tools::strip_page(&self.layout, page, recording).len()).into_iter().max().unwrap_or(0)
         } else {
             self.strip_slots().len()
         };
@@ -2798,9 +2800,10 @@ impl Pill {
             .and_then(|index| Some((index, *slots.get(index)?)))
     }
 
-    /// Las fichas del paso que se está viendo.
+    /// Las fichas del paso que se está viendo. Grabando la pantalla, la
+    /// principal arranca con detener la grabación.
     fn strip_slots(&self) -> Vec<StripId> {
-        pill_tools::strip_page(&self.layout, self.strip_page)
+        pill_tools::strip_page(&self.layout, self.strip_page, self.screen_rec.active())
     }
 
     /// El rótulo de la ficha bajo el cursor, por fuera de la tira: sin él, sus
@@ -3045,7 +3048,8 @@ impl Pill {
     }
 
     fn wheel_slots_of(&self, page: Page) -> Vec<StripId> {
-        pill_tools::strip_page(&self.layout, page)
+        // La rueda no lleva el control de detener la grabación: es de la tira.
+        pill_tools::strip_page(&self.layout, page, false)
             .into_iter()
             .filter(|&slot| slot != StripId::Customize)
             .collect()
@@ -3614,6 +3618,12 @@ impl Pill {
             StripId::More => self.go_to_strip_page(Page::More),
             StripId::Back => self.go_to_strip_page(Page::Ring),
             StripId::Customize => self.open_customize(window, cx),
+            // Donde estaba el reloj del tab, que la tira tapa al abrirse.
+            StripId::StopRecording => {
+                if self.screen_rec.active() {
+                    self.stop_screen_recording("tira", cx);
+                }
+            }
             StripId::Tool(CLIPBOARD_TOOL) => self.open_notch(NotchTool::Clipboard, window, cx),
             StripId::Tool(TEXTOS_TOOL) => self.open_notch(NotchTool::Textos, window, cx),
             StripId::Tool(AGENTES_TOOL) => self.open_notch(NotchTool::Agentes, window, cx),
@@ -3644,6 +3654,14 @@ impl Pill {
         // Mantener el de Capturas llega con la mira ya abierta.
         if action == Action::CaptureHold {
             self.capture_held(cx);
+            return;
+        }
+        // Detener la grabación vale en cualquier ventana (mira, pizarra, color,
+        // flip): es la salida cuando el reloj del tab no se alcanza.
+        if action == Action::StopRecording {
+            if self.screen_rec.active() {
+                self.stop_screen_recording("atajo", cx);
+            }
             return;
         }
         // La mira, la pizarra, el color y el flip se cierran con Escape; otro
@@ -3687,6 +3705,7 @@ impl Pill {
                 self.open_code(cx);
             }
             Action::Record => self.studio.update(cx, |studio, cx| studio.toggle_recording(cx)),
+            Action::StopRecording => {}
             Action::Summon => self.summon_to_cursor(cx),
         }
     }
@@ -4315,9 +4334,9 @@ impl Pill {
             cx.notify();
             return;
         }
-        // Grabando la pantalla, el reloj del tab la detiene.
+        // Grabando la pantalla, el reloj del tab la detiene y la guarda.
         if self.over_rec_clock(position, now) {
-            self.stop_screen_recording(cx);
+            self.stop_screen_recording("reloj del tab", cx);
             return;
         }
         // Llegaron archivos de otro computador: su aviso en el tab los muestra
@@ -5767,16 +5786,22 @@ impl Pill {
                                 thick.min(TAB_THICK) / 2.0,
                             ),
                             size: tokens.icon * scale,
-                            // El rebote es solo del tamaño: el color no se pasa.
-                            color: match chosen {
-                                Some((ink, weight)) if weight > 0.0 => gpui_m3::theme::mix(
-                                    ink,
-                                    mix(tokens.off, tokens.on, hover.clamp(0.0, 1.0)),
-                                    weight,
-                                ),
-                                _ => mix(tokens.off, tokens.on, hover.clamp(0.0, 1.0)),
-                            }
-                            .opacity(reveal * entered),
+                            // Detener la grabación va en su rojo, como el
+                            // reloj del tab. El rebote es solo del tamaño: el
+                            // color no se pasa.
+                            color: if slot == StripId::StopRecording {
+                                Hsla::from(rgb(meetings::RECORD_RED)).opacity(reveal * entered)
+                            } else {
+                                match chosen {
+                                    Some((ink, weight)) if weight > 0.0 => gpui_m3::theme::mix(
+                                        ink,
+                                        mix(tokens.off, tokens.on, hover.clamp(0.0, 1.0)),
+                                        weight,
+                                    ),
+                                    _ => mix(tokens.off, tokens.on, hover.clamp(0.0, 1.0)),
+                                }
+                                .opacity(reveal * entered)
+                            },
                             art: media_art.clone().filter(|_| slot.tool() == Some(MEDIA_TOOL)),
                             // A mitad del cambio de color, como el relleno de M3.
                             bold: chosen.is_some_and(|(_, weight)| weight > 0.5),

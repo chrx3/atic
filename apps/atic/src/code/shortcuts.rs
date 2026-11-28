@@ -564,15 +564,17 @@ impl CodeView {
         control = control.child(combo);
         if editable {
             // El hueco del botón es fijo: las combinaciones quedan alineadas con o sin él.
+            // Siempre a la vista aunque tenue de fábrica: nada que solo aparezca con el cursor.
             let group = SharedString::from(format!("shortcut-group-{id}"));
             control = control.child(
                 div().w(px(32.)).flex_none().child(
                     div()
-                        .opacity(if custom && !waiting { 1. } else { 0. })
+                        .opacity(if custom && !waiting { 1. } else { 0.5 })
                         .group_hover(group, |style| style.opacity(1.))
                         .child(
                             IconButton::new(SharedString::from(format!("shortcut-reset-{id}")), "refresh")
-                                .size(px(28.))
+                                .size(px(32.))
+                                .target(px(40.))
                                 .tooltip(tr("pill.code.shortcuts.reset"))
                                 .disabled(!custom || waiting)
                                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.reset_shortcut(id, cx))),

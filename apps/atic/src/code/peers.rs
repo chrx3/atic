@@ -119,14 +119,15 @@ impl CodeView {
             .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().child(status));
         let card = self.peer_card(format!("peer-sent-{}", tool.id), format!("{} {to}", tr("pill.code.peer.messageTo")), header, &body, false, cx);
         match failed {
-            Some(error) => div()
+            // El error formateado: título rojo, párrafos y detalles plegables.
+            Some(error) if !error.trim().is_empty() => div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .child(card)
-                .child(super::tools::output(format!("{}-err", tool.id), &error, 6, None, true))
+                .child(self.tool_error(&format!("{}-err", tool.id), &error, tokens.muted, cx))
                 .into_any_element(),
-            None => card,
+            _ => card,
         }
     }
 
@@ -171,7 +172,7 @@ impl CodeView {
                 .min_w(px(0.))
                 .when(clipped, |el| el.max_h(px(CLIPPED_H)).overflow_hidden())
                 .text_size(px(13.5))
-                .child(super::view::markdown(&format!("{id}-md"), body, cx))
+                .child(super::view::markdown(&format!("{id}-md"), body, self.path_lookup(false), cx))
         });
         if super::view::expressive() {
             let card = if incoming { Card::tonal(Tone::Tertiary) } else { Card::plain() };

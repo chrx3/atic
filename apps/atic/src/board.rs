@@ -4898,9 +4898,9 @@ impl crate::Pill {
     /// (ni la pizarra encima). macOS tarda en sacarla de las capturas.
     fn board_snap(&mut self, view: Entity<BoardView>, snap: Snap, window: &mut Window, cx: &mut Context<Self>) {
         let area = view.read(cx).frozen.area;
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(true);
-        }
+        // La foto sale sin la ventana de la pill; grabando con ella en el
+        // video, la ventana no se excluye para no sacarla del stream.
+        self.set_capture_excluded(true);
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(capture::EXCLUDE_SETTLE).await;
             // Con plazo: sin la foto la pizarra quedaba esperando sin responder.
@@ -4920,9 +4920,7 @@ impl crate::Pill {
                 futures::future::Either::Right(_) => Err(crate::i18n::t("pill.capture.slowTitle").to_string()),
             };
             let _ = this.update(cx, |pill, cx| {
-                if let Some(overlay) = pill.overlay.as_ref() {
-                    overlay.exclude_from_capture(false);
-                }
+                pill.set_capture_excluded(false);
                 view.update(cx, |board, cx| board.snapped(snap, frame, cx));
             });
         })

@@ -317,6 +317,10 @@ impl Render for CodeView {
         if std::mem::take(&mut self.focus_menu_filter) {
             self.menu_filter.read(cx).focus(window);
         }
+        // Ajustes recién abiertos: su buscador toma el foco una sola vez.
+        if self.settings_open && std::mem::take(&mut self.settings_focus_search) {
+            self.settings_search.read(cx).focus(window);
+        }
         if let Some(key) = self.leave_settled.take() {
             self.leave_settled_chat(key, window, cx);
         }
@@ -466,6 +470,10 @@ impl Render for CodeView {
                 covered = true;
                 el.child(menu)
             })
+            .when_some(self.chat_target_layer(window, cx), |el, menu| {
+                covered = true;
+                el.child(menu)
+            })
             .when_some(self.space_menu_layer(window, cx), |el, menu| {
                 covered = true;
                 el.child(menu)
@@ -488,6 +496,10 @@ impl Render for CodeView {
             })
             .when(self.close_confirm, |el| el.child(self.confirm_close_dialog(cx)))
             .when_some(self.git_confirm_dialog(cx), |el, dialog| el.child(dialog))
+            .when_some(self.migrate_dialog(window, cx), |el, dialog| {
+                covered = true;
+                el.child(dialog)
+            })
             .when_some(self.pop_layer(window, cx), |el, pop| {
                 covered = true;
                 el.child(pop)
@@ -1058,29 +1070,59 @@ fn queued_chip(
 /// El markdown de una respuesta, del razonamiento, del plan o del resultado de un
 /// subagente: el `Markdown` de gpui-m3 en los tres estilos (`style::apply_m3` le pasa los
 /// colores de cada uno). Los enlaces abren el navegador; un `código` en línea que parece
-/// una ruta abre el archivo en el visor (relativa al espacio de la conversación). Durante
-/// el streaming, gpui-m3 guarda lo ya interpretado por texto y sigue el bloque de código
-/// desde su última línea completa.
-pub(super) fn markdown(id: &str, text: &str, cx: &mut Context<CodeView>) -> AnyElement {
-    markdown_live(id, text, false, cx)
+/// una ruta y existe en disco la abre en el visor (relativa al espacio de la
+/// conversación). Durante el streaming, gpui-m3 guarda lo ya interpretado por texto y
+/// sigue el bloque de código desde su última línea completa.
+pub(super) fn markdown(id: &str, text: &str, lookup: Option<super::path_menu::PathLookup>, cx: &mut Context<CodeView>) -> AnyElement {
+    markdown_live(id, text, false, lookup, cx)
 }
 
 /// `markdown` para un texto que puede estar llegando: con `streaming`, gpui-m3 interpreta
 /// solo los bloques ya terminados y muestra estable el que va en curso (sin `**` sueltos
 /// ni saltos de layout). Al terminar se vuelve a pasar con `false` y queda igual.
-pub(super) fn markdown_live(id: &str, text: &str, streaming: bool, cx: &mut Context<CodeView>) -> AnyElement {
-    markdown_faded(id, text, streaming, Vec::new(), cx)
+pub(super) fn markdown_live(id: &str, text: &str, streaming: bool, lookup: Option<super::path_menu::PathLookup>, cx: &mut Context<CodeView>) -> AnyElement {
+    markdown_faded(id, text, streaming, Vec::new(), lookup, cx)
 }
 
 /// `markdown_live` con los últimos trozos llegados entrando con fundido (`Chat::fades`).
-pub(super) fn markdown_faded(id: &str, text: &str, streaming: bool, fades: Vec<(usize, f32)>, cx: &mut Context<CodeView>) -> AnyElement {
+pub(super) fn markdown_faded(
+    id: &str,
+    text: &str,
+    streaming: bool,
+    fades: Vec<(usize, f32)>,
+    lookup: Option<super::path_menu::PathLookup>,
+    cx: &mut Context<CodeView>,
+) -> AnyElement {
     let view = cx.entity().downgrade();
     let links = view.clone();
     let diagrams = view.clone();
     let images = view.clone();
-    gpui_m3::Markdown::new(SharedString::from(id.to_string()), text.to_string())
+    let mut md = gpui_m3::Markdown::new(SharedString::from(id.to_string()), text.to_string())
         .streaming(streaming)
         .fade_tail(fades)
+        // También valen las carpetas (`~/dev/x`, `./y`), no solo `x.rs:42`.
+        .path_matcher(super::files::looks_like_path);
+    // Solo lo que existe se vuelve clicable (un `metadata` por texto nuevo, desde la
+    // caché; en streaming nada, que el texto aún cambia).
+    if let Some(lookup) = lookup {
+        let cache = lookup.cache.clone();
+        let roots = lookup.roots.clone();
+        let space = lookup.space;
+        md = md.path_available(move |text| {
+            let key = (space, text.to_string());
+            if let Some(hit) = cache.borrow().get(&key) {
+                return hit.is_some();
+            }
+            if cache.borrow().len() > 2000 {
+                cache.borrow_mut().clear();
+            }
+            let resolved = super::files::resolve_path(text, &roots);
+            let ok = resolved.is_some();
+            cache.borrow_mut().insert(key, resolved);
+            ok
+        });
+    }
+    md
         // Un diagrama Mermaid se abre en grande, con zoom (`diagram_view`).
         .on_diagram(move |diagram, _, cx| {
             let _ = diagrams.update(cx, |view, cx| view.open_diagram(diagram, cx));
@@ -1237,6 +1279,10 @@ impl CodeView {
             .child(item("rail-settings", "icons/settings-2.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.settingsTip")), self.settings_open).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
                     view.settings_open = !view.settings_open;
+                    if view.settings_open {
+                        view.settings_focus_search = true;
+                        view.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 },
             )))
@@ -1806,7 +1852,7 @@ impl CodeView {
                 // lado: el Historial desde la derecha y el chat, de vuelta, desde la izquierda.
                 let page = Enter::new(("page-swap", pane)).from(if history { 24. } else { -24. }, 0.).on_change(u64::from(history));
                 page.apply(div().flex_1().min_h(px(0.)).flex().flex_col(), window, cx)
-            .when(hero, |el| el.child(self.hero(has_workspace, ctx.fit, window, cx)))
+            .when(hero, |el| el.child(self.hero(has_workspace, ctx.fit, pane, window, cx)))
             .when(history, |el| el.child(self.history_view(window, cx)))
             .when(!hero && !history, |el| {
                 // Al cambiar de conversación, «fade through» (`swap.rs`): la anterior se desvanece
@@ -1859,7 +1905,7 @@ impl CodeView {
                     None => {
                         let area = self.composer_area_h.clone();
                         let measure = canvas(move |b, _, _| area.set(f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full();
-                        el.child(crate::coach::anchor("code.composer", self.composer_box(chat.is_some_and(|c| c.busy), false, ctx.fit, window, cx).relative().child(measure)))
+                        el.child(crate::coach::anchor("code.composer", self.composer_box(chat.is_some_and(|c| c.busy), false, ctx.fit, ctx.pane, window, cx).relative().child(measure)))
                     }
                 }
             })
@@ -2538,7 +2584,7 @@ impl CodeView {
     /// El inicio: las formas (solo Expressive), «¿Qué construimos hoy?», el proyecto,
     /// la caja de texto y las sugerencias. Formal y Glass usan sus tokens: el proyecto
     /// es un chip sin borde y las sugerencias, chips con borde (de vidrio en Glass).
-    fn hero(&self, has_workspace: bool, fit: Fit, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn hero(&self, has_workspace: bool, fit: Fit, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_m3::{Icon, Shape, ShapeName};
         let scheme = gpui_m3::Theme::of(cx).clone();
         // Al pasar el cursor por el grupo, cada blob se vuelve una forma M3 y regresa.
@@ -2727,7 +2773,7 @@ impl CodeView {
                     // Si falta Node, Claude Code o su sesión, primero eso (`setup.rs`).
                     .when_some(setup, |el, setup| el.child(rise("hero-setup", 0.09, div().child(setup), window, cx)))
                     .when(has_workspace || loose, |el| {
-                        let composer = self.composer_box(false, true, fit, window, cx);
+                        let composer = self.composer_box(false, true, fit, pane, window, cx);
                         el.child(crate::coach::anchor("code.composer", rise("hero-composer", 0.12, composer, window, cx)))
                     })
                     .when(has_workspace && !loose && !needs_setup, |el| el.child(rise("hero-suggestions", 0.18, suggestions, window, cx))),
@@ -2985,7 +3031,7 @@ impl CodeView {
                     .group(group.clone())
                     .flex()
                     .flex_col()
-                    .child(markdown_faded(&format!("{key}-{index}"), text, streaming, fades.clone(), cx))
+                    .child(markdown_faded(&format!("{key}-{index}"), text, streaming, fades.clone(), self.path_lookup(streaming), cx))
                     .child(
                         div()
                             .ml(px(-6.))
@@ -3015,7 +3061,7 @@ impl CodeView {
                     .relative()
                     // Como en el mensaje del usuario: guarda el alto de los botones.
                     .pb(px(ACTIONS_H))
-                    .child(markdown_faded(&format!("{key}-{index}"), text, streaming, fades.clone(), cx))
+                    .child(markdown_faded(&format!("{key}-{index}"), text, streaming, fades.clone(), self.path_lookup(streaming), cx))
                     .child(
                         div()
                             .absolute()
@@ -3079,7 +3125,7 @@ impl CodeView {
                     // En vivo y cerrado, la última línea de lo que va pensando.
                     .when(live, |card| card.preview(div().text_size(px(12.5)).text_color(muted()).child(last_line(text))))
                     .on_toggle(move |open, window, cx| flip(&open, window, cx))
-                    .child(div().opacity(0.75).child(markdown_live(&format!("{key}-{index}-think"), text, live, cx)))
+                    .child(div().opacity(0.75).child(markdown_live(&format!("{key}-{index}-think"), text, live, self.path_lookup(live), cx)))
                     .children(foot)
                     .into_any_element();
                 super::fold_bar::track(card, fold, super::fold_bar::HEAD_PLAIN)
@@ -3136,7 +3182,7 @@ impl CodeView {
                                 .border_l_2()
                                 .border_color(line())
                                 .opacity(0.75)
-                                .child(markdown_live(&format!("{key}-{index}-think"), text, live, cx)),
+                                .child(markdown_live(&format!("{key}-{index}-think"), text, live, self.path_lookup(live), cx)),
                         )
                     })
                     .into_any_element()
@@ -3212,7 +3258,7 @@ impl CodeView {
                 .open(open)
                 .header(row)
                 .on_toggle(move |open, window, cx| flip(&open, window, cx))
-                .child(markdown(&format!("{key}-{index}-task"), result, cx))
+                .child(markdown(&format!("{key}-{index}-task"), result, self.path_lookup(false), cx))
                 .children(foot)
                 .into_any_element();
             return super::fold_bar::track(card, fold, super::fold_bar::HEAD_PLAIN);
@@ -3268,13 +3314,13 @@ impl CodeView {
                                 }))
                                 .child(div().w(px(2.)).h_full().rounded_full().bg(line()).group_hover("task-rail", |el| el.w(px(3.)).bg(accent()))),
                         )
-                        .child(div().flex_1().min_w(px(0.)).child(markdown(&format!("{key}-{index}-task"), result, cx))),
+                        .child(div().flex_1().min_w(px(0.)).child(markdown(&format!("{key}-{index}-task"), result, self.path_lookup(false), cx))),
                 )
             })
             .into_any_element()
     }
 
-    fn composer_box(&self, busy: bool, hero: bool, fit: Fit, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn composer_box(&self, busy: bool, hero: bool, fit: Fit, pane: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let side = match fit {
             Fit::Wide => 32.,
             Fit::Narrow => 20.,
@@ -3395,7 +3441,7 @@ impl CodeView {
             })
         };
         if t.style == Style::Expressive {
-            let composer = self.composer_m3(busy, ready, attachments, model, effort, branch, fit, window, cx);
+            let composer = self.composer_m3(busy, ready, attachments, model, effort, branch, fit, pane, window, cx);
             return if hero {
                 composer
             } else {
@@ -3537,6 +3583,7 @@ impl CodeView {
         effort: Option<String>,
         branch: Option<String>,
         fit: Fit,
+        pane: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -3547,9 +3594,11 @@ impl CodeView {
         let config = self.config();
         let menu_open = |menu: Menu| self.menu.is_some_and(|(open, _)| open == menu);
         // La caja crece y se encoge con el resorte espacial al pasar de una línea a otra (y al
-        // vaciarse cuando se envía): solo se mueve cuando cambia el número de líneas.
+        // vaciarse cuando se envía): solo se mueve cuando cambia el número de líneas. El
+        // id lleva el panel: el inicio y el chat (o dos paneles divididos) no se
+        // pelean el mismo resorte con objetivos distintos.
         let input_h = self.composer.read(cx).content_height(2).min(px(240.));
-        let input_h = gpui_m3::motion::animate_px("composer-input-h", gpui_m3::Spring::SPATIAL, input_h, window, cx);
+        let input_h = gpui_m3::motion::animate_px(("composer-input-h", pane), gpui_m3::Spring::SPATIAL, input_h, window, cx);
         let model_open = menu_open(Menu::Model);
         // Sin `truncate`: GPUI 0.2 mide en cero un texto que se puede cortar y el botón
         // quedaba en «Medio». En un panel angosto se saca el esfuerzo en vez de cortar.
@@ -3792,6 +3841,7 @@ impl CodeView {
         column
             .child(Presence::new(SharedString::from(format!("compact-ahead-{}", chat.key)), ahead.is_some()).exit(Exit::Sink).child(ahead_banner))
             .child(Presence::new(SharedString::from(format!("long-{}", chat.key)), level.is_some()).exit(Exit::Sink).child(notice))
+            .children(self.migrate_banner(cx))
     }
 
     /// La caja de texto acepta archivos arrastrados desde el Explorador, con

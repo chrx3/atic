@@ -98,7 +98,7 @@ pub(super) fn with_resolved_cli(cli: &str, line: &str) -> String {
 
 impl CodeView {
     /// Mira qué agentes hay y su versión, en segundo plano (al abrir la pestaña y con
-    /// «Volver a revisar»).
+    /// «Volver a comprobar»).
     pub(super) fn load_agent_versions(&mut self, cx: &mut Context<Self>) {
         if self.versions_loading {
             return;
@@ -180,6 +180,7 @@ impl CodeView {
                     let report = self.setup_reports.get(row.cli);
                     match super::agent_setup::missing_status(row.cli, report) {
                         Some(desktop) => desktop.into(),
+                        None if report.is_some_and(|report| report.broken_node) => tr("pill.code.agentSetup.nodeBroken").into(),
                         None if report.is_some_and(|report| report.node.is_none()) => tf("pill.code.agentSetup.needsNode", &[("where", &where_)]).into(),
                         None => tf("pill.code.agentsTab.notInstalled", &[("where", &where_)]).into(),
                     }
@@ -291,7 +292,7 @@ impl CodeView {
                     .children(steps),
             );
         }
-        div().flex().flex_col().child(head).child(list).into_any_element()
+        div().flex().flex_col().child(head).child(list).child(div().mt(px(16.)).child(self.delegation_sections(cx))).into_any_element()
     }
 }
 

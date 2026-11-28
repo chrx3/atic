@@ -885,6 +885,23 @@ impl AcpConfig {
         }
         serde_json::json!({ "config": config, "mode": mode })
     }
+
+    /// El modelo elegido en palabras: el nombre que muestra el agente, o el
+    /// valor si no lo nombra. Vacío si no hay modelo elegido.
+    pub fn model_label(&self) -> String {
+        let Some(option) = self.options.iter().find(|o| o.category == "model") else {
+            return String::new();
+        };
+        if option.current.is_empty() {
+            return String::new();
+        }
+        option
+            .choices
+            .iter()
+            .find(|c| c.value == option.current)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| option.current.clone())
+    }
 }
 
 /// Un mensaje escrito mientras el turno corre: sale tal cual cuando el turno termina,
@@ -1290,6 +1307,126 @@ fn title_for(text: &str) -> String {
     title
 }
 
+/// Cuánto de cada resultado de herramienta lleva el traspaso a otro proveedor
+/// (en caracteres): lo mismo que `migrate::build_transfer` recorta, para no
+/// copiar de más.
+const TRANSFER_RESULT_LIMIT: usize = 2000;
+
+/// Lo que resume cada herramienta en el traspaso: lo justo para ubicarla, sin
+/// volcar su JSON entero.
+const TRANSFER_SUMMARY_LIMIT: usize = 200;
+
+/// El resumen de una herramienta para el traspaso: la ruta del archivo, el
+/// comando, el patrón… En una línea y acotado a `TRANSFER_SUMMARY_LIMIT`.
+fn transfer_input_summary(name: &str, input: Option<&Value>) -> String {
+    let Some(input) = input else { return String::new() };
+    let field =
+        |key: &str| input.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let text = match name {
+        "Bash" => field("command").or_else(|| field("cmd")),
+        "Grep" | "Glob" => field("pattern").or_else(|| field("path")),
+        "Task" | "Agent" => field("description").or_else(|| field("prompt")),
+        "WebFetch" => field("url"),
+        "WebSearch" => field("query"),
+        _ => field("file_path")
+            .or_else(|| field("notebook_path"))
+            .or_else(|| field("path"))
+            .or_else(|| field("pattern"))
+            .or_else(|| field("command"))
+            .or_else(|| field("url"))
+            .or_else(|| field("query")),
+    };
+    let Some(text) = text else { return String::new() };
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= TRANSFER_SUMMARY_LIMIT {
+        return line;
+    }
+    let mut out: String = line.chars().take(TRANSFER_SUMMARY_LIMIT).collect();
+    out.push('…');
+    out
+}
+
+/// El resultado ya recortado a lo que lleva el traspaso. `None` mientras corre.
+fn transfer_result(result: &Option<String>) -> Option<String> {
+    let result = result.as_ref()?;
+    if result.chars().count() <= TRANSFER_RESULT_LIMIT {
+        return Some(result.clone());
+    }
+    Some(result.chars().take(TRANSFER_RESULT_LIMIT).collect())
+}
+
+/// El `Chat` como `migrate::ChatSnapshot` (paso 3 de la migración a otro
+/// proveedor): turnos cronológicos con el texto, las herramientas y los
+/// archivos tocados. Sin UI: no copia imágenes (solo las cuenta), ignora el
+/// razonamiento (`Thinking`), las marcas (`Model`, `Turn`, `Compact`), los
+/// avisos (`Notice`, `Task`, `Peer`) y recorta cada resultado a
+/// `TRANSFER_RESULT_LIMIT` caracteres. Cada `User` abre un turno; `Turn` no
+/// aporta un límite útil porque los mensajes del usuario ya delimitan.
+fn snapshot_from_items(
+    items: &[Item],
+    title: &str,
+    cwd: &str,
+    origin: &str,
+    edited: &[PathBuf],
+) -> super::migrate::ChatSnapshot {
+    use super::migrate::{SnapshotTool, SnapshotTurn};
+    let mut turns: Vec<SnapshotTurn> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut file = |path: &str| {
+        let path = path.trim();
+        if !path.is_empty() && !files.iter().any(|f| f == path) {
+            files.push(path.to_string());
+        }
+    };
+    for item in items {
+        match item {
+            Item::User { text, images, .. } => turns.push(SnapshotTurn {
+                user: text.clone(),
+                reply: String::new(),
+                tools: Vec::new(),
+                images: images.len(),
+            }),
+            Item::Text(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if let Some(turn) = turns.last_mut() {
+                    if !turn.reply.is_empty() {
+                        turn.reply.push_str("\n\n");
+                    }
+                    turn.reply.push_str(text);
+                }
+            }
+            Item::Tool(tool) => {
+                if let Some(turn) = turns.last_mut() {
+                    if EDIT_TOOLS.contains(&tool.name.as_str()) {
+                        if let Some(path) = tool
+                            .input
+                            .as_ref()
+                            .and_then(|i| i.get("file_path").or_else(|| i.get("notebook_path")))
+                            .and_then(Value::as_str)
+                        {
+                            file(path);
+                        }
+                    }
+                    turn.tools.push(SnapshotTool {
+                        name: tool.name.clone(),
+                        input_summary: transfer_input_summary(&tool.name, tool.input.as_ref()),
+                        result: transfer_result(&tool.result),
+                        is_error: tool.is_error,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for path in edited {
+        file(&path.to_string_lossy());
+    }
+    files.sort();
+    super::migrate::ChatSnapshot { title: title.to_string(), cwd: cwd.to_string(), origin: origin.to_string(), turns, files }
+}
+
 impl Chat {
     pub fn new(key: String, workspace: u64, cwd: PathBuf) -> Self {
         Self {
@@ -1418,6 +1555,32 @@ impl Chat {
                 .count()
         };
         Pending { subagents, background: self.background.len() }
+    }
+
+    /// Lo que impide migrar esta conversación ahora (paso 4 de la migración a
+    /// otro proveedor): turno en curso, apertura, permiso pendiente,
+    /// subagentes o tareas en segundo plano vivos, o que no tenga mensajes.
+    /// Puro y barato: `CodeView::migrate_blockers` lo usa para el botón (y le
+    /// suma `SameTarget`, que necesita el destino).
+    pub fn migrate_blockers(&self, chats: &[Chat]) -> Vec<super::migrate::MigrateBlock> {
+        use super::migrate::MigrateBlock;
+        let mut out = Vec::new();
+        if self.busy {
+            out.push(MigrateBlock::Busy);
+        }
+        if self.starting {
+            out.push(MigrateBlock::Starting);
+        }
+        if !self.permissions.is_empty() {
+            out.push(MigrateBlock::PendingPermissions);
+        }
+        if self.pending(chats).any() {
+            out.push(MigrateBlock::LiveSubagents);
+        }
+        if !self.items.iter().any(|item| matches!(item, Item::User { .. })) {
+            out.push(MigrateBlock::NoMessages);
+        }
+        out
     }
 
     /// `row_state` con lo que sigue corriendo: un turno terminado que espera a sus subagentes
@@ -1615,6 +1778,12 @@ impl Chat {
                 _ => None,
             })
             .collect()
+    }
+
+    /// El snapshot para migrar esta conversación a otro proveedor (paso 3):
+    /// turnos, herramientas y archivos tocados, sin imágenes ni razonamiento.
+    pub fn snapshot_for_transfer(&self, origin: &str) -> super::migrate::ChatSnapshot {
+        snapshot_from_items(&self.items, &self.title, &self.cwd.to_string_lossy(), origin, &self.edited)
     }
 
     /// Deja la conversación vacía para volver a leerla de su archivo
@@ -2422,6 +2591,55 @@ mod tests {
             Item::User { uuid, .. } => uuid.as_deref(),
             _ => None,
         }
+    }
+
+    fn permiso() -> Permission {
+        Permission {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            input: serde_json::Value::Null,
+            title: None,
+            description: None,
+            decision_reason: None,
+            display_name: None,
+            blocked_path: None,
+            suppress_always: false,
+            suggestions: None,
+            tool_use_id: None,
+            default_to_no: false,
+        }
+    }
+
+    #[test]
+    fn la_migracion_se_bloquea_con_motivo() {
+        use super::super::migrate::MigrateBlock;
+        // Vacía: sin mensajes.
+        let fresh = chat();
+        assert_eq!(fresh.migrate_blockers(&[]), vec![MigrateBlock::NoMessages]);
+        // Con un mensaje no hay bloqueo.
+        let mut libre = chat();
+        libre.items = vec![Item::user("hola")];
+        assert!(libre.migrate_blockers(&[]).is_empty());
+        // Turno en curso.
+        let mut ocupada = chat();
+        ocupada.items = vec![Item::user("hola")];
+        ocupada.busy = true;
+        assert!(ocupada.migrate_blockers(&[]).contains(&MigrateBlock::Busy));
+        // Abriéndose.
+        let mut abriendo = chat();
+        abriendo.items = vec![Item::user("hola")];
+        abriendo.starting = true;
+        assert!(abriendo.migrate_blockers(&[]).contains(&MigrateBlock::Starting));
+        // Permiso pendiente.
+        let mut pidiendo = chat();
+        pidiendo.items = vec![Item::user("hola")];
+        pidiendo.permissions = vec![permiso()];
+        assert!(pidiendo.migrate_blockers(&[]).contains(&MigrateBlock::PendingPermissions));
+        // Tarea en segundo plano viva.
+        let mut fondo = chat();
+        fondo.items = vec![Item::user("hola")];
+        fondo.background = vec!["corre tests".into()];
+        assert!(fondo.migrate_blockers(&[]).contains(&MigrateBlock::LiveSubagents));
     }
 
     #[test]
@@ -3479,5 +3697,82 @@ mod tests {
         assert_eq!(clip(exact.clone()), exact);
         let over = clip("x".repeat(MAX_RESULT + 5));
         assert!(over.ends_with("(se recortó: 5 caracteres más)"));
+    }
+
+    fn snapshot_tool(name: &str, input: serde_json::Value, result: &str) -> Item {
+        let mut tool = ToolCall::new("t".into(), name.into(), Some(input));
+        tool.result = Some(result.into());
+        Item::Tool(tool)
+    }
+
+    #[test]
+    fn el_traspaso_lleva_dos_turnos_con_sus_herramientas() {
+        let items = vec![
+            Item::user("lee main"),
+            Item::Text("voy".into()),
+            snapshot_tool("Read", json!({ "file_path": "src/main.rs" }), "contenido"),
+            Item::Text("listo".into()),
+            Item::Thinking("pienso en voz baja".into()),
+            Item::user("corre los tests"),
+            snapshot_tool("Bash", json!({ "command": "cargo test" }), "ok"),
+        ];
+        let snapshot = snapshot_from_items(&items, "Mi proyecto", "/casa/proyecto", "Claude Opus 4.5", &[]);
+        assert_eq!(snapshot.title, "Mi proyecto");
+        assert_eq!(snapshot.cwd, "/casa/proyecto");
+        assert_eq!(snapshot.origin, "Claude Opus 4.5");
+        assert_eq!(snapshot.turns.len(), 2);
+        // El razonamiento no va literal y las herramientas no cortan la respuesta.
+        assert_eq!(snapshot.turns[0].reply, "voy\n\nlisto");
+        assert_eq!(snapshot.turns[0].tools.len(), 1);
+        assert_eq!(snapshot.turns[0].tools[0].name, "Read");
+        assert_eq!(snapshot.turns[0].tools[0].input_summary, "src/main.rs");
+        assert_eq!(snapshot.turns[1].user, "corre los tests");
+        assert_eq!(snapshot.turns[1].tools[0].input_summary, "cargo test");
+    }
+
+    #[test]
+    fn el_traspaso_cuenta_imagenes_y_dedupica_archivos() {
+        let images = vec![std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]))];
+        let items = vec![
+            Item::User { text: "mira".into(), uuid: None, images },
+            snapshot_tool("Edit", json!({ "file_path": "a.rs" }), "ok"),
+            snapshot_tool("Write", json!({ "file_path": "a.rs" }), "ok"),
+            Item::user("sigue"),
+            snapshot_tool("MultiEdit", json!({ "file_path": "b.rs" }), "ok"),
+        ];
+        let snapshot =
+            snapshot_from_items(&items, "T", "/repo", "Claude", &[PathBuf::from("a.rs"), PathBuf::from("c.rs")]);
+        assert_eq!(snapshot.turns[0].images, 1);
+        assert_eq!(snapshot.turns[1].images, 0);
+        assert_eq!(snapshot.files, vec!["a.rs".to_string(), "b.rs".to_string(), "c.rs".to_string()]);
+    }
+
+    #[test]
+    fn el_traspaso_recorta_resultados_y_resumenes_largos() {
+        let long = "x".repeat(5000);
+        let items = vec![
+            Item::user("lee todo"),
+            snapshot_tool("Read", json!({ "file_path": "grande.rs" }), &long),
+            snapshot_tool("Bash", json!({ "command": "e".repeat(500) }), "ok"),
+        ];
+        let snapshot = snapshot_from_items(&items, "T", "/repo", "Claude", &[]);
+        let result = snapshot.turns[0].tools[0].result.as_deref().unwrap();
+        assert_eq!(result.chars().count(), TRANSFER_RESULT_LIMIT);
+        let summary = &snapshot.turns[0].tools[1].input_summary;
+        assert!(summary.chars().count() <= TRANSFER_SUMMARY_LIMIT + 1, "{summary}");
+        assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn el_chat_arma_su_snapshot_para_migrar() {
+        let mut chat = chat();
+        chat.push_user("hola", Vec::new());
+        chat.title = "Mi título".into();
+        chat.items.push(Item::Text("buenas".into()));
+        let snapshot = chat.snapshot_for_transfer("Claude Opus 4.5");
+        assert_eq!(snapshot.title, "Mi título");
+        assert_eq!(snapshot.origin, "Claude Opus 4.5");
+        assert_eq!(snapshot.turns.len(), 1);
+        assert_eq!(snapshot.turns[0].reply, "buenas");
     }
 }

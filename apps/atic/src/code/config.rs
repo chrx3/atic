@@ -334,6 +334,88 @@ impl CodeFont {
     }
 }
 
+/// Cómo se elige el modelo de un subagente al delegar (Atic Code → Opciones).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelMode {
+    /// Decide el orquestador (lo que trae el pedido; vacío = heredar del padre).
+    #[default]
+    Orchestrator,
+    /// Valen `by_role` y el refinamiento por `by_kind`.
+    Configured,
+    /// Todo lo vacío se rellena con `single`.
+    Single,
+}
+
+/// Un modelo con su backend y esfuerzo: vacío = no fijado; `backend` vacío = auto.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelRef {
+    pub backend: String,
+    pub model: String,
+    pub effort: String,
+}
+
+/// Los modelos predeterminados por rol para delegar. Todo opcional: sin
+/// entradas equivale a `Orchestrator` y nunca falla por config incompleta.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPrefs {
+    pub mode: ModelMode,
+    pub single: ModelRef,
+    /// Clave = rol (`implementation`, `research`, `review`, `design`, `test`, `general`).
+    pub by_role: HashMap<String, ModelRef>,
+    /// Clave = `kind` (`plan`, `patch`, `review`, `apply`); solo refina cuando el
+    /// backend resultante es vacío o `auto`.
+    pub by_kind: HashMap<String, ModelRef>,
+}
+
+impl ModelPrefs {
+    /// Resuelve qué modelo usar al delegar, campo por campo (`backend`/`model`/`effort`
+    /// se rellenan independientemente). Pura, sin I/O: lo que el pedido ya trae (no
+    /// vacío, como una mención `@modelo`) siempre gana; un `backend` desconocido no se
+    /// valida acá (lo hace el hub).
+    pub fn resolve(&self, role: Option<&str>, kind: Option<&str>, request: &ModelRef) -> ModelRef {
+        fn trimmed(value: &str) -> String {
+            value.trim().to_string()
+        }
+        fn fill(out: &mut ModelRef, from: &ModelRef) {
+            if out.backend.trim().is_empty() {
+                out.backend = trimmed(&from.backend);
+            }
+            if out.model.trim().is_empty() {
+                out.model = trimmed(&from.model);
+            }
+            if out.effort.trim().is_empty() {
+                out.effort = trimmed(&from.effort);
+            }
+        }
+        let mut out = ModelRef { backend: trimmed(&request.backend), model: trimmed(&request.model), effort: trimmed(&request.effort) };
+        match self.mode {
+            ModelMode::Orchestrator => out,
+            ModelMode::Single => {
+                fill(&mut out, &self.single);
+                out
+            }
+            ModelMode::Configured => {
+                let role_key = role.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("general");
+                if let Some(pref) = self.by_role.get(role_key) {
+                    fill(&mut out, pref);
+                }
+                let backend_auto = out.backend.trim().is_empty() || out.backend.eq_ignore_ascii_case("auto");
+                if backend_auto {
+                    if let Some(kind_key) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+                        if let Some(pref) = self.by_kind.get(kind_key) {
+                            fill(&mut out, pref);
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Configs {
     by_workspace: HashMap<u64, ClaudeConfig>,
@@ -450,6 +532,10 @@ pub struct Configs {
     /// fábrica (`DEFAULT_SUBAGENT_LIMIT`): una configuración de antes no trae el campo.
     #[serde(default)]
     pub subagent_limit: usize,
+    /// Los modelos predeterminados por rol al delegar (`ModelPrefs`): una
+    /// configuración de antes no trae el campo y queda en `Orchestrator`.
+    #[serde(default)]
+    pub model_prefs: ModelPrefs,
 }
 
 /// Subagentes trabajando a la vez por conversación, mientras el usuario no elija otro tope.
@@ -602,6 +688,14 @@ impl Configs {
     /// El proyecto tiene sus propias opciones de Conversaciones (no sigue las globales).
     pub fn conv_overridden(&self, workspace: u64) -> bool {
         self.conv_project.contains_key(&workspace)
+    }
+
+    /// Los proyectos con sus propias opciones de Conversaciones, ordenados: son los
+    /// que no siguen lo global (p. ej. compactan a su umbral aunque lo global diga «No»).
+    pub fn conv_overrides(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.conv_project.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Elegir si el proyecto sigue las opciones globales o tiene las suyas (que parten
@@ -834,6 +928,19 @@ mod tests {
     }
 
     #[test]
+    fn se_sabe_que_proyectos_no_siguen_lo_global() {
+        let mut configs: Configs = serde_json::from_str(
+            r#"{ "by_workspace": {}, "conv_global": { "auto_compact_tokens": 0 }, "conv_project": { "9": { "auto_compact_tokens": 100000 }, "7": { "follow_up_steer": false } }, "conv_migrated": true }"#,
+        )
+        .unwrap();
+        configs.migrate_conv();
+        assert_eq!(configs.conv_overrides(), vec![7, 9]);
+        // Lo global dice «No» pero el proyecto 9 compacta a los 100k: los ajustes lo avisan.
+        assert_eq!(configs.get(2).auto_compact_tokens, 0);
+        assert_eq!(configs.get(9).auto_compact_tokens, 100_000);
+    }
+
+    #[test]
     fn el_modo_de_permisos_sigue_en_otro_proyecto() {
         let mut configs = Configs::default();
         configs.by_workspace.insert(1, ClaudeConfig { permission_mode: "plan".into(), ..Default::default() });
@@ -852,6 +959,131 @@ mod tests {
         assert_eq!(chosen.subagent_limit(), 10);
         let absurd: Configs = serde_json::from_str(r#"{ "by_workspace": {}, "subagent_limit": 500 }"#).unwrap();
         assert_eq!(absurd.subagent_limit(), MAX_SUBAGENT_LIMIT);
+    }
+
+    #[test]
+    fn el_modo_de_modelos_es_orquestador_y_devuelve_el_pedido() {
+        assert_eq!(ModelPrefs::default().mode, ModelMode::Orchestrator);
+        assert_eq!(Configs::default().model_prefs.mode, ModelMode::Orchestrator);
+        // Sin configurar, lo vacío se hereda del padre: vuelve tal cual.
+        let empty = ModelRef::default();
+        assert_eq!(ModelPrefs::default().resolve(Some("implementation"), Some("plan"), &empty), empty);
+    }
+
+    #[test]
+    fn un_json_viejo_sin_model_prefs_carga_como_orquestador() {
+        let old: Configs = serde_json::from_str(r#"{ "by_workspace": {} }"#).unwrap();
+        assert_eq!(old.model_prefs, ModelPrefs::default());
+        assert_eq!(old.model_prefs.mode, ModelMode::Orchestrator);
+    }
+
+    #[test]
+    fn los_tres_modos_van_y_vuelven_del_json() {
+        for mode in [ModelMode::Orchestrator, ModelMode::Configured, ModelMode::Single] {
+            let prefs = ModelPrefs { mode, single: ModelRef { backend: "codex".into(), model: "gpt".into(), effort: "high".into() }, ..Default::default() };
+            let back: ModelPrefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+            assert_eq!(back, prefs);
+        }
+        let saved = serde_json::to_value(&ModelPrefs { mode: ModelMode::Configured, ..Default::default() }).unwrap();
+        assert_eq!(saved["mode"], "configured");
+        let saved = serde_json::to_value(&ModelPrefs { mode: ModelMode::Single, ..Default::default() }).unwrap();
+        assert_eq!(saved["mode"], "single");
+    }
+
+    #[test]
+    fn lo_que_el_pedido_ya_trae_siempre_gana() {
+        let request = ModelRef { backend: "cursor".into(), model: "m-pedido".into(), effort: "low".into() };
+        let single = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "max".into() },
+            ..Default::default()
+        };
+        assert_eq!(single.resolve(Some("implementation"), Some("plan"), &request), request);
+        let mut by_role = HashMap::new();
+        by_role.insert("implementation".into(), ModelRef { backend: "codex".into(), model: "m-rol".into(), effort: "max".into() });
+        let configured = ModelPrefs { mode: ModelMode::Configured, by_role, ..Default::default() };
+        assert_eq!(configured.resolve(Some("implementation"), Some("plan"), &request), request);
+    }
+
+    #[test]
+    fn el_modo_unico_rellena_lo_vacio_campo_por_campo() {
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "high".into() },
+            ..Default::default()
+        };
+        let request = ModelRef { backend: "".into(), model: "m-pedido".into(), effort: "".into() };
+        assert_eq!(
+            prefs.resolve(Some("test"), Some("patch"), &request),
+            ModelRef { backend: "codex".into(), model: "m-pedido".into(), effort: "high".into() }
+        );
+        // Los espacios se normalizan: cuentan como vacíos.
+        let request = ModelRef { backend: "  ".into(), model: "  m-pedido  ".into(), effort: "".into() };
+        assert_eq!(
+            prefs.resolve(None, None, &request),
+            ModelRef { backend: "codex".into(), model: "m-pedido".into(), effort: "high".into() }
+        );
+    }
+
+    #[test]
+    fn el_modo_configurado_rellena_por_rol_y_sin_rol_es_general() {
+        let mut by_role = HashMap::new();
+        by_role.insert("implementation".into(), ModelRef { backend: "codex".into(), model: "m-impl".into(), effort: "".into() });
+        by_role.insert("general".into(), ModelRef { backend: "".into(), model: "m-general".into(), effort: "".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, ..Default::default() };
+        assert_eq!(
+            prefs.resolve(Some("implementation"), None, &ModelRef::default()),
+            ModelRef { backend: "codex".into(), model: "m-impl".into(), effort: "".into() }
+        );
+        // Sin rol rige "general".
+        assert_eq!(
+            prefs.resolve(None, None, &ModelRef::default()),
+            ModelRef { backend: "".into(), model: "m-general".into(), effort: "".into() }
+        );
+        // Un rol sin entrada no rellena nada.
+        assert_eq!(prefs.resolve(Some("research"), None, &ModelRef::default()), ModelRef::default());
+    }
+
+    #[test]
+    fn el_kind_solo_refina_con_backend_vacio_o_auto() {
+        let mut by_role = HashMap::new();
+        by_role.insert("general".into(), ModelRef { backend: "".into(), model: "m-rol".into(), effort: "".into() });
+        let mut by_kind = HashMap::new();
+        by_kind.insert("plan".into(), ModelRef { backend: "".into(), model: "m-kind".into(), effort: "high".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, by_kind, ..Default::default() };
+        // El backend sigue vacío: el kind rellena lo que el rol dejó vacío, sin pisarlo.
+        assert_eq!(
+            prefs.resolve(None, Some("plan"), &ModelRef::default()),
+            ModelRef { backend: "".into(), model: "m-rol".into(), effort: "high".into() }
+        );
+        // Con "auto" (incluso con espacios) también refina.
+        let mut by_role = HashMap::new();
+        by_role.insert("general".into(), ModelRef { backend: " auto ".into(), model: "".into(), effort: "".into() });
+        let mut by_kind = HashMap::new();
+        by_kind.insert("plan".into(), ModelRef { backend: "codex".into(), model: "m-kind".into(), effort: "high".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, by_kind, ..Default::default() };
+        assert_eq!(
+            prefs.resolve(None, Some("plan"), &ModelRef::default()),
+            ModelRef { backend: "auto".into(), model: "m-kind".into(), effort: "high".into() }
+        );
+        // Con un backend concreto el kind no entra.
+        let mut by_role = HashMap::new();
+        by_role.insert("general".into(), ModelRef { backend: "cursor".into(), model: "".into(), effort: "".into() });
+        let mut by_kind = HashMap::new();
+        by_kind.insert("plan".into(), ModelRef { backend: "codex".into(), model: "m-kind".into(), effort: "high".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, by_kind, ..Default::default() };
+        assert_eq!(
+            prefs.resolve(None, Some("plan"), &ModelRef::default()),
+            ModelRef { backend: "cursor".into(), model: "".into(), effort: "".into() }
+        );
+    }
+
+    #[test]
+    fn el_modo_configurado_vacio_es_orquestador() {
+        let prefs = ModelPrefs { mode: ModelMode::Configured, ..Default::default() };
+        let request = ModelRef { backend: "".into(), model: "m-pedido".into(), effort: "".into() };
+        assert_eq!(prefs.resolve(Some("implementation"), Some("plan"), &request), request);
+        assert_eq!(prefs.resolve(None, None, &ModelRef::default()), ModelRef::default());
     }
 
     #[test]

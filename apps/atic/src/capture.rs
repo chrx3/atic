@@ -292,6 +292,9 @@ pub struct Session {
     /// (`screen_recording.rs`).
     pub record: bool,
     pub record_options: RecordOptions,
+    /// Hay una grabación en curso: la mira no ofrece grabar otra encima (el
+    /// modo, la R y el mantener el atajo se ignoran).
+    pub record_locked: bool,
     /// Lo elegido para grabar (lógico y físico) y desde cuándo corre la cuenta.
     countdown: Option<(Rect, PhysRect, Instant)>,
     /// La foto con la pill mientras se ve la que no la tiene, para volver a ella.
@@ -343,8 +346,12 @@ fn remember_scroll(scroll: bool) {
 }
 
 impl Session {
-    /// La mira pasa a grabar, con las opciones de la última vez.
+    /// La mira pasa a grabar, con las opciones de la última vez. Con una
+    /// grabación en curso (`record_locked`) no hace nada: la que corre sigue.
     pub fn enter_record(&mut self) {
+        if self.record_locked {
+            return;
+        }
         self.record = true;
         self.record_options = RecordOptions::load();
     }
@@ -361,6 +368,7 @@ impl Session {
             pill_shown: false,
             record: false,
             record_options: RecordOptions::default(),
+            record_locked: false,
             countdown: None,
             with_pill: None,
             loupe: LiveLoupe::default(),
@@ -1739,17 +1747,21 @@ impl CaptureView {
                 ))
             })
             .child(button(("capture-mode", 0), Tool::Mode(false), "icons/scan.svg", Some(t("pill.capture.tool.capture")), t("pill.capture.tip.capture"), !record, None, cx))
-            .child(button(
-                ("capture-mode", 1),
-                Tool::Mode(true),
-                "icons/video.svg",
-                Some(t("pill.capture.tool.record")),
-                t("pill.capture.tip.record"),
-                record,
-                // El rojo de grabar: que se note en qué modo estás.
-                record.then_some(red),
-                cx,
-            ));
+            // Grabando ya: no se ofrece otra grabación (ni el botón ni la R,
+            // que pasan por `set_mode` y `enter_record` y se ignoran).
+            .when(!session.record_locked, |el| {
+                el.child(button(
+                    ("capture-mode", 1),
+                    Tool::Mode(true),
+                    "icons/video.svg",
+                    Some(t("pill.capture.tool.record")),
+                    t("pill.capture.tip.record"),
+                    record,
+                    // El rojo de grabar: que se note en qué modo estás.
+                    record.then_some(red),
+                    cx,
+                ))
+            });
 
         // M3, Grabar: la acción es un split button y su mitad angosta abre las
         // fuentes (micrófono, sonido, la pill), que salen de la isla.
@@ -2985,6 +2997,27 @@ pub(crate) enum Span {
     Restoring(crate::win::RECT),
 }
 
+/// Lo que hace la acción de captura (atajo, tira, rueda o lanzador): con la
+/// mira abierta la cierra; esperando la foto la cancela; si no, toma la foto.
+/// Una grabación en curso no cambia nada: la foto se toma normal y la
+/// grabación sigue (solo la detienen sus acciones explícitas).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum CapturePress {
+    CloseMira,
+    CancelPending,
+    TakePhoto,
+}
+
+pub(crate) fn capture_press(mira_open: bool, pending: bool) -> CapturePress {
+    if mira_open {
+        CapturePress::CloseMira
+    } else if pending {
+        CapturePress::CancelPending
+    } else {
+        CapturePress::TakePhoto
+    }
+}
+
 impl crate::Pill {
     /// El monitor de la pill, en píxeles físicos: lo que congelan la pizarra
     /// y el flip.
@@ -3058,9 +3091,7 @@ impl crate::Pill {
         self.pending_gen += 1;
         self.capture_text = false;
         self.screen_rec.requested = false;
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(false);
-        }
+        self.set_capture_excluded(false);
         self.end_span();
         if slow {
             tracing::warn!("captura: la foto no llegó en {} s; se cancela", FREEZE_DEADLINE.as_secs());
@@ -3094,21 +3125,20 @@ impl crate::Pill {
     /// como está (el atajo, para mostrar lo que tiene). Si no (desde la rueda,
     /// la tira o el lanzador), primero se recoge y la foto espera a que
     /// termine de cerrarse. «Copiar texto» congela sin ella.
+    ///
+    /// Una grabación en curso no cambia nada: la foto se toma normal y la
+    /// grabación sigue (solo la detienen sus acciones explícitas).
     pub(crate) fn start_capture(&mut self, with_pill: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Grabando la pantalla, el atajo la detiene.
-        if self.screen_rec.active() {
-            self.stop_screen_recording(cx);
-            return;
-        }
-        // Con la mira abierta, el mismo atajo la cierra.
-        if self.capture.is_some() {
-            self.end_capture(&CaptureEvent::Cancelled, window, cx);
-            return;
-        }
-        // Esperando la foto, el mismo atajo cancela: la pill no queda tomada.
-        if self.capture_pending {
-            self.abandon_pending(false, cx);
-            return;
+        match capture_press(self.capture.is_some(), self.capture_pending) {
+            CapturePress::CloseMira => {
+                self.end_capture(&CaptureEvent::Cancelled, window, cx);
+                return;
+            }
+            CapturePress::CancelPending => {
+                self.abandon_pending(false, cx);
+                return;
+            }
+            CapturePress::TakePhoto => {}
         }
         let gen = self.begin_pending();
         let text = self.capture_text;
@@ -3175,9 +3205,10 @@ impl crate::Pill {
         .detach();
     }
 
-    /// «Copiar texto de la pantalla»: la mira se abre ya leyendo el texto.
+    /// «Copiar texto de la pantalla»: la mira se abre ya leyendo el texto. Vale
+    /// también grabando: la foto se toma normal y la grabación sigue.
     pub(crate) fn start_text_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.capture.is_some() || self.capture_pending || self.screen_rec.active() {
+        if capture_press(self.capture.is_some(), self.capture_pending) != CapturePress::TakePhoto {
             return;
         }
         self.capture_text = true;
@@ -3207,15 +3238,15 @@ impl crate::Pill {
     }
 
     /// Recoge la pill y la saca de las capturas: la mira vive en su ventana.
+    /// Grabando con la pill en el video, la ventana no se excluye (sigue en
+    /// el video; `set_capture_excluded`).
     fn hide_for_capture(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.close_wheel();
         self.close_panel(false, cx);
         self.peek.set(0.0, now);
         self.strip.set(0.0, now);
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(true);
-        }
+        self.set_capture_excluded(true);
     }
 
     fn show_capture(
@@ -3233,9 +3264,7 @@ impl crate::Pill {
             Ok(frozen) => frozen,
             Err(error) => {
                 eprintln!("captura: no se pudo congelar: {error}");
-                if let Some(overlay) = self.overlay.as_ref() {
-                    overlay.exclude_from_capture(false);
-                }
+                self.set_capture_excluded(false);
                 self.end_span();
                 return;
             }
@@ -3270,6 +3299,8 @@ impl crate::Pill {
         let mut session = Session::new(frozen, cursor, previous);
         session.live = remembered_live();
         session.scroll = remembered_scroll();
+        // Grabando ya, la mira abre sin modo grabar: no se pisa la que corre.
+        session.record_locked = self.screen_rec.active();
         if std::mem::take(&mut self.screen_rec.requested) {
             session.enter_record();
         }
@@ -3327,9 +3358,9 @@ impl crate::Pill {
         self.mirrors.close(cx);
         self.settle_after_tool();
         let previous = view.read(cx).session.previous;
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(false);
-        }
+        // Se cerró la mira: la ventana vuelve a como la deja la grabación en
+        // curso (si la pill sale en el video, no se excluye).
+        self.set_capture_excluded(false);
         // Dibujar antes de copiar: la región, centrada en la pizarra sobre
         // fondo oscuro (en su lugar quedaba chica o tapada). El foco sigue en
         // el overlay; si estaba estirado, vuelve al cerrar la pizarra.
@@ -3420,6 +3451,28 @@ mod tests {
             (0.0, 0.0),
             None,
         )
+    }
+
+    #[test]
+    fn la_accion_de_captura_no_detiene_la_grabacion() {
+        // Mira cerrada y sin foto en camino: se toma la foto, grabando o no.
+        assert_eq!(capture_press(false, false), CapturePress::TakePhoto);
+        // Con la mira abierta se cierra, y esperando la foto se cancela,
+        // también grabando: la grabación sigue en ambos casos.
+        assert_eq!(capture_press(true, false), CapturePress::CloseMira);
+        assert_eq!(capture_press(false, true), CapturePress::CancelPending);
+    }
+
+    #[test]
+    fn con_grabacion_activa_la_mira_no_entra_a_grabar() {
+        let mut libre = session(Vec::new());
+        assert!(!libre.record_locked);
+        libre.enter_record();
+        assert!(libre.record);
+        let mut bloqueada = session(Vec::new());
+        bloqueada.record_locked = true;
+        bloqueada.enter_record();
+        assert!(!bloqueada.record);
     }
 
     #[test]

@@ -79,11 +79,13 @@ function dlog(text) {
 }
 // Sin clientes ni nada trabajando, el proceso se cierra solo pasado este rato.
 const IDLE_EXIT_MS = Number(process.env.ATIC_SIDECAR_IDLE_MS) || 10 * 60_000;
-// Un agente ACP sin turno ni mensajes se cierra pasado este rato, para que no se acumulen: los
-// de una delegación (`tag.delegation`) pronto, ya entregado su resultado; los demás tardan más.
-// El chat puede retomarse después (`session/load`).
-const PROC_IDLE_DELEGATED_MS = Number(process.env.ATIC_SIDECAR_PROC_IDLE_DELEGATED_MS) || 20 * 60_000;
-const PROC_IDLE_MS = Number(process.env.ATIC_SIDECAR_PROC_IDLE_MS) || 6 * 60 * 60_000;
+// Un agente ACP sin turno ni mensajes se cierra pasado este rato, para que no se acumulen:
+// los de una delegación (`tag.delegation`) al minuto de entregar su resultado, que deja
+// tiempo a un seguimiento inmediato del padre (`atic_prompt` lo vuelve a levantar con su
+// conversación); los demás a los 20 minutos. El chat se retoma solo al escribirle
+// (`session/load`).
+const PROC_IDLE_DELEGATED_MS = Number(process.env.ATIC_SIDECAR_PROC_IDLE_DELEGATED_MS) || 60_000;
+const PROC_IDLE_MS = Number(process.env.ATIC_SIDECAR_PROC_IDLE_MS) || 20 * 60_000;
 // Lo último emitido, para reenviárselo a un cliente que se reconecta (`since`).
 const RING_MAX = 5000;
 
@@ -1070,6 +1072,20 @@ function procKill(p) {
     } catch {
       p.child.kill("SIGTERM");
     }
+    // Un hijo que no hace caso (un servidor de OpenCode, por ejemplo) no se queda
+    // ocupando memoria: a los 3 s va todo el grupo con SIGKILL.
+    setTimeout(() => {
+      if (!p.alive) return;
+      try {
+        process.kill(-p.child.pid, "SIGKILL");
+      } catch {
+        try {
+          p.child.kill("SIGKILL");
+        } catch {
+          /* ya salió */
+        }
+      }
+    }, 3000).unref?.();
   }
 }
 
@@ -1277,21 +1293,29 @@ function quit() {
   setTimeout(() => process.exit(0), 300);
 }
 
+// ¿Ya cumplió un agente o sesión su plazo de inactividad? Pura, para probarla sin
+// levantar el proceso: `alive` sigue en el daemon, `busy` es turno en curso (para una
+// sesión de Claude, además sin permisos ni tareas en segundo plano ni espera de turno).
+export function shouldReap({ alive, busy, delegated, now, lastIo, delegatedMs, idleMs }) {
+  if (!alive || busy) return false;
+  return now - lastIo >= (delegated ? delegatedMs : idleMs);
+}
+
 // Cierra los agentes ACP que llevan rato sin hacer nada (ver `PROC_IDLE_*`).
 function reapIdleProcs(now = Date.now()) {
   for (const p of [...procs.values()]) {
-    if (!p.alive || procBusy(p)) continue;
-    const limit = tags.get(p.key)?.tag?.delegation ? PROC_IDLE_DELEGATED_MS : PROC_IDLE_MS;
-    if (now - p.lastIo < limit) continue;
-    dlog(`agente ${p.key} sin actividad hace ${Math.round((now - p.lastIo) / 60_000)} min: se cierra`);
+    if (!shouldReap({ alive: p.alive, busy: procBusy(p), delegated: !!tags.get(p.key)?.tag?.delegation, now, lastIo: p.lastIo, delegatedMs: PROC_IDLE_DELEGATED_MS, idleMs: PROC_IDLE_MS })) continue;
+    dlog(`agente ${p.key} sin actividad hace ${Math.round((now - p.lastIo) / 1000)} s: se cierra`);
     procKill(p);
   }
   // Las sesiones de Claude de una delegación, igual: ya entregaron su resultado.
   for (const s of [...sessions.values()]) {
     if (!tags.get(s.key)?.tag?.delegation) continue;
-    if (s.busy || s.autoTurn || s.awaitingTurn || s.permissions.size > 0 || backgroundRunning(s)) continue;
-    if (now - s.lastIo < PROC_IDLE_DELEGATED_MS) continue;
-    dlog(`sesión ${s.key} de una delegación sin actividad hace ${Math.round((now - s.lastIo) / 60_000)} min: se cierra`);
+    const busy = s.busy || s.autoTurn || s.awaitingTurn || s.permissions.size > 0 || backgroundRunning(s);
+    if (!shouldReap({ alive: true, busy, delegated: true, now, lastIo: s.lastIo, delegatedMs: PROC_IDLE_DELEGATED_MS, idleMs: PROC_IDLE_MS })) continue;
+    dlog(`sesión ${s.key} de una delegación sin actividad hace ${Math.round((now - s.lastIo) / 1000)} s: se cierra`);
+    // Se avisa antes de borrarla: la pill la deja como terminada y la retoma al escribirle.
+    emit("closed", s.key, {});
     methods.close({ key: s.key });
   }
 }
@@ -1459,13 +1483,17 @@ function serve() {
     if (DISCOVERY) writePrivate(DISCOVERY, JSON.stringify({ port, token, pid: process.pid, version: VERSION }));
     dlog(`arrancó (versión ${VERSION}, puerto ${port})`);
   });
-  setInterval(tick, Math.min(30_000, IDLE_EXIT_MS));
+  // Con delegaciones que se cierran al minuto, hay que mirar seguido: cada 15 s a lo más.
+  setInterval(tick, Math.min(15_000, IDLE_EXIT_MS));
   process.on("exit", dropDiscovery);
 }
 
-if (DAEMON) {
+// Al importarse (los tests) no se arranca nada: solo al correrlo directo.
+const asMain = /(^|\/)agent\.mjs$/.test(String(process.argv[1] ?? "").replace(/\\/g, "/"));
+
+if (asMain && DAEMON) {
   serve();
-} else {
+} else if (asMain) {
   const rl = readline.createInterface({ input: process.stdin });
   rl.on("line", (line) => {
     if (!line.trim()) return;

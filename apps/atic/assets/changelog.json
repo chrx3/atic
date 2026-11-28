@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.7.9",
+      "date": "2026-11-28",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Menciona modelos con @ y elige el modelo de cada tipo de subagente en Ajustes, que ahora están más ordenados",
+          "en": "Mention models with @ and pick the model for each kind of subagent in Settings, which is now better organized"
+        },
+        {
+          "kind": "new",
+          "es": "Continúa una conversación con otro proveedor cuando se acaba la cuota",
+          "en": "Continue a conversation with another provider when your quota runs out"
+        },
+        {
+          "kind": "improved",
+          "es": "Puedes grabar la pantalla mientras usas la captura y la pizarra, y detener la grabación con un atajo",
+          "en": "You can record your screen while you use capture and the whiteboard, and stop the recording with a shortcut"
+        },
+        {
+          "kind": "improved",
+          "es": "Las rutas y los enlaces del chat se abren con clic y tienen menú de clic derecho",
+          "en": "File paths and links in the chat open with a click and have a right-click menu"
+        },
+        {
+          "kind": "improved",
+          "es": "Nuevo logo de Atic: la «a» ahora tiene ojos",
+          "en": "New Atic logo: the “a” now has eyes"
+        },
+        {
+          "kind": "fixed",
+          "es": "Atic gasta menos CPU y los subagentes terminados cierran su proceso y liberan memoria",
+          "en": "Atic uses less CPU and finished subagents now close their process and free memory"
+        }
+      ]
+    },
+    {
       "version": "0.7.8",
       "date": "2026-11-26",
       "items": [

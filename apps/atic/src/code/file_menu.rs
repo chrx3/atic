@@ -242,7 +242,7 @@ impl CodeView {
 }
 
 /// Abre el Explorador: en la carpeta, o en la del archivo con este seleccionado.
-fn reveal(path: &Path, dir: bool) -> std::io::Result<()> {
+pub(super) fn reveal(path: &Path, dir: bool) -> std::io::Result<()> {
     if !cfg!(windows) {
         return if dir { crate::paths::open(path) } else { crate::paths::reveal(path) };
     }
@@ -566,6 +566,8 @@ impl CodeView {
     fn after_fs_change(&mut self, cx: &mut Context<Self>) {
         self.explorer.refresh();
         self.file_index = None;
+        // Lo comprobado del chat puede haber cambiado (se creó o se borró algo).
+        self.path_cache.borrow_mut().clear();
         if !self.file_search.read(cx).text().trim().is_empty() {
             self.ensure_index(cx);
         }

@@ -823,6 +823,7 @@ fn uses_wheel_fallback(cfg: &atic_core::Config) -> bool {
         &cfg.snippets_shortcut,
         &cfg.agents_shortcut,
         &cfg.screenshot_shortcut,
+        &cfg.stop_recording_shortcut,
         &cfg.board_shortcut,
         &cfg.color_shortcut,
         &cfg.launcher_shortcut,

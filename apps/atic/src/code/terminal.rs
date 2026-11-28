@@ -299,14 +299,14 @@ pub const DEVICES_ID: u64 = u64::MAX - 1;
 
 /// El chip de la cuota de un agente: la ventana más gastada (la que primero se acaba),
 /// con lo que le queda; y el detalle de todas para el globito. `None` sin nada que decir.
-struct QuotaChip {
-    label: String,
+pub(super) struct QuotaChip {
+    pub label: String,
     /// Lo que queda de la ventana más gastada, 0..=100.
-    left: f64,
-    tip: String,
+    pub left: f64,
+    pub tip: String,
 }
 
-fn quota_chip(quota: &crate::quota::AgentQuota, now_ms: i64) -> Option<QuotaChip> {
+pub(super) fn quota_chip(quota: &crate::quota::AgentQuota, now_ms: i64) -> Option<QuotaChip> {
     // Las ventanas que ya se reiniciaron no cuentan: su número es viejo.
     let live: Vec<&crate::quota::QuotaWindow> =
         quota.windows.iter().filter(|w| w.resets_at.is_none_or(|at| at > now_ms)).collect();
@@ -952,6 +952,12 @@ impl Terminals {
     /// La pestaña a la vista es la vista previa.
     fn preview_active(&self) -> bool {
         self.preview.is_some() && self.active == Some(preview::TAB_ID)
+    }
+
+    /// La última cuota leída del agente (`None` si no se pidió o no está a la
+    /// vista): la capa de migración la usa para el aviso y el diálogo.
+    pub(super) fn quota_for(&self, agent: &str) -> Option<crate::quota::AgentQuota> {
+        self.quotas.get(agent).cloned()
     }
 
     /// Pide la cuota de los agentes en segundo plano (`force` salta la caché de un minuto:

@@ -37,7 +37,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use atic_core::MutexExt;
 use futures::channel::{mpsc, oneshot};
@@ -80,10 +80,101 @@ fn which(bin: &str) -> Option<PathBuf> {
 /// El Node que corre el agente; en Windows también donde lo deja su instalador
 /// (`winget`), por si el PATH todavía no lo tiene.
 pub fn node_path() -> Option<PathBuf> {
-    which("node").or_else(|| {
-        let program_files = std::env::var_os("ProgramFiles").filter(|_| cfg!(windows))?;
-        Some(PathBuf::from(program_files).join("nodejs").join("node.exe")).filter(|p| p.is_file())
-    })
+    node_pick().ok()
+}
+
+/// Por qué no hay un Node que sirva: no hay ninguno, o los que hay no arrancan
+/// (una librería rota tras actualizar Homebrew, p. ej.).
+#[derive(Debug, PartialEq)]
+pub enum NodeFault {
+    Missing,
+    Broken(String),
+}
+
+/// El Node que corre el agente: el primero que de verdad arranca. Que exista
+/// en el PATH no basta: un Node roto se salta y se prueba el siguiente. Si
+/// ninguno anda, dice si falta o si está roto.
+pub fn node_pick() -> Result<PathBuf, NodeFault> {
+    pick_node(&node_candidates(), node_works)
+}
+
+/// Todos los Node candidatos, en orden: los del PATH (con el fresco de
+/// `exe.rs`: Homebrew, `/usr/local/bin`, el propio `~/.local/node/bin`, nvm,
+/// fnm, volta…) y, en Windows, el del instalador por si el PATH aún no lo tiene.
+pub fn node_candidates() -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut out = atic_agents::exe::resolve_all("node");
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+        let exe = dir.join("nodejs").join("node.exe");
+        if exe.is_file() && !out.contains(&exe) {
+            out.push(exe);
+        }
+    }
+    out
+}
+
+/// El primer candidato que pasa `works`; `Broken` trae el detalle del último
+/// que falló. Se prueban en orden: un Node roto no tapa a uno sano.
+fn pick_node(candidates: &[PathBuf], works: impl Fn(&Path) -> Result<String, String>) -> Result<PathBuf, NodeFault> {
+    let mut broken: Option<String> = None;
+    for candidate in candidates {
+        match works(candidate) {
+            Ok(_) => return Ok(candidate.clone()),
+            Err(detail) => broken = Some(detail),
+        }
+    }
+    if candidates.is_empty() {
+        Err(NodeFault::Missing)
+    } else {
+        Err(NodeFault::Broken(broken.unwrap_or_default()))
+    }
+}
+
+/// Cuánto se espera a `node -v` al comprobar si un Node anda.
+const NODE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lo que dio comprobar un Node: si arranca (y su versión) o por qué no, con
+/// la fecha de modificación del binario. Si se reinstala, cambia y se vuelve
+/// a comprobar.
+struct NodeCheck {
+    mtime: Option<SystemTime>,
+    ok: bool,
+    detail: String,
+}
+
+static NODE_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, NodeCheck>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Lo guardado para `path` si su binario no cambió desde que se comprobó.
+fn cached_verdict(cache: &HashMap<PathBuf, NodeCheck>, path: &Path, mtime: Option<SystemTime>) -> Option<Result<String, String>> {
+    let known = cache.get(path)?;
+    if known.mtime != mtime {
+        return None;
+    }
+    Some(if known.ok { Ok(known.detail.clone()) } else { Err(known.detail.clone()) })
+}
+
+/// Comprueba que `path` arranque (`node -v`), con caché por ruta y fecha de
+/// modificación: revisar cada pocos segundos no lanza procesos de más.
+fn node_works(path: &Path) -> Result<String, String> {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(verdict) = cached_verdict(&NODE_CACHE.lock_or_recover(), path, mtime) {
+        return verdict;
+    }
+    let checked = atic_agents::exe::probe_run(path, "-v", NODE_CHECK_TIMEOUT);
+    NODE_CACHE.lock_or_recover().insert(
+        path.to_path_buf(),
+        NodeCheck { mtime, ok: checked.is_ok(), detail: checked.as_ref().map_or_else(|e| e.clone(), |v| v.clone()) },
+    );
+    checked
+}
+
+/// El aviso accionable cuando el Node no arranca: en macOS suele bastar con
+/// actualizarlo (`brew upgrade node`); en Windows, reinstalarlo.
+fn broken_node_msg(detail: &str) -> String {
+    let key = if cfg!(windows) { "pill.code.node.brokenWin" } else { "pill.code.node.brokenMac" };
+    crate::i18n::tf(key, &[("error", &detail)])
 }
 
 /// `npm` junto al Node que se usa (`npm.cmd` en Windows) o, si no está ahí, el del PATH.
@@ -189,10 +280,22 @@ fn set_path_line() -> String {
     json!({ "id": 0, "method": "setPath", "params": { "path": path, "claude": claude } }).to_string()
 }
 
+/// Dónde queda lo que el agente escribe al arrancar: si muere enseguida, ahí
+/// está el error real (un Node roto vuelca su `dyld` por stderr). Va junto al
+/// archivo de descubrimiento y se trunca en cada arranque.
+fn stderr_log_path(discovery: &Path) -> PathBuf {
+    discovery.with_extension("stderr.log")
+}
+
 /// Levanta el proceso desacoplado de la pill: sin consola, en su propio grupo y fuera del Job
 /// de la pill (si la pill corre en uno), para que no muera con ella. Devuelve su pid.
 fn spawn_daemon(script: &Path, version: &str, discovery: &Path) -> Result<u32, String> {
-    let node = node_path().ok_or_else(|| crate::i18n::t("pill.code.sidecar.noNode").to_string())?;
+    let node = match node_pick() {
+        Ok(node) => node,
+        Err(NodeFault::Missing) => return Err(crate::i18n::t("pill.code.sidecar.noNode").to_string()),
+        Err(NodeFault::Broken(detail)) => return Err(broken_node_msg(&detail)),
+    };
+    let stderr_log = stderr_log_path(discovery);
     let build = |breakaway: bool| {
         let mut command = Command::new(&node);
         command
@@ -200,7 +303,16 @@ fn spawn_daemon(script: &Path, version: &str, discovery: &Path) -> Result<u32, S
             .arg("--daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&stderr_log)
+                    .ok()
+                    .map(Stdio::from)
+                    .unwrap_or_else(Stdio::null),
+            )
             // No en la carpeta de la pill: el instalador tiene que poder reemplazarla.
             .current_dir(std::env::temp_dir())
             .env("ATIC_SIDECAR_VERSION", version)
@@ -285,6 +397,24 @@ pub fn warm_up() {
     tracing::debug!(pid, "atic code: el agente adelantado no anotó su archivo a tiempo");
 }
 
+/// El agente no anotó su archivo a tiempo: se mira lo que dejó en su stderr.
+/// El error real se anota entero en el log de la pill y el aviso trae las
+/// primeras líneas; si no dejó nada, el mensaje genérico de antes.
+fn not_ready_error(discovery: &Path) -> String {
+    let log = stderr_log_path(discovery);
+    let first = std::fs::read_to_string(&log)
+        .ok()
+        .map(|text| text.trim().chars().take(300).collect::<String>())
+        .filter(|text| !text.is_empty());
+    match first {
+        Some(first) => {
+            tracing::error!(log = %log.display(), error = %first, "atic code: el agente no arrancó");
+            crate::i18n::tf("pill.code.sidecar.startFailed", &[("error", &first)])
+        }
+        None => crate::i18n::t("pill.code.sidecar.notReady").into(),
+    }
+}
+
 /// El hilo de la conexión: la abre (o levanta el proceso), escribe lo que se pide y lanza un
 /// lector por conexión.
 struct Link {
@@ -332,7 +462,7 @@ impl Link {
                 return self.open(&found, &expected);
             }
             if Instant::now() > deadline {
-                return Err(crate::i18n::t("pill.code.sidecar.notReady").into());
+                return Err(not_ready_error(&discovery));
             }
         }
     }
@@ -564,5 +694,56 @@ mod tests {
     fn el_saludo_lleva_token_cliente_y_secuencia() {
         let hello: Value = serde_json::from_str(&hello_line("t0k", "code", 9, true)).unwrap();
         assert_eq!(hello, json!({ "hello": { "token": "t0k", "client": "code", "since": 9, "persist": true } }));
+    }
+
+    #[test]
+    fn elige_el_primer_node_que_arranca() {
+        let roto = PathBuf::from("/brew/node");
+        let sano = PathBuf::from("/home/.local/node/bin/node");
+        let works = |p: &Path| {
+            if p == sano { Ok("v22.0.0".to_string()) } else { Err("dyld: Library not loaded".to_string()) }
+        };
+        assert_eq!(pick_node(&[roto, sano.clone()], works), Ok(sano));
+    }
+
+    #[test]
+    fn sin_candidatos_falta_y_si_fallan_todos_esta_roto() {
+        let works = |_: &Path| Err::<String, String>("dyld: Library not loaded".to_string());
+        assert_eq!(pick_node(&[], works), Err(NodeFault::Missing));
+        let todos = [PathBuf::from("/a/node"), PathBuf::from("/b/node")];
+        assert_eq!(
+            pick_node(&todos, works),
+            Err(NodeFault::Broken("dyld: Library not loaded".to_string())),
+            "trae el detalle del último que falló"
+        );
+    }
+
+    #[test]
+    fn el_cache_del_node_vale_por_ruta_y_fecha() {
+        let mut cache = HashMap::new();
+        let path = PathBuf::from("/x/node");
+        cache.insert(path.clone(), NodeCheck { mtime: None, ok: true, detail: "v22".to_string() });
+        assert_eq!(cached_verdict(&cache, &path, None), Some(Ok("v22".to_string())));
+        assert_eq!(
+            cached_verdict(&cache, &path, Some(std::time::UNIX_EPOCH)),
+            None,
+            "si cambió el binario se vuelve a comprobar"
+        );
+        assert_eq!(cached_verdict(&cache, &PathBuf::from("/otro/node"), None), None);
+        cache.insert(path.clone(), NodeCheck { mtime: None, ok: false, detail: "roto".to_string() });
+        assert_eq!(cached_verdict(&cache, &path, None), Some(Err("roto".to_string())));
+    }
+
+    #[test]
+    fn el_node_cacheado_no_vuelve_a_lanzarse() {
+        let dir = std::env::temp_dir().join(format!("atic-node-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let falso = dir.join("node-cache-hit");
+        std::fs::write(&falso, "no hace falta que ande").unwrap();
+        let mtime = std::fs::metadata(&falso).and_then(|m| m.modified()).ok();
+        NODE_CACHE.lock_or_recover().insert(falso.clone(), NodeCheck { mtime, ok: true, detail: "v99".to_string() });
+        assert_eq!(node_works(&falso), Ok("v99".to_string()), "sale del caché sin lanzar nada");
+        NODE_CACHE.lock_or_recover().remove(&falso);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

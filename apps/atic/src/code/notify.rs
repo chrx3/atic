@@ -71,14 +71,25 @@ fn alert_for(chat: &Chat, event: &str, data: &Value, interrupted: bool) -> Optio
 
 impl CodeView {
     /// Avisa al sistema de lo que pasó en la conversación `key`, salvo que se
-    /// esté mirando.
+    /// esté mirando (ella, su padre o su raíz: el resultado del hijo ya está
+    /// delante). P1: el fin de turno de un hijo con padre vivo no avisa: el
+    /// orquestador ya recibe su resultado solo; sí avisa si falló, pide permiso
+    /// o ya no hay padre que lo reciba.
     pub(super) fn system_alert(&self, key: &str, event: &str, data: &Value, interrupted: bool) {
-        if self.window_active && self.active.as_deref() == Some(key) {
-            return;
-        }
         let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
             return;
         };
+        if self.window_active && super::link::turn_seen(chat, self.active.as_deref()) {
+            return;
+        }
+        if let Some(delegation) = chat.delegation.as_ref() {
+            let parent_alive = self.chats.iter().any(|c| c.key == delegation.parent);
+            let failed = event == "result" && data.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            let needs_attention = event == "permission" || !chat.permissions.is_empty();
+            if !super::link::should_notify_child(true, parent_alive, failed, needs_attention) {
+                return;
+            }
+        }
         // Con algo en cola el turno no era el último: el aviso espera al de verdad.
         if !chat.queued.is_empty() {
             return;

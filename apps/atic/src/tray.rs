@@ -165,8 +165,10 @@ pub struct Inbox {
     phone_hidden: std::collections::HashMap<Origin, String>,
 }
 
-/// Lo que dura una fila sin que nadie la mire (como lo listo en «En curso»).
-const EXPIRE_SECS: i64 = 30 * 60;
+/// Lo que dura una fila informativa («terminó») sin que nadie la mire: se recoge
+/// sola, sin pedir «Aceptar» (queda el punto verde y la conversación no leída).
+/// Las decisiones esperan respuesta y no caducan.
+const REVIEW_EXPIRE_SECS: i64 = 45;
 /// Para que el notch no se llene si no se revisa nada.
 const MAX_ITEMS: usize = 12;
 /// Lo que la actualización se esconde con «Luego» antes de volver.
@@ -214,7 +216,7 @@ impl Inbox {
             id: 0,
             kind: Kind::Review,
             agent: agent("codex"),
-            title: "Codex terminó un turno".into(),
+            title: tf("pill.tray.turnDoneIn", &[("agent", &AGENTS[agent("codex")].name), ("project", &"pill-gpui")]),
             detail: "pill-gpui · Listo: las 22 pruebas pasan".into(),
             mono: false,
             at: now - 8,
@@ -225,7 +227,7 @@ impl Inbox {
             id: 0,
             kind: Kind::Review,
             agent: agent("opencode"),
-            title: "OpenCode terminó el proceso".into(),
+            title: tf("pill.tray.turnDoneIn", &[("agent", &AGENTS[agent("opencode")].name), ("project", &"atic")]),
             detail: "atic · fin del proceso".into(),
             mono: false,
             at: now - 70,
@@ -269,16 +271,20 @@ impl Inbox {
                     if in_front(session) {
                         continue;
                     }
-                    let detail = format!(
-                        "{} · {}",
-                        agents::folder_name(&session.cwd),
-                        session.preview.as_deref().unwrap_or(t("pill.tray.done")),
-                    );
+                    // P4: qué pasó y dónde (con el rol si lo delegaron), y el
+                    // resultado con elipsis de verdad, no a media palabra.
+                    let project = agents::folder_name(&session.cwd);
+                    let title = match session.role.as_deref() {
+                        Some(role) => tf("pill.tray.subDone", &[("role", &role_label(role)), ("project", &project)]),
+                        None => tf("pill.tray.turnDoneIn", &[("agent", &AGENTS[session.agent].name), ("project", &project)]),
+                    };
+                    let preview = session.preview.as_deref().unwrap_or(t("pill.tray.done"));
+                    let detail = format!("{project} · {}", ellipsis(preview, REVIEW_DETAIL_CHARS));
                     self.push(Item {
                         id: 0,
                         kind: Kind::Review,
                         agent: session.agent,
-                        title: tf("pill.tray.turnDone", &[("agent", &AGENTS[session.agent].name)]),
+                        title,
                         detail,
                         mono: false,
                         at: session.updated.max(now - 1),
@@ -297,7 +303,7 @@ impl Inbox {
         self.seen = seen;
         self.primed = true;
         self.items
-            .retain(|item| item.kind != Kind::Review || now - item.at < EXPIRE_SECS);
+            .retain(|item| item.kind != Kind::Review || now - item.at < REVIEW_EXPIRE_SECS);
     }
 
     /// Una fila de decisión por cada permiso que espera en una consola de la
@@ -994,6 +1000,39 @@ pub fn left_label_of(item: &Item) -> &'static str {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Lo más que lleva el detalle de una fila «terminó» (en caracteres): la fila
+/// igual recorta al ancho, pero nunca a media palabra (`ellipsis`).
+const REVIEW_DETAIL_CHARS: usize = 140;
+
+/// El texto de una fila en una línea, cortado en un límite de palabra con «…»:
+/// nunca a media palabra ni a mitad de un carácter UTF-8 (se cuenta en
+/// caracteres, y el espacio es de un byte así que el corte es seguro).
+pub fn ellipsis(text: &str, max_chars: usize) -> String {
+    let flat = one_line(text);
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max_chars).collect();
+    match cut.rfind(' ') {
+        Some(at) if at > 0 => format!("{}…", cut[..at].trim_end()),
+        _ => format!("{cut}…"),
+    }
+}
+
+/// El rol de un subagente en el idioma de la pill («review» → «Revisión»); lo
+/// que no se conoce sale tal cual (los roles los pone quien delega).
+fn role_label(role: &str) -> String {
+    let key = match role.trim().to_lowercase().as_str() {
+        "review" | "reviewer" | "revisión" | "revision" => "pill.tray.subRoleReview",
+        "implementation" | "implementación" | "implementacion" => "pill.tray.subRoleImplementation",
+        "research" | "investigación" | "investigacion" => "pill.tray.subRoleResearch",
+        "design" | "diseño" | "diseno" => "pill.tray.subRoleDesign",
+        "test" | "testing" | "pruebas" => "pill.tray.subRoleTest",
+        _ => return role.trim().to_string(),
+    };
+    t(key).into()
 }
 
 /// Las palabras que delatan un código de verificación en un aviso.
@@ -2196,6 +2235,7 @@ mod tests {
             preview: Some("Listo: subí el cambio.".into()),
             activity: None,
             updated: 1_000,
+            role: None,
         }
     }
 
@@ -2254,7 +2294,7 @@ mod tests {
         let items = inbox.ordered();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, Kind::Review);
-        assert_eq!(items[0].title, "Claude Code terminó un turno");
+        assert_eq!(items[0].title, "Claude Code terminó en atic");
         assert_eq!(items[0].detail, "atic · Listo: subí el cambio.");
         assert_eq!(inbox.counts(), Counts { working: 0, review: 1, decide: 0 });
     }
@@ -2314,6 +2354,47 @@ mod tests {
     }
 
     #[test]
+    fn la_fila_lleva_rol_y_proyecto_y_caduca_pronto() {
+        let mut inbox = Inbox::default();
+        let mut child = session("h", Status::Working);
+        child.role = Some("review".into());
+        inbox.observe(&[child.clone()], 1_000, &|_| false);
+        let mut done = child;
+        done.status = Status::Ready;
+        inbox.observe(&[done], 1_001, &|_| false);
+        let items = inbox.ordered();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Revisión terminó en atic");
+        // Un rol que nadie conoce sale tal cual, sin romperse.
+        let mut inbox = Inbox::default();
+        let mut child = session("h", Status::Working);
+        child.role = Some("hacer magia".into());
+        inbox.observe(&[child.clone()], 2_000, &|_| false);
+        let mut done = child;
+        done.status = Status::Ready;
+        inbox.observe(&[done], 2_001, &|_| false);
+        assert_eq!(inbox.ordered()[0].title, "hacer magia terminó en atic");
+    }
+
+    #[test]
+    fn el_detalle_se_corta_en_palabra_y_no_a_media_letra() {
+        // Corto: intacto.
+        assert_eq!(ellipsis("Listo: subí el cambio.", 140), "Listo: subí el cambio.");
+        // Largo: corta en el espacio anterior y pone «…», sin partir palabras.
+        let cut = ellipsis("Listo el paso cuatro con todo verde", 22);
+        assert_eq!(cut, "Listo el paso cuatro…");
+        assert!(!cut.contains("con"));
+        // Con emojis y tildes no se parte un carácter por la mitad.
+        let cut = ellipsis("áéí óú 😀😀😀 resto del texto largo", 10);
+        assert_eq!(cut.chars().last(), Some('…'));
+        assert!(cut.starts_with("áéí óú"));
+        // Sin ningún espacio, corta en caracteres (siempre en borde válido).
+        assert_eq!(ellipsis("abcdefghij", 5), "abcde…");
+        // Los saltos de línea se aplanan antes de cortar.
+        assert_eq!(ellipsis("hola\nmundo cruel y largo", 10), "hola…");
+    }
+
+    #[test]
     fn aceptar_descarta_y_lo_viejo_caduca() {
         let mut inbox = Inbox::default();
         inbox.observe(&[session("a", Status::Working), session("b", Status::Working)], 1_000, &|_| false);
@@ -2321,7 +2402,7 @@ mod tests {
         let id = inbox.ordered()[0].id;
         inbox.accept(id);
         assert_eq!(inbox.counts().review, 1);
-        inbox.observe(&[session("a", Status::Ready), session("b", Status::Ready)], 1_001 + EXPIRE_SECS + 1, &|_| false);
+        inbox.observe(&[session("a", Status::Ready), session("b", Status::Ready)], 1_001 + REVIEW_EXPIRE_SECS + 1, &|_| false);
         assert!(inbox.is_empty());
     }
 
@@ -2333,7 +2414,7 @@ mod tests {
         assert_eq!(ordered[0].kind, Kind::Decision);
         // Dentro de las revisiones, la que más lleva esperando va antes.
         assert!(ordered[1].at <= ordered[2].at);
-        inbox.observe(&[], agents::now_secs() + EXPIRE_SECS * 2, &|_| false);
+        inbox.observe(&[], agents::now_secs() + REVIEW_EXPIRE_SECS * 2, &|_| false);
         assert_eq!(inbox.counts().decide, 1);
         assert_eq!(inbox.counts().review, 0);
     }

@@ -32,8 +32,23 @@ fn dirs() -> Option<&'static atic_core::AppDirs> {
     DIRS.get_or_init(|| atic_core::AppDirs::new().ok()).as_ref()
 }
 
+/// En pruebas (`cargo test`), todo apunta a una carpeta temporal propia del
+/// proceso, para no leer ni pisar los datos reales del usuario. Mantiene la
+/// misma relación que en producción: `data_dir = atic_data_dir/pill`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn test_atic_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("atic-pill-tests-{}", std::process::id())).join("atic");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// `<datos de Atic>\pill`.
 pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = test_atic_dir().join("pill");
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir);
+    }
     Some(dirs()?.data_dir().join("pill"))
 }
 
@@ -47,6 +62,9 @@ pub fn home() -> Option<PathBuf> {
 /// `<datos de Atic>` (`%APPDATA%\ciat\atic\data` en Windows,
 /// `~/Library/Application Support/com.ciat.atic` en macOS).
 pub fn atic_data_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(test_atic_dir());
+    }
     Some(dirs()?.data_dir())
 }
 
@@ -80,11 +98,21 @@ pub fn file(name: &str) -> Option<PathBuf> {
 
 /// Las capturas: las mismas de Atic.
 pub fn captures_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = test_atic_dir().join("captures");
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir);
+    }
     Some(dirs()?.captures_dir())
 }
 
 /// La carpeta de logs de Atic.
 pub fn logs_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = test_atic_dir().join("logs");
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir);
+    }
     Some(dirs()?.logs_dir())
 }
 

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Atic">
+  <!-- El glifo solo (sin el cuadrado): la «a» con ojos en crema, para fondos oscuros
+    o como capa de íconos adaptativos. Misma geometría que `atic-mark.svg`. -->
+  <g fill="none" stroke="#F4F1EA" stroke-width="6.5" stroke-linecap="butt">
+    <circle cx="64" cy="64" r="29"/>
+    <path d="M93 35v58"/>
+  </g>
+  <g fill="#F4F1EA">
+    <ellipse cx="53.97" cy="59.47" rx="4.69" ry="7.04"/>
+    <ellipse cx="74.03" cy="59.47" rx="4.69" ry="7.04"/>
+  </g>
+</svg>

@@ -1,9 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#121211"/>
-  <g fill="none" stroke="#e8e8e0" stroke-width="1.7">
-    <circle cx="16" cy="16" r="7.33"/>
-    <path d="M23.33 8.67v14.66"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Atic">
+  <!-- La «a» con ojos a 32: la variante pequeña del maestro (`docs/assets/atic-mark.svg`),
+    con los ojos un poco más grandes y juntos para que se lean en la pestaña. -->
+  <rect width="32" height="32" rx="7" fill="#111110"/>
+  <g fill="none" stroke="#F4F1EA" stroke-width="1.625" stroke-linecap="butt">
+    <circle cx="16" cy="16" r="7.25"/>
+    <path d="M23.25 8.75v14.5"/>
   </g>
-  <circle cx="13.8" cy="15.4" r="1.1" fill="#e8e8e0"/>
-  <circle cx="18.2" cy="15.4" r="1.1" fill="#e8e8e0"/>
+  <g fill="#F4F1EA">
+    <ellipse cx="13.88" cy="14.87" rx="1.45" ry="2.05"/>
+    <ellipse cx="18.13" cy="14.87" rx="1.45" ry="2.05"/>
+  </g>
 </svg>

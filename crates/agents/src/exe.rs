@@ -43,17 +43,29 @@ const LANZABLES: [&str; 4] = [".exe", ".com", ".cmd", ".bat"];
 /// Un nombre que ya trae separador se toma como ruta y no se busca: quien lo
 /// escribió sabía dónde estaba.
 pub fn resolve(program: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    if let Some(found) = preferred_standalone(program) {
-        return Some(found);
-    }
-    resolve_with(
+    resolve_all(program).into_iter().next()
+}
+
+/// Todas las rutas candidatas para `program`, en orden de preferencia y sin
+/// duplicados.
+///
+/// Quien solo necesita «el primero que anda» (un Node que puede estar roto)
+/// las recorre probando cada una, en vez de rendirse con la primera.
+pub fn resolve_all(program: &str) -> Vec<PathBuf> {
+    let mut out = resolve_all_with(
         program,
         &search_dirs(),
         &exts_from_env(),
         SIN_EXTENSION_SIRVE,
         |p| p.is_file(),
-    )
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(standalone) = preferred_standalone(program) {
+        if !out.contains(&standalone) {
+            out.insert(0, standalone);
+        }
+    }
+    out
 }
 
 /// Instalación standalone que le gana al PATH.
@@ -125,6 +137,18 @@ fn macos_user_dirs() -> Vec<PathBuf> {
                 out.push(version.path().join("bin"));
             }
         }
+        // fnm guarda cada versión en `node-versions/<versión>/installation/bin`:
+        // se recorren igual, en sus dos ubicaciones habituales.
+        for root in [
+            home.join("Library/Application Support/fnm/node-versions"),
+            home.join(".local/share/fnm/node-versions"),
+        ] {
+            if let Ok(versions) = std::fs::read_dir(root) {
+                for version in versions.flatten() {
+                    out.push(version.path().join("installation").join("bin"));
+                }
+            }
+        }
     }
     for dir in [
         "/opt/homebrew/bin",
@@ -178,6 +202,18 @@ fn windows_known_dirs() -> Vec<PathBuf> {
     if let Some(dir) = var("USERPROFILE") {
         out.push(dir.join(".local").join("bin"));
         out.push(dir.join(".grok").join("bin"));
+    }
+    // nvm-windows deja cada versión en su propia carpeta (`vX.Y.Z`, con el
+    // `node.exe` adentro): se recorren todas como en macOS.
+    if let Some(root) = var("APPDATA").map(|dir| dir.join("nvm")) {
+        if let Ok(versions) = std::fs::read_dir(&root) {
+            for version in versions.flatten() {
+                let dir = version.path();
+                if dir.is_dir() {
+                    out.push(dir);
+                }
+            }
+        }
     }
     // Solo las que existen: van también al PATH de los hijos, que tiene tope.
     out.retain(|dir| dir.is_dir());
@@ -306,6 +342,63 @@ pub fn beside_node(node: &Path, tool: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// Corre `tool` con un argumento (p. ej. `node -v`) y devuelve su salida.
+///
+/// Dice si un ejecutable encontrado de verdad arranca: un Node con una
+/// librería rota (el `dyld` de macOS tras actualizar Homebrew) sale con código
+/// distinto de cero antes de decir nada. Si no termina en `timeout`, se mata
+/// al hijo y se dice que no responde.
+pub fn probe_run(tool: &Path, arg: &str, timeout: Duration) -> Result<String, String> {
+    let mut command = std::process::Command::new(tool);
+    command
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} no responde a {arg}", tool.display()));
+            }
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(first_stderr_line(&out.stderr))
+    }
+}
+
+/// La primera línea del stderr, recortada: lo que cabe en un aviso (un `dyld`
+/// entero no).
+fn first_stderr_line(stderr: &[u8]) -> String {
+    let line = String::from_utf8_lossy(stderr)
+        .lines()
+        .next()
+        .unwrap_or("terminó con código distinto de cero")
+        .trim()
+        .to_string();
+    const TOPE: usize = 240;
+    if line.chars().count() > TOPE {
+        format!("{}…", line.chars().take(TOPE).collect::<String>())
+    } else {
+        line
+    }
+}
+
 /// El PATH del proceso más las carpetas de usuario de macOS.
 #[cfg(target_os = "macos")]
 fn joined_user_path() -> Option<std::ffi::OsString> {
@@ -425,6 +518,8 @@ pub fn launcher(program: &str) -> Option<(PathBuf, Vec<String>)> {
 ///
 /// Separado de [`resolve`] para poder probarlo: la versión pública depende del
 /// PATH de la máquina, y un test que dependa de eso pasa acá y falla en CI.
+/// Solo lo usan los tests: en la app se usa `resolve_all_with`.
+#[cfg(test)]
 fn resolve_with(
     program: &str,
     dirs: &[PathBuf],
@@ -464,6 +559,55 @@ fn resolve_with(
         }
     }
     None
+}
+
+/// Como `resolve_with`, pero con todos los candidatos en orden.
+///
+/// Quien comprueba que cada candidato anda (un Node roto se salta) los
+/// necesita todos: la primera coincidencia no basta.
+fn resolve_all_with(
+    program: &str,
+    dirs: &[PathBuf],
+    exts: &[String],
+    bare_ok: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if program.is_empty() {
+        return out;
+    }
+    let mut push = |path: PathBuf| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+
+    // Ya es una ruta: se respeta tal cual, como en `resolve_with`.
+    if program.contains('/') || program.contains('\\') {
+        let direct = PathBuf::from(program);
+        if direct.extension().is_some() && exists(&direct) {
+            push(direct);
+            return out;
+        }
+        if let Some(found) = con_extensiones(&direct, exts, &exists) {
+            push(found);
+        }
+        if bare_ok && exists(&direct) {
+            push(direct);
+        }
+        return out;
+    }
+
+    for dir in dirs {
+        let base = dir.join(program);
+        if let Some(found) = con_extensiones(&base, exts, &exists) {
+            push(found);
+        }
+        if bare_ok && exists(&base) {
+            push(base);
+        }
+    }
+    out
 }
 
 fn con_extensiones(
@@ -759,6 +903,78 @@ mod tests {
             resolve_with("opencode", &dirs, &exts, WIN, |p| hay.contains(p)),
             None
         );
+    }
+
+    /// Todos los candidatos, en orden y sin duplicados: quien comprueba cuál
+    /// anda (un Node roto se salta) los necesita todos.
+    #[test]
+    fn resuelve_todos_en_orden_y_sin_duplicados() {
+        let (dirs, exts, hay) = entorno(&["/uno/node.cmd", "/uno/node.ps1", "/dos/node.exe", "/dos/node"]);
+        let found = resolve_all_with("node", &dirs, &exts, WIN, |p| hay.contains(p));
+        assert_eq!(found, vec![PathBuf::from("/uno/node.cmd"), PathBuf::from("/dos/node.exe")]);
+    }
+
+    /// En Unix los pelados también salen todos, en orden del PATH.
+    #[test]
+    fn en_unix_los_pelados_tambien_salen_todos() {
+        let (dirs, _, hay) = entorno(&["/uno/node", "/dos/node"]);
+        let found = resolve_all_with("node", &dirs, &[], UNIX, |p| hay.contains(p));
+        assert_eq!(found, vec![PathBuf::from("/uno/node"), PathBuf::from("/dos/node")]);
+    }
+
+    /// Sin nada no hay candidatos, y una ruta explícita da el suyo.
+    #[test]
+    fn sin_nada_no_hay_candidatos() {
+        let (dirs, exts, hay) = entorno(&["/uno/otra_cosa.exe"]);
+        assert!(resolve_all_with("node", &dirs, &exts, WIN, |p| hay.contains(p)).is_empty());
+        assert!(resolve_all_with("", &dirs, &exts, WIN, |p| hay.contains(p)).is_empty());
+        let (_, exts, hay) = entorno(&["/otro/sitio/node.cmd"]);
+        assert_eq!(
+            resolve_all_with("/otro/sitio/node.cmd", &[PathBuf::from("/uno")], &exts, WIN, |p| hay.contains(p)),
+            vec![PathBuf::from("/otro/sitio/node.cmd")]
+        );
+    }
+
+    /// El detalle de un fallo es su primera línea, recortada.
+    #[test]
+    fn el_detalle_de_un_fallo_es_su_primera_linea() {
+        assert_eq!(first_stderr_line(b"dyld: malo\nsegunda linea"), "dyld: malo");
+        assert_eq!(first_stderr_line(b""), "terminó con código distinto de cero");
+        assert_eq!(first_stderr_line(b"   "), "");
+    }
+
+    /// Un guion falso que anda pasa el probe con su salida.
+    #[cfg(unix)]
+    #[test]
+    fn el_probe_acepta_un_ejecutable_sano() {
+        let script = guion_falso("probe-sano", "#!/bin/sh\necho v22.1.0\n");
+        let out = probe_run(&script, "-v", Duration::from_secs(5));
+        assert_eq!(out, Ok("v22.1.0".to_string()));
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    /// Un guion falso que sale con código distinto de cero (un Node roto: el
+    /// `dyld` de macOS) no pasa, y el error trae su stderr.
+    #[cfg(unix)]
+    #[test]
+    fn el_probe_rechaza_un_node_roto() {
+        let script = guion_falso("probe-roto", "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 134\n");
+        let out = probe_run(&script, "-v", Duration::from_secs(5));
+        assert!(out.as_ref().is_err_and(|e| e.contains("dyld")), "{out:?}");
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    /// Un guion ejecutable en una carpeta temporal: sin depender de lo que
+    /// haya instalado en la máquina.
+    #[cfg(unix)]
+    fn guion_falso(nombre: &str, cuerpo: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atic-exe-test-{}-{nombre}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join(nombre);
+        std::fs::write(&script, cuerpo).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
     }
 
     /// Una ruta explícita se respeta sin recorrer el PATH.

@@ -67,7 +67,7 @@ const fn setting(tab: usize, section: &'static str, title: &'static str, desc: &
 }
 
 /// Los ajustes de las pestañas «Claude» y «Apariencia».
-pub const SETTINGS: [Setting; 27] = [
+pub const SETTINGS: [Setting; 37] = [
     setting(CLAUDE_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
     setting(CLAUDE_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
     setting(CLAUDE_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
@@ -79,21 +79,31 @@ pub const SETTINGS: [Setting; 27] = [
     setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.permissions", "pill.code.settingsSearch.permissionsDesc", "modo aprobar plan automatico mode approve auto ask", false),
     setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.effort", "pill.code.settingsSearch.effortDesc", "effort bajo medio alto low medium high", false),
     setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.reasoning", "pill.code.settingsSearch.reasoningDesc", "thinking pensar think reasoning", false),
+    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.fastMode", "pill.code.actions.descFastMode", "rapido modo corto directo fast mode short direct", false),
+    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.switchOnFlag", "pill.code.actions.descSwitchOnFlag", "cambiar modelo marcar mensaje flag flagged switch model", false),
+    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsM3.chipRemote", "pill.code.usage.rcOffTip", "remote control remoto movil app seguir follow", false),
+    setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.scope", "pill.code.settingsSearch.scopeAllDesc", "alcance todos proyecto proyectos global scope all projects", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.compactIdle", "pill.code.settingsSearch.compactIdleDesc", "compactar compact inactiva inactivas idle cache ahorrar uso usage save beta", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.autoCompact", "pill.code.settingsSearch.autoCompactDesc", "autocompactar compactar contexto limite umbral tokens lleno auto compact context threshold limit", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.followUp", "pill.code.settingsSearch.followUpDesc", "dirigir steer encolar cola queue enviar mensaje turno mientras responde follow up", false),
-    setting(APPEARANCE_TAB, "pill.code.settingsSearch.style", "pill.code.settingsSearch.style", "pill.code.settingsSearch.styleDesc", "formal expressive glass vidrio tema diseño style theme design", false),
     setting(APPEARANCE_TAB, "pill.code.settingsSearch.colorMode", "pill.code.settingsSearch.colorMode", "pill.code.settingsSearch.colorModeDesc", "tema claro oscuro dark light sistema theme system", false),
+    setting(APPEARANCE_TAB, "pill.code.config.font", "pill.code.config.font", "pill.code.settingsSearch.fontDesc", "letra tipografia fuente chat font typeface", false),
+    setting(APPEARANCE_TAB, "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidthDesc", "ancho completo centrado columna lectura estrecho width full centered column reading narrow", false),
     setting(APPEARANCE_TAB, "pill.code.settingsSearch.accent", "pill.code.settingsSearch.accent", "pill.code.settingsSearch.accentDesc", "color paleta tono espacio palette hue space", false),
+    setting(APPEARANCE_TAB, "pill.code.settingsM3.statusChips", "pill.code.settingsM3.statusChips", "pill.code.settingsM3.statusChipsDesc", "fila caja texto chips estado agentes uso rama duracion row box status chips", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.agents", "pill.code.settingsSearch.chatAgents", "pill.code.settingsSearch.chatAgentsDesc", "opencode cursor grok codex antigravity acp ocultar mostrar hide show", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.agents", "pill.code.settingsSearch.installAgents", "pill.code.settingsSearch.installAgentsDesc", "instalar actualizar update upgrade version cli install", false),
-    setting(APPEARANCE_TAB, "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidthDesc", "ancho completo centrado columna lectura estrecho width full centered column reading narrow", false),
     setting(GENERAL_TAB, "pill.code.settingsM3.notifyTitle", "pill.code.settingsM3.notifyRow", "pill.code.settingsM3.notifyRowDesc", "aviso avisos notificacion sonido terminar termino notification sound done alert", false),
     setting(GENERAL_TAB, "pill.code.settingsM3.chatTitle", "pill.code.settingsM3.sendWith", "pill.code.settingsM3.sendWithDesc", "enviar enter ctrl linea nueva send newline", false),
     setting(GENERAL_TAB, "pill.code.settingsM3.chatTitle", "pill.code.settingsM3.hideOkTools", "pill.code.settingsM3.hideOkToolsDesc", "herramientas esconder ocultar comandos tools hide calls", false),
-    setting(GENERAL_TAB, "pill.code.settingsM3.splitTitle", "pill.code.settingsM3.splitPick", "pill.code.settingsM3.splitPickDesc", "vista dividida dividir paneles panel reemplazar enfocado solo grupo split view pane panes replace focused alone group", false),
-    setting(GENERAL_TAB, "pill.code.settingsM3.sidebarTitle", "pill.code.settingsM3.sidebarList", "pill.code.settingsM3.sidebarListDesc", "barra lateral lista carpetas proyectos sidebar list folders", false),
-    setting(GENERAL_TAB, "pill.code.settingsM3.sidebarTitle", "pill.code.settingsM3.statusLine", "pill.code.settingsM3.statusLineDesc", "linea estado status line", false),
+    setting(GENERAL_TAB, "pill.code.settingsM3.windowTitle", "pill.code.settingsM3.splitPick", "pill.code.settingsM3.splitPickDesc", "vista dividida dividir paneles panel reemplazar enfocado solo grupo split view pane panes replace focused alone group", false),
+    setting(GENERAL_TAB, "pill.code.settingsM3.windowTitle", "pill.code.settingsM3.sidebarList", "pill.code.settingsM3.sidebarListDesc", "barra lateral lista carpetas proyectos sidebar list folders", false),
+    setting(GENERAL_TAB, "pill.code.settingsM3.windowTitle", "pill.code.settingsM3.statusLine", "pill.code.settingsM3.statusLineDesc", "linea estado status line", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.orchestratorDecides", "pill.code.settingsM3.orchestratorDecidesDesc", "orquestador decide pregunta permiso subagente orchestrator decides ask permission subagent", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.subagentLimit", "pill.code.settingsM3.subagentLimitDesc", "limite concurrencia cola subagentes a la vez limit concurrency queue", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.chatTitle", "pill.code.settingsM3.modelPrefs.mode", "pill.code.settingsM3.modelPrefs.modeDesc", "subagente subagentes subagent delegado delegate delegacion orquestador orchestrator modelo model modelos", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.modelPrefs.title", "pill.code.settingsM3.modelPrefs.byRole", "pill.code.settingsM3.modelPrefs.byRoleDesc", "subagente subagentes tarea tareas rol roles implementation research review design test general", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.modelPrefs.title", "pill.code.settingsM3.modelPrefs.singleRow", "pill.code.settingsM3.modelPrefs.singleDesc", "subagente subagentes unico solo single todo modelo model", false),
     setting(PHONE_TAB, "pill.code.settingsM3.tabPhone", "pill.code.settingsM3.tabPhone", "pill.code.settingsM3.phoneDesc", "telefono celular movil android vincular dispositivo phone mobile pair device", false),
 ];
 
@@ -199,9 +209,11 @@ impl CodeView {
         self.settings_search.read(cx).text().trim().to_string()
     }
 
-    /// Vuelve a la pestaña de antes: borra la búsqueda.
+    /// Vuelve a la pestaña de antes: borra la búsqueda (y la de modelos).
     pub(super) fn clear_settings_search(&mut self, cx: &mut Context<Self>) {
         self.settings_search.update(cx, |field, cx| field.set_text("", cx));
+        self.model_pref_filter.update(cx, |field, cx| field.set_text("", cx));
+        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 
     /// Los resultados de la búsqueda, en lugar de la pestaña: cada coincidencia con su
@@ -339,7 +351,8 @@ mod tests {
         let mixed = search("tema", &none(), false);
         assert_eq!(mixed.iter().map(|s| s.tab).collect::<Vec<_>>(), [APPEARANCE_TAB]);
         let wide = search("abrir", &none(), false);
-        assert!(wide.iter().all(|s| s.tab == SHORTCUTS_TAB));
+        assert!(wide.iter().any(|s| s.tab == SHORTCUTS_TAB));
+        assert!(wide.windows(2).all(|pair| pair[0].tab <= pair[1].tab));
         let both = search("claude", &none(), false);
         assert!(both.iter().any(|s| s.tab == CLAUDE_TAB));
         assert!(both.windows(2).all(|pair| pair[0].tab <= pair[1].tab));
@@ -361,5 +374,19 @@ mod tests {
             assert!(item.tab < TAB_TITLES.len(), "pestaña inexistente: {}", item.title());
         }
         assert_eq!(tab_title(SHORTCUTS_TAB), "Atajos");
+    }
+
+    #[test]
+    fn model_prefs_search_points_at_agents() {
+        // Las entradas de modelos y delegación de subagentes viven en Agentes: «subagentes»
+        // también toca la fila de General que los nombra, pero la mayoría está en Agentes.
+        let found = search("subagentes", &none(), true);
+        assert!(!found.is_empty());
+        let agents = found.iter().find(|s| s.tab == AGENTS_TAB).expect("la pestaña Agentes");
+        assert!(agents.hits.len() >= 5);
+        // El modo se encuentra por «orquestador», junto a la fila del orquestador.
+        let mode = search("orquestador", &none(), true);
+        assert_eq!(mode.iter().map(|s| s.hits.len()).sum::<usize>(), 2);
+        assert!(mode.iter().all(|s| s.tab == AGENTS_TAB));
     }
 }

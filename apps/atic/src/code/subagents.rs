@@ -260,6 +260,11 @@ impl CodeView {
             action(SharedString::from(format!("{id}-raise")), tf("pill.code.delegate.raiseLimit", &[("n", &next.to_string())]), "plus", Box::new(move |event, window, cx| listener(event, window, cx)))
         });
         if error.is_some() || raise.is_some() {
+            // El error formateado: título rojo, párrafos y detalles plegables.
+            let error_view = error.map(|text| {
+                let id = format!("{id}-error");
+                div().w_full().child(self.tool_error(&id, &text, tokens.muted, cx))
+            });
             under = Some(
                 div()
                     .px(px(14.))
@@ -268,7 +273,7 @@ impl CodeView {
                     .flex_col()
                     .items_start()
                     .gap(px(4.))
-                    .children(error.map(|error| div().w_full().child(super::tools::output(format!("{id}-error"), &error, 4, None, true))))
+                    .children(error_view)
                     .children(raise),
             );
         }
@@ -322,7 +327,7 @@ impl CodeView {
             });
         let mut body = div().flex().flex_col();
         if let Some(result) = note.result.as_deref().filter(|_| self.expanded.contains(&id)) {
-            body = body.child(super::view::markdown(&format!("{}-{index}-subagent", chat.key), result, cx));
+            body = body.child(super::view::markdown(&format!("{}-{index}-subagent", chat.key), result, self.path_lookup(false), cx));
         }
         self.collapsible(id, note.heading(), header, None, body, cx)
     }

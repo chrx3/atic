@@ -178,7 +178,10 @@ fn delegate_por_stdio_respeta_modos_contexto_y_cancelacion() {
         "clientInfo": {"name": "cursor-agent", "version": "0"}
     }));
     assert_eq!(init["result"]["serverInfo"]["name"], "atic");
-    assert_eq!(init["result"]["instructions"], "Directorio de agentes de Atic para delegar tareas a subagentes.");
+    assert!(
+        init["result"]["instructions"].as_str().unwrap_or("").starts_with("Directorio de agentes de Atic para delegar tareas a subagentes."),
+        "las instrucciones del modo delegate abren con el directorio"
+    );
     writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
     stdin.flush().unwrap();
     let lista = pedir(&mut stdin, &mut lector, 2, "tools/list", json!({}));

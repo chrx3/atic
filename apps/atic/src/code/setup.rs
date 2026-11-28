@@ -40,6 +40,8 @@ impl Setup {
 pub(super) fn check() -> (Setup, Option<PathBuf>, Vec<&'static str>) {
     let claude = sidecar::claude_path();
     let found = Setup {
+        // `node_path` ya comprueba que arranque (`node -v`): un Node roto
+        // cuenta como que falta y la tarjeta ofrece repararlo.
         node: sidecar::node_path().is_some(),
         signed_in: claude.as_deref().is_some_and(signed_in),
         claude: claude.is_some(),

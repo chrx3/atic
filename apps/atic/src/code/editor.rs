@@ -175,9 +175,10 @@ pub(super) fn chip_label(name: &str, lines: (usize, usize)) -> String {
 }
 
 /// Lo que se le agrega al mensaje con el contexto del editor (`send` de la referencia), salvo que el
-/// texto ya mencione el archivo.
-pub(super) fn context_note(text: &str, rel: &str, lines: (usize, usize)) -> Option<String> {
-    if text.contains(&format!("@{rel}")) {
+/// texto ya mencione el archivo. Un `@id` que calza exacto con un modelo conocido es el modelo,
+/// aunque haya una ruta igual: no cuenta como mención del archivo.
+pub(super) fn context_note(text: &str, rel: &str, lines: (usize, usize), known: &[super::model_mention::ModelCandidate]) -> Option<String> {
+    if super::model_mention::mentions_path(text, rel, known) {
         return None;
     }
     let word = if lines.0 == lines.1 { "línea" } else { "líneas" };
@@ -628,7 +629,7 @@ impl CodeView {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .p(px(16.))
-                    .child(super::view::markdown_live(&format!("md-preview-{}", open.path.display()), &text, false, cx))
+                    .child(super::view::markdown_live(&format!("md-preview-{}", open.path.display()), &text, false, self.path_lookup(false), cx))
                     .into_any_element()
             }
             Body::Editor(editor) => div()
@@ -899,9 +900,23 @@ mod tests {
 
     #[test]
     fn el_mensaje_lleva_el_contexto_salvo_que_ya_mencione_el_archivo() {
-        assert_eq!(context_note("explícame esto", "src/a.rs", (12, 20)).as_deref(), Some("(Contexto: @src/a.rs, líneas 12-20)"));
-        assert_eq!(context_note("qué hace esto", "src/a.rs", (7, 7)).as_deref(), Some("(Contexto: @src/a.rs, línea 7)"));
-        assert_eq!(context_note("mira @src/a.rs", "src/a.rs", (1, 1)), None);
+        assert_eq!(context_note("explícame esto", "src/a.rs", (12, 20), &[]).as_deref(), Some("(Contexto: @src/a.rs, líneas 12-20)"));
+        assert_eq!(context_note("qué hace esto", "src/a.rs", (7, 7), &[]).as_deref(), Some("(Contexto: @src/a.rs, línea 7)"));
+        assert_eq!(context_note("mira @src/a.rs", "src/a.rs", (1, 1), &[]), None);
+        // Un `@id` de modelo conocido no es el archivo, aunque la ruta sea igual.
+        let known = vec![super::super::model_mention::ModelCandidate {
+            backend: "opencode".into(),
+            id: "opencode-go/muse-spark-1.3-contributor".into(),
+            name: "Muse Spark 1.3".into(),
+            provider: "opencode-go".into(),
+            usable: true,
+            rank: 0,
+        }];
+        assert_eq!(
+            context_note("usa @opencode-go/muse-spark-1.3-contributor", "opencode-go/muse-spark-1.3-contributor", (1, 1), &known).as_deref(),
+            Some("(Contexto: @opencode-go/muse-spark-1.3-contributor, línea 1)")
+        );
+        assert_eq!(context_note("usa @opencode-go/muse-spark-1.3-contributor", "opencode-go/muse-spark-1.3-contributor", (1, 1), &[]), None);
     }
 
     #[test]

@@ -214,6 +214,9 @@ pub struct Session {
     pub preview: Option<String>,
     pub activity: Option<String>,
     pub updated: i64,
+    /// El rol con que se delegó este turno (`Delegation::role`), si es un hijo:
+    /// la bandeja lo usa para el título («Revisión terminó en atic»).
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +335,7 @@ impl Watch {
                     preview: t.preview.clone(),
                     activity: t.activity.clone(),
                     updated: t.updated,
+                    role: None,
                 })
             })
             .collect();
@@ -1481,6 +1485,7 @@ fn others(now: i64) -> Vec<Session> {
             preview: seen.preview,
             activity: None,
             updated: seen.updated,
+            role: None,
         })
     };
     let mut out = Vec::new();
@@ -1810,11 +1815,18 @@ impl AgentsPanel {
                         .filter_map(|mut session| {
                             let link = crate::code::link::link_for(&links, &session.id)?;
                             mark_waiting(&mut session, link.waiting.as_deref());
+                            session.role = link.role.clone();
                             Some(session)
                         })
                         .collect();
+                    // P1: el hijo con padre vivo no deja fila (su resultado ya lo
+                    // tiene el orquestador); ver al padre o a la raíz cuenta como
+                    // verlo. El fallo de un hijo no viaja en la sesión: lo cubre
+                    // el aviso del sistema (`notify.rs`).
                     let in_front = |session: &Session| match crate::code::link::link_for(&links, &session.id) {
-                        Some(link) => link.in_view,
+                        Some(link) => {
+                            crate::code::link::viewing_root(link, &links) || !crate::code::link::notifies(link, &links)
+                        }
                         None => agent_in_front(session.agent),
                     };
                     panel.inbox.observe(&sessions, now_secs(), &in_front);
@@ -3829,6 +3841,7 @@ mod tests {
             preview: None,
             activity: None,
             updated,
+            role: None,
         };
         let mut list = vec![
             session("listo-nuevo", Status::Ready, 50),
@@ -3842,7 +3855,7 @@ mod tests {
 
     #[test]
     fn un_turno_listo_que_espera_dice_a_que_espera() {
-        let mut session = Session { id: "a".into(), agent: CLAUDE, cwd: String::new(), status: Status::Ready, preview: Some("Delegué".into()), activity: None, updated: 1 };
+        let mut session = Session { id: "a".into(), agent: CLAUDE, cwd: String::new(), status: Status::Ready, preview: Some("Delegué".into()), activity: None, updated: 1, role: None };
         mark_waiting(&mut session, None);
         assert_eq!(session.status, Status::Ready);
         mark_waiting(&mut session, Some("Esperando a 2 subagentes"));

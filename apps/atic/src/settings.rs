@@ -940,4 +940,18 @@ fn about(cx: &mut Context<SettingsView>) -> impl IntoElement {
                 }
             }),
         ))
+        .child(trailing_row(
+            crate::i18n::t("pill.settings.aboutGithub"),
+            crate::i18n::t("pill.settings.aboutGithubHint"),
+            text_button("settings-open-github", crate::i18n::t("page.common.open"), |_, _, cx| {
+                cx.open_url("https://github.com/chrx3/atic")
+            }),
+        ))
+        .child(trailing_row(
+            crate::i18n::t("pill.settings.aboutAuthor"),
+            crate::i18n::t("pill.settings.aboutAuthorHint"),
+            text_button("settings-open-author", crate::i18n::t("page.common.open"), |_, _, cx| {
+                cx.open_url("https://chrsx3.com")
+            }),
+        ))
 }

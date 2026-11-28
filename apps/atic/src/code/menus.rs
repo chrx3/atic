@@ -494,6 +494,8 @@ impl CodeView {
             .when(line.picked, |el| el.bg(t.sel))
             // La fila destacada (el héroe del modelo): teñida como la elegida.
             .when(line.chosen == Some(true), |el| el.bg(t.sel))
+            .when(line.disabled, |el| el.opacity(0.55))
+            .when_some(line.tooltip, |el, tip| el.tooltip(gpui_m3::Tooltip::text(tip)))
             .px(px(10.))
             .py(px(8.))
             .flex()

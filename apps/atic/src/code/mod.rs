@@ -35,6 +35,7 @@ mod edits;
 mod editor;
 mod emulator;
 pub(crate) mod enter;
+mod error_text;
 mod file_menu;
 mod file_ops;
 mod file_state;
@@ -49,11 +50,15 @@ mod hub;
 pub(crate) mod link;
 mod marks;
 mod mention;
+mod migrate;
+mod migrate_ui;
+mod model_mention;
 mod menus;
 mod notify;
 mod overlay;
 mod palette;
 mod panel;
+mod path_menu;
 mod peers;
 mod permissions;
 mod preview;
@@ -910,6 +915,16 @@ pub struct CodeView {
     leave_settled: Option<String>,
     /// La fila elegida con el teclado en el menú de acciones filtrado.
     menu_pick: usize,
+    /// El diálogo «Migrar a otro modelo» (paso 5): a qué chat, su búsqueda y
+    /// qué aviso de cuota se descartó por chat (en memoria, no se persiste).
+    migrate_open: Option<migrate_ui::MigrateState>,
+    pub(super) migrate_dismissed: HashMap<String, String>,
+    pub(super) migrate_query: Entity<gpui_m3::TextField>,
+    /// Lo último que mostró el aviso de cuota: al descartar, `Presence` lo
+    /// sigue dibujando mientras sale (paso 6).
+    pub(super) migrate_banner_last: std::cell::RefCell<Option<(String, Option<String>)>>,
+    /// El traspaso en curso (paso 6): la llegada a Hechas entra con el tramo B.
+    migrate_handoff: Option<migrate_ui::MigrateHandoff>,
     /// Los servidores MCP de la conversación (nombre, estado); `None` mientras carga.
     mcp: Option<Vec<(String, String)>>,
     /// Lo que dice `meta`: subagentes (nombre, descripción), estilos de salida y
@@ -940,10 +955,18 @@ pub struct CodeView {
     /// Configuración de Expressive: la pestaña, lo que se sabe de Claude Code,
     /// su actualización y la cuenta (correo, plan, organización).
     settings_tab: usize,
+    /// El scroll del contenido de Ajustes: vuelve arriba al cambiar de pestaña o al buscar.
+    settings_scroll: gpui::ScrollHandle,
+    /// Al abrir Ajustes, el próximo cuadro enfoca su buscador (una sola vez).
+    settings_focus_search: bool,
+    /// «Modelos de los subagentes»: los roles desplegados (empiezan todos cerrados).
+    model_roles_open: HashSet<String>,
     /// La pestaña «Atajos»: qué atajo espera tecla y el último aviso.
     shortcuts_ui: shortcuts::Ui,
     /// El buscador de la Configuración: filtra los ajustes de todas las pestañas.
     settings_search: Entity<gpui_m3::TextField>,
+    /// El buscador de «Modelos de los subagentes» (General): filtra todas sus filas.
+    model_pref_filter: Entity<gpui_m3::TextField>,
     claude_info: Option<settings_m3::ClaudeInfo>,
     updating_claude: bool,
     update_log: String,
@@ -982,6 +1005,11 @@ pub struct CodeView {
     /// El menú del clic derecho del panel Archivos (`file_menu.rs`).
     file_menu: Option<file_menu::FileTarget>,
     file_menu_last: overlay::Last<file_menu::FileTarget>,
+    /// El menú del clic derecho sobre un enlace o una ruta del chat (`path_menu.rs`).
+    chat_target: Option<path_menu::ChatTarget>,
+    chat_target_last: overlay::Last<path_menu::ChatTarget>,
+    /// Lo ya comprobado del chat: (espacio, texto) → ruta si existe (`path_menu.rs`).
+    path_cache: path_menu::PathCache,
     /// El diálogo de crear, renombrar o eliminar del panel Archivos (`file_menu.rs`).
     pub(super) file_op: Option<file_menu::FileOpState>,
     /// Las carpetas abiertas de cada espacio y el interruptor de ignorados (`file_state.rs`).
@@ -1150,6 +1178,9 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<CodeView>>
     })?;
     // La bandeja del notch alcanza sus conversaciones (`link.rs`).
     link::register(handle, cx);
+    // El clic derecho sobre un enlace o una ruta del chat abre su menú (`path_menu.rs`);
+    // sin Atic Code abierto, el markdown muestra el suyo genérico de copiar.
+    gpui_m3::set_target_menu(|request, window, cx| path_menu::open_chat_target(request, window, cx), cx);
     Ok(handle)
 }
 
@@ -1489,6 +1520,8 @@ impl CodeView {
             cx.notify();
         })
         .detach();
+        // El buscador del diálogo «Migrar a otro modelo»: filtra destinos.
+        let migrate_query = migrate_ui::migrate_search_field(cx);
         let rename_field = cx.new(|cx| gpui_m3::TextField::new(cx).inline().select_all_on_focus(true).restore_on_cancel(true));
         cx.subscribe(&rename_field, |view: &mut Self, _, event: &gpui_m3::TextFieldEvent, cx| match event {
             gpui_m3::TextFieldEvent::Submitted(_) => view.commit_rename(cx),
@@ -1560,8 +1593,20 @@ impl CodeView {
         // Transparente: el fondo lo pone la píldora de afuera (`settings_m3`), con el color del
         // tema de ahora. El suyo (`surface_container_high`) era el mismo del diálogo y no se veía.
         let settings_search = cx.new(|cx| gpui_m3::TextField::new(cx).placeholder(crate::i18n::t("pill.code.mod.searchSettings")).icon("search").bg(gpui::transparent_black()));
-        cx.subscribe(&settings_search, |_, field, event: &gpui_m3::TextFieldEvent, cx| {
+        cx.subscribe(&settings_search, |view, field, event: &gpui_m3::TextFieldEvent, cx| {
             // Esc borra la búsqueda y vuelve a la pestaña.
+            if matches!(event, gpui_m3::TextFieldEvent::Cancelled) {
+                field.update(cx, |field, cx| field.set_text("", cx));
+            }
+            // La consulta cambió: el contenido se rearma desde arriba.
+            view.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            cx.notify();
+        })
+        .detach();
+
+        let model_pref_filter = cx.new(|cx| gpui_m3::TextField::new(cx).compact().placeholder(crate::i18n::t("pill.code.settingsM3.modelPrefs.search")).icon("search"));
+        cx.subscribe(&model_pref_filter, |_, field, event: &gpui_m3::TextFieldEvent, cx| {
+            // Esc borra el filtro, como el buscador global.
             if matches!(event, gpui_m3::TextFieldEvent::Cancelled) {
                 field.update(cx, |field, cx| field.set_text("", cx));
             }
@@ -1653,6 +1698,11 @@ impl CodeView {
             focus_menu_filter: false,
             leave_settled: None,
             menu_pick: 0,
+            migrate_open: None,
+            migrate_dismissed: HashMap::new(),
+            migrate_banner_last: std::cell::RefCell::new(None),
+            migrate_handoff: None,
+            migrate_query,
             mcp: None,
             agents: Vec::new(),
             output_styles: Vec::new(),
@@ -1664,8 +1714,12 @@ impl CodeView {
             plan_feedback: feedback_field(crate::i18n::t("pill.code.mod.planFeedback"), cx),
             asks: HashMap::new(),
             settings_tab: 0,
+            settings_scroll: gpui::ScrollHandle::new(),
+            settings_focus_search: false,
+            model_roles_open: HashSet::new(),
             shortcuts_ui: Default::default(),
             settings_search,
+            model_pref_filter,
             claude_info: None,
             updating_claude: false,
             update_log: String::new(),
@@ -1692,6 +1746,9 @@ impl CodeView {
             session_menu: None,
             file_menu: None,
             file_menu_last: Default::default(),
+            chat_target: None,
+            chat_target_last: Default::default(),
+            path_cache: Default::default(),
             file_op: None,
             tree_state: file_state::FileState::load(),
             renaming: None,
@@ -1802,6 +1859,8 @@ impl CodeView {
             match what {
                 "settings" => {
                     self.settings_open = true;
+                    self.settings_focus_search = true;
+                    self.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
                     self.settings_tab = arg.parse().unwrap_or(0);
                 }
                 "history" => self.history_page = true,
@@ -2038,7 +2097,8 @@ impl CodeView {
                     self.delegate_lost(&key, cx);
                 }
                 if event == "result" {
-                    let seen = self.active.as_deref() == Some(key.as_str());
+                    // Ver al padre o a la raíz cuenta como ver el turno del hijo.
+                    let seen = self.chats.iter().find(|c| c.key == key).is_some_and(|chat| link::turn_seen(chat, self.active.as_deref()));
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
                         // La compactación por inactividad no es nada que el usuario se haya perdido.
                         if !chat.idle_compacted {
@@ -2663,6 +2723,7 @@ impl CodeView {
                 mezcla = style::blending(),
                 paneles = self.panes.count(),
                 trabajando = self.chats.iter().filter(|c| c.busy).count(),
+                sitios = requests.len(),
                 pedidos = %top.join(", "),
                 "Atic Code se redibuja sin parar"
             );
@@ -2984,6 +3045,8 @@ impl CodeView {
     /// Ctrl+/: la Configuración en la pestaña Atajos.
     fn show_shortcuts_action(&mut self, _: &ShowShortcuts, _: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.settings_focus_search = true;
+        self.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
         self.settings_tab = shortcuts::TAB;
         cx.notify();
     }
@@ -3002,6 +3065,8 @@ impl CodeView {
             other => other.parse().unwrap_or(settings_search::GENERAL_TAB).min(settings_search::TAB_TITLES.len() - 1),
         };
         self.settings_open = true;
+        self.settings_focus_search = true;
+        self.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
         self.settings_tab = index;
         let cli = agent.and_then(|agent| crate::agents::AGENTS.iter().find(|a| a.cli == agent)).map(|a| a.cli);
         if let Some(cli) = cli {
@@ -3631,9 +3696,10 @@ impl CodeView {
                 }
             }
         }
+        let known = self.known_models();
         let note = self
             .editor_context(cx)
-            .and_then(|ctx| editor::context_note(&typed, &relative_to(&ctx.path, &roots), ctx.lines));
+            .and_then(|ctx| editor::context_note(&typed, &relative_to(&ctx.path, &roots), ctx.lines, &known));
         let text = compose_message_with(&typed, note.as_deref(), &files, !images.is_empty() && saved.is_empty(), &pasted);
         let text = with_quotes(&quotes, text);
         let text = with_pasted_refs(text, &saved);
@@ -3811,6 +3877,356 @@ impl CodeView {
             }
         });
         self.scroll_to_end(&key);
+    }
+
+    // --- Migrar a otro proveedor/modelo (paso 4) -------------------------------
+    //
+    // Crea una conversación NUEVA en el destino con el contexto reconstruido
+    // como primer mensaje; la original queda intacta pero se marca como hecha
+    // para que salga de Activas. La vista (paso posterior) llama a este API.
+
+    /// Lo que impide migrar la conversación `key` ahora (puro/barato: para
+    /// habilitar o no el botón). `SameTarget` lo suma `migrate_chat`.
+    pub(super) fn migrate_blockers(&self, key: &str) -> Vec<migrate::MigrateBlock> {
+        let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
+            return vec![migrate::MigrateBlock::NoMessages];
+        };
+        chat.migrate_blockers(&self.chats)
+    }
+
+    /// El motivo de un bloqueo, en el idioma de la app.
+    pub(super) fn migrate_block_reason(block: &migrate::MigrateBlock) -> String {
+        crate::i18n::t(block.reason_key()).to_string()
+    }
+
+    /// Lo que mostrará la vista previa antes de migrar. `None` si no existe
+    /// la conversación.
+    pub(super) fn migrate_preview(
+        &self,
+        key: &str,
+        target: &migrate::MigrateTarget,
+        mode: migrate::TransferMode,
+    ) -> Option<migrate::MigratePreview> {
+        let chat = self.chats.iter().find(|c| c.key == key)?;
+        let origin_label = self.migrate_origin_label(chat);
+        let snapshot = chat.snapshot_for_transfer(&origin_label);
+        let package =
+            migrate::build_transfer(&snapshot, &self.migrate_target_label(target), mode.budget_chars());
+        let prompt = migrate::render_prompt(&package);
+        let images: usize = snapshot.turns.iter().map(|turn| turn.images).sum();
+        Some(migrate::MigratePreview {
+            literal_turns: package.recent.len(),
+            summarized_turns: snapshot.turns.len().saturating_sub(package.recent.len()),
+            files: package.files.len(),
+            images_omitted: images,
+            // No se sabe qué acepta cada destino: si hay omitidas, «posiblemente».
+            images_maybe_unsupported: images > 0,
+            chars: prompt.len(),
+            prompt,
+        })
+    }
+
+    /// Migra `key` al destino: valida bloqueos, arma el paquete, crea la
+    /// conversación nueva (misma `workspace`/`cwd`, título heredado con
+    /// «(migrado)»), encola el contexto como primer mensaje y la arranca sin
+    /// `resume`, deja un aviso en la original y la marca como hecha.
+    /// Devuelve la key nueva. Con `stop_and_migrate` primero detiene lo que
+    /// corre (turno propio e hijos); los permisos pendientes, la falta de
+    /// mensajes y el mismo destino siguen bloqueando.
+    pub(super) fn migrate_chat(
+        &mut self,
+        key: &str,
+        target: migrate::MigrateTarget,
+        mode: migrate::TransferMode,
+        stop_and_migrate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<String, Vec<migrate::MigrateBlock>> {
+        let Some(origin_idx) = self.chats.iter().position(|c| c.key == key) else {
+            return Err(Vec::new());
+        };
+        // Destino desconocido: la vista solo ofrece los conocidos; sin él no se crea nada.
+        // Con `CODE_MIGRATE_HANDOFF=1` el destino «demo» crea la conversación sin
+        // mandar nada, para revisar el traspaso sin gastar cuota (paso 6).
+        let dry_demo = target.agent == "demo" && std::env::var_os("CODE_MIGRATE_HANDOFF").is_some();
+        let Some(agent) =
+            (if dry_demo { Some(migrate::MigrateAgent::Claude) } else { migrate::migrate_agent(&target.agent) })
+        else {
+            return Err(Vec::new());
+        };
+        let mut blockers = self.migrate_blockers(key);
+        if self.migrate_is_same_target(&self.chats[origin_idx], &target) {
+            blockers.push(migrate::MigrateBlock::SameTarget);
+        }
+        if stop_and_migrate
+            && blockers.iter().any(|b| {
+                matches!(b, migrate::MigrateBlock::Busy | migrate::MigrateBlock::Starting | migrate::MigrateBlock::LiveSubagents)
+            })
+        {
+            // Lo mejor sin esperar: el turno propio y los hijos se interrumpen;
+            // sus resultados llegan después a la original, que queda intacta.
+            self.interrupt_chat(key, cx);
+            self.interrupt_children(key, cx);
+            blockers.retain(|b| {
+                !matches!(b, migrate::MigrateBlock::Busy | migrate::MigrateBlock::Starting | migrate::MigrateBlock::LiveSubagents)
+            });
+        }
+        if !blockers.is_empty() {
+            return Err(blockers);
+        }
+        let origin = &self.chats[origin_idx];
+        let workspace = origin.workspace;
+        let cwd = origin.cwd.clone();
+        let origin_title = origin.title.clone();
+        let origin_listed = origin.listed_session().map(str::to_string);
+        let origin_label = self.migrate_origin_label(origin);
+        let snapshot = origin.snapshot_for_transfer(&origin_label);
+        let (origin_mode, origin_allows_all) = self.migrate_origin_mode(origin);
+        let target_label = self.migrate_target_label(&target);
+        let target_modes: Vec<(String, String)> = match agent {
+            migrate::MigrateAgent::Acp(cli) => self
+                .acp_drafts
+                .get(cli)
+                .map(|draft| draft.modes.iter().map(|(id, name, _)| (id.clone(), name.clone())).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let suggestion =
+            migrate::suggest_permission_mode(origin_mode.as_deref(), origin_allows_all, &target.agent, &target_modes);
+        let package = migrate::build_transfer(&snapshot, &target_label, mode.budget_chars());
+        let prompt = format!(
+            "{}\n\n{}",
+            tf("pill.code.migrate.movedFrom", &[("origen", &origin_label)]),
+            migrate::render_prompt(&package)
+        );
+        let mut fresh = Chat::new(self.new_key(), workspace, cwd);
+        match agent {
+            migrate::MigrateAgent::Claude => {
+                // En la demo no se pide ningún modelo: el chat se crea tal cual.
+                if !dry_demo {
+                    if !target.model.trim().is_empty() {
+                        fresh.want_model = Some(target.model.clone());
+                    }
+                    if !target.effort.trim().is_empty() {
+                        fresh.want_effort = Some(target.effort.clone());
+                    }
+                }
+                // El modo de Claude es por espacio, no por conversación: con el
+                // mismo espacio la sugerencia exacta ya rige, y `bypassPermissions`
+                // nunca se hereda (queda para que lo confirme la vista).
+            }
+            migrate::MigrateAgent::Acp(cli) => {
+                fresh.acp = Some(cli);
+                let mut cfg = self.acp_drafts.get(cli).cloned().unwrap_or_default();
+                Self::migrate_apply_acp_model(&mut cfg, &target.model);
+                Self::migrate_apply_acp_effort(&mut cfg, &target.effort);
+                // El modo explícito de la vista (ya confirmado por el usuario)
+                // gana; si no, el equivalente exacto. Lo aproximado o lo que no
+                // pregunta queda para que lo confirme la vista después.
+                if let Some(explicit) = target.mode.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Self::migrate_apply_acp_mode(&mut cfg, explicit);
+                } else if suggestion.exact && !suggestion.was_bypass {
+                    if let Some(suggested) = suggestion.mode.as_deref() {
+                        Self::migrate_apply_acp_mode(&mut cfg, suggested);
+                    }
+                }
+                fresh.acp_cfg = cfg;
+            }
+        }
+        let title = if origin_title.trim_end().ends_with("(migrado)") {
+            origin_title.clone()
+        } else {
+            format!("{origin_title} (migrado)")
+        };
+        fresh.title = title.clone();
+        let new_key = fresh.key.clone();
+        self.chats.push(fresh);
+        self.active = Some(new_key.clone());
+        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&new_key));
+        // `dispatch_message` abre la sesión sin `resume` (la nueva no trae
+        // `session_id`/`acp_session`), pone la burbuja y antepone la guía de
+        // delegación si toca (`guide_pending`): un solo mensaje. En la demo se
+        // pone la burbuja sin mandar nada: el traspaso se ve sin gastar cuota.
+        if dry_demo {
+            if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
+                fresh.push_user(&prompt, Vec::new());
+            }
+            self.scroll_to_end(&new_key);
+        } else {
+            self.dispatch_message(new_key.clone(), prompt, Vec::new(), Vec::new(), cx);
+        }
+        // `dispatch_message` titula con el primer mensaje: se devuelve el heredado.
+        if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
+            fresh.title = title;
+        }
+        if let Some(origin) = self.chats.iter_mut().find(|c| c.key == key) {
+            origin.notice(tf("pill.code.migrate.movedTo", &[("dest", &target_label)]), false);
+        }
+        // La original sale de Activas; sin sesión todavía (nunca arrancó), no
+        // hay nada que marcar. No se cierra ni se borra.
+        if let Some(session) = origin_listed.clone() {
+            self.marks.settle(&session);
+        }
+        // El reloj del traspaso (paso 6): la llegada a Hechas entra con el
+        // tramo B. Solo marca el evento; la barra deriva la animación de él.
+        self.migrate_handoff = Some(migrate_ui::MigrateHandoff {
+            new_key: new_key.clone(),
+            origin_session: origin_listed,
+            at: std::time::Instant::now(),
+        });
+        cx.notify();
+        Ok(new_key)
+    }
+
+    /// «Claude Opus 4.5», «Codex GPT-5»…: quién responde y con qué modelo.
+    fn migrate_origin_label(&self, chat: &Chat) -> String {
+        let model = match chat.acp {
+            None => {
+                let config = self.configs.get(chat.workspace);
+                config::model_name(&self.models, &chat.chosen_model(&config))
+            }
+            Some(_) => chat.acp_cfg.model_label(),
+        };
+        if model.trim().is_empty() {
+            chat.agent_name().to_string()
+        } else {
+            format!("{} {model}", chat.agent_name())
+        }
+    }
+
+    /// El destino en palabras, para el aviso y la cabecera del paquete.
+    fn migrate_target_label(&self, target: &migrate::MigrateTarget) -> String {
+        let agent = migrate::migrate_agent(&target.agent);
+        let name = match agent {
+            Some(migrate::MigrateAgent::Claude) => "Claude".to_string(),
+            Some(migrate::MigrateAgent::Acp(cli)) => {
+                acp::agent(cli).map(|info| info.name.to_string()).unwrap_or_else(|| cli.to_string())
+            }
+            // Solo existe con `CODE_MIGRATE_HANDOFF=1` (paso 6, revisar sin cuota).
+            None if target.agent == "demo" => "Demo".to_string(),
+            None => target.agent.clone(),
+        };
+        if target.model.trim().is_empty() {
+            return name;
+        }
+        let model = match agent {
+            Some(migrate::MigrateAgent::Claude) => config::model_name(&self.models, &target.model),
+            Some(migrate::MigrateAgent::Acp(cli)) => self
+                .acp_drafts
+                .get(cli)
+                .and_then(|draft| draft.options.iter().find(|o| o.category == "model"))
+                .and_then(|o| {
+                    o.choices
+                        .iter()
+                        .find(|c| c.value == target.model || c.name.eq_ignore_ascii_case(&target.model))
+                        .map(|c| c.name.clone())
+                })
+                .unwrap_or_else(|| target.model.clone()),
+            None => target.model.clone(),
+        };
+        format!("{name} {model}")
+    }
+
+    /// El modo del origen y si está en «Permitir todo». En Claude es el de la
+    /// delegación o el del espacio; en ACP, el de su sesión.
+    fn migrate_origin_mode(&self, chat: &Chat) -> (Option<String>, bool) {
+        match chat.acp {
+            Some(_) => (chat.acp_cfg.mode.clone(), false),
+            None => {
+                let mode = chat
+                    .delegation
+                    .as_ref()
+                    .and_then(|d| d.permission_mode.clone())
+                    .unwrap_or_else(|| self.configs.get(chat.workspace).permission_mode.clone());
+                (Some(mode), permissions::allows_all(&chat.key))
+            }
+        }
+    }
+
+    /// El modelo y el esfuerzo efectivos del origen, para `SameTarget`. En
+    /// Claude, los elegidos (o los del espacio); en ACP, los de su sesión.
+    fn migrate_origin_model_effort(&self, chat: &Chat) -> (String, String) {
+        match chat.acp {
+            None => {
+                let config = self.configs.get(chat.workspace);
+                (chat.chosen_model(&config), chat.chosen_effort(&config))
+            }
+            Some(_) => {
+                let at = |category: &str| {
+                    chat.acp_cfg
+                        .options
+                        .iter()
+                        .find(|o| o.category == category)
+                        .map(|o| o.current.clone())
+                        .unwrap_or_default()
+                };
+                (at("model"), at("thought_level"))
+            }
+        }
+    }
+
+    /// El destino es donde ya está el origen (mismo proveedor, modelo y esfuerzo).
+    fn migrate_is_same_target(&self, chat: &Chat, target: &migrate::MigrateTarget) -> bool {
+        let origin_cli: Option<&str> = chat.acp;
+        let target_cli: Option<&str> = match migrate::migrate_agent(&target.agent) {
+            Some(migrate::MigrateAgent::Claude) => None,
+            Some(migrate::MigrateAgent::Acp(cli)) => Some(cli),
+            None => return false,
+        };
+        if origin_cli != target_cli {
+            return false;
+        }
+        let (model, effort) = self.migrate_origin_model_effort(chat);
+        target.model == model && target.effort == effort
+    }
+
+    /// El modo en la configuración ACP, solo si el agente lo ofrece.
+    fn migrate_apply_acp_mode(cfg: &mut chat::AcpConfig, mode: &str) {
+        if !cfg.modes.iter().any(|(id, _, _)| id == mode) {
+            return;
+        }
+        match cfg.mode_config.clone() {
+            Some(id) => cfg.set(&id, mode),
+            None => cfg.mode = Some(mode.to_string()),
+        }
+    }
+
+    /// El modelo elegido en la opción de modelo; si el agente no lo ofrece se
+    /// deja el suyo (sin lista, vale igual para pedirlo al abrir la sesión).
+    fn migrate_apply_acp_model(cfg: &mut chat::AcpConfig, model: &str) {
+        if model.trim().is_empty() {
+            return;
+        }
+        match cfg.options.iter_mut().find(|o| o.category == "model") {
+            Some(option) if option.choices.is_empty() => option.current = model.to_string(),
+            Some(option) => {
+                if let Some(choice) =
+                    option.choices.iter().find(|c| c.value == model || c.name.eq_ignore_ascii_case(model))
+                {
+                    option.current = choice.value.clone();
+                }
+            }
+            None => cfg.options.push(chat::AcpOption {
+                id: "model".into(),
+                name: "Modelo".into(),
+                category: "model".into(),
+                current: model.to_string(),
+                choices: Vec::new(),
+            }),
+        }
+    }
+
+    /// El esfuerzo en `thought_level`, solo si el agente lo tiene y lo ofrece.
+    fn migrate_apply_acp_effort(cfg: &mut chat::AcpConfig, effort: &str) {
+        if effort.trim().is_empty() {
+            return;
+        }
+        if let Some(option) = cfg.options.iter_mut().find(|o| o.category == "thought_level") {
+            if let Some(choice) =
+                option.choices.iter().find(|c| c.value.eq_ignore_ascii_case(effort) || c.name.eq_ignore_ascii_case(effort))
+            {
+                option.current = choice.value.clone();
+            }
+        }
     }
 
     /// Manda el siguiente mensaje en cola de `key`, si el turno ya terminó
@@ -4197,6 +4613,7 @@ impl CodeView {
         }
         if self.menu.take().is_some() || self.pop.take().is_some() || self.profile_card.take().is_some() || self.style_menu.take().is_some() || self.perm_split.take().is_some() || self.settings_open {
             self.settings_open = false;
+            self.model_pref_filter.update(cx, |field, cx| field.set_text("", cx));
             self.last_esc = None;
             cx.notify();
             return;
@@ -4236,6 +4653,12 @@ impl CodeView {
 
     fn toggle_settings(&mut self, _: &ToggleSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.settings_focus_search = true;
+            self.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        } else {
+            self.model_pref_filter.update(cx, |field, cx| field.set_text("", cx));
+        }
         cx.notify();
     }
 
@@ -5083,13 +5506,29 @@ impl CodeView {
         }
     }
 
+    /// Abre en el visor el `código` en línea de una respuesta (`src/x.rs:42`): el texto
+    /// y las imágenes van al panel; las carpetas y lo que el visor no muestra (un PDF,
+    /// un binario), a su app. La línea se respeta cuando hay visor.
     fn open_ref(&mut self, text: &str, cx: &mut Context<Self>) {
-        match files::resolve_ref(text, &self.ref_roots()) {
-            Some(path) => match gpui_m3::split_path_line(text.trim()).1 {
-                Some((line, _)) => self.open_file_at(path, line, cx),
-                None => self.open_file(path, cx),
+        // Se copia a `String`: `split_path_col` presta de `text` y `cx` se usa mutable después.
+        let (path, line, _) = files::split_path_col(text.trim());
+        let path = path.to_string();
+        match files::resolve_path(&path, &self.ref_roots()) {
+            Some(resolved) if resolved.is_dir() => {
+                if let Err(error) = crate::paths::open(&resolved) {
+                    self.show_toast(tf("pill.code.fileMenu.openFailed", &[("error", &error)]), cx);
+                }
+            }
+            Some(resolved) if editor::is_image(&resolved) || editor::read_text(&resolved).is_ok() => match line {
+                Some(line) => self.open_file_at(resolved, line, cx),
+                None => self.open_file(resolved, cx),
             },
-            None => self.show_toast(tf("pill.code.mod.notFound", &[("path", &gpui_m3::split_path_line(text.trim()).0)]), cx),
+            Some(resolved) => {
+                if let Err(error) = crate::paths::open(&resolved) {
+                    self.show_toast(tf("pill.code.fileMenu.openFailed", &[("error", &error)]), cx);
+                }
+            }
+            None => self.show_toast(tf("pill.code.mod.notFound", &[("path", &path)]), cx),
         }
     }
 

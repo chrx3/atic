@@ -78,6 +78,8 @@ const AXIS_LOCK: f32 = 8.0;
 /// Los puntos y las flechas del pie, que no se corren con la página.
 const NAV_DOT: f32 = 6.0;
 const NAV_ARROW: f32 = 26.0;
+/// Cuántos puntos muestra a la vez el carrusel del vistazo.
+const NAV_MAX_DOTS: usize = 7;
 /// Una entrada ya terminada: al deslizar, la página llega armada (la cascada
 /// del título y las filas repetida en cada página se veía nerviosa).
 const ENTERED: Duration = Duration::from_secs(3);
@@ -1574,9 +1576,14 @@ impl Pill {
         } else {
             (NAV_DOT, 3.0)
         };
+        // Con muchas páginas los puntos no caben junto al pie (en Capturas pisaban los botones
+        // de carpetas): se ven hasta `NAV_MAX_DOTS`, en una ventana que sigue a la actual.
+        let first = current.saturating_sub(NAV_MAX_DOTS / 2).min(pages.len().saturating_sub(NAV_MAX_DOTS));
         let dots: Vec<_> = pages
             .iter()
             .enumerate()
+            .skip(first)
+            .take(NAV_MAX_DOTS)
             .map(|(i, &page)| {
                 let on = i == current;
                 div()
@@ -2353,6 +2360,14 @@ impl Pill {
             self.panel_scrolled = true;
             return;
         }
+        // Grabando, el pie del vistazo de Capturas («Detener y guardar») detiene
+        // la grabación en vez de abrir la mira.
+        if tool == crate::capture::TOOL && self.screen_rec.active() {
+            self.close_tool_peek(now, cx);
+            self.tool_peek.amount.snap(0.0);
+            self.stop_screen_recording("botón", cx);
+            return;
+        }
         self.close_tool_peek(now, cx);
         self.tool_peek.amount.snap(0.0);
         match tool {
@@ -2544,7 +2559,7 @@ impl Pill {
             .child(
                 crate::meetings::actions_row()
                     .child(crate::meetings::button("rec-stop", t("page.agents.chat.stop"), true, ink, move |cx| {
-                        stop.update(cx, |pill, cx| pill.stop_screen_recording(cx))
+                        stop.update(cx, |pill, cx| pill.stop_screen_recording("botón", cx))
                     }))
                     .child(crate::meetings::button(
                         "rec-pause",
@@ -2554,7 +2569,7 @@ impl Pill {
                         move |cx| pause.update(cx, |pill, cx| pill.toggle_screen_pause(cx)),
                     ))
                     .child(crate::meetings::button("rec-discard", t("page.meetings.discard"), false, ink, move |cx| {
-                        discard.update(cx, |pill, cx| pill.discard_screen_recording(cx))
+                        discard.update(cx, |pill, cx| pill.discard_screen_recording("botón", cx))
                     })),
             )
             .into_any_element()

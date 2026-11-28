@@ -350,7 +350,9 @@ pub struct AbrirSesion {
     pub cwd: Option<String>,
     /// Id del modelo, de `atic_list_models`. Atic también reconoce el nombre
     /// como lo diría una persona («Luna 6»); si no calza con ninguno, la
-    /// llamada falla con la lista de ids válidos. Vacío = el del agente.
+    /// llamada falla con la lista de ids válidos. Vacío = el predeterminado
+    /// del modo vigente (ver `selection` en `atic_list_models`); un `model`
+    /// explícito siempre gana.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Cuánto razona el agente hijo: uno de los `efforts` del modelo en
@@ -436,7 +438,9 @@ pub struct Delegar {
     pub permission_mode: Option<PermissionMode>,
     /// Id del modelo, de `atic_list_models`. Atic también reconoce el nombre
     /// como lo diría una persona («Luna 6»); si no calza con ninguno, la
-    /// llamada falla con la lista de ids válidos. Vacío = el del agente.
+    /// llamada falla con la lista de ids válidos. Vacío = el predeterminado
+    /// del modo vigente (ver `selection` en `atic_list_models`); un `model`
+    /// explícito siempre gana.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Cuánto razona el agente hijo: uno de los `efforts` del modelo en
@@ -544,7 +548,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_list_models",
-        description = "Lista los modelos que acepta un agente (id, nombre) y los `efforts` que admite (esfuerzo de razonamiento, de menor a mayor). Llámala cuando el usuario nombre un modelo, antes de pasarlo en `model` a atic_spawn o atic_delegate: el id que va en `model` es el de esta lista. Para elegir cuánto razona el hijo, pasa uno de `efforts` en `effort`."
+        description = "Lista los modelos que acepta un agente (id, nombre) y los `efforts` que admite (esfuerzo de razonamiento, de menor a mayor). Llámala cuando el usuario nombre un modelo, antes de pasarlo en `model` a atic_spawn o atic_delegate: el id que va en `model` es el de esta lista. Para elegir cuánto razona el hijo, pasa uno de `efforts` en `effort`. Además trae `selection` con el modo vigente y los predeterminados; sin `selection`, vale el modo orquestador."
     )]
     async fn atic_list_models(
         &self,
@@ -562,7 +566,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_list_sessions",
-        description = "Lista tus sesiones de agente vivas en Atic: la tuya y las que tú delegaste (no las demás conversaciones del usuario), con id, backend, carpeta y si están trabajando. Sirve para seguir una conversación con atic_prompt."
+        description = "Lista tus sesiones de agente vivas en Atic: la tuya y las que tú delegaste (no las demás conversaciones del usuario), con id, backend, carpeta y si están trabajando. Sirve para seguir una conversación con atic_prompt, que también vuelve a levantar sola una sesión cerrada con su conversación."
     )]
     async fn atic_list_sessions(
         &self,
@@ -614,7 +618,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_prompt",
-        description = "Manda un mensaje a una sesión viva por id o nombre. Por defecto no espera: el resultado te llega solo como mensaje cuando termine; termina tu turno. Usa mode: \"wait\" solo si este turno necesita el resultado. Guarda session para atic_cancel."
+        description = "Manda un mensaje a una sesión por id o nombre. Si se había cerrado (con atic_close o sola por inactividad), se vuelve a levantar sola con su conversación al mandarle este mensaje. Por defecto no espera: el resultado te llega solo como mensaje cuando termine; termina tu turno. Usa mode: \"wait\" solo si este turno necesita el resultado. Guarda session para atic_cancel."
     )]
     async fn atic_prompt(
         &self,
@@ -674,7 +678,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_delegate",
-        description = "Encarga una tarea a otro agente (Claude, Codex, Cursor, OpenCode, Grok, Antigravity) como subagente. Recibe solo text, sin tu historial: escribe un encargo que baste solo (objetivo, rutas, lo descartado, qué entregar). Por defecto no espera: devuelve el id de la sesión y su resultado te llega solo como mensaje cuando termine; termina tu turno. Usa mode: \"wait\" solo si este turno necesita el resultado. Guarda session para atic_cancel. Si ya hay muchos subagentes trabajando, devuelve status queued: queda en cola y arranca solo al liberarse un cupo. Si pasa mucho rato sin dar señales, te llega un aviso de que parece pegado (stalled): no terminó ni se detuvo; sigue sin él, espéralo o córtalo con atic_cancel."
+        description = "Encarga una tarea a otro agente (Claude, Codex, Cursor, OpenCode, Grok, Antigravity) como subagente. Recibe solo text, sin tu historial: escribe un encargo que baste solo (objetivo, rutas, lo descartado, qué entregar). Por defecto no espera: devuelve el id de la sesión y su resultado te llega solo como mensaje cuando termine; termina tu turno. Usa mode: \"wait\" solo si este turno necesita el resultado. Guarda session para atic_cancel. Si ya hay muchos subagentes trabajando, devuelve status queued: queda en cola y arranca solo al liberarse un cupo. Si pasa mucho rato sin dar señales, te llega un aviso de que parece pegado (stalled): no terminó ni se detuvo; sigue sin él, espéralo o córtalo con atic_cancel. Cuando un subagente termine y ya no lo necesites, ciérralo con atic_close (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con atic_prompt y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar)."
     )]
     async fn atic_delegate(
         &self,
@@ -841,7 +845,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_close",
-        description = "Cierra la sesión y libera su proceso. A diferencia de atic_cancel (que solo corta el turno), esto elimina la sesión: úsala cuando ya no la necesites o para destrabar un already_running. No se puede deshacer."
+        description = "Cierra la sesión y libera su proceso. A diferencia de atic_cancel (que solo corta el turno), esto elimina la sesión: úsala cuando ya no la necesites o para destrabar un already_running. Cuando un subagente termine y ya no lo necesites, ciérralo con esta herramienta (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con atic_prompt y se vuelve a levantar solo con su conversación. No se puede deshacer."
     )]
     async fn atic_close(
         &self,
@@ -899,7 +903,8 @@ impl rmcp::ServerHandler for AticServer {
              Si no hay editor abierto, pídele al usuario que abra una grabación en el editor de Atic."
                 .to_string()
         } else if self.modo == ModoServidor::Delegate {
-            "Directorio de agentes de Atic para delegar tareas a subagentes.".to_string()
+            "Directorio de agentes de Atic para delegar tareas a subagentes. Cuando un subagente termine y ya no lo necesites, ciérralo con atic_close (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con atic_prompt y se vuelve a levantar solo con su conversación."
+                .to_string()
         } else {
             "Directorio de agentes de Atic: lista, abre y encarga turnos a otros agentes CLI. \
              Las herramientas atic_editor_* ven y editan la grabación abierta en el editor de Atic."

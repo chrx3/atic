@@ -353,6 +353,8 @@ pub struct Config {
     pub clipboard_history: bool,
     /// Atajo global para abrir el overlay de selección de captura.
     pub screenshot_shortcut: String,
+    /// Atajo global para detener y guardar la grabación en curso.
+    pub stop_recording_shortcut: String,
     /// Atajo global para la pizarra: dibujar sobre la pantalla congelada.
     pub board_shortcut: String,
     /// Atajo global para el cuentagotas: color de un píxel de la pantalla.
@@ -497,6 +499,7 @@ impl Default for Config {
             detect_meetings: false,
             clipboard_history: true,
             screenshot_shortcut: keys::SCREENSHOT.to_string(),
+            stop_recording_shortcut: keys::STOP_RECORDING.to_string(),
             board_shortcut: keys::BOARD.to_string(),
             color_shortcut: keys::COLOR.to_string(),
             launcher_shortcut: keys::LAUNCHER.to_string(),
@@ -602,6 +605,7 @@ struct ConfigFile {
     detect_meetings: Option<bool>,
     clipboard_history: Option<bool>,
     screenshot_shortcut: Option<String>,
+    stop_recording_shortcut: Option<String>,
     board_shortcut: Option<String>,
     color_shortcut: Option<String>,
     launcher_shortcut: Option<String>,
@@ -732,6 +736,7 @@ impl Default for ConfigFile {
             detect_meetings: None,
             clipboard_history: None,
             screenshot_shortcut: None,
+            stop_recording_shortcut: None,
             board_shortcut: None,
             color_shortcut: None,
             launcher_shortcut: None,
@@ -777,6 +782,7 @@ mod keys {
     pub const SNIPPETS: &str = if cfg!(windows) { "Alt+Shift+V" } else { "Cmd+Ctrl+V" };
     pub const AGENTS: &str = if cfg!(windows) { "Alt+A" } else { "CmdOrCtrl+Shift+A" };
     pub const SCREENSHOT: &str = if cfg!(windows) { "Alt+S" } else { "CmdOrCtrl+Shift+S" };
+    pub const STOP_RECORDING: &str = if cfg!(windows) { "Alt+E" } else { "CmdOrCtrl+Shift+E" };
     pub const BOARD: &str = if cfg!(windows) { "Alt+X" } else { "CmdOrCtrl+Shift+X" };
     pub const COLOR: &str = if cfg!(windows) { "Alt+C" } else { "CmdOrCtrl+Shift+C" };
     // Alt+Espacio a secas es el menú de ventana de Windows.
@@ -997,6 +1003,7 @@ impl From<ConfigFile> for Config {
             // apagarlo de golpe en una actualización perdería lo guardado.
             clipboard_history: f.clipboard_history.unwrap_or(true),
             screenshot_shortcut: shortcut(f.screenshot_shortcut, &["CmdOrCtrl+Shift+4"], keys::SCREENSHOT),
+            stop_recording_shortcut: shortcut(f.stop_recording_shortcut, &[], keys::STOP_RECORDING),
             board_shortcut: shortcut(f.board_shortcut, &["CmdOrCtrl+Shift+X"], keys::BOARD),
             color_shortcut: shortcut(f.color_shortcut, &["CmdOrCtrl+Shift+C"], keys::COLOR),
             launcher_shortcut: shortcut(f.launcher_shortcut, &["CmdOrCtrl+Space"], keys::LAUNCHER),
@@ -1281,6 +1288,7 @@ mod tests {
         // Las nuevas los traen igual.
         let fresh = Config::default();
         assert_eq!(fresh.screenshot_shortcut, keys::SCREENSHOT);
+        assert_eq!(fresh.stop_recording_shortcut, keys::STOP_RECORDING);
         assert!(fresh.pill_radial_shortcut.is_empty() && fresh.summon_pill_shortcut.is_empty());
     }
 
@@ -1299,6 +1307,42 @@ mod tests {
         let json = r#"{ "code_shortcut": "Alt+J" }"#;
         let cfg: Config = serde_json::from_str::<ConfigFile>(json).unwrap().into();
         assert_eq!(cfg.code_shortcut, "Alt+J");
+    }
+
+    #[test]
+    fn an_old_config_gets_the_stop_recording_shortcut() {
+        // Sin el campo (configs de antes del atajo de detener): el de omisión.
+        let cfg: Config = serde_json::from_str::<ConfigFile>("{}").unwrap().into();
+        assert_eq!(cfg.stop_recording_shortcut, keys::STOP_RECORDING);
+        let json = r#"{ "stop_recording_shortcut": "Alt+Q" }"#;
+        let cfg: Config = serde_json::from_str::<ConfigFile>(json).unwrap().into();
+        assert_eq!(cfg.stop_recording_shortcut, "Alt+Q");
+    }
+
+    #[test]
+    fn default_shortcuts_do_not_collide() {
+        // Los de omisión tienen que ser distintos entre sí (sin contar los
+        // vacíos: la rueda y traer la pill no tienen atajo).
+        let cfg = Config::default();
+        let shortcuts = [
+            cfg.global_shortcut.as_str(),
+            cfg.dictation_shortcut.as_str(),
+            cfg.clipboard_shortcut.as_str(),
+            cfg.snippets_shortcut.as_str(),
+            cfg.agents_shortcut.as_str(),
+            cfg.screenshot_shortcut.as_str(),
+            cfg.stop_recording_shortcut.as_str(),
+            cfg.board_shortcut.as_str(),
+            cfg.color_shortcut.as_str(),
+            cfg.launcher_shortcut.as_str(),
+            cfg.window_flip_shortcut.as_str(),
+            cfg.code_shortcut.as_str(),
+        ];
+        assert!(shortcuts.iter().all(|s| !s.is_empty()));
+        let mut seen = std::collections::HashSet::new();
+        for shortcut in shortcuts {
+            assert!(seen.insert(shortcut), "atajo repetido: {shortcut}");
+        }
     }
 
     #[test]

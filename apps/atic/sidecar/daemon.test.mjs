@@ -10,6 +10,7 @@ import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { shouldReap } from "./agent.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
@@ -216,6 +217,49 @@ test("un agente ACP inactivo se cierra solo: el de una delegación pronto, el de
     await until(pill, (m) => m.event === "procExit" && m.key === "hija");
     const left = await call(pill, "procList", {});
     assert.deepEqual(left.map((p) => p.key), ["chat"]);
+    await call(pill, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("shouldReap cierra al cumplir el plazo y respeta el turno y el tipo", () => {
+  const now = 1_000_000;
+  const base = { alive: true, busy: false, now, lastIo: 0, delegatedMs: 60_000, idleMs: 1_200_000 };
+  // Sin vida o con turno en curso, nunca.
+  assert.equal(shouldReap({ ...base, alive: false, delegated: true, lastIo: now - 600_000 }), false);
+  assert.equal(shouldReap({ ...base, busy: true, delegated: true, lastIo: now - 600_000 }), false);
+  // Delegada: se cierra al minuto, ni antes.
+  assert.equal(shouldReap({ ...base, delegated: true, lastIo: now - 59_999 }), false);
+  assert.equal(shouldReap({ ...base, delegated: true, lastIo: now - 60_000 }), true);
+  // De un chat: al minuto sigue viva, a los 20 minutos se cierra.
+  assert.equal(shouldReap({ ...base, delegated: false, lastIo: now - 60_000 }), false);
+  assert.equal(shouldReap({ ...base, delegated: false, lastIo: now - 1_200_000 }), true);
+});
+
+test("una delegación con turno en curso no se cierra por inactividad", async () => {
+  const { child, found } = await startDaemon({
+    ATIC_SIDECAR_IDLE_MS: "1000",
+    ATIC_SIDECAR_PROC_IDLE_DELEGATED_MS: "400",
+    ATIC_SIDECAR_PROC_IDLE_MS: "60000",
+    FAKE_DELAY: "3000",
+  });
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "procSpawn", spawnParams("ocupada", { tag: { delegation: { parent: "c1" } } }));
+    await call(pill, "procWrite", { key: "ocupada", line: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { prompt: [] } }) });
+    let busy = false;
+    for (let i = 0; i < 50 && !busy; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      busy = (await call(pill, "procList", {})).some((p) => p.key === "ocupada" && p.busy);
+    }
+    assert.equal(busy, true, "el turno figura en curso");
+    // Pasa el plazo de sobra sin que se cierre.
+    await new Promise((r) => setTimeout(r, 900));
+    assert.ok((await call(pill, "procList", {})).some((p) => p.key === "ocupada"), "con turno en curso no se cierra");
+    // Termina el turno y ahí sí se cierra sola.
+    await until(pill, (m) => m.event === "procExit" && m.key === "ocupada");
     await call(pill, "shutdown", { force: true });
   } finally {
     child.kill();
@@ -536,6 +580,26 @@ test("una sesión de Claude tiene un solo proceso: retomarla con otra clave no a
     await call(pill, "start", { key: "rama", cwd, resume: sid, resumeSessionAt: "x", forkSession: true });
     await call(pill, "send", { key: "nueva", text: "cuatro" });
     assert.ok((await collect(pill, "nueva", 6000, isResult)).some(isResult), "la nueva sigue abierta");
+    await call(pill, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("una sesión de Claude delegada e inactiva se cierra y avisa", async () => {
+  const { child, found, cwd } = await startWithFakeClaude({
+    ATIC_SIDECAR_IDLE_MS: "300",
+    ATIC_SIDECAR_PROC_IDLE_DELEGATED_MS: "400",
+  });
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "k9", cwd });
+    await call(pill, "send", { key: "k9", text: "hola" });
+    await collect(pill, "k9", 5000, isResult);
+    await call(pill, "setTag", { key: "k9", tag: { delegation: { parent: "c1", root: "c1", depth: 1, backend: "claude" } } });
+    // Al pasar el plazo se cierra sola y la pill lo sabe: queda terminada, lista para retomarse.
+    await until(pill, (m) => m.event === "closed" && m.key === "k9");
     await call(pill, "shutdown", { force: true });
   } finally {
     child.kill();

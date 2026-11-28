@@ -441,12 +441,119 @@ impl Anim {
     }
 }
 
+// --- Traspaso de migración (paso 6) -----------------------------------------
+//
+// La transición principal dura ~0,62 s en dos tramos simétricos con curvas
+// suaves (`ease_smooth_out`, sin rebote): el tramo A lleva el chip del modelo
+// y saca la original de Activas; el tramo B asienta el chat nuevo (su entrada
+// la pone `swap.rs`: fade through con filas escalonadas) y la llegada a
+// Hechas. Es interrumpible (todo sale del estado y del reloj del traspaso) y
+// con movimiento reducido no anima (lo decide quien dibuja).
+//
+// `total_secs` y `first_end` se afinan sin compilar en `tweaks.json`
+// (`numbers."migrate.handoff.total_secs"` y `."migrate.handoff.first_end"`).
+
+/// El total de la transición principal, en segundos.
+pub const MIGRATE_HANDOFF_TOTAL_SECS: f32 = 0.62;
+
+/// Dónde termina el tramo A, en fracción del total.
+pub const MIGRATE_HANDOFF_FIRST_END: f32 = 0.5;
+
+/// El total afinable en vivo.
+pub fn migrate_handoff_total() -> f32 {
+    crate::tweak::num("migrate.handoff.total_secs", MIGRATE_HANDOFF_TOTAL_SECS).max(0.05)
+}
+
+/// El fin del tramo A afinable en vivo, en fracción del total.
+pub fn migrate_handoff_first_end() -> f32 {
+    crate::tweak::num("migrate.handoff.first_end", MIGRATE_HANDOFF_FIRST_END).clamp(0.1, 0.9)
+}
+
+/// Segundos del tramo A dentro de `total`.
+pub fn migrate_handoff_tramo_a(total: f32, first_end: f32) -> f32 {
+    total * first_end.clamp(0.0, 1.0)
+}
+
+/// Hasta cuándo se dibuja la llegada a Hechas: el traspaso más lo que tarda
+/// en asentarse el resorte de la entrada, para no desmontarla a mitad de vuelo.
+pub fn migrate_handoff_wrap_secs() -> f32 {
+    migrate_handoff_total() + SpringKind::Spatial.spring().settle_time().as_secs_f32()
+}
+
+/// El progreso con curva suave de cada tramo (0..1), a `elapsed_secs` del
+/// traspaso de `total` segundos: `(tramo_a, tramo_b)`.
+pub fn migrate_handoff_frame(elapsed_secs: f32, total: f32, first_end: f32) -> (f32, f32) {
+    let total = total.max(0.001);
+    let a_end = migrate_handoff_tramo_a(total, first_end).max(0.001);
+    let b_len = (total - a_end).max(0.001);
+    (ease_smooth_out(segment(elapsed_secs, 0.0, a_end)), ease_smooth_out(segment(elapsed_secs, a_end, b_len)))
+}
+
+/// Si el traspaso ya terminó a `elapsed_secs` del inicio.
+pub fn migrate_handoff_done(elapsed_secs: f32, total: f32) -> bool {
+    elapsed_secs >= total.max(0.001)
+}
+
+/// Si el traspaso sigue a la vista a `elapsed_secs`: sin movimiento reducido
+/// y antes de que se desmonte la llegada (`wrap_secs`). Es la decisión
+/// «¿animar o no?» del traspaso.
+pub fn migrate_handoff_visible(reduced: bool, elapsed_secs: f32, wrap_secs: f32) -> bool {
+    !reduced && elapsed_secs < wrap_secs.max(0.001)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn el_traspaso_reparte_el_total_en_dos_tramos_simetricos() {
+        let total = 0.62;
+        assert!((migrate_handoff_tramo_a(total, 0.5) - 0.31).abs() < 1e-6);
+        let (a, b) = migrate_handoff_frame(0.0, total, 0.5);
+        assert_eq!((a, b), (0.0, 0.0));
+        let (a, b) = migrate_handoff_frame(0.31, total, 0.5);
+        assert_eq!((a, b), (1.0, 0.0));
+        let (a, b) = migrate_handoff_frame(10.0, total, 0.5);
+        assert_eq!((a, b), (1.0, 1.0));
+        assert!(migrate_handoff_done(0.62, total));
+        assert!(!migrate_handoff_done(0.61, total));
+    }
+
+    #[test]
+    fn los_tramos_progresan_con_curva_suave_y_sin_pasarse() {
+        // A mitad del tramo A ya pasó más de la mitad (curva suave) sin sobrepaso.
+        let (a, _) = migrate_handoff_frame(0.155, 0.62, 0.5);
+        assert!(a > 0.5 && a <= 1.0, "tramo A a la mitad: {a}");
+        for t in [0.0, 0.1, 0.2, 0.31, 0.4, 0.5, 0.62, 1.0] {
+            let (a, b) = migrate_handoff_frame(t, 0.62, 0.5);
+            assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b), "t={t}: ({a}, {b})");
+        }
+        // El tramo B no empieza antes del fin del A.
+        let (a, b) = migrate_handoff_frame(0.2, 0.62, 0.5);
+        assert!(a < 1.0 && b == 0.0);
+    }
+
+    #[test]
+    fn el_relevo_de_hechas_cubre_el_vuelo_de_la_entrada() {
+        // El envoltorio dura el traspaso más el asentamiento: nunca desmonta a mitad.
+        assert!(migrate_handoff_wrap_secs() > migrate_handoff_total());
+        // Fracciones fuera de rango se sujetan.
+        assert_eq!(migrate_handoff_tramo_a(0.62, 5.0), 0.62);
+        assert_eq!(migrate_handoff_tramo_a(0.62, -1.0), 0.0);
+    }
+
+    #[test]
+    fn con_movimiento_reducido_o_fuera_de_plazo_no_se_anima() {
+        let wrap = migrate_handoff_wrap_secs();
+        assert!(migrate_handoff_visible(false, 0.0, wrap));
+        assert!(migrate_handoff_visible(false, wrap - 0.01, wrap));
+        assert!(!migrate_handoff_visible(false, wrap, wrap));
+        assert!(!migrate_handoff_visible(false, wrap + 1.0, wrap));
+        assert!(!migrate_handoff_visible(true, 0.0, wrap), "reducido: estado final directo");
     }
 
     #[test]

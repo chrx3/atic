@@ -4,7 +4,10 @@
 //! Ajustes de la pill). Lo que antes estaba suelto en el menú `/` y la paleta también
 //! está aquí, sin dejar de estar allá.
 
-use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, SharedString, Window};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use gpui::{div, prelude::*, px, svg, AnyElement, ClickEvent, Context, FontWeight, SharedString, Window};
 use gpui_m3::{
     Button, ButtonSize, ColorSwatches, Dialog, HsvPicker, IconButton, ListGroup, LoadingIndicator, NavItem, Segment, SegmentedButtons, SelectCard, Shape,
     ShapeName, Tone,
@@ -114,6 +117,12 @@ pub(super) fn short_home(path: &str) -> String {
     }
 }
 
+/// Un ajuste con el control debajo del texto, en la misma tarjeta: para controles anchos
+/// (3 o más segmentos, chips con wrap, descripciones largas). Lo estrecho va a la derecha.
+fn stacked(row: gpui_m3::SettingRow, control: impl IntoElement) -> gpui::Div {
+    div().flex().flex_col().gap(px(10.)).child(row).child(div().flex().child(control))
+}
+
 impl CodeView {
     /// Pide la versión de Claude Code (al abrir Configuración o al volver a comprobar).
     pub(super) fn check_claude(&mut self, cx: &mut Context<Self>) {
@@ -183,6 +192,7 @@ impl CodeView {
                 NavItem::new(("settings-tab", index), tr(*label)).icon(*icon).large(true).tone(Tone::Primary).selected(self.settings_tab == index).on_click(
                     cx.listener(move |view, _: &ClickEvent, _, cx| {
                         view.settings_tab = index;
+                        view.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         view.clear_settings_search(cx);
                         if index == super::settings_search::AGENTS_TAB {
                             view.load_agent_versions(cx);
@@ -208,13 +218,10 @@ impl CodeView {
                 _ => self.shortcuts_tab(cx),
             }
         };
-        // El contenido de cada pestaña sube al abrirla (`expressive.css:989`); en la referencia cada
-        // sección entra con su retardo, aquí entra la pestaña entera.
-        let content = Enter::new(SharedString::from(format!("settings-in-{}", if searching { 9 } else { self.settings_tab })))
-            .from(0., 12.)
-            .delay(0.04)
-            .apply(div(), window, cx)
-            .child(content);
+        // La entrada animada corre solo al abrir el diálogo: el id es estable y el estado de
+        // `Enter` vive mientras el elemento se dibuja (se descarta al cerrar el diálogo), así
+        // que cambiar de pestaña o buscar no la repite.
+        let content = Enter::new("settings-in").from(0., 12.).delay(0.04).apply(div(), window, cx).child(content);
         let body = div()
             .flex_1()
             .min_w(px(0.))
@@ -236,16 +243,18 @@ impl CodeView {
                         cx.notify();
                     }))),
             )
-            .child(div().pl(px(26.)).pr(px(22.)).pt(px(4.)).pb(px(6.)).child(div().rounded_full().bg(scheme.surface_container_highest).child(self.settings_search.clone())))
+            .child(div().pl(px(26.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).child(div().rounded_full().bg(scheme.surface_container_highest).child(self.settings_search.clone())))
+            .child(div().h(px(1.)).mx(px(26.)).bg(scheme.outline_variant))
             .child(
                 div()
                     .id("settings-content")
+                    .track_scroll(&self.settings_scroll)
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .pl(px(26.))
                     .pr(px(22.))
-                    .pt(px(10.))
+                    .pt(px(14.))
                     .pb(px(24.))
                     .flex()
                     .flex_col()
@@ -260,6 +269,7 @@ impl CodeView {
             .radius(px(28.))
             .on_dismiss(cx.listener(|view, _: &ClickEvent, _, cx| {
                 view.settings_open = false;
+                view.model_pref_filter.update(cx, |field, cx| field.set_text("", cx));
                 cx.notify();
             }))
             .child(div().size_full().flex().child(nav).child(body))
@@ -446,6 +456,31 @@ impl CodeView {
         cx.notify();
     }
 
+    /// El modo de modelos de los subagentes (Ajustes → General): a `model_prefs` y a disco.
+    pub(super) fn set_model_mode(&mut self, mode: super::config::ModelMode, cx: &mut Context<Self>) {
+        self.configs.model_prefs.mode = mode;
+        self.configs.save();
+        cx.notify();
+    }
+
+    /// El predeterminado de un rol (`backend` y `model` vacíos lo quitan): a `by_role` y a disco.
+    pub(super) fn set_role_model(&mut self, role: &str, backend: &str, model: &str, cx: &mut Context<Self>) {
+        if backend.is_empty() && model.is_empty() {
+            self.configs.model_prefs.by_role.remove(role);
+        } else {
+            self.configs.model_prefs.by_role.insert(role.to_string(), super::config::ModelRef { backend: backend.to_string(), model: model.to_string(), effort: String::new() });
+        }
+        self.configs.save();
+        cx.notify();
+    }
+
+    /// El modelo único para toda delegación (vacío lo quita): a `single` y a disco.
+    pub(super) fn set_single_model(&mut self, backend: &str, model: &str, cx: &mut Context<Self>) {
+        self.configs.model_prefs.single = super::config::ModelRef { backend: backend.to_string(), model: model.to_string(), effort: String::new() };
+        self.configs.save();
+        cx.notify();
+    }
+
     /// «General»: conversaciones, avisos, chat y barra lateral (los ajustes de Atic Code que
     /// no son de un proyecto).
     fn general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -506,8 +541,26 @@ impl CodeView {
                 });
             })
         };
-        let scope_desc = if own { tf("pill.code.settingsSearch.scopeProjectDesc", &[("project", &project_name)]) } else { tr("pill.code.settingsSearch.scopeAllDesc").to_string() };
-        let mut scope_row = div().flex().flex_col().gap(px(8.)).pb(px(12.)).child(scope);
+        // Los proyectos con sus propios valores no siguen estos: se nombran para que un «No»
+        // global no esconda que otro proyecto igual compacta sus conversaciones.
+        let scope_desc = if own {
+            tf("pill.code.settingsSearch.scopeProjectDesc", &[("project", &project_name)])
+        } else {
+            let base = tr("pill.code.settingsSearch.scopeAllDesc").to_string();
+            let others: Vec<String> = self
+                .configs
+                .conv_overrides()
+                .into_iter()
+                .filter(|id| Some(*id) != workspace)
+                .filter_map(|id| self.workspaces.get(id).map(|w| w.name.clone()))
+                .collect();
+            if others.is_empty() {
+                base
+            } else {
+                format!("{base} {}", tf("pill.code.settingsSearch.scopeAllDescOthers", &[("projects", &others.join(", "))]))
+            }
+        };
+        let mut scope_row = div().flex().flex_col().gap(px(8.)).child(scope);
         if own {
             scope_row = scope_row.child(
                 Button::new("conv-apply-all", tr("pill.code.settingsSearch.applyAll")).text().size(ButtonSize::Small).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
@@ -520,11 +573,10 @@ impl CodeView {
         }
         let conversations = ListGroup::new()
             .title(tr("pill.code.settingsSearch.conversations"))
-            .custom_row(gpui_m3::SettingRow::new("conv-scope-row", tr("pill.code.settingsSearch.scope")).description(scope_desc))
-            .custom_row(scope_row)
+            .custom_row(stacked(gpui_m3::SettingRow::new("conv-scope-row", tr("pill.code.settingsSearch.scope")).description(scope_desc), scope_row))
             .custom_row(gpui_m3::SettingRow::new("follow-up-row", tr("pill.code.settingsSearch.followUp")).description(tr("pill.code.settingsSearch.followUpDesc")).control(follow))
             .custom_row(gpui_m3::SettingRow::new("compact-idle-row", tr("pill.code.settingsSearch.compactIdle")).description(tr("pill.code.settingsSearch.compactIdleDesc")).control(compact))
-            .custom_row(gpui_m3::SettingRow::new("auto-compact-row", tr("pill.code.settingsSearch.autoCompact")).description(tr("pill.code.settingsSearch.autoCompactDesc")).control(auto_compact));
+            .custom_row(stacked(gpui_m3::SettingRow::new("auto-compact-row", tr("pill.code.settingsSearch.autoCompact")).description(tr("pill.code.settingsSearch.autoCompactDesc")), auto_compact));
         let notify_labels = [tr("pill.code.settingsM3.notifySystem"), tr("pill.code.settingsM3.notifySound"), tr("pill.code.settingsM3.notifyBoth"), tr("pill.code.settingsM3.notifyOff")];
         let current_notify = NotifyMode::ALL.iter().position(|m| *m == self.configs.notify).unwrap_or(0);
         let notify = {
@@ -537,10 +589,10 @@ impl CodeView {
                 });
             })
         };
-        let alerts = ListGroup::new()
-            .title(tr("pill.code.settingsM3.notifyTitle"))
-            .custom_row(gpui_m3::SettingRow::new("notify-row", tr("pill.code.settingsM3.notifyRow")).description(tr("pill.code.settingsM3.notifyRowDesc")))
-            .custom_row(div().pb(px(12.)).flex().child(notify));
+        let alerts = ListGroup::new().title(tr("pill.code.settingsM3.notifyTitle")).custom_row(stacked(
+            gpui_m3::SettingRow::new("notify-row", tr("pill.code.settingsM3.notifyRow")).description(tr("pill.code.settingsM3.notifyRowDesc")),
+            notify,
+        ));
         let ctrl_send = self.configs.shortcuts.get("send").is_some_and(|k| k == "ctrl-enter");
         let send = {
             let view = view.clone();
@@ -569,35 +621,10 @@ impl CodeView {
                 });
             })
         };
-        let decides = {
-            let view = view.clone();
-            gpui_m3::Switch::new("orchestrator-decides-switch", self.configs.orchestrator_decides).on_toggle(move |on, _, cx| {
-                let _ = view.update(cx, |view, cx| view.set_orchestrator_decides(on, cx));
-            })
-        };
-        let limit_options = {
-            let mut options = vec![2, 4, 6, 8, 12, 16];
-            let current = self.configs.subagent_limit();
-            if !options.contains(&current) {
-                options.push(current);
-                options.sort_unstable();
-            }
-            options
-        };
-        let subagent_limit = {
-            let view = view.clone();
-            let current = limit_options.iter().position(|n| *n == self.configs.subagent_limit()).unwrap_or(0);
-            let options = limit_options.clone();
-            SegmentedButtons::new("subagent-limit", limit_options.iter().map(|n| Segment::label(n.to_string())).collect::<Vec<_>>(), current).on_change(move |index, _, cx| {
-                let _ = view.update(cx, |view, cx| view.set_subagent_limit(options[index], cx));
-            })
-        };
         let chat = ListGroup::new()
             .title(tr("pill.code.settingsM3.chatTitle"))
             .custom_row(gpui_m3::SettingRow::new("send-key-row", tr("pill.code.settingsM3.sendWith")).description(tr("pill.code.settingsM3.sendWithDesc")).control(send))
-            .custom_row(gpui_m3::SettingRow::new("hide-ok-row", tr("pill.code.settingsM3.hideOkTools")).description(tr("pill.code.settingsM3.hideOkToolsDesc")).control(hide_ok))
-            .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
-            .custom_row(gpui_m3::SettingRow::new("subagent-limit-row", tr("pill.code.settingsM3.subagentLimit")).description(tr("pill.code.settingsM3.subagentLimitDesc")).control(subagent_limit));
+            .custom_row(gpui_m3::SettingRow::new("hide-ok-row", tr("pill.code.settingsM3.hideOkTools")).description(tr("pill.code.settingsM3.hideOkToolsDesc")).control(hide_ok));
         let sidebar_list = {
             let view = view.clone();
             gpui_m3::Switch::new("sidebar-list-switch", self.configs.sidebar_list).on_toggle(move |on, _, cx| {
@@ -622,22 +649,290 @@ impl CodeView {
                 },
             )
         };
-        let split = ListGroup::new()
-            .title(tr("pill.code.settingsM3.splitTitle"))
-            .custom_row(gpui_m3::SettingRow::new("split-pick-row", tr("pill.code.settingsM3.splitPick")).description(tr("pill.code.settingsM3.splitPickDesc")))
-            .custom_row(div().pb(px(12.)).flex().child(split_pick));
-        let status_line = gpui_m3::Switch::new("status-line-switch", self.configs.status_line).on_toggle(move |on, _, cx| {
-            let _ = view.update(cx, |view, cx| {
-                view.configs.status_line = on;
-                view.configs.save();
-                cx.notify();
-            });
-        });
-        let sidebar = ListGroup::new()
-            .title(tr("pill.code.settingsM3.sidebarTitle"))
+        let status_line = {
+            let view = view.clone();
+            gpui_m3::Switch::new("status-line-switch", self.configs.status_line).on_toggle(move |on, _, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.configs.status_line = on;
+                    view.configs.save();
+                    cx.notify();
+                });
+            })
+        };
+        let window = ListGroup::new()
+            .title(tr("pill.code.settingsM3.windowTitle"))
             .custom_row(gpui_m3::SettingRow::new("sidebar-list-row", tr("pill.code.settingsM3.sidebarList")).description(tr("pill.code.settingsM3.sidebarListDesc")).control(sidebar_list))
-            .custom_row(gpui_m3::SettingRow::new("status-line-row", tr("pill.code.settingsM3.statusLine")).description(tr("pill.code.settingsM3.statusLineDesc")).control(status_line));
-        div().flex().flex_col().gap(px(16.)).child(conversations).child(alerts).child(chat).child(split).child(sidebar).into_any_element()
+            .custom_row(gpui_m3::SettingRow::new("status-line-row", tr("pill.code.settingsM3.statusLine")).description(tr("pill.code.settingsM3.statusLineDesc")).control(status_line))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("split-pick-row", tr("pill.code.settingsM3.splitPick")).description(tr("pill.code.settingsM3.splitPickDesc")),
+                split_pick,
+            ));
+        div().flex().flex_col().gap(px(16.)).child(conversations).child(alerts).child(chat).child(window).into_any_element()
+    }
+
+    /// «Cómo delegan los subagentes» y «Modelos de los subagentes»: lo que antes
+    /// vivía en General, junto a los agentes que esos modelos listan.
+    pub(super) fn delegation_sections(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let view = cx.weak_entity();
+        let decides = {
+            let view = view.clone();
+            gpui_m3::Switch::new("orchestrator-decides-switch", self.configs.orchestrator_decides).on_toggle(move |on, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_orchestrator_decides(on, cx));
+            })
+        };
+        let limit_options = {
+            let mut options = vec![2, 4, 6, 8, 12, 16];
+            let current = self.configs.subagent_limit();
+            if !options.contains(&current) {
+                options.push(current);
+                options.sort_unstable();
+            }
+            options
+        };
+        let subagent_limit = {
+            let view = view.clone();
+            let current = limit_options.iter().position(|n| *n == self.configs.subagent_limit()).unwrap_or(0);
+            let options = limit_options.clone();
+            SegmentedButtons::new("subagent-limit", limit_options.iter().map(|n| Segment::label(n.to_string())).collect::<Vec<_>>(), current).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_subagent_limit(options[index], cx));
+            })
+        };
+        let model_modes = [super::config::ModelMode::Orchestrator, super::config::ModelMode::Configured, super::config::ModelMode::Single];
+        let current_mode = model_modes.iter().position(|m| *m == self.configs.model_prefs.mode).unwrap_or(0);
+        let model_labels =
+            [tr("pill.code.settingsM3.modelPrefs.orchestrator"), tr("pill.code.settingsM3.modelPrefs.configured"), tr("pill.code.settingsM3.modelPrefs.single")];
+        let model_mode = {
+            let view = view.clone();
+            SegmentedButtons::new("model-mode", model_labels.iter().map(|l| Segment::label(*l)).collect::<Vec<_>>(), current_mode).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_model_mode(model_modes[index], cx));
+            })
+        };
+        let delegation = ListGroup::new()
+            .title(tr("pill.code.settingsM3.delegationTitle"))
+            .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
+            .custom_row(stacked(gpui_m3::SettingRow::new("subagent-limit-row", tr("pill.code.settingsM3.subagentLimit")).description(tr("pill.code.settingsM3.subagentLimitDesc")), subagent_limit))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("model-mode-row", tr("pill.code.settingsM3.modelPrefs.mode")).description(tr("pill.code.settingsM3.modelPrefs.modeDesc")),
+                model_mode,
+            ));
+        div().flex().flex_col().gap(px(16.)).child(delegation).child(self.model_prefs_section(cx))
+    }
+
+    /// «Modelos de los subagentes»: lo que el modo elegido muestra. Con el orquestador, una
+    /// nota (él decide); con predeterminados, una fila por rol; con modelo único, una sola
+    /// fila. Cada fila lista solo lo disponible ahora y deja quitarlo («Sin predeterminado»);
+    /// lo guardado que ya no está se muestra atenuado, sin borrarse.
+    fn model_prefs_section(&self, cx: &mut Context<Self>) -> ListGroup {
+        use super::config::ModelMode;
+        let t = t();
+        let mut group = ListGroup::new().title(tr("pill.code.settingsM3.modelPrefs.title"));
+        if self.configs.model_prefs.mode == ModelMode::Orchestrator {
+            return group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.settingsM3.modelPrefs.offNote")));
+        }
+        let (options, unread, probing) = self.model_pref_options();
+        if options.is_empty() {
+            if probing {
+                group = group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.settingsM3.modelPrefs.reading")));
+            } else if unread.is_empty() {
+                group = group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.settingsM3.modelPrefs.noAgents")));
+            } else {
+                group = group.custom_row(self.model_prefs_refresh(cx));
+            }
+            return group;
+        }
+        // Un solo buscador para toda la sección: filtra todas las filas en vivo.
+        let query = self.model_pref_filter.read(cx).text().to_string();
+        let searching = !query.trim().is_empty();
+        group = group.custom_row(div().pb(px(4.)).child(self.model_pref_filter.clone()));
+        if self.configs.model_prefs.mode == ModelMode::Single {
+            group = group.custom_row(stacked(
+                gpui_m3::SettingRow::new("model-pref-single", tr("pill.code.settingsM3.modelPrefs.singleRow")).description(tr("pill.code.settingsM3.modelPrefs.singleDesc")),
+                self.model_pref_chips(None, &self.configs.model_prefs.single.clone(), &options, &query, cx),
+            ));
+        } else {
+            for role in MODEL_ROLES.iter() {
+                let saved = self.configs.model_prefs.by_role.get(*role).cloned().unwrap_or_default();
+                // Cada rol colapsado: la cabecera muestra lo elegido y el chevron; abierta,
+                // los chips van debajo, en la misma tarjeta.
+                let open = role_open(&self.model_roles_open, &query, role);
+                let chosen = options.iter().find(|option| option.matches(&saved)).map(|option| option.short_label().to_string()).unwrap_or_else(|| tr("pill.code.settingsM3.modelPrefs.none").to_string());
+                let role_key = (*role).to_string();
+                let header = gpui_m3::SettingRow::new(SharedString::from(format!("model-pref-role-{role}")), model_pref_role_name(role))
+                    .description(model_pref_role_desc(role))
+                    .control(
+                        div().flex().items_center().gap(px(6.)).child(div().text_size(px(12.)).text_color(t.muted).child(chosen)).child(
+                            gpui_m3::Icon::new(if open { "chevron-up" } else { "chevron-down" }).size(px(16.)).color(t.muted),
+                        ),
+                    )
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        if !view.model_roles_open.remove(&role_key) {
+                            view.model_roles_open.insert(role_key.clone());
+                        }
+                        cx.notify();
+                    }));
+                group = group.custom_row(if open {
+                    stacked(header, self.model_pref_chips(Some(*role), &saved, &options, &query, cx)).into_any_element()
+                } else {
+                    header.into_any_element()
+                });
+            }
+        }
+        if searching && !options.iter().any(|option| model_pref_matches(option, &query)) {
+            group = group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tf("pill.code.settingsM3.modelPrefs.noMatch", &[("query", &query.trim())])));
+        }
+        if probing {
+            group = group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.settingsM3.modelPrefs.reading")));
+        } else if !unread.is_empty() {
+            group = group.custom_row(self.model_prefs_refresh(cx));
+        }
+        group
+    }
+
+    /// El botón que vuelve a leer los modelos de los agentes instalados (los que aún no se
+    /// leyeron): como el «revisar» de la lista de arriba, sin salir de la pestaña.
+    fn model_prefs_refresh(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div().pb(px(4.)).child(
+            Button::new("model-prefs-refresh", tr("pill.code.settingsM3.modelPrefs.refresh"))
+                .text()
+                .size(ButtonSize::Small)
+                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                    for cli in view.acp_installed.clone() {
+                        view.probe_agent(cli, cx);
+                    }
+                })),
+        )
+    }
+
+    /// Lo disponible ahora para los predeterminados: los modelos de Claude (si está
+    /// instalado) y los leídos de cada agente ACP instalado; además, qué agentes siguen
+    /// sin leerse y si se están leyendo.
+    fn model_pref_options(&self) -> (Vec<ModelOption>, Vec<&'static str>, bool) {
+        let mut agents: Vec<(&str, &str, Vec<(String, String)>)> = Vec::new();
+        let mut unread = Vec::new();
+        for agent in &super::acp::AGENTS {
+            if !self.acp_installed.contains(&agent.cli) {
+                continue;
+            }
+            match self.acp_drafts.get(agent.cli) {
+                Some(draft) => {
+                    let mut models = Vec::new();
+                    for option in draft.options.iter().filter(|o| o.category == "model") {
+                        models.extend(option.choices.iter().map(|c| (c.value.clone(), c.name.clone())));
+                    }
+                    agents.push((super::delegate::backend_of(Some(agent.cli)), agent.name, models));
+                }
+                None => unread.push(agent.cli),
+            }
+        }
+        let probing = unread.iter().any(|cli| self.acp_probing.contains(cli));
+        let claude = if self.setup.as_ref().is_none_or(|s| s.node && s.claude) { self.models.clone() } else { Vec::new() };
+        (available_model_options(&claude, &agents), unread, probing)
+    }
+
+    /// Los chips de una fila (un rol o el modelo único): «Sin predeterminado» y
+    /// los disponibles agrupados por proveedor, cada grupo con su icono, su nombre y
+    /// cuántos trae; OpenCode se sub-agrupa por fabricante y sus duplicados
+    /// (`opencode-go/` y `opencode/` del mismo modelo) salen una sola vez, con
+    /// insignia «gratis» o «Zen». El nombre corto va en cada chip (el proveedor ya
+    /// va en el título del grupo). Con el buscador de la sección vale para todas
+    /// las filas y lo elegido sigue aunque no coincida; sin filtro se ve todo, sin
+    /// recorte. Lo guardado que ya no está sale atenuado con una nota, sin borrarse.
+    fn model_pref_chips(&self, role: Option<&str>, saved: &super::config::ModelRef, options: &[ModelOption], query: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let t = t();
+        let filtered = filter_model_options(options, saved, query);
+        // El filtro va antes: con búsqueda se deduplica igual y lo elegido sigue.
+        let deduped = dedupe_model_options(&filtered, saved);
+        let groups = group_model_options(&deduped);
+        let role_name = role.unwrap_or("single").to_string();
+        let mut column = div().flex().flex_col().gap(px(8.));
+        let none_on = saved.backend.is_empty() && saved.model.is_empty();
+        column = column.child(
+            div().flex().flex_wrap().items_center().gap(px(6.)).child(
+                // El id lleva el rol: dos filas nunca comparten un resorte aunque se
+                // filtren o se reordenen los chips.
+                gpui_m3::Chip::new(SharedString::from(format!("model-pref-{role_name}-none")), tr("pill.code.settingsM3.modelPrefs.none")).filter(none_on).on_click({
+                    let role_name = role_name.clone();
+                    cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        if role_name == "single" {
+                            view.set_single_model("", "", cx);
+                        } else {
+                            view.set_role_model(&role_name, "", "", cx);
+                        }
+                    })
+                }),
+            ),
+        );
+        for (agent, models) in &groups {
+            // `agent` y `models` viven prestados de `groups`: lo que entra a un
+            // cierre o a un chip se copia antes (`agent_name`, `backend`…).
+            let agent_name = agent.to_string();
+            let mut header = div().flex().items_center().gap(px(6.));
+            if let Some(logo) = agent_logo(&agent_name) {
+                header = header.child(svg().path(logo).size(px(14.)).flex_none().text_color(t.muted));
+            }
+            header = header
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child(agent_name.clone()))
+                .child(div().text_size(px(11.)).text_color(t.faint).child(format!("· {}", models.len())));
+            if agent_name == "OpenCode" {
+                let mut section = div().flex().flex_col().gap(px(4.)).child(header);
+                for (vendor, items) in group_opencode_vendors(models) {
+                    let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(11.)).text_color(t.muted).child(vendor));
+                    for option in items {
+                        row = row.child(self.model_pref_chip(&role_name, option, saved, cx));
+                    }
+                    section = section.child(row);
+                }
+                column = column.child(section);
+            } else {
+                // Claude conserva el orden de llegada (los más capaces primero);
+                // los demás, en alfabético natural («Kimi K3» antes de «Kimi K3.1 Pro»).
+                let mut ordered: Vec<&ModelOption> = models.iter().copied().collect();
+                if agent_name != "Claude" {
+                    ordered.sort_by(|a, b| natural_cmp(a.short_label(), b.short_label()));
+                }
+                let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
+                for option in ordered {
+                    chips = chips.child(self.model_pref_chip(&role_name, option, saved, cx));
+                }
+                column = column.child(div().flex().flex_col().gap(px(4.)).child(header).child(chips));
+            }
+        }
+        if !model_pref_known(options, saved) {
+            let stale = if saved.backend.is_empty() {
+                saved.model.clone()
+            } else if saved.model.is_empty() {
+                saved.backend.clone()
+            } else {
+                format!("{} · {}", saved.backend, saved.model)
+            };
+            column = column.child(div().text_size(px(12.)).text_color(t.muted).child(tf("pill.code.settingsM3.modelPrefs.staleNote", &[("model", &stale)])));
+        }
+        column
+    }
+
+    /// Un chip de modelo: el nombre corto, la insignia («gratis»/«Zen») y su clic.
+    /// El id es el modelo (con su rol y su fuente): estable aunque se filtre,
+    /// se reordene o crezca la lista. Con ids por posición, dos chips distintos
+    /// se peleaban el mismo resorte y la ventana no paraba de dibujarse.
+    /// Lo guardado nunca se descartó en el dedupe, así que `on` es el `matches` de siempre.
+    fn model_pref_chip(&self, role_name: &str, option: &ModelOption, saved: &super::config::ModelRef, cx: &mut Context<Self>) -> gpui_m3::Chip {
+        let (backend, model) = (option.backend.clone(), option.model.clone());
+        let on = option.matches(saved);
+        let label = option.short_label().to_string();
+        let role_name = role_name.to_string();
+        let mut chip = gpui_m3::Chip::new(SharedString::from(format!("model-pref-{role_name}-{backend}-{model}")), label);
+        chip = match model_badge(option) {
+            Some(ModelBadge::Free) => chip.sublabel(tr("pill.code.settingsM3.modelPrefs.badgeFree")),
+            Some(ModelBadge::Zen) => chip.sublabel(tr("pill.code.settingsM3.modelPrefs.badgeZen")),
+            None => chip,
+        };
+        chip.filter(on).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+            if role_name == "single" {
+                view.set_single_model(&backend, &model, cx);
+            } else {
+                view.set_role_model(&role_name, &backend, &model, cx);
+            }
+        }))
     }
 
     /// Los valores de Claude del proyecto abierto (los de las conversaciones nuevas y de las
@@ -697,12 +992,15 @@ impl CodeView {
         };
         ListGroup::new()
             .title(tf("pill.code.settingsM3.projectDefaultsFor", &[("name", &name)]))
-            .custom_row(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")))
-            .custom_row(div().pb(px(12.)).child(models))
-            .custom_row(gpui_m3::SettingRow::new("default-mode-row", tr("pill.code.settingsFlat.permissions")).description(tr("pill.code.settingsSearch.permissionsDesc")))
-            .custom_row(div().pb(px(12.)).flex().child(modes))
-            .custom_row(gpui_m3::SettingRow::new("default-effort-row", tr("pill.code.settingsSearch.effort")).description(tr("pill.code.settingsSearch.effortDesc")))
-            .custom_row(div().pb(px(12.)).flex().child(efforts))
+            .custom_row(stacked(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")), models))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("default-mode-row", tr("pill.code.settingsFlat.permissions")).description(tr("pill.code.settingsSearch.permissionsDesc")),
+                modes,
+            ))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("default-effort-row", tr("pill.code.settingsSearch.effort")).description(tr("pill.code.settingsSearch.effortDesc")),
+                efforts,
+            ))
             .custom_row(gpui_m3::SettingRow::new("default-thinking-row", tr("pill.code.settingsSearch.reasoning")).description(tr("pill.code.settingsSearch.reasoningDesc")).control(toggle("default-thinking", config.thinking, |c, on| c.thinking = on)))
             .custom_row(gpui_m3::SettingRow::new("default-fast-row", tr("pill.code.agentMenu.fastMode")).control(toggle("default-fast", config.fast_mode, |c, on| c.fast_mode = on)))
             .custom_row(gpui_m3::SettingRow::new("default-flag-row", tr("pill.code.agentMenu.switchOnFlag")).control(toggle("default-flag", config.switch_model_on_flag, |c, on| c.switch_model_on_flag = on)))
@@ -725,18 +1023,6 @@ impl CodeView {
     }
 
     pub(super) fn appearance_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = t();
-        let scheme = *gpui_m3::Theme::of(cx);
-        let group = |title: &'static str| {
-            div()
-                .p(px(18.))
-                .rounded(px(28.))
-                .bg(scheme.surface_container)
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(t.accent).child(title))
-        };
         let hints = [tr("pill.code.settingsM3.hintFormal"), tr("pill.code.settingsM3.hintExpressive"), tr("pill.code.settingsM3.hintGlass")];
         let mut cards = div().flex().gap(px(8.));
         for (index, (style, label)) in Style::ALL.iter().enumerate() {
@@ -767,24 +1053,24 @@ impl CodeView {
         let current_font = fonts.iter().position(|f| *f == self.configs.font).unwrap_or(0);
         let set_font = cx.listener(move |view, index: &usize, window, cx| view.set_code_font(fonts[*index], window, cx));
         let font_buttons = SegmentedButtons::new("code-font", fonts.iter().map(|f| Segment::label(f.label())), current_font).on_change(move |index, window, cx| set_font(&index, window, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            // Con un solo estilo (`appearance::ONLY_EXPRESSIVE`) no hay nada que elegir.
-            .when(!crate::appearance::ONLY_EXPRESSIVE, |el| el.child(group(tr("pill.code.settingsM3.style")).child(cards)))
-            .child(group(tr("pill.code.settingsM3.colorMode")).child(div().flex().child(segmented)))
-            .child(group(tr("pill.code.config.font")).child(div().flex().child(font_buttons)))
-            .child(group(tr("pill.code.settingsM3.chatWidth")).child(self.chat_width_cards(cx)))
-            .child(group(tr("pill.code.settingsM3.accent")).child(self.accent_picker_ui(cx)))
-            .child(group(tr("pill.code.settingsM3.statusChips")).child(self.status_chip_switches(cx)))
+        let mut column = div().flex().flex_col().gap(px(16.));
+        // Con un solo estilo (`appearance::ONLY_EXPRESSIVE`) no hay nada que elegir.
+        if !crate::appearance::ONLY_EXPRESSIVE {
+            column = column.child(ListGroup::new().title(tr("pill.code.settingsM3.style")).custom_row(cards));
+        }
+        column
+            .child(ListGroup::new().title(tr("pill.code.settingsM3.colorMode")).custom_row(div().flex().child(segmented)))
+            .child(ListGroup::new().title(tr("pill.code.config.font")).custom_row(div().flex().child(font_buttons)))
+            .child(ListGroup::new().title(tr("pill.code.settingsM3.chatWidth")).custom_row(self.chat_width_cards(cx)))
+            .child(ListGroup::new().title(tr("pill.code.settingsM3.accent")).custom_row(self.accent_picker_ui(cx)))
+            .child(self.status_chip_switches(cx))
             .into_any_element()
     }
 
     /// Un switch por cada chip de la fila bajo la caja (el modo siempre se ve).
-    fn status_chip_switches(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn status_chip_switches(&self, cx: &mut Context<Self>) -> ListGroup {
         let view = cx.weak_entity();
-        let mut list = ListGroup::new();
+        let mut list = ListGroup::new().title(tr("pill.code.settingsM3.statusChips"));
         for (id, label) in super::config::STATUS_CHIPS {
             let view = view.clone();
             let switch = gpui_m3::Switch::new(SharedString::from(format!("status-chip-{id}")), self.configs.status_shown(id)).on_toggle(move |on, _, cx| {
@@ -796,7 +1082,7 @@ impl CodeView {
             });
             list = list.custom_row(gpui_m3::SettingRow::new(SharedString::from(format!("status-chip-row-{id}")), tr(label)).control(switch));
         }
-        list.into_any_element()
+        list
     }
 
     /// Las tarjetas del ajuste «Ancho del chat»: el adelanto de la columna y su nombre.
@@ -820,7 +1106,7 @@ impl CodeView {
                     .flex_1()
                     .min_w(px(0.))
                     .p(px(6.))
-                    .rounded(px(t.r_ctl.min(14.)))
+                    .rounded(px(16.))
                     .border_2()
                     .border_color(if on { t.accent } else { t.border })
                     .when(on, |el| el.bg(t.accent_soft))
@@ -895,6 +1181,321 @@ impl CodeView {
     }
 }
 
+/// Los roles con predeterminado por tarea, en el orden en que se muestran.
+pub(super) const MODEL_ROLES: [&str; 6] = ["implementation", "research", "review", "design", "test", "general"];
+
+/// Una opción disponible ahora para los predeterminados: qué se guarda y cómo se ve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModelOption {
+    pub backend: String,
+    pub model: String,
+    /// Quién la ofrece («Claude», «Codex»…).
+    pub agent: String,
+    /// El modelo legible («Opus 4.5», «GPT-5»).
+    pub label: String,
+}
+
+impl ModelOption {
+    /// Cómo se ve en su chip («Codex · GPT-5»).
+    pub fn choice_label(&self) -> String {
+        format!("{} · {}", self.agent, self.label)
+    }
+
+    /// Cómo se ve en su chip dentro de su grupo («GPT-5»): el proveedor ya va
+    /// en el título del grupo. `choice_label` no cambia (los menús la usan).
+    pub fn short_label(&self) -> &str {
+        &self.label
+    }
+
+    /// Es lo guardado (backend y modelo exactos).
+    pub fn matches(&self, saved: &super::config::ModelRef) -> bool {
+        self.backend == saved.backend && self.model == saved.model
+    }
+}
+
+/// Las opciones con lo disponible ahora: los modelos de Claude y los leídos de cada
+/// agente instalado (`agents`: backend, nombre y sus pares valor/nombre). Claude
+/// primero y sin duplicados. Pura, sin I/O.
+pub(super) fn available_model_options(claude: &[(String, String)], agents: &[(&str, &str, Vec<(String, String)>)]) -> Vec<ModelOption> {
+    let mut out: Vec<ModelOption> = Vec::new();
+    let mut push = |backend: &str, agent: &str, value: &str, label: String| {
+        if !out.iter().any(|o| o.backend == backend && o.model == value) {
+            out.push(ModelOption { backend: backend.to_string(), model: value.to_string(), agent: agent.to_string(), label });
+        }
+    };
+    for (id, _) in claude {
+        if id.is_empty() {
+            continue;
+        }
+        push("claude", "Claude", id, super::config::model_name(claude, id));
+    }
+    for (backend, agent, models) in agents {
+        for (value, name) in models {
+            let (label, _, _) = super::acp::model_entry(value, name);
+            push(backend, agent, value, label);
+        }
+    }
+    out
+}
+
+/// El orden de cada proveedor en las filas: Claude primero y luego los agentes
+/// en el orden de `acp::AGENTS`; lo desconocido, al final por nombre. Pura.
+pub(super) fn model_provider_order(agent: &str) -> (usize, String) {
+    if agent == "Claude" {
+        return (0, String::new());
+    }
+    match super::acp::AGENTS.iter().position(|known| known.name == agent) {
+        Some(index) => (index + 1, String::new()),
+        None => (usize::MAX, agent.to_lowercase()),
+    }
+}
+
+/// Las opciones agrupadas por proveedor para las filas: cada proveedor una vez,
+/// en `model_provider_order`, y dentro cada modelo en el orden en que llegó
+/// (Claude trae los más capaces primero). Pura, sin UI.
+pub(super) fn group_model_options<'a>(options: &[&'a ModelOption]) -> Vec<(&'a str, Vec<&'a ModelOption>)> {
+    let mut groups: Vec<(&'a str, Vec<&'a ModelOption>)> = Vec::new();
+    for option in options {
+        match groups.iter_mut().find(|(name, _)| *name == option.agent) {
+            Some((_, list)) => list.push(*option),
+            None => groups.push((option.agent.as_str(), vec![*option])),
+        }
+    }
+    groups.sort_by_key(|(name, _)| model_provider_order(name));
+    groups
+}
+
+/// El logo del agente para el encabezado de su grupo (`agents.rs`): `None` si no
+/// hay (el encabezado va solo con el nombre). «Claude» no está en `AGENTS` con ese
+/// nombre (ahí es «Claude Code»): se resuelve aparte. Pura.
+pub(super) fn agent_logo(agent_name: &str) -> Option<&'static str> {
+    if agent_name == "Claude" {
+        return Some("icons/agents/claude.svg");
+    }
+    crate::agents::AGENTS.iter().find(|agent| agent.name == agent_name).map(|agent| agent.logo)
+}
+
+/// El fabricante de un modelo de OpenCode para su sub-grupo, del id sin la fuente
+/// (`opencode-go/` u `opencode/`): el tramo hasta el primer `-` o dígito
+/// (`deepseek-v4.1-flash` → DeepSeek, `kimi-k3.1-pro` → Kimi). Lo que no tiene
+/// fabricante claro (Beam, Big Pickle, Flint…) va junto en «Otros». Pura.
+pub(super) fn model_vendor(model_id: &str) -> String {
+    let bare = model_id.split('/').next_back().unwrap_or(model_id);
+    let end = bare.char_indices().find(|(_, c)| *c == '-' || *c == '_' || c.is_ascii_digit()).map(|(index, _)| index).unwrap_or(bare.len());
+    match bare[..end].to_ascii_lowercase().as_str() {
+        "deepseek" => "DeepSeek".into(),
+        "qwen" => "Qwen".into(),
+        "kimi" => "Kimi".into(),
+        "glm" => "GLM".into(),
+        "minimax" => "MiniMax".into(),
+        "mimo" => "MiMo".into(),
+        "hy" => "Hy".into(),
+        "muse" => "Muse".into(),
+        "step" => "Step".into(),
+        "longcat" => "LongCat".into(),
+        "gemini" => "Gemini".into(),
+        "claude" => "Claude".into(),
+        "gpt" => "GPT".into(),
+        "grok" => "Grok".into(),
+        "nemotron" => "Nemotron".into(),
+        "beam" | "big" | "flint" | "iceman" | "seaglass" | "tidepool" | "hungerg" | "" => "Otros".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+        }
+    }
+}
+
+/// Alfabético natural para ordenar chips: sin distinguir mayúsculas y con los
+/// números como números («Kimi K3» antes de «Kimi K3.1 Pro», «Qwen3.8 Max» antes
+/// de «Qwen4 Max»). Pura.
+pub(super) fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek(), b.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(&x), Some(&y)) => {
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let mut num_a = String::new();
+                    let mut num_b = String::new();
+                    while let Some(&c) = a.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        num_a.push(c);
+                        a.next();
+                    }
+                    while let Some(&c) = b.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        num_b.push(c);
+                        b.next();
+                    }
+                    let (trim_a, trim_b) = (num_a.trim_start_matches('0'), num_b.trim_start_matches('0'));
+                    match trim_a.len().cmp(&trim_b.len()).then(trim_a.cmp(trim_b)) {
+                        Ordering::Equal => {}
+                        other => return other,
+                    }
+                } else {
+                    match x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()) {
+                        Ordering::Equal => {
+                            a.next();
+                            b.next();
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// La fuente de un modelo de OpenCode: la suscripción (`opencode-go/…`, sin costo
+/// extra) antes que Zen (`opencode/…`, del saldo). Pura.
+fn opencode_source_rank(model_id: &str) -> u8 {
+    if model_id.starts_with("opencode-go/") {
+        0
+    } else if model_id.starts_with("opencode/") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Sin duplicados por etiqueta normalizada dentro de OpenCode: el mismo modelo sale
+/// en `opencode-go/` y en `opencode/` (dos fuentes del mismo modelo). Se conserva
+/// uno solo: el que coincide con lo guardado (para no perder la selección) y si no,
+/// el de la suscripción (`opencode-go/`). Los demás agentes no se tocan. Pura.
+pub(super) fn dedupe_model_options<'a>(options: &[&'a ModelOption], saved: &super::config::ModelRef) -> Vec<&'a ModelOption> {
+    let mut winner: HashMap<String, usize> = HashMap::new();
+    for (index, option) in options.iter().enumerate() {
+        if option.agent != "OpenCode" {
+            continue;
+        }
+        let key = option.label.trim().to_lowercase();
+        match winner.get(&key).copied() {
+            None => {
+                winner.insert(key, index);
+            }
+            Some(kept) => {
+                // Lo guardado nunca se descarta: el chip conservado sigue marcado.
+                if options[kept].matches(saved) {
+                    continue;
+                }
+                if option.matches(saved) || opencode_source_rank(&option.model) < opencode_source_rank(&options[kept].model) {
+                    winner.insert(key, index);
+                }
+            }
+        }
+    }
+    let kept: HashSet<usize> = winner.values().copied().collect();
+    options.iter().enumerate().filter(|(index, option)| option.agent != "OpenCode" || kept.contains(index)).map(|(_, option)| *option).collect()
+}
+
+/// La insignia del chip: los gratis (`-free`) van como «gratis» y los que solo
+/// están en Zen y cobran del saldo, como «Zen». Los de la suscripción
+/// (`opencode-go/…` sin `-free`) no llevan. Pura (el texto lo pone la fila).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ModelBadge {
+    Free,
+    Zen,
+}
+
+pub(super) fn model_badge(option: &ModelOption) -> Option<ModelBadge> {
+    if option.model.ends_with("-free") {
+        Some(ModelBadge::Free)
+    } else if option.model.starts_with("opencode/") {
+        Some(ModelBadge::Zen)
+    } else {
+        None
+    }
+}
+
+/// Los modelos de OpenCode agrupados por fabricante para sus sub-filas: cada
+/// fabricante una vez, en alfabético con «Otros» al final, y dentro cada modelo en
+/// `natural_cmp`. Solo para OpenCode; el resto no se sub-agrupa. Pura.
+pub(super) fn group_opencode_vendors<'a>(models: &[&'a ModelOption]) -> Vec<(String, Vec<&'a ModelOption>)> {
+    let mut vendors: Vec<(String, Vec<&'a ModelOption>)> = Vec::new();
+    for option in models {
+        let vendor = model_vendor(&option.model);
+        match vendors.iter_mut().find(|(name, _)| *name == vendor) {
+            Some((_, list)) => list.push(*option),
+            None => vendors.push((vendor, vec![*option])),
+        }
+    }
+    for (_, list) in vendors.iter_mut() {
+        list.sort_by(|a, b| natural_cmp(a.short_label(), b.short_label()));
+    }
+    vendors.sort_by(|a, b| vendor_order(&a.0).cmp(&vendor_order(&b.0)));
+    vendors
+}
+
+/// «Otros» al final; el resto, por nombre. Pura.
+fn vendor_order(name: &str) -> (u8, String) {
+    if name == "Otros" { (1, String::new()) } else { (0, name.to_lowercase()) }
+}
+
+/// ¿Pasa la opción el buscador de la sección? Por nombre, id o proveedor, como
+/// en «Migrar a otro modelo». Sin búsqueda, todas pasan. Pura.
+pub(super) fn model_pref_matches(option: &ModelOption, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    super::migrate_ui::matches_query(&format!("{} {} {} {}", option.label, option.model, option.agent, option.backend), query)
+}
+
+/// Las opciones de una fila con el buscador: todas las que coinciden, y lo ya
+/// elegido aunque no coincida (para no perder de vista la selección). Pura.
+pub(super) fn filter_model_options<'a>(options: &'a [ModelOption], saved: &super::config::ModelRef, query: &str) -> Vec<&'a ModelOption> {
+    let mut out: Vec<&ModelOption> = options.iter().filter(|option| model_pref_matches(option, query)).collect();
+    if !query.trim().is_empty() {
+        if let Some(known) = options.iter().find(|option| option.matches(saved)) {
+            if !out.iter().any(|option| option.matches(saved)) {
+                out.push(known);
+            }
+        }
+    }
+    out
+}
+
+/// Lo guardado sigue valiendo: vacío (sin predeterminado) o entre las opciones.
+pub(super) fn model_pref_known(options: &[ModelOption], saved: &super::config::ModelRef) -> bool {
+    (saved.backend.is_empty() && saved.model.is_empty()) || options.iter().any(|o| o.matches(saved))
+}
+
+/// El rol en el idioma de ahora, para su fila.
+fn model_pref_role_name(role: &str) -> &'static str {
+    match role {
+        "implementation" => tr("pill.code.settingsM3.modelPrefs.roleImplementation"),
+        "research" => tr("pill.code.settingsM3.modelPrefs.roleResearch"),
+        "review" => tr("pill.code.settingsM3.modelPrefs.roleReview"),
+        "design" => tr("pill.code.settingsM3.modelPrefs.roleDesign"),
+        "test" => tr("pill.code.settingsM3.modelPrefs.roleTest"),
+        _ => tr("pill.code.settingsM3.modelPrefs.roleGeneral"),
+    }
+}
+
+/// Lo que hace el rol, en el idioma de ahora, para su fila.
+fn model_pref_role_desc(role: &str) -> &'static str {
+    match role {
+        "implementation" => tr("pill.code.settingsM3.modelPrefs.roleImplementationDesc"),
+        "research" => tr("pill.code.settingsM3.modelPrefs.roleResearchDesc"),
+        "review" => tr("pill.code.settingsM3.modelPrefs.roleReviewDesc"),
+        "design" => tr("pill.code.settingsM3.modelPrefs.roleDesignDesc"),
+        "test" => tr("pill.code.settingsM3.modelPrefs.roleTestDesc"),
+        _ => tr("pill.code.settingsM3.modelPrefs.roleGeneralDesc"),
+    }
+}
+
+/// ¿Se ve abierta la fila de un rol? Con algo en el buscador, todas abiertas (para ver las
+/// coincidencias) sin tocar lo guardado; si no, solo las que se abrieron a mano. Pura.
+pub(super) fn role_open(open: &HashSet<String>, query: &str, role: &str) -> bool {
+    !query.trim().is_empty() || open.contains(role)
+}
+
 /// La muestra de cada estilo, como en la referencia: tres bloques que lo imitan.
 pub(super) fn style_swatch(style: Style) -> AnyElement {
     let hex = |c: u32| gpui::rgb(c);
@@ -947,6 +1548,7 @@ fn chat_width_swatch(width: f32) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn info(version: Option<&str>, latest: Option<&str>) -> ClaudeInfo {
         ClaudeInfo { version: version.map(str::to_string), latest: latest.map(str::to_string), ..Default::default() }
@@ -967,5 +1569,186 @@ mod tests {
         assert!(!is_outdated(&info(Some("2.1.319"), Some("2.1.318"))));
         assert_eq!(claude_health(&info(Some("2.1.319"), Some("2.1.318"))).0, Health::Current);
         assert!(is_outdated(&info(Some("2.1.9"), Some("2.1.10"))));
+    }
+
+    fn model_pref(claude: &str, model: &str) -> super::super::config::ModelRef {
+        super::super::config::ModelRef { backend: claude.into(), model: model.into(), effort: String::new() }
+    }
+
+    #[test]
+    fn las_opciones_juntan_claude_y_los_agentes_sin_duplicados() {
+        let claude = vec![("".to_string(), "Predeterminado".to_string()), ("opus".to_string(), "Opus 4.5".to_string())];
+        let agents: Vec<(&str, &str, Vec<(String, String)>)> =
+            vec![("codex", "Codex", vec![("gpt".to_string(), "GPT-5".to_string()), ("gpt".to_string(), "GPT-5".to_string())])];
+        let options = available_model_options(&claude, &agents);
+        // El vacío de Claude no se ofrece y el duplicado del agente sale una vez; Claude va primero.
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0], ModelOption { backend: "claude".into(), model: "opus".into(), agent: "Claude".into(), label: "Opus 4.5".into() });
+        assert_eq!(options[0].choice_label(), "Claude · Opus 4.5");
+        assert_eq!(options[1].choice_label(), "Codex · GPT-5");
+        // Vale backend y modelo exactos: el mismo modelo en otro backend no es lo guardado.
+        assert!(options[1].matches(&model_pref("codex", "gpt")));
+        assert!(!options[1].matches(&model_pref("cursor", "gpt")));
+        assert!(!options[1].matches(&model_pref("", "")));
+    }
+
+    fn pref_option(backend: &str, agent: &str, model: &str, label: &str) -> ModelOption {
+        ModelOption { backend: backend.into(), model: model.into(), agent: agent.into(), label: label.into() }
+    }
+
+    fn pref_options() -> Vec<ModelOption> {
+        vec![
+            pref_option("claude", "Claude", "opus", "Opus 4.5"),
+            pref_option("codex", "Codex", "gpt-5", "GPT-5"),
+            pref_option("opencode", "OpenCode", "opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+        ]
+    }
+
+    #[test]
+    fn los_grupos_ordenan_claude_primero_y_luego_los_agentes() {
+        let options = vec![
+            pref_option("grok", "Grok", "grok-4", "Grok 4"),
+            pref_option("codex", "Codex", "gpt-5", "GPT-5"),
+            pref_option("claude", "Claude", "opus", "Opus 4.5"),
+            pref_option("opencode", "OpenCode", "opencode-go/muse", "Muse Spark"),
+            pref_option("cursor-agent", "Cursor", "cursor-x", "Cursor X"),
+        ];
+        let refs: Vec<&ModelOption> = options.iter().collect();
+        let names: Vec<&str> = group_model_options(&refs).iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Claude", "Codex", "OpenCode", "Cursor", "Grok"]);
+        // Y lo desconocido, al final por nombre.
+        let options = vec![pref_option("zeta", "Zeta", "z", "Z"), pref_option("claude", "Claude", "opus", "Opus 4.5"), pref_option("otro", "Otro", "o", "O")];
+        let refs: Vec<&ModelOption> = options.iter().collect();
+        let names: Vec<&str> = group_model_options(&refs).iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Claude", "Otro", "Zeta"]);
+    }
+
+    #[test]
+    fn el_grupo_conserva_el_orden_de_llegada() {
+        // Claude trae los más capaces primero: agrupar no los reordena.
+        let options = vec![pref_option("claude", "Claude", "opus", "Opus"), pref_option("claude", "Claude", "sonnet", "Sonnet")];
+        let refs: Vec<&ModelOption> = options.iter().collect();
+        let groups = group_model_options(&refs);
+        assert_eq!(groups.len(), 1);
+        let labels: Vec<&str> = groups[0].1.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Opus", "Sonnet"]);
+    }
+
+    #[test]
+    fn el_chip_corto_no_lleva_el_proveedor() {
+        let option = pref_option("codex", "Codex", "gpt-5", "GPT-5");
+        assert_eq!(option.short_label(), "GPT-5");
+        // `choice_label` no cambia: los menús siguen con el prefijo.
+        assert_eq!(option.choice_label(), "Codex · GPT-5");
+    }
+
+    #[test]
+    fn el_buscador_no_mira_mayusculas_ni_tildes_y_mira_nombre_id_y_proveedor() {
+        let options = pref_options();
+        assert!(model_pref_matches(&options[0], "OPUS"));
+        assert!(model_pref_matches(&options[0], "ópus 4.5"));
+        assert!(model_pref_matches(&options[2], "deepseek"));
+        assert!(model_pref_matches(&options[2], "opencode"));
+        assert!(model_pref_matches(&options[1], "codex gpt"));
+        assert!(model_pref_matches(&options[0], ""));
+        assert!(!model_pref_matches(&options[0], "codex"));
+        // Todas las palabras tienen que aparecer: Opus no es de Codex.
+        assert!(!model_pref_matches(&options[0], "opus codex"));
+    }
+
+    #[test]
+    fn el_filtro_vale_para_todo_y_lo_elegido_sigue_aunque_no_coincida() {
+        let options = pref_options();
+        let none = model_pref("", "");
+        assert_eq!(filter_model_options(&options, &none, "").len(), 3);
+        let found = filter_model_options(&options, &none, "codex");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].matches(&model_pref("codex", "gpt-5")));
+        // Lo elegido (Opus) sigue aunque la búsqueda no lo traiga.
+        let saved = model_pref("claude", "opus");
+        let found = filter_model_options(&options, &saved, "codex");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|o| o.matches(&saved)));
+        // Y lo guardado que ya no existe no inventa nada.
+        let stale = model_pref("claude", "sonnet");
+        let found = filter_model_options(&options, &stale, "codex");
+        assert_eq!(found.len(), 1);
+        assert!(!found.iter().any(|o| o.model == "sonnet"));
+    }
+
+    #[test]
+    fn los_roles_son_seis_y_lo_guardado_vacio_siempre_vale() {
+        assert_eq!(MODEL_ROLES, ["implementation", "research", "review", "design", "test", "general"]);
+        let options = available_model_options(&[], &[]);
+        assert!(model_pref_known(&options, &model_pref("", "")));
+        assert!(!model_pref_known(&options, &model_pref("claude", "opus")));
+        let options = available_model_options(&[("opus".to_string(), "Opus 4.5".to_string())], &[]);
+        assert!(model_pref_known(&options, &model_pref("claude", "opus")));
+        assert!(!model_pref_known(&options, &model_pref("claude", "sonnet")));
+    }
+
+    #[test]
+    fn el_fabricante_sale_del_id() {
+        assert_eq!(model_vendor("opencode-go/deepseek-v4.1-flash"), "DeepSeek");
+        assert_eq!(model_vendor("opencode/kimi-k3.1-pro"), "Kimi");
+        assert_eq!(model_vendor("opencode-go/glm-5.3-flash"), "GLM");
+        assert_eq!(model_vendor("opencode-go/minimax-m3"), "MiniMax");
+        assert_eq!(model_vendor("opencode-go/muse-spark-1.3-contributor"), "Muse");
+        assert_eq!(model_vendor("opencode/big-pickle"), "Otros");
+        assert_eq!(model_vendor("opencode-go/nemotron-3.5-lightning-free"), "Nemotron");
+        assert_eq!(model_vendor("opencode-go/beam-free"), "Otros");
+        assert_eq!(model_vendor("opencode-go/gpt-6-luna"), "GPT");
+    }
+
+    #[test]
+    fn el_orden_natural_compara_numeros() {
+        assert_eq!(natural_cmp("Qwen3.8 Max", "Qwen4 Max"), Ordering::Less);
+        assert_eq!(natural_cmp("Kimi K3", "Kimi K3.1 Pro"), Ordering::Less);
+        assert_eq!(natural_cmp("abc", "ABC"), Ordering::Equal);
+        assert_eq!(natural_cmp("a10", "a9"), Ordering::Greater);
+        assert_eq!(natural_cmp("Hy4", "Hy4 flash"), Ordering::Less);
+    }
+
+    #[test]
+    fn el_dedupe_deja_una_fuente_y_cuida_lo_guardado() {
+        let options = vec![pref_option("opencode", "OpenCode", "opencode/beam-free", "Beam"), pref_option("opencode", "OpenCode", "opencode-go/beam-free", "Beam")];
+        let refs: Vec<&ModelOption> = options.iter().collect();
+        // Sin nada guardado: la suscripción, sin costo extra.
+        let out = dedupe_model_options(&refs, &model_pref("", ""));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].model, "opencode-go/beam-free");
+        // Guardado en Zen: se conserva esa variante para no perder la selección.
+        let out = dedupe_model_options(&refs, &model_pref("opencode", "opencode/beam-free"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].model, "opencode/beam-free");
+        // Claude no se toca aunque repita etiqueta.
+        let options = vec![pref_option("claude", "Claude", "opus", "Opus"), pref_option("claude", "Claude", "opus-2", "Opus")];
+        let refs: Vec<&ModelOption> = options.iter().collect();
+        assert_eq!(dedupe_model_options(&refs, &model_pref("", "")).len(), 2);
+    }
+
+    #[test]
+    fn el_logo_sale_del_agente() {
+        assert_eq!(agent_logo("OpenCode"), Some("icons/agents/opencode.svg"));
+        assert_eq!(agent_logo("Claude"), Some("icons/agents/claude.svg"));
+        assert_eq!(agent_logo("Codex"), Some("icons/agents/openai.svg"));
+        assert!(agent_logo("¿Otro?").is_none());
+    }
+
+    #[test]
+    fn la_insignia_marca_gratis_y_zen() {
+        assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode-go/beam-free", "Beam")), Some(ModelBadge::Free));
+        assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode/big-pickle", "Big Pickle")), Some(ModelBadge::Zen));
+        assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode-go/deepseek-v4-pro", "DeepSeek V4 Pro")), None);
+    }
+
+    #[test]
+    fn los_roles_se_abren_a_mano_o_con_el_buscador() {
+        let open: HashSet<String> = ["review".to_string()].into();
+        assert!(role_open(&open, "", "review"));
+        assert!(!role_open(&open, "", "test"));
+        // Con búsqueda, todos abiertos sin tocar lo guardado.
+        assert!(role_open(&open, "opus", "test"));
+        assert!(!role_open(&HashSet::new(), "   ", "test"));
     }
 }

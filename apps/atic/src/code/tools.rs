@@ -535,7 +535,13 @@ impl CodeView {
                 );
                 shows_result = false;
             }
-            "Read" => body = body.child(output(format!("{id}-r"), &result, 12, None, false)),
+            "Read" => {
+                body = body.child(if tool.is_error && !result.trim().is_empty() {
+                    self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                } else {
+                    output(format!("{id}-r"), &result, 12, None, false).into_any_element()
+                })
+            }
             "NotebookEdit" => {
                 body = body.child(output(format!("{id}-nb"), &field("new_source"), 16, None, false));
                 shows_result = false;
@@ -547,25 +553,51 @@ impl CodeView {
             "Bash" | "PowerShell" => {
                 body = body.child(output(format!("{id}-c"), &field("command"), 8, Some("$"), false));
                 if !result.is_empty() {
-                    body = body.child(output(format!("{id}-r"), &result, 16, None, tool.is_error));
+                    body = body.child(if tool.is_error && !result.trim().is_empty() {
+                        self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                    } else {
+                        output(format!("{id}-r"), &result, 16, None, false).into_any_element()
+                    });
                 }
             }
-            "Grep" | "Glob" => body = body.child(output(format!("{id}-r"), &result, 20, None, tool.is_error)),
+            "Grep" | "Glob" => {
+                body = body.child(if tool.is_error && !result.trim().is_empty() {
+                    self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                } else {
+                    output(format!("{id}-r"), &result, 20, None, tool.is_error).into_any_element()
+                });
+            }
             "WebFetch" => {
                 let prompt = field("prompt");
                 body = body
                     .when(!prompt.is_empty(), |el| el.child(div().text_color(t.muted).child(prompt)))
-                    .child(output(format!("{id}-r"), &result, 16, None, tool.is_error));
+                    .child(if tool.is_error && !result.trim().is_empty() {
+                        self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                    } else {
+                        output(format!("{id}-r"), &result, 16, None, false).into_any_element()
+                    });
             }
-            "WebSearch" | "ListAgents" => body = body.child(output(format!("{id}-r"), &result, 16, None, tool.is_error)),
-            "Task" | "Agent" => body = body.child(super::view::markdown(&format!("{id}-md"), clean(&result), cx)),
+            "WebSearch" | "ListAgents" => {
+                body = body.child(if tool.is_error && !result.trim().is_empty() {
+                    self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                } else {
+                    output(format!("{id}-r"), &result, 16, None, false).into_any_element()
+                });
+            }
+            "Task" | "Agent" => {
+                body = body.child(if tool.is_error && !result.trim().is_empty() {
+                    self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                } else {
+                    super::view::markdown(&format!("{id}-md"), clean(&result), self.path_lookup(false), cx)
+                });
+            }
             "TodoWrite" => {
                 body = body.child(super::view::todo_rows(&super::view::todos(tool)));
                 shows_result = false;
             }
             "ExitPlanMode" => {
                 let plan = field("plan");
-                body = body.child(super::view::markdown(&format!("{id}-plan"), &plan, cx));
+                body = body.child(super::view::markdown(&format!("{id}-plan"), &plan, self.path_lookup(false), cx));
                 let (copy_plan, save_plan) = (plan.clone(), plan.clone());
                 body = body.child(
                     div()
@@ -576,22 +608,41 @@ impl CodeView {
                 );
                 shows_result = false;
             }
-            "Artifact" => body = body.when(!result.is_empty(), |el| el.child(output(format!("{id}-r"), &result, 12, None, tool.is_error))),
-            "AskUserQuestion" => body = body.when(!result.is_empty(), |el| el.child(div().text_color(t.muted).child(clean(&result).to_string()))),
+            "Artifact" => {
+                if !result.is_empty() {
+                    body = body.child(if tool.is_error && !result.trim().is_empty() {
+                        self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                    } else {
+                        output(format!("{id}-r"), &result, 12, None, false).into_any_element()
+                    });
+                }
+            }
+            "AskUserQuestion" => {
+                body = if tool.is_error && !result.trim().is_empty() {
+                    body.child(self.tool_error(&format!("{id}-e"), &result, muted, cx))
+                } else {
+                    body.when(!result.is_empty(), |el| el.child(div().text_color(t.muted).child(clean(&result).to_string())))
+                };
+            }
             _ => {
                 if !input.is_null() {
                     let json = serde_json::to_string_pretty(&input).unwrap_or_default();
                     body = body.child(output(format!("{id}-i"), &json, 16, None, false));
                 }
                 // La salida de un MCP suele ser un JSON de una sola línea: indentado, se
-                // corta por líneas, y uno enorme sin saltos se corta por largo.
+                // corta por líneas, y uno enorme sin saltos se corta por largo. Si falló,
+                // el error va formateado (título rojo, párrafos y detalles).
                 if !result.is_empty() {
-                    body = body.child(output(format!("{id}-r"), &result, 16, None, tool.is_error).json(true).max_chars(2000));
+                    body = body.child(if tool.is_error && !result.trim().is_empty() {
+                        self.tool_error(&format!("{id}-e"), &result, muted, cx)
+                    } else {
+                        output(format!("{id}-r"), &result, 16, None, false).json(true).max_chars(2000).into_any_element()
+                    });
                 }
             }
         }
         if tool.is_error && !shows_result && !result.is_empty() {
-            body = body.child(output(format!("{id}-e"), &result, 12, None, true));
+            body = body.child(self.tool_error(&format!("{id}-e"), &result, muted, cx));
         }
 
         // Las que abren solas siguen así hasta que el usuario las pliega (`fold_bar::is_open`).

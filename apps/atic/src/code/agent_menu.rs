@@ -155,6 +155,8 @@ pub(super) struct Line {
     pub picked: bool,
     /// Elegida, sin radio: la fila se tiñe y lleva un check (la lista de modelos).
     pub chosen: Option<bool>,
+    /// Deshabilitada: se ve apagada y no responde (el motivo va en `tooltip`).
+    pub disabled: bool,
     /// Inicial con el tono del nombre, en vez del ícono (los subagentes).
     pub avatar: Option<String>,
     /// Medidor de riesgo de 1 a 4 (los modos de permisos).
@@ -170,7 +172,7 @@ pub(super) struct Line {
 
 impl Line {
     pub fn new(id: (&'static str, usize), label: impl Into<String>) -> Self {
-        Self { id, label: label.into(), icon: None, sublabel: None, radio: None, trailing: Trailing::None, inline_sub: false, static_row: false, dot: None, click: None, picked: false, chosen: None, avatar: None, risk: None, tooltip: None, confirm: None, highlights: Vec::new() }
+        Self { id, label: label.into(), icon: None, sublabel: None, radio: None, trailing: Trailing::None, inline_sub: false, static_row: false, dot: None, click: None, picked: false, chosen: None, disabled: false, avatar: None, risk: None, tooltip: None, confirm: None, highlights: Vec::new() }
     }
 }
 
@@ -468,6 +470,11 @@ impl CodeView {
         hero.sublabel = Some(tf("pill.code.actions.heroSub", &[("agent", &agent), ("change", &crate::i18n::t("pill.code.agentMenu.changeModel"))]));
         hero.click = Some(boxed(cx.listener(|view, _: &ClickEvent, window, cx| view.menu_act(Act::Open(Sub::Model), window, cx))));
         out.push(Entry::Line(hero));
+        // Con la conversación empezada el agente no se cambia, pero sí se puede
+        // seguir en otro modelo («Continuar en otro modelo…»).
+        if let Some(entry) = self.migrate_menu_line(cx) {
+            out.push(entry);
+        }
         let mut section = false;
         for (index, row) in self.rows(1).into_iter().enumerate() {
             if matches!(row.act, Some(Act::Open(Sub::Model))) {
@@ -1030,6 +1037,9 @@ impl CodeView {
         if let Some(on) = line.chosen {
             item = item.selected(on);
         }
+        if line.disabled {
+            item = item.disabled(true);
+        }
         if let Some(level) = line.risk {
             item = item.risk(level);
         }
@@ -1251,6 +1261,10 @@ impl CodeView {
                 // agente todavía no dijo cuáles tiene.
                 if current.is_some() {
                     self.acp_model_entries(&mut out, header, cx);
+                    if let Some(entry) = self.migrate_menu_line(cx) {
+                        out.push(Entry::Separator);
+                        out.push(entry);
+                    }
                     return out;
                 }
                 if header {
@@ -1292,6 +1306,10 @@ impl CodeView {
                         cx.notify();
                     })));
                     out.push(Entry::Line(line));
+                }
+                if let Some(entry) = self.migrate_menu_line(cx) {
+                    out.push(Entry::Separator);
+                    out.push(entry);
                 }
             }
             Sub::Permission => {

@@ -27,7 +27,7 @@ pub(super) fn register(handle: WindowHandle<CodeView>, cx: &mut App) {
     cx.set_global(OpenCode(handle));
 }
 
-fn handle(cx: &App) -> Option<WindowHandle<CodeView>> {
+pub(super) fn handle(cx: &App) -> Option<WindowHandle<CodeView>> {
     cx.try_global::<OpenCode>().map(|open| open.0)
 }
 
@@ -132,6 +132,67 @@ pub fn link_for<'a>(links: &'a [ChatLink], session: &str) -> Option<&'a ChatLink
         return None;
     }
     links.iter().find(|link| link.session == session)
+}
+
+/// P1: si el fin de turno de un hijo delegado avisa al usuario (tarjeta y sonido).
+///
+/// Un hijo con su padre vivo no avisa: el orquestador ya recibe su resultado solo
+/// (`delegate_finished` se lo entrega). Sí avisa si falló o pide permiso/atención, o
+/// si ya no hay padre que lo reciba (se cerró). Sin delegación, avisa como siempre.
+/// Es pura para poder testearla y, más adelante, leer una política (P5).
+pub fn should_notify_child(subagent: bool, parent_alive: bool, failed: bool, needs_attention: bool) -> bool {
+    if !subagent {
+        return true;
+    }
+    if failed || needs_attention {
+        return true;
+    }
+    !parent_alive
+}
+
+/// P1: «mirando» se evalúa contra la conversación raíz, no por hijo: ver al
+/// orquestador (o a la raíz de la cadena, en un nieto) cuenta como ver al hijo
+/// (su resultado ya lo tienes delante).
+pub fn viewing_root(link: &ChatLink, links: &[ChatLink]) -> bool {
+    if link.in_view {
+        return true;
+    }
+    // Se sube por la cadena (hijo → padre → … → raíz): ver cualquiera cuenta.
+    // Acotado por si acaso: la cadena real no cicla (el padre es anterior).
+    let mut parent = link.parent.as_deref();
+    for _ in 0..8 {
+        let Some(session) = parent else {
+            return false;
+        };
+        let Some(up) = links.iter().find(|l| l.session == session) else {
+            return false;
+        };
+        if up.in_view {
+            return true;
+        }
+        parent = up.parent.as_deref();
+    }
+    false
+}
+
+/// P1/P3: ver el turno de una conversación es verla a ella, a quien la delegó o
+/// a la raíz de la cadena (el resultado del hijo ya está delante).
+pub fn turn_seen(chat: &Chat, active: Option<&str>) -> bool {
+    let Some(active) = active else {
+        return false;
+    };
+    if active == chat.key {
+        return true;
+    }
+    chat.delegation.as_ref().is_some_and(|d| d.parent == active || d.root == active)
+}
+
+/// P1: si el fin de turno de este enlace deja fila en la bandeja, con lo que el
+/// enlace ya sabe (padre vivo = su sesión sigue enlazada; atención = un permiso
+/// esperando). El fallo no viaja en la sesión: lo cubre el aviso (`notify.rs`).
+pub fn notifies(link: &ChatLink, links: &[ChatLink]) -> bool {
+    let parent_alive = link.parent.as_deref().is_some_and(|parent| links.iter().any(|l| l.session == parent));
+    should_notify_child(link.subagent, parent_alive, false, link.permission.is_some())
 }
 
 /// Las sesiones de Atic Code ahora mismo; vacío con la ventana cerrada.
@@ -795,6 +856,103 @@ mod tests {
         let front = links_of(&chats, Some("c1"), true);
         assert!(link_for(&front, "aaa").unwrap().in_view);
         assert!(!link_for(&front, "bbb").unwrap().in_view);
+    }
+
+    fn hijo(key: &str, session: &str, parent: &str, root: &str) -> Chat {
+        let mut chat = Chat::new(key.into(), 1, PathBuf::from("."));
+        chat.session_id = Some(session.into());
+        chat.delegation = Some(crate::code::delegate::Delegation {
+            parent: parent.into(),
+            parent_session: None,
+            root: root.into(),
+            depth: 1,
+            role: Some("review".into()),
+            backend: "claude".into(),
+            permission_mode: None,
+            external: false,
+            started: std::time::Instant::now(),
+            wake: true,
+            waiters: Vec::new(),
+            last: None,
+        });
+        chat
+    }
+
+    #[test]
+    fn el_hijo_solo_avisa_sin_padre_con_fallo_o_con_permiso() {
+        // Sin delegación, como siempre.
+        assert!(should_notify_child(false, true, false, false));
+        assert!(should_notify_child(false, false, false, false));
+        // Con el padre vivo, el orquestador ya recibe el resultado: nada.
+        assert!(!should_notify_child(true, true, false, false));
+        // Falló o pide atención: sí, aunque el padre viva.
+        assert!(should_notify_child(true, true, true, false));
+        assert!(should_notify_child(true, true, false, true));
+        // Sin padre que lo reciba (se cerró), sí avisa.
+        assert!(should_notify_child(true, false, false, false));
+    }
+
+    #[test]
+    fn la_bandeja_salta_al_hijo_con_padre_vivo() {
+        let chats = [chat("p", Some("sp"), None), hijo("h", "sh", "p", "p")];
+        let links = links_of(&chats, Some("otra"), true);
+        let link = link_for(&links, "sh").unwrap();
+        assert!(link.subagent);
+        assert!(!notifies(link, &links));
+        // El padre se cerró: su sesión ya no enlaza y el hijo sí avisa.
+        let links = links_of(&[hijo("h", "sh", "p", "p")], Some("otra"), true);
+        let link = link_for(&links, "sh").unwrap();
+        assert!(notifies(link, &links));
+        // Con un permiso esperando, avisa aunque el padre viva.
+        let mut links = links_of(&[chat("p", Some("sp"), None), hijo("h", "sh", "p", "p")], Some("otra"), true);
+        let link = link_for(&links, "sh").unwrap().clone();
+        assert!(!notifies(&link, &links));
+        links.iter_mut().find(|l| l.session == "sh").unwrap().permission = Some(PhoneAsk {
+            id: "r1".into(),
+            tool: "Bash".into(),
+            detail: None,
+            can_always: false,
+            questions: Vec::new(),
+        });
+        assert!(notifies(link_for(&links, "sh").unwrap(), &links));
+    }
+
+    #[test]
+    fn ver_al_padre_cuenta_como_ver_al_hijo() {
+        let chats = [chat("p", Some("sp"), None), hijo("h", "sh", "p", "r")];
+        // Mirando al padre: el hijo se da por visto (su resultado está delante).
+        let links = links_of(&chats, Some("p"), true);
+        let link = link_for(&links, "sh").unwrap();
+        assert!(!link.in_view);
+        assert!(viewing_root(link, &links));
+        assert!(turn_seen(&chats[1], Some("p")));
+        // En otra conversación no se mira ni se da por visto.
+        let links = links_of(&chats, Some("otra"), true);
+        let link = link_for(&links, "sh").unwrap();
+        assert!(!viewing_root(link, &links));
+        assert!(!turn_seen(&chats[1], Some("otra")));
+        assert!(!turn_seen(&chats[1], None));
+        // La raíz de la cadena también cuenta (el nieto ve a la abuela).
+        assert!(turn_seen(&chats[1], Some("r")));
+        // Sin delegación, solo la conversación misma.
+        assert!(turn_seen(&chats[0], Some("p")));
+        assert!(!turn_seen(&chats[0], Some("h")));
+    }
+
+    #[test]
+    fn ver_a_la_raiz_cuenta_para_el_nieto() {
+        let chats = [chat("r", Some("sr"), None), hijo("m", "sm", "r", "r"), hijo("g", "sg", "m", "r")];
+        // Mirando a la raíz: el nieto se da por visto aunque el medio no se mire.
+        let links = links_of(&chats, Some("r"), true);
+        let nieto = link_for(&links, "sg").unwrap();
+        assert!(!nieto.in_view);
+        assert!(viewing_root(nieto, &links));
+        assert!(turn_seen(&chats[2], Some("r")));
+        // Mirando al medio también cuenta; en otra, no.
+        let links = links_of(&chats, Some("m"), true);
+        assert!(viewing_root(link_for(&links, "sg").unwrap(), &links));
+        let links = links_of(&chats, Some("otra"), true);
+        assert!(!viewing_root(link_for(&links, "sg").unwrap(), &links));
     }
 
     #[test]

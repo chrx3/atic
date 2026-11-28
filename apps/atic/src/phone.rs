@@ -2677,6 +2677,7 @@ mod tests {
             preview: Some("Listo".into()),
             activity: None,
             updated: 1_700_000_000,
+            role: None,
         };
         // c3 es de un agente ACP: dos sesiones, una tarjeta.
         // c2 es un subagente que delegó c1: el celular lo sabe y no le deja escribir.

@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::{AcpConfig, AcpOption, Chat};
+use super::config::{ModelMode, ModelPrefs, ModelRef};
 use super::hub::{self, Caller, HubCall, HubFault, HubReply};
 use super::{acp, loose_dir, CodeView, LOOSE};
 use crate::i18n::tf;
@@ -41,12 +42,14 @@ Las tareas comunes no necesitan estas herramientas.
 - Tienes `atic_delegate` para encargarle trabajo a otro agente: Claude, Codex, Cursor, OpenCode, Grok o Antigravity. Usa tu herramienta nativa de subagentes (Agent o Task) cuando el hijo es de tu mismo proveedor y modelo, sin ajustes distintos de los tuyos. Usa `atic_delegate` cuando el usuario pida otro proveedor u otro modelo, o un agente por su nombre.
 - Las herramientas de Atic pueden llegar diferidas o tarde: si no las ves, cárgalas con ToolSearch (`select:mcp__atic__atic_delegate,mcp__atic__atic_list_agents`) antes de darlas por ausentes. No lances a mano la CLI del otro agente (`codex exec`, `cursor-agent`…): delega con `atic_delegate`.
 - Antes del primer `atic_delegate` de la conversación, llama una vez a `atic_list_agents` (y a `atic_list_models` si el usuario nombró un modelo). Si el agente o el modelo no está disponible, dilo. No cambies a otro sin que te lo pidan. Con OpenCode, `atic_list_agents` y `atic_list_models` traen tus `subscriptions` (Go, Zen, claves) con su estado, y cada modelo su `requires` y si está `available`: elige uno con `available: true`, de preferencia `opencode-go/…` (la suscripción); los `opencode/…` de pago cobran saldo de Zen.
+- Si `model`/`backend`/`effort` van vacíos, el hub los rellena según el modo vigente (ver `selection` en `atic_list_models`; sin `selection`, vale orquestador): `orquestador` (vacío = el del agente), `configurado` (tus predeterminados por `role` y `kind`) o `único` (un solo modelo para todo). Un `model` explícito siempre gana: si el usuario escribe un `@id` de modelo, pásalo en `model` con su `backend` (o `auto` si no trae prefijo) en vez de elegir otro; entre varios, elige uno con `available: true`, de preferencia `opencode-go/…` antes que `opencode/…` de pago.
 - Si ya hay muchos subagentes trabajando, el nuevo queda en cola (`queued`) y arranca solo al liberarse un cupo: no lo vuelvas a pedir. Si un resultado llega recortado, léelo entero con `atic_read` (con `offset`) en vez de pedirle de nuevo al subagente.
 - El hijo no ve esta conversación: recibe solo `text`. Escribe un encargo que baste solo: el objetivo, las rutas que importan, lo que ya descartaste, las restricciones y qué debe entregar.
 - `atic_delegate` no espera por defecto: cuando el hijo termine, su resultado te llega solo como un mensaje `<atic-subagent>` con su `session`, `status` y `result`. Sigue su `hint`: termina tu turno. No llames `atic_wait` ni consultes en bucle. Usa `mode: \"wait\"` solo si este mismo turno necesita el resultado. Si un subagente pasa mucho rato sin dar señales, te llega un aviso de que parece pegado (`stalled`): no terminó ni se detuvo; sigue sin él, o córtalo con `atic_cancel` y delega de nuevo.
 - Cada revisión o re-chequeo nuevo es un `atic_delegate` nuevo, con el encargo, los hallazgos y las objeciones. Los arreglos chicos que salgan de una revisión, hazlos tú. Si te piden seguir sin un delegado, o con menos, corta los que sobran con `atic_cancel`.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
-- Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).";
+- Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).
+- Cuando un subagente termine y ya no lo necesites, ciérralo con `atic_close` (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con `atic_prompt` y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar).";
 
 /// El nombre del servidor MCP en cada conversación (Claude ve `mcp__atic__…`).
 const SERVER: &str = "atic";
@@ -974,6 +977,58 @@ fn prefer_subscription(model: &str, available: &[&str]) -> String {
     }
 }
 
+/// El modo vigente y los predeterminados para delegar (`selection` en `/v1/models`): sin
+/// `selection`, vale orquestador. Los consumidores viejos ignoran el campo.
+fn selection_json(prefs: &ModelPrefs) -> Value {
+    let mode = match prefs.mode {
+        ModelMode::Orchestrator => "orchestrator",
+        ModelMode::Configured => "configured",
+        ModelMode::Single => "single",
+    };
+    json!({ "mode": mode, "single": prefs.single, "by_role": prefs.by_role, "by_kind": prefs.by_kind })
+}
+
+/// Backend/model/effort efectivos para un hijo y, si algún predeterminado no servía, una
+/// nota para el orquestador. Pura: las tres cierres dicen si un valor sirve con el backend
+/// efectivo. Lo explícito siempre gana y sus errores los da el hub; lo que vino del
+/// predeterminado y no sirve se ignora (como si estuviera vacío: hereda del padre) con una
+/// nota. En modo orquestador el pedido pasa tal cual, sin notas.
+fn apply_model_prefs(
+    prefs: &ModelPrefs,
+    role: Option<&str>,
+    kind: Option<&str>,
+    request: &ModelRef,
+    parent_backend: &str,
+    backend_usable: &dyn Fn(&str) -> bool,
+    model_ok: &dyn Fn(&str, &str) -> bool,
+    effort_ok: &dyn Fn(&str, &str) -> bool,
+) -> (ModelRef, Option<String>) {
+    let resolved = prefs.resolve(role, kind, request);
+    if prefs.mode == ModelMode::Orchestrator {
+        return (resolved, None);
+    }
+    let mut out = resolved.clone();
+    let mut notes = Vec::new();
+    // `got` lo puso el predeterminado si el pedido lo traía vacío.
+    let from_pref = |wanted: &str, got: &str| wanted.trim().is_empty() && !got.trim().is_empty();
+    if from_pref(&request.backend, &resolved.backend) && !backend_usable(resolved.backend.trim()) {
+        notes.push(format!("predeterminado ignorado: el agente «{}» no está disponible", resolved.backend.trim()));
+        out.backend.clear();
+    }
+    // El modelo y el esfuerzo se validan contra el backend que queda (el suyo o el heredado).
+    let backend = if out.backend.trim().is_empty() { parent_backend.to_string() } else { out.backend.trim().to_string() };
+    if from_pref(&request.model, &resolved.model) && !model_ok(&backend, resolved.model.trim()) {
+        notes.push(format!("predeterminado ignorado: «{}» no tiene el modelo «{}»", backend, resolved.model.trim()));
+        out.model.clear();
+    }
+    if from_pref(&request.effort, &resolved.effort) && !effort_ok(&backend, resolved.effort.trim()) {
+        notes.push(format!("predeterminado ignorado: «{}» no tiene el esfuerzo «{}»", backend, resolved.effort.trim()));
+        out.effort.clear();
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    (out, note)
+}
+
 fn outcome(session: &str, backend: &str, status: &str, text: &str, hint: Option<&str>, elapsed: Duration, permissions: Vec<Value>) -> Value {
     let mut out = json!({ "session": session, "backend": backend, "status": status, "text": text, "hint": hint, "elapsed_s": elapsed.as_secs() });
     if !permissions.is_empty() {
@@ -1054,6 +1109,9 @@ struct DelegateBody {
     wait_s: Option<u64>,
     mode: Option<String>,
     role: Option<String>,
+    /// Cómo va a trabajar el hijo con backend `auto` (`plan`, `patch`, `review`, `apply`):
+    /// refina los predeterminados del modo vigente. Con un backend explícito se ignora.
+    kind: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1236,12 +1294,12 @@ impl CodeView {
                     })
                     .collect();
                 if cli == "opencode" {
-                    return Ok(json!({ "models": models, "efforts": efforts, "subscriptions": super::subscriptions::to_json(&subs) }));
+                    return Ok(json!({ "models": models, "efforts": efforts, "subscriptions": super::subscriptions::to_json(&subs), "selection": selection_json(&self.configs.model_prefs) }));
                 }
                 models
             }
         };
-        Ok(json!({ "models": models, "efforts": efforts }))
+        Ok(json!({ "models": models, "efforts": efforts, "selection": selection_json(&self.configs.model_prefs) }))
     }
 
     /// Las conversaciones que ve quien pide (`sees`): no las demás del usuario.
@@ -1323,7 +1381,7 @@ impl CodeView {
     ///
     /// Con el tope de subagentes lleno: `queue` deja al hijo esperando un cupo (el `bool` que
     /// devuelve dice que quedó en cola; `start_queued` lo arranca) y, sin `queue`, falla.
-    fn create_child(&mut self, request: &DelegateBody, caller: &Caller, queue: bool) -> Result<(String, bool), HubFault> {
+    fn create_child(&mut self, request: &DelegateBody, caller: &Caller, queue: bool) -> Result<(String, bool, Option<String>), HubFault> {
         let decides = self.configs.orchestrator_decides;
         let parent = match caller {
             Caller::Session(key) => {
@@ -1368,9 +1426,80 @@ impl CodeView {
         if full && waiting >= MAX_QUEUED {
             return Err(HubFault::new("queue_full", format!("ya tienes {waiting} subagentes esperando un cupo: espera sus resultados o corta alguno con atic_cancel")));
         }
-        let cli = match request.backend.as_deref().map(str::trim).filter(|b| !b.is_empty() && *b != "auto") {
-            None => parent_cli,
-            Some(backend) => backend_cli(backend).ok_or_else(|| {
+        // Lo pedido para el hijo, más los predeterminados del modo vigente (`selection` en
+        // `/v1/models`): lo explícito gana; un predeterminado que no sirve se ignora con una
+        // nota en vez de fallar. En modo orquestador (lo de fábrica) el pedido pasa tal cual.
+        let req = ModelRef {
+            backend: request.backend.as_deref().map(str::trim).filter(|b| !b.is_empty() && *b != "auto").unwrap_or_default().to_string(),
+            model: request.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or_default().to_string(),
+            effort: request.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()).unwrap_or_default().to_string(),
+        };
+        let parent_backend = backend_of(parent_cli);
+        let backend_usable = |backend: &str| match backend_cli(backend) {
+            None => false,
+            Some(None) => self.setup.is_none_or(|s| s.node && s.claude),
+            Some(Some(cli)) => self.acp_installed.contains(&cli),
+        };
+        let model_ok = |backend: &str, model: &str| {
+            // Claude: el hub no valida el modelo; lo desconocido ya lo filtró el backend.
+            let Some(cli) = backend_cli(backend).flatten() else {
+                return true;
+            };
+            let choices: Vec<_> = self
+                .acp_drafts
+                .get(cli)
+                .into_iter()
+                .flat_map(|draft| draft.options.iter().filter(|o| o.category == "model"))
+                .flat_map(|option| option.choices.iter())
+                .collect();
+            if cli == "opencode" {
+                let ids: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
+                let wanted = prefer_subscription(model, &ids);
+                let subs = super::subscriptions::opencode();
+                if super::subscriptions::model_usable(&wanted, &subs) {
+                    return true;
+                }
+                let name = wanted.split_once('/').map_or(wanted.as_str(), |(_, m)| m);
+                return ids.iter().any(|id| id.split_once('/').is_some_and(|(_, m)| m == name) && super::subscriptions::model_usable(id, &subs));
+            }
+            // Sin la lista del agente todavía: se acepta, como al pedirlo explícito.
+            choices.is_empty() || choices.iter().any(|c| c.value == model || c.name.eq_ignore_ascii_case(model))
+        };
+        let effort_ok = |backend: &str, effort: &str| match backend_cli(backend).flatten() {
+            None => super::config::EFFORTS.iter().any(|(id, _)| id.eq_ignore_ascii_case(effort)),
+            Some(cli) => match self.acp_drafts.get(cli) {
+                // Sin la lista del agente todavía: se acepta, como al pedirlo explícito.
+                None => true,
+                Some(draft) => {
+                    let choices: Vec<_> =
+                        draft.options.iter().filter(|o| o.category == "thought_level").flat_map(|o| o.choices.iter()).collect();
+                    if choices.is_empty() {
+                        // Sin esfuerzo configurable conocido: vale si tampoco hay opciones.
+                        draft.options.is_empty()
+                    } else {
+                        choices.iter().any(|c| c.value.eq_ignore_ascii_case(effort) || c.name.eq_ignore_ascii_case(effort))
+                    }
+                }
+            },
+        };
+        let (eff, note) = apply_model_prefs(
+            &self.configs.model_prefs,
+            request.role.as_deref(),
+            request.kind.as_deref(),
+            &req,
+            parent_backend,
+            &backend_usable,
+            &model_ok,
+            &effort_ok,
+        );
+        let mut notes: Vec<String> = note.into_iter().collect();
+        // Lo que vino del predeterminado (no del pedido): si no sirve, se ignora en vez de fallar.
+        let wanted_empty = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().is_empty();
+        let model_from_pref = wanted_empty(&request.model) && !eff.model.trim().is_empty();
+        let effort_from_pref = wanted_empty(&request.effort) && !eff.effort.trim().is_empty();
+        let cli = match eff.backend.trim() {
+            "" => parent_cli,
+            backend => backend_cli(backend).ok_or_else(|| {
                 let mut fault = HubFault::new("unknown_backend", format!("no conozco el agente «{backend}»; mira atic_list_agents"));
                 fault.data = Some(json!({ "known": ["claude", "codex", "cursor", "opencode", "grok", "antigravity"] }));
                 fault
@@ -1409,13 +1538,17 @@ impl CodeView {
         }
         // Lo pedido para el hijo, si no deja hacer más que su padre.
         let ceiling = capped_mode(request.permission_mode.as_deref(), &ceiling);
-        let model = request.model.clone().filter(|m| !m.trim().is_empty());
-        let effort = request.effort.as_deref().map(str::trim).filter(|e| !e.is_empty());
+        let model = (!eff.model.trim().is_empty()).then(|| eff.model.trim().to_string());
+        let effort = (!eff.effort.trim().is_empty()).then(|| eff.effort.trim().to_string());
         // Un hijo Claude: el esfuerzo tiene que ser uno de los de Claude Code. Los de un agente
         // ACP se validan más abajo contra sus propias opciones.
-        let claude_effort = match (cli, effort) {
+        let claude_effort = match (cli, effort.as_deref()) {
             (None, Some(effort)) => match super::config::EFFORTS.iter().find(|(id, _)| id.eq_ignore_ascii_case(effort)) {
                 Some((id, _)) => Some(id.to_string()),
+                None if effort_from_pref => {
+                    notes.push(format!("predeterminado ignorado: Claude no tiene el esfuerzo «{effort}»"));
+                    None
+                }
                 None => {
                     let ids: Vec<&str> = super::config::EFFORTS.iter().map(|(id, _)| *id).collect();
                     let mut fault = bad_request(format!("Claude no tiene el esfuerzo «{effort}»; usa uno de: {}", ids.join(", ")));
@@ -1447,7 +1580,7 @@ impl CodeView {
                             // por otra que sí, o se le dice al orquestador qué hay.
                             let subs = super::subscriptions::opencode();
                             if super::subscriptions::model_usable(&model, &subs) {
-                                model
+                                Some(model)
                             } else {
                                 let name = model.split_once('/').map_or(model.as_str(), |(_, m)| m);
                                 let other = ids
@@ -1455,7 +1588,11 @@ impl CodeView {
                                     .filter(|id| id.split_once('/').is_some_and(|(_, m)| m == name) && super::subscriptions::model_usable(id, &subs))
                                     .min_by_key(|id| opencode_rank(id));
                                 match other {
-                                    Some(other) => other.to_string(),
+                                    Some(other) => Some(other.to_string()),
+                                    None if model_from_pref => {
+                                        notes.push(format!("predeterminado ignorado: la cuenta de «{model}» no responde ahora"));
+                                        None
+                                    }
                                     None => {
                                         let mut fault = bad_request(format!(
                                             "la cuenta de «{model}» no responde ahora; elige un modelo con available=true en atic_list_models"
@@ -1466,36 +1603,54 @@ impl CodeView {
                                 }
                             }
                         }
-                        _ => model,
+                        _ => Some(model),
                     };
-                    match found {
-                        Some((_, choices)) if !choices.is_empty() && !choices.iter().any(|c| c.value == model || c.name.eq_ignore_ascii_case(&model)) => {
-                            let mut fault = bad_request(format!("{} no tiene el modelo «{model}»; mira atic_list_models", backend_of(Some(cli))));
-                            fault.data = Some(json!({ "models": choices.iter().map(|c| c.value.clone()).collect::<Vec<_>>() }));
-                            return Err(fault);
+                    if let Some(model) = model {
+                        match found {
+                            Some((_, choices))
+                                if !choices.is_empty() && !choices.iter().any(|c| c.value == model || c.name.eq_ignore_ascii_case(&model)) =>
+                            {
+                                if model_from_pref {
+                                    notes.push(format!("predeterminado ignorado: {} no tiene el modelo «{model}»", backend_of(Some(cli))));
+                                } else {
+                                    let mut fault = bad_request(format!("{} no tiene el modelo «{model}»; mira atic_list_models", backend_of(Some(cli))));
+                                    fault.data = Some(json!({ "models": choices.iter().map(|c| c.value.clone()).collect::<Vec<_>>() }));
+                                    return Err(fault);
+                                }
+                            }
+                            Some((id, choices)) => {
+                                let value = choices.iter().find(|c| c.name.eq_ignore_ascii_case(&model)).map_or(model.clone(), |c| c.value.clone());
+                                config.set(&id, &value);
+                            }
+                            // Sin la lista del agente todavía: se pide igual al abrir la sesión.
+                            None => config.options.push(AcpOption { id: "model".into(), name: "Modelo".into(), category: "model".into(), current: model, choices: Vec::new() }),
                         }
-                        Some((id, choices)) => {
-                            let value = choices.iter().find(|c| c.name.eq_ignore_ascii_case(&model)).map_or(model.clone(), |c| c.value.clone());
-                            config.set(&id, &value);
-                        }
-                        // Sin la lista del agente todavía: se pide igual al abrir la sesión.
-                        None => config.options.push(AcpOption { id: "model".into(), name: "Modelo".into(), category: "model".into(), current: model, choices: Vec::new() }),
                     }
                 }
-                if let Some(effort) = effort {
+                if let Some(effort) = effort.as_deref() {
                     match config.options.iter().find(|o| o.category == "thought_level").map(|o| (o.id.clone(), o.choices.clone())) {
                         Some((id, choices)) => match choices.iter().find(|c| c.value.eq_ignore_ascii_case(effort) || c.name.eq_ignore_ascii_case(effort)) {
                             Some(choice) => config.set(&id, &choice.value),
                             None => {
-                                let values: Vec<String> = choices.iter().filter(|c| c.value != "default").map(|c| c.value.clone()).collect();
-                                let mut fault = bad_request(format!("{} no tiene el esfuerzo «{effort}»; usa uno de: {}", backend_of(Some(cli)), values.join(", ")));
-                                fault.data = Some(json!({ "efforts": values }));
-                                return Err(fault);
+                                if effort_from_pref {
+                                    notes.push(format!("predeterminado ignorado: {} no tiene el esfuerzo «{effort}»", backend_of(Some(cli))));
+                                } else {
+                                    let values: Vec<String> = choices.iter().filter(|c| c.value != "default").map(|c| c.value.clone()).collect();
+                                    let mut fault = bad_request(format!("{} no tiene el esfuerzo «{effort}»; usa uno de: {}", backend_of(Some(cli)), values.join(", ")));
+                                    fault.data = Some(json!({ "efforts": values }));
+                                    return Err(fault);
+                                }
                             }
                         },
                         // Sin la lista del agente todavía no se sabe si tiene esfuerzo: se deja el suyo.
                         None if config.options.is_empty() => {}
-                        None => return Err(bad_request(format!("{} no tiene esfuerzo configurable", backend_of(Some(cli))))),
+                        None => {
+                            if effort_from_pref {
+                                notes.push(format!("predeterminado ignorado: {} no tiene esfuerzo configurable", backend_of(Some(cli))));
+                            } else {
+                                return Err(bad_request(format!("{} no tiene esfuerzo configurable", backend_of(Some(cli)))));
+                            }
+                        }
                     }
                 }
                 cap_acp_config(&mut config, cli, &ceiling, decides);
@@ -1522,7 +1677,8 @@ impl CodeView {
             last: None,
         });
         self.chats.push(chat);
-        Ok((key, full))
+        let note = (!notes.is_empty()).then(|| notes.join("; "));
+        Ok((key, full, note))
     }
 
     /// Arranca a los hijos en cola mientras su padre tenga cupo, el más antiguo primero.
@@ -1668,14 +1824,19 @@ impl CodeView {
     }
 
     /// Contesta un `delegate` o `prompt` recién lanzado: al tiro (`running`) o al terminar.
-    fn answer_started(&mut self, key: &str, wait: Option<u64>, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+    fn answer_started(&mut self, key: &str, wait: Option<u64>, note: Option<String>, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
         match wait {
             Some(seconds) => self.add_waiter(key, reply, seconds, cx),
             None => {
                 let backend = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).map(|d| d.backend.clone()).unwrap_or_default();
                 let queued = self.queued_children.iter().any(|(queued, _)| queued == key);
                 let (status, hint) = if queued { ("queued", HINT_QUEUED) } else { ("running", HINT_ASYNC) };
-                let _ = reply.send(Ok(outcome(key, &backend, status, "", Some(hint), Duration::ZERO, Vec::new())));
+                let mut started = outcome(key, &backend, status, "", Some(hint), Duration::ZERO, Vec::new());
+                // Un predeterminado ignorado: que el orquestador sepa con qué quedó el hijo.
+                if let Some(note) = note {
+                    started["note"] = json!(note);
+                }
+                let _ = reply.send(Ok(started));
             }
         }
     }
@@ -1692,7 +1853,7 @@ impl CodeView {
             let _ = reply.send(Err(bad_request("falta `text`: el encargo para el subagente")));
             return;
         }
-        let (key, queued) = match self.create_child(&request, caller, true) {
+        let (key, queued, note) = match self.create_child(&request, caller, true) {
             Ok(created) => created,
             Err(fault) => {
                 let _ = reply.send(Err(fault));
@@ -1711,7 +1872,7 @@ impl CodeView {
         } else {
             self.start_child_turn(&key, text, cx);
         }
-        self.answer_started(&key, wait, reply, cx);
+        self.answer_started(&key, wait, note, reply, cx);
     }
 
     /// Otro turno a un hijo que ya existe (solo su padre o un ancestro).
@@ -1732,7 +1893,7 @@ impl CodeView {
         };
         let wait = (external || request.mode.as_deref() == Some("wait")).then(|| wait_for(request.wait_s));
         self.start_child_turn(&request.session, request.text, cx);
-        self.answer_started(&request.session, wait, reply, cx);
+        self.answer_started(&request.session, wait, None, reply, cx);
     }
 
     /// Se le puede mandar otro turno al hijo: existe, es de quien pide (su padre o un
@@ -1893,7 +2054,7 @@ impl CodeView {
     /// Crea el hijo sin mandarle nada; el primer turno va con `atic_prompt`.
     fn hub_spawn(&mut self, body: Value, caller: &Caller) -> HubReply {
         let request: DelegateBody = parse(body)?;
-        let (key, _) = self.create_child(&request, caller, false)?;
+        let (key, _, _) = self.create_child(&request, caller, false)?;
         Ok(json!({ "session": key }))
     }
 
@@ -2593,6 +2754,114 @@ mod tests {
         sorted.sort_by_key(|id| opencode_rank(id));
         assert_eq!(sorted, ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle-free", "kimi-for-coding/k2", "opencode/deepseek-v4.1-flash"]);
         assert_eq!(opencode_needs("opencode/deepseek-v4.1-flash").1, "opencode-zen-balance");
+    }
+
+    /// Sin agentes instalados en el test: todo sirve salvo lo que se marque.
+    fn todo_sirve() -> (impl Fn(&str) -> bool, impl Fn(&str, &str) -> bool, impl Fn(&str, &str) -> bool) {
+        (|_: &str| true, |_: &str, _: &str| true, |_: &str, _: &str| true)
+    }
+
+    fn aplicar(prefs: &ModelPrefs, role: Option<&str>, kind: Option<&str>, request: &ModelRef) -> (ModelRef, Option<String>) {
+        let (usable, model_ok, effort_ok) = todo_sirve();
+        apply_model_prefs(prefs, role, kind, request, "claude", &usable, &model_ok, &effort_ok)
+    }
+
+    #[test]
+    fn en_modo_orquestador_el_pedido_pasa_tal_cual() {
+        let prefs = ModelPrefs::default();
+        assert_eq!(prefs.mode, ModelMode::Orchestrator);
+        let request = ModelRef { backend: "codex".into(), model: "m-pedido".into(), effort: "low".into() };
+        assert_eq!(aplicar(&prefs, Some("implementation"), Some("plan"), &request), (request, None));
+        // Vacío = heredar del padre, como hoy: sin cambios ni notas.
+        assert_eq!(aplicar(&prefs, None, None, &ModelRef::default()), (ModelRef::default(), None));
+    }
+
+    #[test]
+    fn lo_explicito_gana_a_los_predeterminados() {
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "high".into() },
+            ..Default::default()
+        };
+        let request = ModelRef { backend: "cursor".into(), model: "m-pedido".into(), effort: "low".into() };
+        assert_eq!(aplicar(&prefs, Some("implementation"), Some("plan"), &request), (request, None));
+    }
+
+    #[test]
+    fn el_modo_unico_rellena_lo_vacio() {
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "high".into() },
+            ..Default::default()
+        };
+        let (eff, note) = aplicar(&prefs, Some("test"), Some("patch"), &ModelRef { backend: "".into(), model: "m-pedido".into(), effort: "".into() });
+        assert_eq!(eff, ModelRef { backend: "codex".into(), model: "m-pedido".into(), effort: "high".into() });
+        assert!(note.is_none(), "{note:?}");
+    }
+
+    #[test]
+    fn el_modo_configurado_rellena_por_rol_y_kind() {
+        let mut by_role = HashMap::new();
+        by_role.insert("implementation".into(), ModelRef { backend: "".into(), model: "m-impl".into(), effort: "".into() });
+        let mut by_kind = HashMap::new();
+        by_kind.insert("plan".into(), ModelRef { backend: "codex".into(), model: "".into(), effort: "high".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, by_kind, ..Default::default() };
+        let (eff, note) = aplicar(&prefs, Some("implementation"), Some("plan"), &ModelRef::default());
+        // El backend quedó vacío tras el rol: el kind lo refina sin pisar el modelo.
+        assert_eq!(eff, ModelRef { backend: "codex".into(), model: "m-impl".into(), effort: "high".into() });
+        assert!(note.is_none(), "{note:?}");
+    }
+
+    #[test]
+    fn un_predeterminado_inutilizable_se_ignora_con_nota() {
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "max".into() },
+            ..Default::default()
+        };
+        let usable = |backend: &str| backend != "codex";
+        let model_ok = |_: &str, _: &str| true;
+        let effort_ok = |_: &str, _: &str| true;
+        let (eff, note) = apply_model_prefs(&prefs, None, None, &ModelRef::default(), "claude", &usable, &model_ok, &effort_ok);
+        // El backend cae (hereda del padre: vacío) con nota; modelo y esfuerzo siguen valiendo.
+        assert_eq!(eff, ModelRef { backend: "".into(), model: "m-single".into(), effort: "max".into() });
+        assert!(note.as_ref().is_some_and(|n| n.contains("predeterminado ignorado") && n.contains("codex")), "{note:?}");
+        // Un modelo predeterminado que no calza cae igual, campo por campo.
+        let model_ok = |_: &str, _: &str| false;
+        let (eff, note) = apply_model_prefs(&prefs, None, None, &ModelRef::default(), "claude", &usable, &model_ok, &effort_ok);
+        assert_eq!(eff, ModelRef { backend: "".into(), model: "".into(), effort: "max".into() });
+        assert!(note.as_ref().is_some_and(|n| n.contains("codex") && n.contains("m-single")), "{note:?}");
+    }
+
+    #[test]
+    fn lo_explicito_aunque_no_sirva_lo_decide_el_hub() {
+        // `apply_model_prefs` no falla ni corrige lo explícito: sus errores siguen en `create_child`.
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "codex".into(), model: "m-single".into(), effort: "".into() },
+            ..Default::default()
+        };
+        let usable = |_: &str| false;
+        let model_ok = |_: &str, _: &str| false;
+        let effort_ok = |_: &str, _: &str| false;
+        let request = ModelRef { backend: "yolo".into(), model: "m-pedido".into(), effort: "low".into() };
+        let (eff, note) =
+            apply_model_prefs(&prefs, Some("implementation"), Some("plan"), &request, "claude", &usable, &model_ok, &effort_ok);
+        assert_eq!((eff, note), (request, None));
+    }
+
+    #[test]
+    fn la_seleccion_publica_el_modo_y_los_predeterminados() {
+        let mut by_role = HashMap::new();
+        by_role.insert("implementation".into(), ModelRef { backend: "codex".into(), model: "m-impl".into(), effort: "".into() });
+        let prefs = ModelPrefs { mode: ModelMode::Configured, by_role, ..Default::default() };
+        let selection = selection_json(&prefs);
+        assert_eq!(selection["mode"], "configured");
+        assert_eq!(selection["by_role"]["implementation"]["model"], "m-impl");
+        assert_eq!(selection["single"], json!({ "backend": "", "model": "", "effort": "" }));
+        // El modo orquestador (lo de fábrica) también se publica.
+        assert_eq!(selection_json(&ModelPrefs::default())["mode"], "orchestrator");
+        assert_eq!(selection_json(&ModelPrefs { mode: ModelMode::Single, ..Default::default() })["mode"], "single");
     }
 
     #[test]

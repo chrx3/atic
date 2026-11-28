@@ -481,7 +481,8 @@ fn shell(id: SharedString, icon: &'static str, title: String, body: Vec<AnyEleme
 
 impl CodeView {
     /// «Permitir todo»: la conversación `key` deja de preguntar. Solo ella, y sin guardarlo.
-    fn allow_all(&mut self, key: &str, cx: &mut Context<Self>) {
+    /// La migración la usa para honrar «Sí, mantenerlo» en el chat nuevo.
+    pub(super) fn allow_all(&mut self, key: &str, cx: &mut Context<Self>) {
         if !allows_all(key) {
             allows_all_list().push(key.to_string());
         }
@@ -849,7 +850,7 @@ impl CodeView {
     fn plan_card(&self, key: &str, permission: &Permission, first: bool, cx: &mut Context<Self>) -> AnyElement {
         let request = permission.request_id.clone();
         let plan = permission.input.get("plan").and_then(Value::as_str).unwrap_or_default().to_string();
-        let plan_md = super::view::markdown(&format!("plan-{request}"), &plan, cx);
+        let plan_md = super::view::markdown(&format!("plan-{request}"), &plan, self.path_lookup(false), cx);
         let accept = |mode: &'static str| {
             let (key, request) = (key.to_string(), request.clone());
             cx.listener(move |view, _: &ClickEvent, _, cx| {

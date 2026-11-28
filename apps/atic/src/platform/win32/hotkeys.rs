@@ -32,6 +32,8 @@ pub enum Action {
     /// Abrir Atic Code, la ventana de agentes.
     Code,
     Record,
+    /// Detener y guardar la grabación de pantalla en curso.
+    StopRecording,
     Summon,
 }
 
@@ -99,7 +101,7 @@ fn mouse_button(text: &str) -> Option<i32> {
     }
 }
 
-fn shortcuts(cfg: &atic_core::Config) -> [(Action, &String); 11] {
+fn shortcuts(cfg: &atic_core::Config) -> [(Action, &String); 12] {
     [
         (Action::Clipboard, &cfg.clipboard_shortcut),
         (Action::Snippets, &cfg.snippets_shortcut),
@@ -111,6 +113,7 @@ fn shortcuts(cfg: &atic_core::Config) -> [(Action, &String); 11] {
         (Action::Agents, &cfg.agents_shortcut),
         (Action::Code, &cfg.code_shortcut),
         (Action::Record, &cfg.global_shortcut),
+        (Action::StopRecording, &cfg.stop_recording_shortcut),
         (Action::Summon, &cfg.summon_pill_shortcut),
     ]
 }

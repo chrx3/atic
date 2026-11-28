@@ -539,10 +539,9 @@ impl crate::Pill {
                 return;
             }
         };
-        // El notch no debe salir en la foto.
-        if let Some(overlay) = self.overlay.as_ref() {
-            overlay.exclude_from_capture(true);
-        }
+        // El notch no debe salir en la foto; grabando con la pill en el video,
+        // la ventana no se excluye para no sacarla del stream.
+        self.set_capture_excluded(true);
         let scale = self.scale_factor;
         cx.spawn_in(window, async move |this, cx| {
             let Some(frozen) = crate::capture::freeze_in_time(cx.background_executor().clone(), scale, area).await else {
@@ -582,9 +581,7 @@ impl crate::Pill {
                     return;
                 }
                 pill.capture_pending = false;
-                if let Some(overlay) = pill.overlay.as_ref() {
-                    overlay.exclude_from_capture(false);
-                }
+                pill.set_capture_excluded(false);
                 let mut frozen = match frozen {
                     Ok(frozen) => frozen,
                     Err(error) => {

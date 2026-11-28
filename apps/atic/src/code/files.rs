@@ -105,6 +105,105 @@ pub fn resolve_ref(text: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// La ruta y la línea y columna de `ruta:línea[:col]` (`src/a.rs:42:7`): `split_path_line`
+/// solo saca el último tramo, así que si a la ruta le queda `:dígitos` esos son la línea
+/// y lo de fuera la columna. Los rangos (`a.rs:42-50`) dejan la columna vacía.
+pub fn split_path_col(text: &str) -> (&str, Option<u32>, Option<u32>) {
+    let text = text.trim();
+    match gpui_m3::split_path_line(text) {
+        (path, Some((start, None))) => match path.rsplit_once(':') {
+            Some((base, digits)) if base.contains('/') || base.contains('\\') || base.contains('.') => match digits.parse::<u32>() {
+                Ok(line) => (base, Some(line), Some(start)),
+                Err(_) => (path, Some(start), None),
+            },
+            _ => (path, Some(start), None),
+        },
+        (path, Some((start, _))) => (path, Some(start), None),
+        (path, None) => (path, None, None),
+    }
+}
+
+/// Si un `código` en línea del chat parece una ruta (`NARRACION.md`, `~/dev/x`,
+/// `./y`, `src/a.rs:120`, `a/b`): más ancho que `gpui_m3::looks_like_path`, que pide
+/// extensión, para que las carpetas también valgan. Lo que existe se vuelve clicable;
+/// el resto se queda como código normal. No toca disco: es puro.
+pub fn looks_like_path(text: &str) -> bool {
+    let (path, _, _) = split_path_col(text);
+    if path.is_empty() || path.len() == 1 && matches!(path, "/" | "\\" | "~" | ".") {
+        return false;
+    }
+    if path.contains([' ', '\t', '\n']) || path.contains("://") {
+        return false;
+    }
+    // Absolutas, al home y relativas explícitas (`C:\x` y `C:/x` en Windows).
+    let drive = |path: &str| path.as_bytes().len() > 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':' && matches!(path.as_bytes()[2], b'\\' | b'/');
+    if path.starts_with('/')
+        || path.starts_with("~/")
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with('\\')
+        || drive(path)
+    {
+        return true;
+    }
+    // Con `/` o `\` es una ruta (`a/b`, `crates/x/src/y.rs`).
+    if path.contains('/') || path.contains('\\') {
+        return true;
+    }
+    // Si no, solo con pinta de archivo (`NOMBRE.ext`): la extensión es alfanumérica
+    // de 1 a 8 letras y trae alguna letra (`1.5`, `v0.7.8` y `e.g.` no valen).
+    let Some((stem, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/@~".contains(c))
+        && (1..=8).contains(&ext.len())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && ext.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Resuelve una referencia del chat (`src/x.rs:42`, `~/notas.md`, `/tmp/x`, `docs/`)
+/// contra las carpetas del espacio: `~` al home, la absoluta tal cual y la relativa a
+/// cada carpeta (con varias, también `carpeta/ruta`). A diferencia de `resolve_ref`,
+/// también vale una carpeta (se abre en el sistema). `None` si no existe en disco.
+pub fn resolve_path(text: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let (path, _, _) = split_path_col(text.trim());
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| (path == "~").then_some("")) {
+        let home = crate::paths::home()?;
+        let full = if rest.is_empty() { home } else { home.join(rest) };
+        return exists_any(&full).then_some(full);
+    }
+    let direct = Path::new(path);
+    if direct.is_absolute() {
+        return exists_any(direct).then_some(direct.to_path_buf());
+    }
+    let first = direct.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    for root in roots {
+        let direct = root.join(path);
+        if exists_any(&direct) {
+            return Some(direct);
+        }
+        let named = crate::kit::workspaces::short_name(root);
+        if let (Some(first), true) = (&first, roots.len() > 1) {
+            if *first == named {
+                let rest = root.join(path.strip_prefix(first).unwrap_or(path));
+                if exists_any(&rest) {
+                    return Some(rest);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Existe como archivo o como carpeta (los enlaces van al visor o al sistema).
+fn exists_any(path: &Path) -> bool {
+    path.is_file() || path.is_dir()
+}
+
 /// La ruta de un enlace local del Markdown: sin `file://`, sin `<…>` y con los espacios
 /// de `%20` de vuelta.
 pub fn local_link_path(url: &str) -> std::borrow::Cow<'_, str> {
@@ -260,5 +359,46 @@ mod tests {
         assert!(!is_safe_link("ms-settings:network"));
         assert!(!is_safe_link("javascript:alert(1)"));
         assert!(!is_safe_link("src/main.rs"));
+    }
+
+    #[test]
+    fn el_codigo_en_linea_con_pinta_de_ruta() {
+        for yes in ["NARRACION.md", "~/dev/atic-hf-orquestacion", "src/main.rs:120", "./x", "Cargo.toml", "a/b", "crates/atic-mcp/src/tools.rs", "mod.rs:42", "docs/", "/tmp/notas.md"] {
+            assert!(looks_like_path(yes), "{yes}");
+        }
+        for no in ["https://a.com", "foo", "1.5", "v0.7.8", "e.g.", "", "mira esto", "12:30"] {
+            assert!(!looks_like_path(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn la_ruta_se_separa_de_su_linea_y_columna() {
+        assert_eq!(split_path_col("src/main.rs:120"), ("src/main.rs", Some(120), None));
+        assert_eq!(split_path_col("src/main.rs:42:7"), ("src/main.rs", Some(42), Some(7)));
+        assert_eq!(split_path_col("mod.rs:42-50"), ("mod.rs", Some(42), None));
+        assert_eq!(split_path_col("  notas.md  "), ("notas.md", None, None));
+        assert_eq!(split_path_col("12:30"), ("12", Some(30), None));
+    }
+
+    #[test]
+    fn una_referencia_se_resuelve_si_existe_en_disco() {
+        let root = temp("resolve");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        let roots = vec![root.clone()];
+        // Relativa, con o sin línea y columna; la carpeta también vale.
+        assert_eq!(resolve_path("src/main.rs", &roots), Some(root.join("src/main.rs")));
+        assert_eq!(resolve_path("src/main.rs:120", &roots), Some(root.join("src/main.rs")));
+        assert_eq!(resolve_path("src/main.rs:42:7", &roots), Some(root.join("src/main.rs")));
+        assert_eq!(resolve_path("docs", &roots), Some(root.join("docs")));
+        // Absoluta tal cual.
+        assert_eq!(resolve_path(&root.join("src/main.rs").to_string_lossy(), &roots), Some(root.join("src/main.rs")));
+        // Lo que no existe, no resuelve (ni el home inventado ni sin raíces).
+        assert_eq!(resolve_path("src/nada.rs", &roots), None);
+        assert_eq!(resolve_path("~/definitivamente-no-existe-xyz-123", &roots), None);
+        assert_eq!(resolve_path("src/main.rs", &[]), None);
+        assert_eq!(resolve_path("  ", &roots), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
