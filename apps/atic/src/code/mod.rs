@@ -24,6 +24,7 @@ mod agent_setup;
 mod agents_tab;
 mod backdrop;
 pub(crate) mod chat;
+pub(crate) mod child_worktree;
 pub(crate) mod config;
 pub(crate) mod delegate;
 mod demo;
@@ -88,8 +89,7 @@ mod tools;
 mod usage;
 mod view;
 mod vscode;
-#[allow(dead_code)]
-mod worktrees;
+pub(crate) mod worktrees;
 
 pub(crate) use view::pasted_preview;
 
@@ -3423,6 +3423,16 @@ impl CodeView {
     }
 
     fn close_chat(&mut self, key: &str, cx: &mut Context<Self>) {
+        // Un hijo aislado se lleva su worktree solo si ya no tiene trabajo
+        // sin fusionar; si no, se conserva y se avisa.
+        let kept = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone()).map(|work| {
+            match child_worktree::cleanup_child(&work) {
+                child_worktree::Cleanup::Removed { .. } => None,
+                child_worktree::Cleanup::Kept { reason } => {
+                    Some(format!("Se conserva el worktree de ese subagente en «{}»: {}", work.path.display(), reason))
+                }
+            }
+        });
         match self.chats.iter().find(|c| c.key == key).and_then(close_request) {
             Some(Close::Session) => self.fire("close", json!({ "key": key }), cx),
             // Sin la sesión enganchada, el proceso del agente se lo pide directo: si no, al
@@ -3439,6 +3449,9 @@ impl CodeView {
             self.sync_draft(cx);
         }
         self.forget_in_panes(key);
+        if let Some(note) = kept.flatten() {
+            self.show_toast(note, cx);
+        }
         cx.notify();
     }
 
@@ -3483,7 +3496,10 @@ impl CodeView {
             return;
         }
         let workspace = self.workspaces.get(chat.workspace);
-        let extras = workspace.map(|w| w.extras(&chat.cwd)).unwrap_or_default();
+        // Un hijo aislado solo ve su worktree: ni las demás carpetas del
+        // proyecto llegan a sus directorios adicionales.
+        let isolated = chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
+        let extras = if isolated { vec![chat.cwd.clone()] } else { workspace.map(|w| w.extras(&chat.cwd)).unwrap_or_default() };
         let names: Vec<String> = workspace.map(|w| w.folders.iter().map(|f| f.display().to_string()).collect()).unwrap_or_default();
         let mut params = json!({ "key": key, "cwd": chat.cwd });
         // Lo que se suma al prompt de sistema de Claude, junto.
@@ -3863,8 +3879,10 @@ impl CodeView {
         let mut params = json!({ "key": key, "text": text, "images": images });
         // Las carpetas donde buscar los archivos que nombra con @ (van al agente ACP como enlaces).
         if let Some(chat) = self.chats.iter().find(|c| c.key == key && c.acp.is_some()) {
+            // Un hijo aislado solo ve su worktree: el padre no le suma sus carpetas.
+            let isolated = chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
             let mut roots = vec![chat.cwd.clone()];
-            if chat.workspace != LOOSE {
+            if !isolated && chat.workspace != LOOSE {
                 roots.extend(self.workspaces.get(chat.workspace).map(|w| w.folders.clone()).unwrap_or_default());
             }
             params["roots"] = json!(roots);

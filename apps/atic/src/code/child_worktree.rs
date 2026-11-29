@@ -1,0 +1,788 @@
+//! El worktree de cada subagente: que cada hijo de Atic Code trabaje en su
+//! propia rama y su propia carpeta, sin pisar a los demás.
+//!
+//! Es decisión y git, sin GPUI: `create_child` (`delegate.rs`) la llama antes
+//! de abrir al hijo (en segundo plano: crear un worktree puede tardar) y al
+//! terminar (`finish_child`, con su commit de seguridad) y al cerrar
+//! (`cleanup_child`, conservador). La fusión de las ramas es de otra fase:
+//! aquí solo se guarda cómo integrar.
+//!
+//! Los worktrees viven fuera del repo, bajo los datos de Atic:
+//! `<datos>/worktrees/<repo>-<hash>/<hijo>/`. En pruebas `atic_data_dir`
+//! apunta a un temporal: nunca se tocan los datos reales del usuario.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::worktrees;
+
+/// Aislamiento pedido con `isolation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// Su propio worktree y su propia rama.
+    Worktree,
+    /// La carpeta del padre, sin aislar.
+    Shared,
+}
+
+impl Isolation {
+    /// `worktree` o `shared`, en cualquier caja; lo demás no vale.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "worktree" => Some(Isolation::Worktree),
+            "shared" => Some(Isolation::Shared),
+            _ => None,
+        }
+    }
+}
+
+/// Integración pedida con `integrate`. La fusión es de otra fase: aquí solo se
+/// guarda lo pedido para que esa fase sepa qué hacer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Integrate {
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl Integrate {
+    /// `manual` o `auto`, en cualquier caja; lo demás no vale.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "manual" => Some(Integrate::Manual),
+            "auto" => Some(Integrate::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// El worktree y la rama de un hijo aislado, como se guarda en su `Delegation`
+/// (y en su `tag` para sobrevivir a que se reinicie la pill).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildWorktree {
+    /// La raíz del repo del padre (el worktree principal).
+    pub repo_root: PathBuf,
+    /// Dónde trabaja el hijo: bajo la carpeta administrada.
+    pub path: PathBuf,
+    /// Su rama (`atic/<padre>/<hijo>-<tema>`).
+    pub branch: String,
+    /// El commit del padre del que partió (su base para el estado y la fusión).
+    pub base_commit: String,
+    /// Las rutas que el padre declaró para él (`owns`).
+    #[serde(default)]
+    pub owns: Vec<String>,
+    /// Conservar el worktree al cerrar, sin tocarlo.
+    #[serde(default)]
+    pub keep: bool,
+    /// Cómo integrar su rama cuando otra fase fusione.
+    #[serde(default)]
+    pub integrate: Integrate,
+}
+
+/// Lo validado del cuerpo de `/v1/delegate` (y `/v1/spawn`) sobre el
+/// aislamiento: `delegate.rs` lo saca del pedido antes de crear nada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolateOpts {
+    pub isolation: Option<Isolation>,
+    pub owns: Vec<String>,
+    pub base: Option<String>,
+    pub keep: bool,
+    pub integrate: Integrate,
+}
+
+/// ¿Este rol aísla por defecto? Implementar (y `general` o sin rol) trabaja en
+/// su worktree si la carpeta es un repo git; investigar, revisar, diseñar y
+/// probar comparten la del padre en solo lectura. Lo explícito siempre manda
+/// (lo decide `delegate.rs`).
+pub fn edits_by_default(role: Option<&str>) -> bool {
+    match role.map(str::trim).unwrap_or_default().to_lowercase().as_str() {
+        "" | "general" => true,
+        "implementation" | "implement" | "implementer" | "implementación" | "implementacion" => true,
+        _ => false,
+    }
+}
+
+/// La carpeta administrada: `<datos de Atic>/worktrees`. En pruebas es un
+/// temporal (`atic_data_dir` lo garantiza): nunca los datos reales.
+pub fn managed_root() -> Option<PathBuf> {
+    crate::paths::atic_data_dir().map(|datos| datos.join("worktrees"))
+}
+
+/// Dónde vive el worktree del hijo: `<repo>-<hash>/<hijo>/` bajo la carpeta
+/// administrada. El hash corto distingue dos repos con el mismo nombre.
+pub fn worktree_dir(repo_root: &Path, child_key: &str) -> Option<PathBuf> {
+    let managed = managed_root()?;
+    let nombre = repo_root
+        .file_name()
+        .map(|nombre| nombre.to_string_lossy().into_owned())
+        .filter(|nombre| !nombre.is_empty())
+        .unwrap_or_else(|| "repo".to_string());
+    Some(managed.join(format!("{}-{}", worktrees::slug(&nombre), hash_corto(&repo_root.to_string_lossy()))).join(child_key))
+}
+
+/// Ocho hex del hash de un texto: para distinguir carpetas sin alargarlas.
+fn hash_corto(texto: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut suma = std::collections::hash_map::DefaultHasher::new();
+    texto.hash(&mut suma);
+    format!("{:08x}", suma.finish() & 0xffff_ffff)
+}
+
+/// La ruta resuelta, si cuelga de la carpeta administrada; si no, el motivo en
+/// español. Todo lo que se crea o se borra pasa por aquí.
+pub fn ensure_managed(path: &Path) -> Result<PathBuf, String> {
+    let Some(base) = managed_root() else {
+        return Err("no encontré la carpeta de datos de Atic".to_string());
+    };
+    worktrees::ensure_inside(&base, path).map_err(|error| error.to_string())
+}
+
+/// Sin espacios ni `./` ni barras o globs de sobra, para comparar rutas.
+fn canon_own(texto: &str) -> String {
+    let mut ruta = texto.trim().replace('\\', "/");
+    if let Some(sin_punto) = ruta.strip_prefix("./") {
+        ruta = sin_punto.to_string();
+    }
+    while ruta.ends_with('/') || ruta.ends_with('*') {
+        ruta.pop();
+    }
+    while ruta.ends_with('/') {
+        ruta.pop();
+    }
+    ruta
+}
+
+/// ¿Un glob o ruta contiene a la otra o es contenida? Los `*` valen como «lo
+/// que cuelgue de aquí» (se comparan los prefijos hasta el primer `*`). Es
+/// heurístico y conservador: ante la duda avisa, nunca bloquea.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (canon_own(a), canon_own(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (con_glob_a, con_glob_b) = (a.contains('*'), b.contains('*'));
+    let hasta_glob = |ruta: &str| ruta.split('*').next().unwrap_or("").trim_end_matches('/').to_string();
+    let (a, b) = (hasta_glob(&a), hasta_glob(&b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    // Un glob (`git*.rs`) cubre todo lo que empieza con su prefijo, aunque no sea una carpeta.
+    a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+        || (con_glob_a && b.starts_with(&a))
+        || (con_glob_b && a.starts_with(&b))
+}
+
+/// Avisos de `owns` solapados con los hermanos vivos del mismo padre: no se
+/// bloquea, pero el padre coordina (o la fusión duele después).
+pub fn overlap_notes(owns: &[String], siblings: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (sibling, sibling_owns) in siblings {
+        let mut clash: Vec<&str> = Vec::new();
+        for own in owns {
+            if sibling_owns.iter().any(|other| paths_overlap(own, other)) {
+                clash.push(own.as_str());
+            }
+        }
+        clash.sort_unstable();
+        clash.dedup();
+        if clash.is_empty() {
+            continue;
+        }
+        let list = if clash.len() <= 3 {
+            clash.join(", ")
+        } else {
+            format!("{}, {} y {} más", clash[0], clash[1], clash.len() - 2)
+        };
+        notes.push(format!("aviso: {sibling} también declara {list}: coordinen para no fusionar con conflictos"));
+    }
+    notes
+}
+
+/// Lo que se necesita para abrirle su worktree, ya validado.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRequest {
+    /// Dónde trabaja el padre (se parte de su HEAD, no de sus cambios).
+    pub parent_cwd: PathBuf,
+    /// La clave del padre (para el nombre de la rama).
+    pub parent_key: String,
+    /// La clave ya reservada del hijo (su carpeta bajo la administrada).
+    pub child_key: String,
+    /// Las primeras palabras del encargo (para la rama).
+    pub label: String,
+    /// Rama o commit de partida; sin valor, el HEAD actual del padre.
+    pub base: Option<String>,
+    pub owns: Vec<String>,
+    pub keep: bool,
+    pub integrate: Integrate,
+    /// Vino `isolation: "worktree"` explícito: sin repo es error, no repliegue.
+    pub explicit_worktree: bool,
+}
+
+/// El worktree recién creado y los avisos para el padre.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeBuilt {
+    pub child: ChildWorktree,
+    /// El padre tenía cambios sin commitear, hay submódulos…: va en el `note`.
+    pub notes: Vec<String>,
+}
+
+/// Lo que salió de intentar aislar: el worktree, o seguir compartido (con su
+/// aviso) porque la carpeta no es un repo git.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildOutcome {
+    Worktree(WorktreeBuilt),
+    SharedFallback { note: String },
+}
+
+/// Crea el worktree del hijo (bloqueante: córrelo fuera del hilo de la
+/// interfaz). Si falla, no queda nada a medias: o el worktree está entero o
+/// se contesta el error. Sin repo git no se inventa nada.
+pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
+    let repo = match worktrees::repo_root(&req.parent_cwd) {
+        Ok(repo) => repo,
+        Err(error) if req.explicit_worktree => {
+            return Err(format!("no pude aislar al hijo en su worktree: {error}"));
+        }
+        Err(error) => {
+            return Ok(BuildOutcome::SharedFallback {
+                note: format!("tu carpeta no está en un repositorio git ({error}): trabajas compartido en la de tu padre, sin escribir fuera de ella"),
+            });
+        }
+    };
+    let base_ref = match req.base.clone() {
+        Some(base) => base,
+        None => worktrees::head_commit(&req.parent_cwd).map_err(|error| format!("no pude leer en qué commit está tu carpeta: {error}"))?,
+    };
+    let mut notes = Vec::new();
+    // Lo sin commitear del padre no se hereda: se avisa para que lo sepa.
+    if worktrees::is_dirty(&req.parent_cwd).unwrap_or(false) {
+        let corto = worktrees::head_commit(&req.parent_cwd)
+            .ok()
+            .and_then(|hash| hash.get(..7).map(str::to_string))
+            .unwrap_or_else(|| base_ref.clone());
+        notes.push(format!("tu padre tenía cambios sin commitear: partes de {corto} sin verlos"));
+    }
+    let wanted = worktrees::branch_name(&req.parent_key, &req.child_key, &req.label);
+    let branch = worktrees::unique_branch(&repo, &wanted);
+    let Some(managed) = managed_root() else {
+        return Err("no encontré la carpeta de datos de Atic".to_string());
+    };
+    std::fs::create_dir_all(&managed).map_err(|error| format!("no pude crear «{}»: {error}", managed.display()))?;
+    let dir = worktree_dir(&repo, &req.child_key).ok_or_else(|| "no encontré la carpeta de datos de Atic".to_string())?;
+    let dir = ensure_managed(&dir)?;
+    let creado =
+        worktrees::create_worktree(&repo, &base_ref, &dir, &branch).map_err(|error| format!("no pude crear su worktree en «{}»: {error}", dir.display()))?;
+    if repo.join(".gitmodules").is_file() {
+        notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
+    }
+    Ok(BuildOutcome::Worktree(WorktreeBuilt {
+        child: ChildWorktree {
+            repo_root: repo,
+            path: creado.path,
+            branch,
+            base_commit: creado.head,
+            owns: req.owns.clone(),
+            keep: req.keep,
+            integrate: req.integrate,
+        },
+        notes,
+    }))
+}
+
+/// Lo que se cuenta del worktree al terminar el hijo, para su mensaje.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeFinish {
+    /// Se hizo commit automático al terminar (dejó cambios sin commitear).
+    pub auto_committed: bool,
+    pub auto_hash: Option<String>,
+    /// Commits suyos por encima de la base.
+    pub ahead: usize,
+    /// Archivos que cambió respecto de la base.
+    pub files: Vec<PathBuf>,
+    pub files_total: usize,
+    /// El bloque para el mensaje que despierta al padre.
+    pub summary: String,
+}
+
+/// Cuántos archivos se listan en el resumen (el resto va como contador).
+const MAX_FILES: usize = 20;
+
+/// El commit de seguridad y el estado del worktree al terminar el hijo, para
+/// que nada se pierda y el padre sepa dónde quedó. Nunca falla hacia fuera:
+/// si git no responde, el resumen lo dice.
+pub fn finish_child(work: &ChildWorktree, label: &str) -> WorktreeFinish {
+    let mut done =
+        WorktreeFinish { auto_committed: false, auto_hash: None, ahead: 0, files: Vec::new(), files_total: 0, summary: String::new() };
+    let label = label.trim();
+    let label = if label.is_empty() { "el hijo" } else { label };
+    match worktrees::commit_all(&work.path, &format!("Cambios de {label} (commit automático)")) {
+        Ok(hash) => {
+            done.auto_committed = hash.is_some();
+            done.auto_hash = hash;
+        }
+        Err(error) => {
+            done.summary = format!("No pude commitear su worktree «{}»: {}", work.path.display(), error);
+            return done;
+        }
+    }
+    match worktrees::status(&work.path, &work.base_commit) {
+        Ok(status) => {
+            done.ahead = status.ahead;
+            done.files = status.changed.iter().map(|cambio| cambio.path.clone()).collect();
+            done.files_total = done.files.len();
+            done.summary = finish_summary(work, &done);
+        }
+        Err(error) => {
+            done.summary = format!("No pude revisar su worktree «{}»: {}", work.path.display(), error);
+        }
+    }
+    done
+}
+
+/// El bloque del mensaje que despierta al padre: rama, carpeta, cuánto lleva y
+/// si hubo commit automático.
+fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
+    let base = work.base_commit.get(..7).unwrap_or(&work.base_commit);
+    let lista: Vec<String> = done.files.iter().take(MAX_FILES).map(|ruta| ruta.to_string_lossy().replace('\\', "/")).collect();
+    let lista = if lista.is_empty() {
+        "ningún archivo".to_string()
+    } else if done.files_total > MAX_FILES {
+        format!("{} y {} más", lista.join(", "), done.files_total - MAX_FILES)
+    } else {
+        lista.join(", ")
+    };
+    let commits = if done.ahead == 1 { "1 commit".to_string() } else { format!("{} commits", done.ahead) };
+    let archivos = if done.files_total == 1 { "1 archivo".to_string() } else { format!("{} archivos", done.files_total) };
+    let cierre = match done.auto_hash.as_deref().filter(|hash| !hash.is_empty()) {
+        Some(hash) => {
+            let corto = hash.get(..7).unwrap_or(hash);
+            format!("Hice un commit automático ({corto}) al terminar para no perder nada.")
+        }
+        None if done.auto_committed => "Hice un commit automático al terminar para no perder nada.".to_string(),
+        None => "Dejó su trabajo commiteado en su rama.".to_string(),
+    };
+    format!(
+        "Su worktree: «{}» (rama {}, base {}). Lleva {} por delante de la base y toca {}: {}. {}",
+        work.path.display(),
+        work.branch,
+        base,
+        commits,
+        archivos,
+        lista,
+        cierre
+    )
+}
+
+/// Lo que se decidió al cerrar al hijo: quitarlo o conservarlo (con su motivo).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Removed { branch: String },
+    Kept { reason: String },
+}
+
+/// Quita el worktree del hijo solo si no tiene trabajo sin fusionar: ni
+/// cambios sin commitear ni commits por encima de su base (se miran el estado
+/// y si su rama ya está en la base). Si hay trabajo, se conserva el worktree y
+/// la rama y se avisa. Jamás `--force` automático, y nada fuera de la carpeta
+/// administrada.
+pub fn cleanup_child(work: &ChildWorktree) -> Cleanup {
+    let Some(managed) = managed_root() else {
+        return Cleanup::Kept { reason: "no encontré la carpeta de datos de Atic: no toco nada".to_string() };
+    };
+    if worktrees::ensure_inside(&managed, &work.path).is_err() {
+        return Cleanup::Kept { reason: "su worktree está fuera de la carpeta administrada: no lo borro".to_string() };
+    }
+    if work.keep {
+        return Cleanup::Kept { reason: "pediste conservar su worktree (`keep`)".to_string() };
+    }
+    let status = match worktrees::status(&work.path, &work.base_commit) {
+        Ok(status) => status,
+        Err(error) => {
+            return Cleanup::Kept { reason: format!("no pude revisar su worktree ({error}): lo conservo") };
+        }
+    };
+    if status.dirty {
+        let cambios = status.uncommitted.len();
+        let cuantos = if cambios == 1 { "1 cambio".to_string() } else { format!("{cambios} cambios") };
+        return Cleanup::Kept { reason: format!("tiene {cuantos} sin commitear") };
+    }
+    let merged = worktrees::is_ancestor(&work.repo_root, &work.branch, &work.base_commit).unwrap_or(false);
+    if !merged || status.ahead > 0 {
+        let cuantos = if status.ahead == 1 { "1 commit".to_string() } else { format!("{} commits", status.ahead) };
+        return Cleanup::Kept { reason: format!("su rama {} lleva {cuantos} sin fusionar: consérvala o intégrala antes de borrar", work.branch) };
+    }
+    let wt =
+        worktrees::Worktree { path: work.path.clone(), branch: Some(work.branch.clone()), base: work.base_commit.clone(), head: String::new() };
+    match worktrees::cleanup(&work.repo_root, &wt, true) {
+        Ok(()) => Cleanup::Removed { branch: work.branch.clone() },
+        Err(error) => Cleanup::Kept { reason: format!("no pude quitar su worktree ({error}): lo conservo") },
+    }
+}
+
+/// Worktrees administrados cuyo hijo ya no está abierto: `(clave, ruta)`.
+/// Solo detecta y ordena; no borra nada: los marca para el usuario.
+pub fn prune_orphans(live: &HashSet<String>) -> Vec<(String, PathBuf)> {
+    let Some(managed) = managed_root() else {
+        return Vec::new();
+    };
+    let Ok(repos) = std::fs::read_dir(&managed) else {
+        return Vec::new();
+    };
+    let mut orphans = Vec::new();
+    for repo in repos.flatten() {
+        if repo.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(repo.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if child.file_type().is_ok_and(|kind| !kind.is_dir()) {
+                continue;
+            }
+            let key = child.file_name().to_string_lossy().into_owned();
+            if !live.contains(&key) {
+                orphans.push((key, child.path()));
+            }
+        }
+    }
+    orphans.sort();
+    orphans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SIGUIENTE: AtomicU64 = AtomicU64::new(0);
+
+    fn git_ok() -> bool {
+        std::process::Command::new("git").arg("--version").output().is_ok_and(|salida| salida.status.success())
+    }
+
+    /// Corre git en `dir` y exige éxito (para armar el escenario del test).
+    fn gg(dir: &Path, args: &[&str]) {
+        let salida = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("git para el test");
+        assert!(salida.status.success(), "git {args:?} falló: {}", String::from_utf8_lossy(&salida.stderr));
+    }
+
+    /// Un repo git temporal con un commit. Quien lo pide lo borra con
+    /// `limpiar_repo`: nunca se toca un repo real ni los datos del usuario.
+    fn repo_temporal() -> Option<PathBuf> {
+        if !git_ok() {
+            return None;
+        }
+        let n = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("atic-cw-repo-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        gg(&dir, &["init"]);
+        gg(&dir, &["config", "user.name", "Test"]);
+        gg(&dir, &["config", "user.email", "test@localhost"]);
+        std::fs::write(dir.join("base.txt"), "base\n").ok()?;
+        gg(&dir, &["add", "-A"]);
+        gg(&dir, &["commit", "-m", "base"]);
+        Some(dir)
+    }
+
+    /// Borra el repo del test y los worktrees que colgaban de él (con
+    /// `--force`: son todos del test).
+    fn limpiar_repo(dir: &Path) {
+        let raiz = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Ok(lista) = worktrees::list_worktrees(dir) {
+            for info in lista {
+                let ruta = std::fs::canonicalize(&info.path).unwrap_or(info.path.clone());
+                if ruta != raiz {
+                    let _ = worktrees::remove_worktree(dir, &info.path, true);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn request(repo: &Path, hijo: &str) -> WorktreeRequest {
+        WorktreeRequest {
+            parent_cwd: repo.to_path_buf(),
+            parent_key: "c1-runa".into(),
+            child_key: format!("{hijo}-{}", SIGUIENTE.fetch_add(1, Ordering::Relaxed)),
+            label: "revisar pagos".into(),
+            base: None,
+            owns: Vec::new(),
+            keep: false,
+            integrate: Integrate::Manual,
+            explicit_worktree: true,
+        }
+    }
+
+    /// El hijo creado con `build_blocking`, o se salta el test sin git.
+    fn hijo(repo: &Path, hijo: &str) -> Option<(ChildWorktree, PathBuf)> {
+        let built = match build_blocking(&request(repo, hijo)) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            Ok(BuildOutcome::SharedFallback { .. }) => panic!("el repo temporal sí es un repo git"),
+            Err(error) => panic!("no se pudo crear el worktree del test: {error}"),
+        };
+        assert!(built.notes.is_empty(), "{:?}", built.notes);
+        Some((built.child, repo.to_path_buf()))
+    }
+
+    #[test]
+    fn el_aislamiento_por_defecto_es_segun_el_rol() {
+        for role in [None, Some(""), Some("general"), Some("implementation"), Some("implementación"), Some(" GENERAL ")] {
+            assert!(edits_by_default(role), "{role:?}");
+        }
+        for role in [Some("research"), Some("review"), Some("design"), Some("test"), Some("pruebas"), Some("otro")] {
+            assert!(!edits_by_default(role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn los_valores_de_isolation_e_integrate() {
+        assert_eq!(Isolation::parse("worktree"), Some(Isolation::Worktree));
+        assert_eq!(Isolation::parse(" Shared "), Some(Isolation::Shared));
+        assert_eq!(Isolation::parse("WORKTREE"), Some(Isolation::Worktree));
+        assert_eq!(Isolation::parse("aislado"), None);
+        assert_eq!(Isolation::parse(""), None);
+        assert_eq!(Integrate::parse("manual"), Some(Integrate::Manual));
+        assert_eq!(Integrate::parse(" Auto "), Some(Integrate::Auto));
+        assert_eq!(Integrate::parse("siempre"), None);
+        assert_eq!(Integrate::default(), Integrate::Manual);
+    }
+
+    #[test]
+    fn el_solape_de_owns_va_por_contenido() {
+        // Igual, contenida y al revés: solapan.
+        assert!(paths_overlap("apps/x.rs", "apps/x.rs"));
+        assert!(paths_overlap("apps/x.rs", "apps"));
+        assert!(paths_overlap("apps", "apps/x.rs"));
+        assert!(paths_overlap("apps/atic/src/code/git*.rs", "apps/atic/src/code/git.rs"));
+        assert!(paths_overlap("apps/", "apps/x.rs"));
+        assert!(paths_overlap("./apps/x.rs", "apps/x.rs"));
+        // Hermanas o con prefijo a medias: no.
+        assert!(!paths_overlap("apps/x.rs", "apps/y.rs"));
+        assert!(!paths_overlap("apps", "apps-otros"));
+        assert!(!paths_overlap("a", "ab"));
+        // Vacías: nunca.
+        assert!(!paths_overlap("", "apps"));
+        assert!(!paths_overlap("apps", "  "));
+    }
+
+    #[test]
+    fn el_aviso_nombra_al_hermano_y_sus_rutas() {
+        let siblings = vec![("c7-r1".to_string(), vec!["apps/x.rs".to_string(), "docs/otra.md".to_string()])];
+        let notes = overlap_notes(&["apps".to_string()], &siblings);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("c7-r1") && notes[0].contains("apps"), "{}", notes[0]);
+        assert!(overlap_notes(&["otra/cosa".to_string()], &siblings).is_empty());
+        assert!(overlap_notes(&[], &siblings).is_empty());
+        // Más de tres rutas: se cuentan.
+        let many: Vec<String> = (0..5).map(|n| format!("apps/f{n}.rs")).collect();
+        let notes = overlap_notes(&many, &[("c9".to_string(), vec!["apps".to_string()])]);
+        assert!(notes[0].contains("y 3 más"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn el_worktree_vive_bajo_los_datos() {
+        let repo = PathBuf::from("/proyectos/atic");
+        let managed = managed_root().expect("carpeta de datos en tests");
+        let dir = worktree_dir(&repo, "c2-r1").expect("dir");
+        assert!(dir.starts_with(&managed), "{}", dir.display());
+        assert!(dir.ends_with(Path::new("c2-r1")), "{}", dir.display());
+        assert!(dir.to_string_lossy().contains("atic-"), "{}", dir.display());
+        // Determinista: el mismo repo da la misma carpeta.
+        assert_eq!(worktree_dir(&repo, "c2-r1"), worktree_dir(&repo, "c2-r1"));
+    }
+
+    #[test]
+    fn fuera_de_la_carpeta_administrada_no_se_toca() {
+        assert!(ensure_managed(Path::new("/tmp")).is_err());
+        let managed = managed_root().expect("carpeta de datos en tests");
+        std::fs::create_dir_all(&managed).unwrap();
+        assert!(ensure_managed(&managed.join("c2-r1")).is_ok());
+    }
+
+    #[test]
+    fn sin_repo_no_se_inventa_nada() {
+        let fresco = std::env::temp_dir().join(format!("atic-cw-norepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresco);
+        std::fs::create_dir_all(&fresco).unwrap();
+        let mut req = request(&fresco, "hijo");
+        req.explicit_worktree = true;
+        assert!(build_blocking(&req).is_err(), "explícito sin repo es error claro");
+        req.explicit_worktree = false;
+        match build_blocking(&req) {
+            Ok(BuildOutcome::SharedFallback { note }) => assert!(note.contains("compartido"), "{note}"),
+            otro => panic!("sin repo y sin explícito cae a compartido: {otro:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&fresco);
+    }
+
+    #[test]
+    fn crear_desde_el_head_sin_heredar_lo_sucio() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        // El padre deja un cambio sin commitear: el hijo no lo ve, pero se avisa.
+        std::fs::write(repo.join("sucio.txt"), "sucio\n").unwrap();
+        let mut req = request(&repo, "hijo");
+        req.explicit_worktree = false;
+        let built = match build_blocking(&req) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            otro => panic!("el repo temporal sí aísla: {otro:?}"),
+        };
+        assert!(built.notes.iter().any(|note| note.contains("sin commitear")), "{:?}", built.notes);
+        assert!(built.child.branch.starts_with("atic/c1-runa/"), "{}", built.child.branch);
+        assert_eq!(built.child.base_commit, worktrees::head_commit(&repo).unwrap());
+        assert!(built.child.path.join("base.txt").is_file());
+        assert!(!built.child.path.join("sucio.txt").exists(), "lo sucio del padre no se hereda");
+        // Limpieza: el worktree es del test.
+        let _ = worktrees::remove_worktree(&repo, &built.child.path, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn una_base_que_no_existe_es_error() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let mut req = request(&repo, "hijo");
+        req.base = Some("rama-que-no-existe".into());
+        assert!(build_blocking(&req).is_err());
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn al_terminar_hace_commit_de_seguridad() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "hijo") else {
+            return;
+        };
+        std::fs::write(child.path.join("trabajo.txt"), "listo\n").unwrap();
+        std::fs::write(child.path.join("otro.txt"), "otro\n").unwrap();
+        let done = finish_child(&child, "revisar pagos");
+        assert!(done.auto_committed);
+        assert!(done.auto_hash.is_some());
+        assert_eq!(done.ahead, 1);
+        assert_eq!(done.files_total, 2);
+        assert!(done.files.contains(&PathBuf::from("trabajo.txt")));
+        assert!(done.summary.contains(child.branch.as_str()), "{}", done.summary);
+        assert!(done.summary.contains("commit automático"), "{}", done.summary);
+        // Ya no tiene nada sin commitear, pero sí un commit sin fusionar: se conserva.
+        match cleanup_child(&child) {
+            Cleanup::Kept { reason } => assert!(reason.contains("sin fusionar"), "{reason}"),
+            otro => panic!("con un commit propio se conserva: {otro:?}"),
+        }
+        assert!(child.path.is_dir());
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn limpio_se_borra_y_con_commits_se_conserva() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        // Limpio y fusionado (igual a la base): se borra con su rama.
+        let Some((limpio, _)) = hijo(&repo, "limpio") else {
+            return;
+        };
+        assert!(matches!(cleanup_child(&limpio), Cleanup::Removed { .. }));
+        assert!(!limpio.path.exists());
+        assert!(!worktrees::branch_exists(&repo, &limpio.branch).unwrap());
+        // Con un commit propio: se conserva el worktree y la rama, y se avisa.
+        let Some((sucio, _)) = hijo(&repo, "sucio") else {
+            return;
+        };
+        std::fs::write(sucio.path.join("cambio.txt"), "cambio\n").unwrap();
+        worktrees::commit_all(&sucio.path, "cambio del hijo").unwrap();
+        match cleanup_child(&sucio) {
+            Cleanup::Kept { reason } => assert!(reason.contains("sin fusionar"), "{reason}"),
+            otro => panic!("con commits se conserva: {otro:?}"),
+        }
+        assert!(sucio.path.is_dir());
+        assert!(worktrees::branch_exists(&repo, &sucio.branch).unwrap());
+        let _ = worktrees::remove_worktree(&repo, &sucio.path, true);
+        let _ = worktrees::delete_branch(&repo, &sucio.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn con_keep_no_se_toca_nada() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let mut req = request(&repo, "hijo");
+        req.keep = true;
+        let child = match build_blocking(&req) {
+            Ok(BuildOutcome::Worktree(built)) => built.child,
+            otro => panic!("el repo temporal sí aísla: {otro:?}"),
+        };
+        assert!(matches!(cleanup_child(&child), Cleanup::Kept { .. }));
+        assert!(child.path.is_dir(), "con keep no se borra nada");
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn los_huerfanos_se_listan_sin_borrarse() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "huerfano") else {
+            return;
+        };
+        let key = child.path.file_name().unwrap().to_string_lossy().into_owned();
+        let fuera: HashSet<String> = HashSet::new();
+        let hallados = prune_orphans(&fuera);
+        assert!(hallados.iter().any(|(k, _)| k == &key), "{hallados:?}");
+        assert!(child.path.is_dir(), "listar no borra");
+        let dentro: HashSet<String> = [key.clone()].into_iter().collect();
+        assert!(!prune_orphans(&dentro).iter().any(|(k, _)| k == &key));
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn el_worktree_viaja_en_json() {
+        let child = ChildWorktree {
+            repo_root: PathBuf::from("/r"),
+            path: PathBuf::from("/d/worktrees/r-1234abcd/c2-r1"),
+            branch: "atic/c1/c2-tema".into(),
+            base_commit: "abc123".into(),
+            owns: vec!["apps/x.rs".into()],
+            keep: true,
+            integrate: Integrate::Auto,
+        };
+        let json = serde_json::to_value(&child).unwrap();
+        assert_eq!(json["integrate"], "auto");
+        let back: ChildWorktree = serde_json::from_value(json).unwrap();
+        assert_eq!(back, child);
+        // Sin los opcionales, valen sus defectos (tags de antes de esta fase).
+        let viejo = serde_json::json!({ "repo_root": "/r", "path": "/d", "branch": "b", "base_commit": "c" });
+        let back: ChildWorktree = serde_json::from_value(viejo).unwrap();
+        assert!(back.owns.is_empty() && !back.keep && back.integrate == Integrate::Manual);
+    }
+}

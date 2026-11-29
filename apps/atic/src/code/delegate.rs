@@ -17,7 +17,7 @@
 //! aprobarlos solo si su propio modo ya no pregunta (`parent_may_allow`); y ningún hijo
 //! deja hacer más que su padre, sea Claude o un agente ACP (`capped_mode`, `capped_acp_mode`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -29,9 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::{AcpConfig, AcpOption, Chat};
+use super::child_worktree::{ChildWorktree, Integrate, IsolateOpts, Isolation};
 use super::config::{ModelMode, ModelPrefs, ModelRef};
 use super::hub::{self, Caller, HubCall, HubFault, HubReply};
-use super::{acp, loose_dir, CodeView, LOOSE};
+use super::{acp, child_worktree, loose_dir, CodeView, LOOSE};
 use crate::i18n::tf;
 
 /// Lo que se le explica a cada agente de Atic Code sobre los subagentes.
@@ -49,7 +50,8 @@ Las tareas comunes no necesitan estas herramientas.
 - Cada revisión o re-chequeo nuevo es un `atic_delegate` nuevo, con el encargo, los hallazgos y las objeciones. Los arreglos chicos que salgan de una revisión, hazlos tú. Si te piden seguir sin un delegado, o con menos, corta los que sobran con `atic_cancel`.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
 - Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).
-- Cuando un subagente termine y ya no lo necesites, ciérralo con `atic_close` (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con `atic_prompt` y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar).";
+- Cuando un subagente termine y ya no lo necesites, ciérralo con `atic_close` (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con `atic_prompt` y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar).
+- Si tu encargo dice que trabajas aislado en tu worktree y rama: quédate en tu carpeta, no cambies de rama ni toques `main`/`dev` ni ramas `atic/…` ajenas, y no hagas push jamás. Al terminar deja tu trabajo commiteado en tu rama con un mensaje claro, y tu última respuesta dice qué archivos tocaste y en qué rama quedaron. Tu padre puede declarar `owns` (las rutas de cada hijo): si otro hijo declara las tuyas, coordinen. Si trabajas compartido en su carpeta (solo lectura), no escribas nada: mira y responde.";
 
 /// El nombre del servidor MCP en cada conversación (Claude ve `mcp__atic__…`).
 const SERVER: &str = "atic";
@@ -269,6 +271,11 @@ pub struct Delegation {
     pub waiters: Vec<(u64, mpsc::Sender<HubReply>)>,
     /// El resultado del último turno terminado.
     pub last: Option<Value>,
+    /// Las rutas que el padre declaró para este hijo (`owns`): si se solapan
+    /// con las de un hermano, se avisa pero no se bloquea.
+    pub owns: Vec<String>,
+    /// Su worktree y rama aislados, si delegó con aislamiento.
+    pub worktree: Option<ChildWorktree>,
 }
 
 impl Delegation {
@@ -293,6 +300,8 @@ impl Delegation {
             wake: self.wake,
             started_ms: now.saturating_sub(self.started.elapsed().as_millis() as u64),
             last: self.last.clone(),
+            owns: self.owns.clone(),
+            worktree: self.worktree.clone(),
         };
         serde_json::to_value(tag).unwrap_or(Value::Null)
     }
@@ -314,6 +323,8 @@ impl Delegation {
             wake: tag.wake,
             waiters: Vec::new(),
             last: tag.last,
+            owns: tag.owns,
+            worktree: tag.worktree,
         })
     }
 }
@@ -340,6 +351,12 @@ struct DelegationTag {
     started_ms: u64,
     #[serde(default)]
     last: Option<Value>,
+    /// Las rutas declaradas (`owns`) y el worktree del hijo: el registro
+    /// reconoce los worktrees vivos al reabrir, sin crearlos ni borrarlos.
+    #[serde(default)]
+    owns: Vec<String>,
+    #[serde(default)]
+    worktree: Option<ChildWorktree>,
 }
 
 fn unix_millis() -> u64 {
@@ -1112,6 +1129,16 @@ struct DelegateBody {
     /// Cómo va a trabajar el hijo con backend `auto` (`plan`, `patch`, `review`, `apply`):
     /// refina los predeterminados del modo vigente. Con un backend explícito se ignora.
     kind: Option<String>,
+    /// Aislamiento pedido (`worktree` o `shared`); sin valor, según el rol.
+    isolation: Option<String>,
+    /// Rutas que el hijo declara poseer (para avisar choques con sus hermanos).
+    owns: Option<Vec<String>>,
+    /// Rama o commit de partida del worktree; sin valor, el HEAD del padre.
+    base: Option<String>,
+    /// Conservar el worktree al cerrar, sin tocarlo.
+    keep: Option<bool>,
+    /// Integración pedida (`manual` o `auto`); la fusión es de otra fase.
+    integrate: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1163,11 +1190,89 @@ struct RenameBody {
     label: String,
 }
 
+// --- Aislamiento en worktrees ------------------------------------------------------------
+
+// Lo validado de `isolation`/`owns`/`base`/`keep`/`integrate` en el cuerpo de
+// `/v1/delegate` (y `/v1/spawn`, que comparten `DelegateBody`).
+fn parse_isolate_opts(request: &DelegateBody) -> Result<IsolateOpts, HubFault> {
+    let isolation = match request.isolation.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(text) => Some(
+            Isolation::parse(text).ok_or_else(|| bad_request(format!("`isolation` es «{text}»: usa «worktree» o «shared»")))?,
+        ),
+    };
+    let integrate = match request.integrate.as_deref().map(str::trim) {
+        None | Some("") => Integrate::Manual,
+        Some(text) => Integrate::parse(text).ok_or_else(|| bad_request(format!("`integrate` es «{text}»: usa «manual» o «auto»")))?,
+    };
+    let mut owns = Vec::new();
+    if let Some(declared) = request.owns.as_ref() {
+        for own in declared {
+            let own = own.trim();
+            if own.is_empty() {
+                return Err(bad_request("`owns` trae una ruta vacía: quítala o escribe la ruta que declara el hijo"));
+            }
+            owns.push(own.to_string());
+        }
+    }
+    let base = request.base.as_deref().map(str::trim).filter(|base| !base.is_empty()).map(str::to_string);
+    Ok(IsolateOpts { isolation, owns, base, keep: request.keep.unwrap_or(false), integrate })
+}
+
+/// Lo decidido para un hijo: aislamiento o carpeta compartida (con su aviso).
+#[derive(Debug)]
+enum IsolatePlan {
+    Worktree,
+    Shared { note: Option<String> },
+}
+
+/// Aislamiento explícito o por defecto según el rol; `cwd` pedido manda
+/// compartido (o error si se pidió worktree a la vez).
+fn plan_isolation(opts: &IsolateOpts, role: Option<&str>, cwd_requested: bool) -> Result<IsolatePlan, HubFault> {
+    if cwd_requested && opts.isolation == Some(Isolation::Worktree) {
+        return Err(bad_request(
+            "pediste `cwd` e `isolation: \"worktree\"` a la vez: el hijo aislado trabaja en su propio worktree; quita `cwd` o pide `isolation: \"shared\"`",
+        ));
+    }
+    match opts.isolation {
+        Some(Isolation::Worktree) => Ok(IsolatePlan::Worktree),
+        Some(Isolation::Shared) => {
+            let note = child_worktree::edits_by_default(role)
+                .then(|| "compartes la carpeta con tu padre: coordinen los archivos para no pisarse".to_string());
+            Ok(IsolatePlan::Shared { note })
+        }
+        None if !cwd_requested && child_worktree::edits_by_default(role) => Ok(IsolatePlan::Worktree),
+        None => Ok(IsolatePlan::Shared { note: None }),
+    }
+}
+
+/// Avisos de `owns` solapados con los hermanos vivos del mismo padre.
+fn overlap_warnings(chats: &[Chat], queued: &[(String, String)], parent: &str, owns: &[String]) -> Vec<String> {
+    if owns.is_empty() {
+        return Vec::new();
+    }
+    let siblings: Vec<(String, Vec<String>)> = chats
+        .iter()
+        .filter(|c| c.delegation.as_ref().is_some_and(|d| d.parent == parent))
+        .filter(|c| c.live || queued.iter().any(|(key, _)| key == &c.key))
+        .filter_map(|c| c.delegation.as_ref().map(|d| (c.key.clone(), d.owns.clone())))
+        .collect();
+    child_worktree::overlap_notes(owns, &siblings)
+}
+
 // --- Atic Code ---------------------------------------------------------------------------
 
 impl CodeView {
     /// Enciende el hub y atiende sus pedidos en el hilo de la ventana.
     pub(super) fn start_hub(&mut self, cx: &mut Context<Self>) {
+        // Worktrees de subagentes que quedaron sin hijo (la pill se cerró sin
+        // ellos): se avisan una vez, no se borran solos. Con espera para que
+        // las conversaciones retomadas ya estén de vuelta.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            let _ = this.update(cx, |view, cx| view.note_orphan_worktrees(cx));
+        })
+        .detach();
         let Some((server, mut calls)) = hub::start() else {
             return;
         };
@@ -1213,6 +1318,21 @@ impl CodeView {
         let answer = answer.unwrap_or_else(|| Err(HubFault::new("not_found", format!("no existe la ruta {method} {path}"))));
         let _ = reply.send(answer);
         cx.notify();
+    }
+
+    /// Avisa de los worktrees administrados cuyo hijo ya no está (quedaron de
+    /// una pill anterior): los marca para el usuario sin borrarlos solos.
+    fn note_orphan_worktrees(&mut self, cx: &mut Context<Self>) {
+        let live: HashSet<String> = self.chats.iter().map(|c| c.key.clone()).collect();
+        let orphans = child_worktree::prune_orphans(&live);
+        if orphans.is_empty() {
+            return;
+        }
+        tracing::info!(count = orphans.len(), "atic code: worktrees huérfanos de subagentes");
+        let names =
+            orphans.iter().take(3).map(|(key, path)| format!("{key} en {}", path.display())).collect::<Vec<_>>().join("; ");
+        let more = if orphans.len() > 3 { format!(" y {} más", orphans.len() - 3) } else { String::new() };
+        self.show_toast(format!("Quedaron {} worktrees de subagentes sin hijo ({names}{more}): consérvalos o bórralos a mano", orphans.len()), cx);
     }
 
     fn hub_agents(&self) -> Value {
@@ -1375,6 +1495,51 @@ impl CodeView {
         }
     }
 
+    /// Dónde trabaja el padre y quién es, sin crear nada: para reservar el
+    /// worktree del hijo antes de abrirlo (falla antes de tocar el disco).
+    /// Es lo mismo que mira `create_child`; él lo vuelve a mirar al crear.
+    fn worktree_context(&self, caller: &Caller, request: &DelegateBody, queue: bool) -> Result<(PathBuf, String), HubFault> {
+        let parent = match caller {
+            Caller::Session(key) => self.chats.iter().find(|c| &c.key == key),
+            Caller::External => None,
+        };
+        let Some(chat) = parent else {
+            if !matches!(caller, Caller::External) {
+                return Err(HubFault::new("not_found", "la conversación que delega ya no está abierta en Atic Code"));
+            }
+            if request.depth >= MAX_DEPTH {
+                return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
+            }
+            let place = self.workspaces.active().and_then(|w| w.main().cloned().map(|cwd| (w.id, cwd))).or_else(|| loose_dir().map(|dir| (LOOSE, dir)));
+            let Some((_, cwd)) = place else {
+                return Err(bad_request("Atic Code no tiene una carpeta donde abrir la tarea: abre un proyecto"));
+            };
+            return Ok((cwd, external_id(request.parent.as_deref())));
+        };
+        let depth = chat.delegation.as_ref().map_or(0, |d| d.depth as u64);
+        if depth >= MAX_DEPTH {
+            return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
+        }
+        let parent_id = chat.key.clone();
+        let working = self.chats.iter().filter(|c| c.busy && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id)).count();
+        let waiting = self.queued_children.iter().filter(|(queued, _)| self.chats.iter().any(|c| c.key == *queued && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id))).count();
+        if working >= self.configs.subagent_limit() || waiting > 0 {
+            if !queue {
+                return Err(HubFault::new(
+                    "too_many_children",
+                    format!("ya tienes {working} subagentes trabajando: espera sus resultados o corta alguno con atic_cancel"),
+                ));
+            }
+            if waiting >= MAX_QUEUED {
+                return Err(HubFault::new(
+                    "queue_full",
+                    format!("ya tienes {waiting} subagentes esperando un cupo: espera sus resultados o corta alguno con atic_cancel"),
+                ));
+            }
+        }
+        Ok((chat.cwd.clone(), parent_id))
+    }
+
     /// Crea la conversación hija (sin mandarle nada todavía). Va en el espacio y la
     /// carpeta del padre; no cambia la conversación a la vista. Quién es el padre lo dice
     /// el token del pedido (`caller`), no su cuerpo.
@@ -1382,6 +1547,21 @@ impl CodeView {
     /// Con el tope de subagentes lleno: `queue` deja al hijo esperando un cupo (el `bool` que
     /// devuelve dice que quedó en cola; `start_queued` lo arranca) y, sin `queue`, falla.
     fn create_child(&mut self, request: &DelegateBody, caller: &Caller, queue: bool) -> Result<(String, bool, Option<String>), HubFault> {
+        self.create_child_with(request, caller, queue, None, None)
+    }
+
+    /// Como `create_child`, pero con la clave ya reservada y el worktree ya
+    /// creado (lo arman `hub_delegate` en segundo plano y `hub_spawn` en el
+    /// acto): el hijo trabaja en su rama sin pisar a los demás. Sin
+    /// `prebuilt`, comparte la carpeta del padre como hoy.
+    fn create_child_with(
+        &mut self,
+        request: &DelegateBody,
+        caller: &Caller,
+        queue: bool,
+        key: Option<String>,
+        prebuilt: Option<child_worktree::WorktreeBuilt>,
+    ) -> Result<(String, bool, Option<String>), HubFault> {
         let decides = self.configs.orchestrator_decides;
         let parent = match caller {
             Caller::Session(key) => {
@@ -1413,6 +1593,8 @@ impl CodeView {
         };
         let external = parent.is_none();
         let parent_session = parent.and_then(|chat| chat.session_id.clone());
+        // El aislamiento pedido, validado antes de mirar agentes o modelos.
+        let opts = parse_isolate_opts(request)?;
         if depth >= MAX_DEPTH {
             return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
         }
@@ -1493,6 +1675,8 @@ impl CodeView {
             &effort_ok,
         );
         let mut notes: Vec<String> = note.into_iter().collect();
+        // Rutas que dice poseer y ya declara un hermano vivo: se avisa, no se bloquea.
+        notes.extend(overlap_warnings(&self.chats, &self.queued_children, &parent_id, &opts.owns));
         // Lo que vino del predeterminado (no del pedido): si no sirve, se ignora en vez de fallar.
         let wanted_empty = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().is_empty();
         let model_from_pref = wanted_empty(&request.model) && !eff.model.trim().is_empty();
@@ -1536,6 +1720,26 @@ impl CodeView {
             }
             cwd = dir;
         }
+        // Aislamiento en su propio worktree: el hijo trabaja en su rama sin
+        // pisar a los demás. `prebuilt` lo creó quien delegó antes de abrir el
+        // chat; como ya pasó `cwd_allowed`, aquí solo se confirma.
+        let mut worktree: Option<ChildWorktree> = None;
+        if let Some(built) = prebuilt {
+            if request.cwd.as_deref().map(str::trim).is_some_and(|dir| !dir.is_empty()) {
+                return Err(bad_request(
+                    "pediste `cwd` e `isolation: \"worktree\"` a la vez: el hijo aislado trabaja en su propio worktree; quita `cwd` o pide `isolation: \"shared\"`",
+                ));
+            }
+            let path = child_worktree::ensure_managed(&built.child.path)
+                .map_err(|message| HubFault::new("worktree_failed", message))?;
+            cwd = path;
+            let probe = unique_paths(roots.iter().map(|root| real_path(root)).collect());
+            if !cwd_allowed(&real_path(&cwd), &probe) {
+                return Err(HubFault::new("worktree_failed", format!("su worktree «{}» quedó fuera del proyecto: no lo abro a medias", cwd.display())));
+            }
+            notes.extend(built.notes);
+            worktree = Some(built.child);
+        }
         // Lo pedido para el hijo, si no deja hacer más que su padre.
         let ceiling = capped_mode(request.permission_mode.as_deref(), &ceiling);
         let model = (!eff.model.trim().is_empty()).then(|| eff.model.trim().to_string());
@@ -1558,7 +1762,7 @@ impl CodeView {
             },
             _ => None,
         };
-        let key = self.new_key();
+        let key = key.unwrap_or_else(|| self.new_key());
         let mut chat = Chat::new(key.clone(), workspace, cwd);
         chat.acp = cli;
         match cli {
@@ -1675,6 +1879,8 @@ impl CodeView {
             wake: false,
             waiters: Vec::new(),
             last: None,
+            owns: opts.owns.clone(),
+            worktree,
         });
         self.chats.push(chat);
         let note = (!notes.is_empty()).then(|| notes.join("; "));
@@ -1853,6 +2059,66 @@ impl CodeView {
             let _ = reply.send(Err(bad_request("falta `text`: el encargo para el subagente")));
             return;
         }
+        let opts = match parse_isolate_opts(&request) {
+            Ok(opts) => opts,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let cwd_requested = request.cwd.as_deref().is_some_and(|dir| !dir.trim().is_empty());
+        let plan = match plan_isolation(&opts, request.role.as_deref(), cwd_requested) {
+            Ok(plan) => plan,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        if let IsolatePlan::Shared { note } = plan {
+            self.start_shared_delegate(request, caller, reply, note, cx);
+            return;
+        }
+        // Con aislamiento, el worktree se crea fuera del hilo de la interfaz
+        // antes de abrir al hijo (si falla, no queda ningún hijo a medias).
+        let (parent_cwd, parent_id) = match self.worktree_context(caller, &request, true) {
+            Ok(context) => context,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let child_key = self.new_key();
+        let caller = caller.clone();
+        let build = child_worktree::WorktreeRequest {
+            parent_cwd,
+            parent_key: parent_id,
+            child_key: child_key.clone(),
+            label: first_words(&request.text),
+            base: opts.base.clone(),
+            owns: opts.owns.clone(),
+            keep: opts.keep,
+            integrate: opts.integrate,
+            explicit_worktree: opts.isolation == Some(Isolation::Worktree),
+        };
+        let scan = cx.background_executor().spawn(async move { child_worktree::build_blocking(&build) });
+        cx.spawn(async move |this, cx| {
+            let built = scan.await;
+            let _ = this.update(cx, |view, cx| view.finish_isolated_delegate(request, caller, reply, child_key, built, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Un hijo compartido (o con aislamiento por defecto sin repo git): se crea
+    /// y arranca como hoy, con su aviso si corresponde.
+    fn start_shared_delegate(
+        &mut self,
+        request: DelegateBody,
+        caller: &Caller,
+        reply: mpsc::Sender<HubReply>,
+        fallback_note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let (key, queued, note) = match self.create_child(&request, caller, true) {
             Ok(created) => created,
             Err(fault) => {
@@ -1860,19 +2126,93 @@ impl CodeView {
                 return;
             }
         };
+        let note = match (note, fallback_note) {
+            (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+            (note, fallback) => note.or(fallback),
+        };
+        self.begin_child_turn(&key, queued, &request, caller, note, reply, cx);
+    }
+
+    /// El hijo ya está creado: se arranca su turno (o queda en cola) y se
+    /// contesta el pedido, con el texto de su aislamiento si lo tiene.
+    fn begin_child_turn(
+        &mut self,
+        key: &str,
+        queued: bool,
+        request: &DelegateBody,
+        caller: &Caller,
+        note: Option<String>,
+        reply: mpsc::Sender<HubReply>,
+        cx: &mut Context<Self>,
+    ) {
         let external = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).is_some_and(|d| d.external);
         // Sin una conversación padre no hay a quién despertar: se espera sí o sí.
         let wait = (external || request.mode.as_deref() == Some("wait")).then(|| wait_for(request.wait_s));
         // Quién la pidió: de fuera (el token de `hub.json`) no hay madre a la que mostrarla
         // ni despertar, y la respuesta espera al hijo.
         tracing::info!(key = %key, backend = ?request.backend, caller = ?caller, external, queued, "atic code: tarea delegada");
-        let text = role_prefix(request.role.as_deref(), &request.text);
+        let text = self.child_start_text(key, request.role.as_deref(), &request.text);
         if queued {
-            self.queued_children.push((key.clone(), text));
+            self.queued_children.push((key.to_string(), text));
         } else {
-            self.start_child_turn(&key, text, cx);
+            self.start_child_turn(key, text, cx);
         }
-        self.answer_started(&key, wait, note, reply, cx);
+        self.answer_started(key, wait, note, reply, cx);
+    }
+
+    /// El encargo como lo recibe el hijo: con su rol delante y, si va aislado,
+    /// con su worktree y su rama (para que commitee ahí y no toque otras).
+    fn child_start_text(&self, key: &str, role: Option<&str>, text: &str) -> String {
+        let base = role_prefix(role, text);
+        let Some(work) = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.as_ref())
+        else {
+            return base;
+        };
+        let corta = work.base_commit.get(..7).unwrap_or(&work.base_commit);
+        format!(
+            "Trabajas aislado en «{}» (rama {}, base {}). Commitea tu trabajo al terminar y no hagas push ni toques otras ramas.\n\n{base}",
+            work.path.display(),
+            work.branch,
+            corta
+        )
+    }
+
+    /// Terminó de crearse el worktree en segundo plano: se abre al hijo con él
+    /// (o compartido si no había repo), o se contesta el error sin hijo a medias.
+    fn finish_isolated_delegate(
+        &mut self,
+        request: DelegateBody,
+        caller: Caller,
+        reply: mpsc::Sender<HubReply>,
+        child_key: String,
+        built: Result<child_worktree::BuildOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prebuilt = match built {
+            Err(message) => {
+                let _ = reply.send(Err(HubFault::new("worktree_failed", message)));
+                return;
+            }
+            Ok(child_worktree::BuildOutcome::SharedFallback { note }) => {
+                self.start_shared_delegate(request, &caller, reply, Some(note), cx);
+                return;
+            }
+            Ok(child_worktree::BuildOutcome::Worktree(built)) => Some(built),
+        };
+        let created = self.create_child_with(&request, &caller, true, Some(child_key), prebuilt.clone());
+        let (key, queued, note) = match created {
+            Ok(created) => created,
+            Err(fault) => {
+                // El worktree quedó recién creado y sin estrenar: se quita para
+                // no dejar basura (si no se puede, queda para `prune_orphans`).
+                if let Some(built) = prebuilt {
+                    let _ = child_worktree::cleanup_child(&built.child);
+                }
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        self.begin_child_turn(&key, queued, &request, &caller, note, reply, cx);
     }
 
     /// Otro turno a un hijo que ya existe (solo su padre o un ancestro).
@@ -1904,6 +2244,12 @@ impl CodeView {
         }
         let queued = self.queued_children.iter().any(|(key, _)| *key == request.session);
         let chat = self.owned_mut(caller, &request.session)?;
+        // Un hijo aislado sin su worktree (se cerró o se borró) ya no puede trabajar.
+        if let Some(work) = chat.delegation.as_ref().and_then(|d| d.worktree.clone()) {
+            if !work.path.is_dir() {
+                return Err(bad_request(format!("su worktree «{}» ya no existe: delega de nuevo si lo necesitas", work.path.display())));
+            }
+        }
         let external = chat.delegation.as_ref().is_some_and(|d| d.external);
         if queued {
             return Err(HubFault::new("busy", "el subagente sigue en cola esperando un cupo: espera su resultado o córtalo con atic_cancel"));
@@ -2001,6 +2347,7 @@ impl CodeView {
         self.drop_queued(&request.session);
         let chat = self.owned_mut(caller, &request.session)?;
         let live = chat.live;
+        let worktree = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
         let Some(delegation) = chat.delegation.as_mut() else {
             return Err(HubFault::new("not_found", "no hay una tarea delegada con esa clave"));
         };
@@ -2015,7 +2362,20 @@ impl CodeView {
         }
         // Cerrar a un hijo que trabajaba libera su cupo.
         self.start_queued(cx);
-        Ok(json!({ "session": request.session, "status": "closed" }))
+        // El worktree se quita solo si no tiene trabajo sin fusionar; si lo
+        // hay, se conserva y se avisa. Jamás `--force` automático.
+        let mut closed = json!({ "session": request.session, "status": "closed" });
+        if let Some(work) = worktree {
+            match child_worktree::cleanup_child(&work) {
+                child_worktree::Cleanup::Removed { branch } => {
+                    tracing::debug!(branch = %branch, "atic code: worktree del subagente borrado");
+                }
+                child_worktree::Cleanup::Kept { reason } => {
+                    closed["note"] = json!(format!("se conserva su worktree en «{}»: {}", work.path.display(), reason));
+                }
+            }
+        }
+        Ok(closed)
     }
 
     /// Quien delegó contesta un permiso de su hijo (solo su padre o un ancestro): puede
@@ -2054,8 +2414,47 @@ impl CodeView {
     /// Crea el hijo sin mandarle nada; el primer turno va con `atic_prompt`.
     fn hub_spawn(&mut self, body: Value, caller: &Caller) -> HubReply {
         let request: DelegateBody = parse(body)?;
-        let (key, _, _) = self.create_child(&request, caller, false)?;
-        Ok(json!({ "session": key }))
+        let opts = parse_isolate_opts(&request)?;
+        let cwd_requested = request.cwd.as_deref().is_some_and(|dir| !dir.trim().is_empty());
+        match plan_isolation(&opts, request.role.as_deref(), cwd_requested)? {
+            IsolatePlan::Shared { .. } => {
+                let (key, _, _) = self.create_child(&request, caller, false)?;
+                Ok(json!({ "session": key }))
+            }
+            IsolatePlan::Worktree => {
+                // `spawn` contesta en el acto: el worktree se crea aquí mismo
+                // (un solo `git worktree add`); si falla, no queda ningún hijo.
+                let (parent_cwd, parent_id) = self.worktree_context(caller, &request, false)?;
+                let child_key = self.new_key();
+                let build = child_worktree::WorktreeRequest {
+                    parent_cwd,
+                    parent_key: parent_id,
+                    child_key: child_key.clone(),
+                    label: first_words(&request.text),
+                    base: opts.base.clone(),
+                    owns: opts.owns.clone(),
+                    keep: opts.keep,
+                    integrate: opts.integrate,
+                    explicit_worktree: opts.isolation == Some(Isolation::Worktree),
+                };
+                match child_worktree::build_blocking(&build) {
+                    Err(message) => Err(HubFault::new("worktree_failed", message)),
+                    Ok(child_worktree::BuildOutcome::SharedFallback { .. }) => {
+                        let (key, _, _) = self.create_child(&request, caller, false)?;
+                        Ok(json!({ "session": key }))
+                    }
+                    Ok(child_worktree::BuildOutcome::Worktree(built)) => {
+                        match self.create_child_with(&request, caller, false, Some(child_key), Some(built.clone())) {
+                            Ok((key, _, _)) => Ok(json!({ "session": key })),
+                            Err(fault) => {
+                                let _ = child_worktree::cleanup_child(&built.child);
+                                Err(fault)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Un trozo de la última respuesta del hijo, sin darle otro turno: lo que `atic_delegate`
@@ -2087,6 +2486,9 @@ impl CodeView {
         unwatch(key, None);
         let mut reply = clip_reply(&chat.last_reply());
         let title = chat.title.clone();
+        // El commit de seguridad y el estado de su worktree (si va aislado):
+        // se clona para no retener el préstamo durante los `git`.
+        let isolated = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
         let Some(delegation) = chat.delegation.as_mut() else {
             return;
         };
@@ -2098,7 +2500,18 @@ impl CodeView {
                 reply = format!("Error: {reason}");
             }
         }
-        let result = outcome(key, &delegation.backend, ended.as_str(), &reply, None, delegation.started.elapsed(), Vec::new());
+        let mut result = outcome(key, &delegation.backend, ended.as_str(), &reply, None, delegation.started.elapsed(), Vec::new());
+        // Hijo aislado: commit de seguridad si dejó cambios, y su estado para
+        // el padre y el usuario (rama, carpeta, adelante, archivos, auto o no).
+        if let Some(work) = isolated {
+            let done = child_worktree::finish_child(&work, &title);
+            if !done.summary.is_empty() {
+                reply = if reply.trim().is_empty() { done.summary.clone() } else { format!("{reply}\n\n{}", done.summary) };
+                result["text"] = json!(reply);
+            }
+            result["worktree"] =
+                json!({ "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total, "auto_commit": done.auto_committed });
+        }
         delegation.last = Some(result.clone());
         let mut delivered = false;
         for (_, waiter) in delegation.waiters.drain(..) {
@@ -2121,6 +2534,21 @@ impl CodeView {
         let pending = self.chats.iter().any(|c| c.key == key && c.delegation.as_ref().is_some_and(Delegation::pending));
         if pending {
             self.delegate_finished(key, Ended::Failed, None, cx);
+        }
+        // Lo que quedó en su worktree se conserva si no está fusionado; si no,
+        // se quita. Solo se anota: el padre ya recibió su rama y su carpeta.
+        if let Some(note) = self.cleanup_child_worktree(key) {
+            tracing::info!(key = %key, "{note}");
+        }
+    }
+
+    /// Quita el worktree del hijo si ya no tiene trabajo sin fusionar (nunca
+    /// con `--force`): lo sin fusionar se conserva y se avisa con el motivo.
+    fn cleanup_child_worktree(&mut self, key: &str) -> Option<String> {
+        let work = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone())?;
+        match child_worktree::cleanup_child(&work) {
+            child_worktree::Cleanup::Removed { .. } => None,
+            child_worktree::Cleanup::Kept { reason } => Some(format!("se conserva su worktree en «{}»: {}", work.path.display(), reason)),
         }
     }
 
@@ -2879,6 +3307,8 @@ mod tests {
             wake: true,
             waiters: Vec::new(),
             last: None,
+            owns: Vec::new(),
+            worktree: None,
         };
         let tag = delegation.to_tag();
         // Viaja como JSON (el daemon lo guarda tal cual).
@@ -2892,6 +3322,137 @@ mod tests {
         assert!(back.started.elapsed() >= Duration::from_secs(29));
         assert!(Delegation::from_tag(&Value::Null).is_none());
         assert!(Delegation::from_tag(&json!({ "parent": "c1" })).is_none(), "sin backend no se entiende");
+    }
+
+    /// El cuerpo con los campos nuevos y sin ellos.
+    fn cuerpo(body: DelegateBody) -> IsolateOpts {
+        parse_isolate_opts(&body).expect("cuerpo válido para el test")
+    }
+
+    #[test]
+    fn los_campos_nuevos_se_validan() {
+        // Sin ellos, todo como hoy.
+        let vacio = cuerpo(DelegateBody { text: "hola".into(), ..Default::default() });
+        assert_eq!(vacio, IsolateOpts { isolation: None, owns: Vec::new(), base: None, keep: false, integrate: Integrate::Manual });
+        // Con ellos, validados y recortados.
+        let lleno = cuerpo(DelegateBody {
+            isolation: Some(" worktree ".into()),
+            owns: Some(vec!["apps/x.rs".into()]),
+            base: Some(" dev ".into()),
+            keep: Some(true),
+            integrate: Some("auto".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            lleno,
+            IsolateOpts {
+                isolation: Some(Isolation::Worktree),
+                owns: vec!["apps/x.rs".to_string()],
+                base: Some("dev".to_string()),
+                keep: true,
+                integrate: Integrate::Auto
+            }
+        );
+        // Lo desconocido y lo vacío son error claro.
+        assert!(parse_isolate_opts(&DelegateBody { isolation: Some("aislado".into()), ..Default::default() }).is_err());
+        assert!(parse_isolate_opts(&DelegateBody { integrate: Some("siempre".into()), ..Default::default() }).is_err());
+        assert!(parse_isolate_opts(&DelegateBody { owns: Some(vec!["apps/x.rs".into(), "  ".into()]), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn el_plan_baja_al_worktree_segun_rol_y_pedido() {
+        let por_defecto = |role: Option<&str>| plan_isolation(&cuerpo(DelegateBody::default()), role, false);
+        // Explícito manda, incluso con rol de solo lectura.
+        assert!(matches!(
+            plan_isolation(&cuerpo(DelegateBody { isolation: Some("worktree".into()), ..Default::default() }), Some("research"), false),
+            Ok(IsolatePlan::Worktree)
+        ));
+        // Compartido explícito con rol que edita: avisa que pisa archivos.
+        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), None, false) {
+            Ok(IsolatePlan::Shared { note }) => assert!(note.as_ref().is_some_and(|note| note.contains("coordinen")), "{note:?}"),
+            otro => panic!("compartido explícito con general avisa: {otro:?}"),
+        }
+        // Compartido explícito con rol de lectura: sin aviso, es lo suyo.
+        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), Some("review"), false) {
+            Ok(IsolatePlan::Shared { note }) => assert!(note.is_none()),
+            otro => panic!("compartido explícito con review no avisa: {otro:?}"),
+        }
+        // Por defecto: implementación aísla, diseño comparte.
+        assert!(matches!(por_defecto(None), Ok(IsolatePlan::Worktree)));
+        assert!(matches!(por_defecto(Some("implementation")), Ok(IsolatePlan::Worktree)));
+        assert!(matches!(por_defecto(Some("design")), Ok(IsolatePlan::Shared { .. })));
+        // Con `cwd` pedido no se aísla; con worktree explícito a la vez es error.
+        assert!(matches!(plan_isolation(&cuerpo(DelegateBody::default()), None, true), Ok(IsolatePlan::Shared { .. })));
+        assert!(plan_isolation(&cuerpo(DelegateBody { isolation: Some("worktree".into()), ..Default::default() }), None, true).is_err());
+    }
+
+    #[test]
+    fn el_tag_del_hijo_guarda_su_worktree() {
+        let worktree = ChildWorktree {
+            repo_root: PathBuf::from("/r"),
+            path: PathBuf::from("/d/worktrees/r-1234abcd/c2-r1"),
+            branch: "atic/c1-r1/c2-r1-tema".into(),
+            base_commit: "abc123".into(),
+            owns: vec!["apps/x.rs".into()],
+            keep: false,
+            integrate: Integrate::Manual,
+        };
+        let delegation = Delegation {
+            parent: "c1-r1".into(),
+            parent_session: None,
+            root: "c1-r1".into(),
+            depth: 1,
+            role: Some("implementation".into()),
+            backend: "claude".into(),
+            permission_mode: None,
+            external: false,
+            started: Instant::now(),
+            wake: true,
+            waiters: Vec::new(),
+            last: None,
+            owns: vec!["apps/x.rs".into()],
+            worktree: Some(worktree.clone()),
+        };
+        let tag = delegation.to_tag();
+        let back = Delegation::from_tag(&tag).expect("el tag con worktree vuelve");
+        assert_eq!(back.owns, vec!["apps/x.rs".to_string()]);
+        assert_eq!(back.worktree, Some(worktree));
+        // Un tag de antes de esta fase (sin worktree ni owns) sigue valiendo.
+        let viejo = json!({ "parent": "c1", "root": "c1", "depth": 1, "backend": "claude" });
+        let back = Delegation::from_tag(&viejo).expect("el tag viejo vuelve");
+        assert!(back.owns.is_empty() && back.worktree.is_none());
+    }
+
+    #[test]
+    fn un_worktree_creado_de_verdad_es_del_proyecto() {
+        use super::super::worktrees;
+        if !std::process::Command::new("git").arg("--version").output().is_ok_and(|salida| salida.status.success()) {
+            eprintln!("salta: git no está instalado");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("atic-dl-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let arbol = base.join("hijo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let salida = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().expect("git para el test");
+            assert!(salida.status.success(), "git {args:?} falló");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@localhost"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let rama = worktrees::current_branch(&repo).unwrap().expect("rama base");
+        worktrees::create_worktree(&repo, &rama, &arbol, "atic/c1-r1/c2-r1-tema").expect("worktree del test");
+        // Un `cwd` al worktree hijo pasa `cwd_allowed`: el hijo abre ahí.
+        let roots = [real_path(&repo)];
+        assert!(cwd_allowed(&real_path(&arbol), &roots));
+        assert!(!cwd_allowed(&real_path(&base), &roots));
+        let _ = worktrees::remove_worktree(&repo, &arbol, true);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Una hija retomada tras reiniciar la pill: su `tag` dice la clave vieja de la madre.

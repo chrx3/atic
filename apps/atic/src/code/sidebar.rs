@@ -2670,6 +2670,8 @@ mod subagent_tests {
             wake: false,
             waiters: Vec::new(),
             last: None,
+            owns: Vec::new(),
+            worktree: None,
         });
         chat
     }

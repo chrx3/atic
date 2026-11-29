@@ -399,6 +399,7 @@ pub fn create_worktree(repo: &Path, base_ref: &str, path: &Path, branch: &str) -
 }
 
 /// Crea un worktree suelto en `path` desde `base_ref` (`--detach`, sin rama).
+#[allow(dead_code)]
 pub fn create_detached(repo: &Path, base_ref: &str, path: &Path) -> Result<Worktree> {
     let repo = repo_root(repo)?;
     preparar_destino(&repo, path)?;
@@ -643,6 +644,7 @@ fn commits_entre(repo: &Path, desde: &str, hasta: &str) -> Result<usize> {
 /// crea el worktree si no existe, fusiona una por una con `merge --no-ff`, y
 /// si una choca la aborta, la anota y sigue con las demás. Es idempotente: lo
 /// ya fusionado se salta como `already_merged`.
+#[allow(dead_code)]
 pub fn merge_all(repo: &Path, base_ref: &str, integration_branch: &str, integration_path: &Path, branches: &[String]) -> Result<MergeReport> {
     let repo = repo_root(repo)?;
     ensure_integration(&repo, base_ref, integration_path, integration_branch)?;
@@ -784,6 +786,7 @@ fn vista_previa_temporal(repo: &Path, base: &str, ramas: &[String]) -> Result<Ve
 /// con git 2.38+ usa `merge-tree --write-tree` en memoria; si no lo hay, un
 /// worktree temporal descartable (ver `vista_previa_temporal`). Las ramas que
 /// no existen se ignoran (`merge_all` las marca `no_existe`).
+#[allow(dead_code)]
 pub fn preview_conflicts(repo: &Path, base_ref: &str, branches: &[String]) -> Result<Vec<Conflict>> {
     let repo = repo_root(repo)?;
     let mut validas = Vec::new();
@@ -842,6 +845,7 @@ pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<()> {
 }
 
 /// Limpia los metadatos de worktrees que ya no están (`worktree prune`).
+#[allow(dead_code)]
 pub fn prune_stale(repo: &Path) -> Result<()> {
     let repo = repo_root(repo)?;
     salida(&repo, &["worktree", "prune"])?;

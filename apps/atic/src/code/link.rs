@@ -874,6 +874,8 @@ mod tests {
             wake: true,
             waiters: Vec::new(),
             last: None,
+            owns: Vec::new(),
+            worktree: None,
         });
         chat
     }
