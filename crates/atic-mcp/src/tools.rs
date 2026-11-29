@@ -323,6 +323,38 @@ impl PermissionMode {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Aislamiento {
+    Worktree,
+    Shared,
+}
+
+impl Aislamiento {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModoIntegracion {
+    Manual,
+    Auto,
+}
+
+impl ModoIntegracion {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListarModelos {
     /// Id del harness (`claude-code`, `codex`, `cursor`, `opencode`).
@@ -369,6 +401,25 @@ pub struct AbrirSesion {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `worktree` (lo normal al implementar) le da al hijo su propia carpeta y
+    /// rama; `shared` comparte tu checkout, solo para leer o revisar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Aislamiento>,
+    /// Rutas o globs que el hijo declara poseer, relativas al repo (p. ej.
+    /// `apps/atic/src/code/git*.rs`). Si otro hijo declara lo mismo, el hub te
+    /// avisa en vez de bloquearte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Rama o commit desde donde nace el worktree del hijo. Vacío = tu HEAD actual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Conserva el worktree del hijo al cerrarlo, aunque ya esté fusionado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    /// `manual` (por defecto) fusiona cuando lo pidas con `atic_integrate`;
+    /// `auto` fusiona solo al terminar el último hijo vivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrate: Option<ModoIntegracion>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -452,6 +503,25 @@ pub struct Delegar {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `worktree` (lo normal al implementar) le da al hijo su propia carpeta y
+    /// rama; `shared` comparte tu checkout, solo para leer o revisar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Aislamiento>,
+    /// Rutas o globs que el hijo declara poseer, relativas al repo (p. ej.
+    /// `apps/atic/src/code/git*.rs`). Si otro hijo declara lo mismo, el hub te
+    /// avisa en vez de bloquearte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Rama o commit desde donde nace el worktree del hijo. Vacío = tu HEAD actual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Conserva el worktree del hijo al cerrarlo, aunque ya esté fusionado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    /// `manual` (por defecto) fusiona cuando lo pidas con `atic_integrate`;
+    /// `auto` fusiona solo al terminar el último hijo vivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrate: Option<ModoIntegracion>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -529,6 +599,78 @@ pub struct CerrarSesion {
     pub session: String,
 }
 
+/// Qué worktrees mostrar. Nombres en `snake_case` tal cual los espera el hub.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct ListarWorktrees {
+    /// Sesiones hijas a mostrar. Vacío = todas las que delegaste tú.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<String>>,
+}
+
+/// Fusionar ramas de hijos en la rama de integración.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct Integrar {
+    /// Sesiones a fusionar. Vacío = todos los hijos terminados sin fusionar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<String>>,
+    /// Mensaje para los commits de fusión.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Si una rama conflicta, se la encarga a un agente resolvedor. Por defecto
+    /// true: pásalo en false para resolver los conflictos tú.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_conflicts: Option<bool>,
+}
+
+/// Cómo va la integración del padre. Barata y sin efectos.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct EstadoIntegracion {
+    /// Clave de la conversación padre. Vacío = tú.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// Sacar hijos de la integración pendiente.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct Descartar {
+    /// Sesiones a descartar. No puede ir vacío: mira cuáles hay con `atic_worktrees`.
+    pub sessions: Vec<String>,
+    /// Borra también su rama.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_branch: Option<bool>,
+    /// Borra también su worktree (con cambios, te pide confirmación).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_worktree: Option<bool>,
+}
+
+/// Los pedidos malos se frenan acá, antes de llamar al hub: un `owns` con un
+/// string vacío o un `atic_discard` sin sesiones es error del pedido, no del hub.
+fn validar_owns(owns: Option<&Vec<String>>) -> Result<(), String> {
+    if owns.is_some_and(|rutas| rutas.iter().any(|r| r.trim().is_empty())) {
+        return Err("owns trae una ruta vacía: quítala o escribe una ruta o glob relativo al repo, como `apps/atic/src/code/git*.rs`.".to_string());
+    }
+    Ok(())
+}
+
+fn validar_discard(sessions: &[String]) -> Result<(), String> {
+    if sessions.is_empty() {
+        return Err("Pasa al menos una sesión en `sessions`: sin sesiones no hay nada que descartar. Mira cuáles hay con `atic_worktrees`.".to_string());
+    }
+    if sessions.iter().any(|s| s.trim().is_empty()) {
+        return Err("sessions trae un id vacío: quítalo o pasa los ids que te dio `atic_worktrees`.".to_string());
+    }
+    Ok(())
+}
+
+/// Vacío = todas: un `Some([])` viaja como ausencia para que el hub aplique su defecto.
+fn todas_o_algunas(sessions: Option<Vec<String>>) -> Option<Vec<String>> {
+    sessions.filter(|v| !v.is_empty())
+}
+
 #[tool_router]
 impl AticServer {
     #[tool(
@@ -598,6 +740,9 @@ impl AticServer {
             Err(e) => return Self::error(e),
         };
         let p = params.0;
+        if let Err(detalle) = validar_owns(p.owns.as_ref()) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(detalle)]));
+        }
         let pedido = payload::SpawnRequest {
             backend: p.backend.as_str().to_string(),
             cwd: p.cwd,
@@ -605,6 +750,11 @@ impl AticServer {
             effort: p.effort,
             permission_mode: p.permission_mode.map(|m| m.as_str().to_string()),
             label: p.label,
+            isolation: p.isolation.map(|i| i.as_str().to_string()),
+            owns: p.owns,
+            base: p.base,
+            keep: p.keep,
+            integrate: p.integrate.map(|m| m.as_str().to_string()),
             parent: Some(padre(self.host.as_deref())),
             depth: profundidad(),
             root: raiz(),
@@ -701,6 +851,9 @@ impl AticServer {
             Err(e) => return Self::error(e),
         };
         let p = params.0;
+        if let Err(detalle) = validar_owns(p.owns.as_ref()) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(detalle)]));
+        }
         let espera_s = (p.mode == ModoTurno::Wait)
             .then(|| presupuesto(self.host.as_deref(), self.wait_flag, Self::cliente(&ctx)));
         let pedido = payload::DelegateRequest {
@@ -717,6 +870,11 @@ impl AticServer {
             model: p.model,
             effort: p.effort,
             label: p.label,
+            isolation: p.isolation.map(|i| i.as_str().to_string()),
+            owns: p.owns,
+            base: p.base,
+            keep: p.keep,
+            integrate: p.integrate.map(|m| m.as_str().to_string()),
             parent: Some(padre(self.host.as_deref())),
             depth: profundidad(),
             root: raiz(),
@@ -863,6 +1021,99 @@ impl AticServer {
             Err(e) => Self::error(e),
         }
     }
+
+    #[tool(
+        name = "atic_worktrees",
+        description = "Muestra tus worktrees de subagentes: rama, carpeta y estado (aislado, sucio, fusionado, en conflicto), y cuáles ya entraron en la integración. Úsala después de que terminen los hijos de implementación, antes de fusionar. Solo ves lo que delegaste tú."
+    )]
+    async fn atic_worktrees(
+        &self,
+        params: Parameters<ListarWorktrees>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let pedido = payload::WorktreesRequest {
+            sessions: todas_o_algunas(params.0.sessions),
+        };
+        match hub.worktrees(&pedido).await {
+            Ok(r) => Self::exito(&r),
+            Err(e) => Self::error(e),
+        }
+    }
+
+    #[tool(
+        name = "atic_integrate",
+        description = "Fusiona las ramas de tus hijos terminados en una rama de integración (atic/integration/…), en orden de término. Sin `sessions` fusiona todos los terminados sin fusionar. Si una rama conflicta, aborta esa fusión y, salvo que pases `resolve_conflicts` en false, se la encarga a un agente resolvedor. Tu checkout no se toca: el conjunto queda en el worktree de integración."
+    )]
+    async fn atic_integrate(
+        &self,
+        params: Parameters<Integrar>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let p = params.0;
+        let pedido = payload::IntegrateRequest {
+            sessions: todas_o_algunas(p.sessions),
+            message: p.message,
+            resolve_conflicts: p.resolve_conflicts,
+        };
+        match hub.integrate(&pedido).await {
+            Ok(r) => Self::exito(&r),
+            Err(e) => Self::error(e),
+        }
+    }
+
+    #[tool(
+        name = "atic_integration_status",
+        description = "Muestra cómo va tu integración: rama, worktree, qué ya se fusionó, qué está pendiente y qué sigue en conflicto. Barata y sin efectos: llámala cuando quieras."
+    )]
+    async fn atic_integration_status(
+        &self,
+        params: Parameters<EstadoIntegracion>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let pedido = payload::IntegrationStatusRequest {
+            parent: params.0.parent,
+        };
+        match hub.integration_status(&pedido).await {
+            Ok(r) => Self::exito(&r),
+            Err(e) => Self::error(e),
+        }
+    }
+
+    #[tool(
+        name = "atic_discard",
+        description = "Saca hijos de la integración pendiente: sus ramas no se fusionan. Con `delete_branch` borra su rama y con `remove_worktree` su worktree (con cambios, te pide confirmación). No se puede deshacer."
+    )]
+    async fn atic_discard(
+        &self,
+        params: Parameters<Descartar>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let p = params.0;
+        if let Err(detalle) = validar_discard(&p.sessions) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(detalle)]));
+        }
+        let pedido = payload::DiscardRequest {
+            sessions: p.sessions,
+            delete_branch: p.delete_branch,
+            remove_worktree: p.remove_worktree,
+        };
+        match hub.discard(&pedido).await {
+            Ok(r) => Self::exito(&r),
+            Err(e) => Self::error(e),
+        }
+    }
 }
 
 pub fn router(
@@ -933,5 +1184,138 @@ impl rmcp::ServerHandler for AticServer {
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.rutas().call(tcc).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esquema_de(modo: ModoServidor, nombre: &str) -> serde_json::Value {
+        let herramienta = herramientas(modo)
+            .into_iter()
+            .find(|t| t.name == nombre)
+            .unwrap_or_else(|| panic!("falta la herramienta {nombre}"));
+        serde_json::to_value(&herramienta.input_schema).unwrap()
+    }
+
+    fn sin_restillos(herramienta: &str, valor: &serde_json::Value) {
+        match valor {
+            serde_json::Value::Object(mapa) => {
+                if mapa.get("type") == Some(&serde_json::json!("array")) {
+                    assert!(mapa.get("items").is_some_and(|i| i.is_object()), "{herramienta}: arreglo sin items");
+                }
+                for clave in ["$ref", "$defs", "$schema", "anyOf", "oneOf"] {
+                    assert!(!mapa.contains_key(clave), "{herramienta}: lleva {clave}");
+                }
+                assert!(!mapa.get("type").is_some_and(|t| t.is_array()), "{herramienta}: type es una lista");
+                assert!(!mapa.get("format").and_then(|f| f.as_str()).is_some_and(|f| f.starts_with("uint")), "{herramienta}: formato con uint");
+                if let Some(serde_json::Value::Array(valores)) = mapa.get("enum") {
+                    assert!(valores.iter().all(|v| v.is_string()), "{herramienta}: enum no es de strings");
+                }
+                mapa.values().for_each(|v| sin_restillos(herramienta, v));
+            }
+            serde_json::Value::Array(lista) => lista.iter().for_each(|v| sin_restillos(herramienta, v)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn isolation_e_integrate_solo_aceptan_lo_del_contrato() {
+        for valor in ["worktree", "shared"] {
+            let pedido: Delegar = serde_json::from_value(serde_json::json!({
+                "text": "hola", "isolation": valor
+            })).unwrap();
+            assert!(matches!(
+                pedido.isolation,
+                Some(Aislamiento::Worktree) | Some(Aislamiento::Shared)
+            ));
+        }
+        assert!(serde_json::from_value::<Delegar>(serde_json::json!({
+            "text": "hola", "isolation": "nube"
+        })).is_err(), "isolation desconocido se rechaza");
+        for valor in ["manual", "auto"] {
+            assert!(serde_json::from_value::<Delegar>(serde_json::json!({
+                "text": "hola", "integrate": valor
+            })).is_ok());
+        }
+        assert!(serde_json::from_value::<Delegar>(serde_json::json!({
+            "text": "hola", "integrate": "siempre"
+        })).is_err(), "integrate desconocido se rechaza");
+        assert!(serde_json::from_value::<AbrirSesion>(serde_json::json!({
+            "backend": "codex", "isolation": "nube"
+        })).is_err(), "atic_spawn también lo rechaza");
+    }
+
+    #[test]
+    fn las_nuevas_rechazan_campos_desconocidos() {
+        for (nombre, texto) in [
+            ("ListarWorktrees", r#"{"sessions":[],"otro":1}"#),
+            ("Integrar", r#"{"message":"x","otro":1}"#),
+            ("EstadoIntegracion", r#"{"parent":"c1","otro":1}"#),
+            ("Descartar", r#"{"sessions":["s1"],"otro":1}"#),
+        ] {
+            let valor: serde_json::Value = serde_json::from_str(texto).unwrap();
+            let pasa = match nombre {
+                "ListarWorktrees" => serde_json::from_value::<ListarWorktrees>(valor).is_ok(),
+                "Integrar" => serde_json::from_value::<Integrar>(valor).is_ok(),
+                "EstadoIntegracion" => serde_json::from_value::<EstadoIntegracion>(valor).is_ok(),
+                _ => serde_json::from_value::<Descartar>(valor).is_ok(),
+            };
+            assert!(!pasa, "{nombre} aceptó un campo desconocido");
+        }
+        assert!(serde_json::from_value::<Descartar>(serde_json::json!({})).is_err(), "descartar sin sessions se rechaza");
+        assert!(serde_json::from_value::<Delegar>(serde_json::json!({
+            "text": "hola", "isolation": "worktree", "raro": 1
+        })).is_err(), "delegar con campo desconocido se rechaza");
+    }
+
+    #[test]
+    fn validar_owns_y_discard_frenan_el_pedido_malo() {
+        assert!(validar_owns(None).is_ok());
+        assert!(validar_owns(Some(&vec!["a/b.rs".to_string()])).is_ok());
+        assert!(validar_owns(Some(&vec!["a/b.rs".to_string(), " ".to_string()])).is_err());
+        assert!(validar_discard(&["s1".to_string()]).is_ok());
+        assert!(validar_discard(&[]).is_err(), "descartar sin sesiones es error");
+        assert!(validar_discard(&[" ".to_string()]).is_err());
+        assert!(todas_o_algunas(None).is_none());
+        assert!(todas_o_algunas(Some(vec![])).is_none(), "vacío = todas");
+        assert_eq!(todas_o_algunas(Some(vec!["s1".to_string()])), Some(vec!["s1".to_string()]));
+    }
+
+    #[test]
+    fn los_esquemas_nuevos_sirven_a_todos_los_proveedores() {
+        for nombre in ["atic_delegate", "atic_spawn", "atic_worktrees", "atic_integrate", "atic_integration_status", "atic_discard"] {
+            let esquema = esquema_de(ModoServidor::Delegate, nombre);
+            assert_eq!(esquema["additionalProperties"], serde_json::json!(false), "{nombre}: sin additionalProperties");
+            sin_restillos(nombre, &esquema);
+        }
+        let delegado = esquema_de(ModoServidor::Delegate, "atic_delegate");
+        assert_eq!(delegado["properties"]["isolation"]["enum"], serde_json::json!(["worktree", "shared"]));
+        assert_eq!(delegado["properties"]["integrate"]["enum"], serde_json::json!(["manual", "auto"]));
+        assert_eq!(delegado["properties"]["owns"]["type"], "array");
+        assert_eq!(delegado["properties"]["keep"]["type"], "boolean");
+        let descartar = esquema_de(ModoServidor::Delegate, "atic_discard");
+        assert_eq!(descartar["required"], serde_json::json!(["sessions"]));
+        assert_eq!(descartar["properties"]["delete_branch"]["type"], "boolean");
+        assert_eq!(descartar["properties"]["remove_worktree"]["type"], "boolean");
+        let integrar = esquema_de(ModoServidor::Delegate, "atic_integrate");
+        assert_eq!(integrar["properties"]["resolve_conflicts"]["type"], "boolean");
+    }
+
+    #[test]
+    fn los_esquemas_viejos_no_cambiaron() {
+        let delegado = esquema_de(ModoServidor::Delegate, "atic_delegate");
+        assert_eq!(delegado["required"], serde_json::json!(["text"]));
+        assert_eq!(delegado["properties"]["mode"]["default"], "async");
+        assert!(delegado["properties"].get("role").is_some());
+        // Los campos nuevos son opcionales: no entran en `required`.
+        for campo in ["isolation", "owns", "base", "keep", "integrate"] {
+            assert!(delegado["properties"].get(campo).is_some(), "falta {campo}");
+            assert!(!delegado["required"].as_array().unwrap().contains(&serde_json::json!(campo)), "{campo} no puede ser obligatorio");
+        }
+        let prompt = esquema_de(ModoServidor::Delegate, "atic_prompt");
+        assert_eq!(prompt["required"], serde_json::json!(["session", "text"]));
+        assert!(prompt["properties"].get("wait").is_none());
     }
 }

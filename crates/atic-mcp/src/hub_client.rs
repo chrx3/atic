@@ -335,6 +335,38 @@ impl Hub {
     ) -> Result<crate::payload::Closed, HubFallo> {
         self.post("/v1/close", cuerpo, 30).await
     }
+
+    /// Worktrees de mis hijos: JSON libre que se devuelve tal cual al modelo.
+    pub async fn worktrees(
+        &self,
+        cuerpo: &crate::payload::WorktreesRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/worktrees", cuerpo, 30).await
+    }
+
+    /// Fusiona ramas de hijos en la integración: idem, tal cual al modelo.
+    pub async fn integrate(
+        &self,
+        cuerpo: &crate::payload::IntegrateRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/integrate", cuerpo, 30).await
+    }
+
+    /// Cómo va mi integración: idem, tal cual al modelo.
+    pub async fn integration_status(
+        &self,
+        cuerpo: &crate::payload::IntegrationStatusRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/integration", cuerpo, 30).await
+    }
+
+    /// Saca hijos de la integración: idem, tal cual al modelo.
+    pub async fn discard(
+        &self,
+        cuerpo: &crate::payload::DiscardRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/discard", cuerpo, 30).await
+    }
 }
 
 #[cfg(test)]
