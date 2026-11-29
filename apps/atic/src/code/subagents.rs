@@ -289,14 +289,161 @@ impl CodeView {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-        let body = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .text_size(px(12.5))
             .when(!meta.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(tokens.muted).child(meta)))
             .when_some(field("text"), |el, text| el.child(div().text_color(tokens.muted).child(clip_chars(&text, BRIEF_CHARS))));
+        // Su worktree y rama, si trabaja aislado: el estado git se lee en segundo
+        // plano y se cachea (`worktree_card`), nunca aquí en el dibujado.
+        if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
+            super::worktree_card::ensure_fresh(work, cx);
+            body = body.child(self.worktree_section(&format!("{id}-wt"), &state, work, cx));
+        }
         self.collapsible(id, label, header, under, body, cx)
+    }
+
+    /// La sección git de un hijo con worktree, para su tarjeta y su fila del mapa:
+    /// rama y carpeta (con elisión del medio y sin salirse nunca del ancho),
+    /// cuánto cambió, su chip de estado y los cuatro botones. `prefix` distingue
+    /// las ids de la tarjeta y del mapa. El estado de integración llega vacío
+    /// hasta que la fase de fusión lo informe (`None`).
+    fn worktree_section(&self, prefix: &str, state: &ChildState, work: &super::child_worktree::ChildWorktree, cx: &mut Context<Self>) -> Div {
+        use super::worktree_card as wt;
+        let tokens = t();
+        let summary = wt::cached_summary(&work.path);
+        let line = wt::elide_middle(&format!("{} · {}", work.branch, wt::short_dir(&work.path)), wt::BRANCH_LINE_MAX);
+        let full = format!("{} · {}", work.branch, work.path.display());
+        let mut section = div().flex().flex_col().gap(px(4.)).min_w(px(0.)).pt(px(2.));
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("{prefix}-line")))
+                .w_full()
+                .min_w(px(0.))
+                .truncate()
+                .font_family(tokens.mono)
+                .text_size(px(11.5))
+                .text_color(tokens.muted)
+                .tooltip(crate::hover::tip_text(SharedString::from(full)))
+                .child(line),
+        );
+        // Cuánto cambió, con verde y rojo legibles en claro y en oscuro.
+        let mut second = div().flex().items_center().gap(px(6.)).min_w(px(0.));
+        match wt::counts(summary.as_ref()) {
+            wt::Counts::Loading => {
+                second = second.child(div().font_family(tokens.mono).text_size(px(11.5)).text_color(tokens.muted).child("…"));
+            }
+            wt::Counts::Error => {
+                second = second.child(div().text_size(px(11.5)).text_color(tokens.muted).child(tr("pill.code.worktree.statusError").to_string()));
+            }
+            wt::Counts::Clean => {
+                second = second.child(div().text_size(px(11.5)).text_color(tokens.muted).child(tr("pill.code.worktree.noChanges").to_string()));
+            }
+            wt::Counts::Changed { added, removed, files } => {
+                let files = if files == 1 { tr("pill.code.worktree.oneFile").to_string() } else { tf("pill.code.worktree.manyFiles", &[("n", &files)]) };
+                second = second
+                    .child(div().font_family(tokens.mono).text_size(px(11.5)).text_color(tokens.ok).child(format!("+{added}")))
+                    .child(div().font_family(tokens.mono).text_size(px(11.5)).text_color(tokens.bad).child(format!("−{removed}")))
+                    .child(div().text_size(px(11.5)).text_color(tokens.muted).child(format!("· {files}")));
+            }
+        }
+        if let Some(chip) = wt::state_chip(state, summary.as_ref(), None) {
+            second = second.child(chip);
+        }
+        section = section.child(second);
+        // Los cuatro botones: ver cambios, descartar (con confirmación en la propia
+        // tarjeta, nunca con `confirm()`), fusionar y resolver (los conecta otra
+        // fase: hoy solo avisan).
+        let mut buttons = div().flex().flex_wrap().items_center().gap(px(4.));
+        {
+            let work = work.clone();
+            let show = cx.listener(move |view, _: &ClickEvent, _, cx| wt::view_changes(view, &work, cx));
+            buttons = buttons.child(action(
+                SharedString::from(format!("{prefix}-show")),
+                tr("pill.code.worktree.viewChanges").to_string(),
+                "diff",
+                Box::new(move |event, window, cx| show(event, window, cx)),
+            ));
+        }
+        let confirm_id = format!("{prefix}-discard-confirm");
+        if self.expanded.contains(&confirm_id) {
+            let yes_id = confirm_id.clone();
+            let work = work.clone();
+            let yes = cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.expanded.remove(&yes_id);
+                wt::discard_worktree(work.clone(), cx);
+            });
+            let no_id = confirm_id.clone();
+            let no = cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.expanded.remove(&no_id);
+                cx.notify();
+            });
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .rounded(px(tokens.r_btn.min(13.)))
+                    .bg(tokens.control)
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(tokens.muted)
+                    .child(tr("pill.code.worktree.discardConfirm").to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(action(
+                                SharedString::from(format!("{prefix}-discard-yes")),
+                                tr("pill.code.worktree.discardYes").to_string(),
+                                "trash",
+                                Box::new(move |event, window, cx| yes(event, window, cx)),
+                            ))
+                            .child(action(
+                                SharedString::from(format!("{prefix}-discard-no")),
+                                tr("pill.code.worktree.discardCancel").to_string(),
+                                "x",
+                                Box::new(move |event, window, cx| no(event, window, cx)),
+                            )),
+                    ),
+            );
+        } else {
+            let id = confirm_id.clone();
+            let arm = cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.expanded.insert(id.clone());
+                cx.notify();
+            });
+            buttons = buttons.child(action(
+                SharedString::from(format!("{prefix}-discard")),
+                tr("pill.code.worktree.discard").to_string(),
+                "trash",
+                Box::new(move |event, window, cx| arm(event, window, cx)),
+            ));
+        }
+        {
+            let merge = cx.listener(move |view, _: &ClickEvent, _, cx| wt::merge_soon(view, cx));
+            buttons = buttons.child(action(
+                SharedString::from(format!("{prefix}-merge")),
+                tr("pill.code.worktree.merge").to_string(),
+                "branch",
+                Box::new(move |event, window, cx| merge(event, window, cx)),
+            ));
+        }
+        {
+            let resolve = cx.listener(move |view, _: &ClickEvent, _, cx| wt::resolve_soon(view, cx));
+            buttons = buttons.child(action(
+                SharedString::from(format!("{prefix}-resolve")),
+                tr("pill.code.worktree.resolve").to_string(),
+                "spark",
+                Box::new(move |event, window, cx| resolve(event, window, cx)),
+            ));
+        }
+        section.child(buttons)
     }
 
     /// El resultado de un subagente en el padre (`<atic-subagent>`), en una línea: quién
@@ -485,6 +632,12 @@ impl CodeView {
                     .into_any_element()
             };
             let open = self.open_chat_listener(child.key.clone(), cx);
+            // Su worktree y rama, si trabaja aislado: la misma sección que en su
+            // tarjeta. La fila de integración la agrega otra fase al final.
+            let work_section = child.delegation.as_ref().and_then(|d| d.worktree.as_ref()).map(|work| {
+                super::worktree_card::ensure_fresh(work, cx);
+                self.worktree_section(&format!("wtmap-{}", child.key), &state, work, cx)
+            });
             let row = div()
                 .id(SharedString::from(format!("subagent-row-{}", child.key)))
                 .flex()
@@ -513,7 +666,8 @@ impl CodeView {
                                 .text_color(if matches!(state, ChildState::Permission(_)) { tokens.accent } else { tokens.muted })
                                 .truncate()
                                 .child(third),
-                        ),
+                        )
+                        .children(work_section),
                 )
                 .into_any_element();
             if live {
