@@ -92,8 +92,8 @@ pub fn move_to(x: f64, y: f64, _dx: f64, _dy: f64) {
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2) as f64,
         )
     };
-    let nx = ((x - vx) / (vw - 1.0) * 65535.0).round().clamp(0.0, 65535.0) as i32;
-    let ny = ((y - vy) / (vh - 1.0) * 65535.0).round().clamp(0.0, 65535.0) as i32;
+    let nx = super::absolute_coordinate(x, vx, vw);
+    let ny = super::absolute_coordinate(y, vy, vh);
     send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)]);
     // Con el mouse del otro equipo en este, el primer movimiento con el botón apretado
     // es un arrastre que empieza: las franjas del borde se muestran para recibirlo.

@@ -60,3 +60,58 @@ mod none {
 }
 #[cfg(any(test, not(any(target_os = "macos", windows))))]
 pub use none::*;
+
+/// La coordenada normalizada (0 a 65535) con que `SendInput` absoluto cae justo en el píxel
+/// `p` de un escritorio de `size` píxeles que empieza en `origin`.
+///
+/// Windows convierte esa coordenada a píxel truncando (`n * size / 65536`), así que la
+/// inversa exacta es el techo de `p * 65536 / size`. Antes se usaba `p / (size - 1) * 65535`
+/// redondeado, que no es su inversa: con 1080 de alto, pedir el píxel 2 daba 121, que Windows
+/// lleva al 1. Como el cursor se vuelve a leer en cada movimiento, los pasos de 1 px se
+/// perdían (el cursor se trababa contra el borde de arriba).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn absolute_coordinate(p: f64, origin: f64, size: f64) -> i32 {
+    let size = (size.round() as i64).max(2);
+    let pixel = ((p - origin).round() as i64).clamp(0, size - 1);
+    ((pixel * 65536 + size - 1) / size).clamp(0, 65535) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_coordinate;
+
+    /// Cómo Windows vuelve a pasar la coordenada normalizada a píxel.
+    fn windows_pixel(normalized: i32, size: i64) -> i64 {
+        normalized as i64 * size / 65536
+    }
+
+    #[test]
+    fn cada_pixel_cae_justo_donde_se_pidio() {
+        // Alturas y anchos comunes de escritorios, de laptops a varios monitores.
+        for size in [768, 864, 900, 1080, 1200, 1440, 1600, 1920, 2160, 2560, 3000, 3840, 5760] {
+            for pixel in 0..size {
+                let n = absolute_coordinate(pixel as f64, 0.0, size as f64);
+                assert!((0..=65535).contains(&n), "size={size} pixel={pixel}: {n}");
+                assert_eq!(windows_pixel(n, size), pixel, "size={size} pixel={pixel} normalizado={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_origen_negativo_y_los_extremos_se_sujetan() {
+        // Un escritorio que empieza en -1080 (otro monitor arriba): el píxel -1080 es el 0.
+        assert_eq!(absolute_coordinate(-1080.0, -1080.0, 2160.0), 0);
+        assert_eq!(windows_pixel(absolute_coordinate(0.0, -1080.0, 2160.0), 2160), 1080);
+        // Fuera del escritorio se sujeta al primer y al último píxel.
+        assert_eq!(absolute_coordinate(-50.0, 0.0, 1080.0), 0);
+        assert_eq!(windows_pixel(absolute_coordinate(5000.0, 0.0, 1080.0), 1080), 1079);
+    }
+
+    #[test]
+    fn el_caso_que_trababa_el_borde_de_arriba() {
+        // Con 1080 de alto, el píxel 2 antes daba 121 y Windows lo llevaba al 1.
+        let n = absolute_coordinate(2.0, 0.0, 1080.0);
+        assert_eq!(windows_pixel(n, 1080), 2);
+        assert_eq!(windows_pixel(121, 1080), 1);
+    }
+}
