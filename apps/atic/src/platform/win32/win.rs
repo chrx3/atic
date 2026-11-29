@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, GWL_EXSTYLE,
     GWLP_WNDPROC, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, WM_DPICHANGED, WNDPROC,
     GetForegroundWindow, IsIconic, ShowWindow, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
 
@@ -401,7 +401,13 @@ pub fn click_through(window: &Window) {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let extra = (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Windows 11 le pone borde, esquinas redondeadas y sombra a toda ventana, también a
+        // una transparente: se veía un marco fino alrededor del efecto. Igual que la pill
+        // (`Overlay::attach`), aquí solo debe verse lo que se dibuja.
+        set_dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+        set_dwm(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        set_dwm(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
 
