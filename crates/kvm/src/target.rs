@@ -7,6 +7,12 @@ use crate::keys;
 use crate::layout::{Screens, Side};
 use crate::proto::{Button, Msg, Os};
 
+/// Con `ATIC_KVM_TRACE=1` se anota cada movimiento cerca del borde de arriba (ver `Target::handle`).
+fn trace_top() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ATIC_KVM_TRACE").is_some())
+}
+
 pub struct Target {
     screens: Screens,
     /// Por dónde entró el cursor; `None` mientras el cursor está en el otro.
@@ -81,6 +87,12 @@ impl Target {
                 }
                 let (nx, ny) = self.screens.clamp(x + dx, y + dy);
                 crate::sys::move_to(nx, ny, dx, dy);
+                if trace_top() && ny < 60.0 {
+                    // Para investigar el cursor que se traba contra el borde de arriba: dónde estaba,
+                    // cuánto se pidió moverlo, adónde se lo mandó y dónde quedó de verdad.
+                    let (rx, ry) = crate::sys::cursor();
+                    tracing::info!(x, y, dx, dy, nx, ny, rx, ry, ?side, "kvm trace: movimiento cerca del borde de arriba");
+                }
             }
             // Botones, rueda y teclas solo con el cursor aquí, igual que el
             // movimiento. Al salir se suelta todo (`release_all`), así que una
