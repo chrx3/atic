@@ -613,6 +613,7 @@ impl ComputersNotch {
             .cursor_pointer()
             .tooltip(crate::hover::tip_text(tip.into()))
             .on_click(on_click)
+            .child(svg().path(crate::icons::themed(icon)).size(px(14.)).flex_none().text_color(fg))
             .hover_bg(SharedString::from(format!("{name}-{index}-fx")), fg.opacity(0.0), fg.opacity(0.08))
     }
 }
