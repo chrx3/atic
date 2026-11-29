@@ -48,6 +48,7 @@ mod git_actions;
 mod highlight;
 mod history_cache;
 mod hub;
+pub(crate) mod integrate;
 pub(crate) mod link;
 mod marks;
 mod mention;

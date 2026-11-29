@@ -515,7 +515,7 @@ fn session_of_peer(_peer: SocketAddr) -> Option<String> {
 /// contesta el transporte (`health`).
 pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     const GETS: [&str; 4] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions"];
-    const POSTS: [&str; 10] = ["/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health"];
+    const POSTS: [&str; 14] = ["/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard"];
     let known = GETS.contains(&path) || POSTS.contains(&path);
     if !known {
         return Err(HubFault::new("not_found", format!("no existe la ruta {path}")));
@@ -696,6 +696,10 @@ mod tests {
         assert_eq!(route("GET", "/v1/sessions"), Ok(true));
         assert_eq!(route("POST", "/v1/delegate"), Ok(true));
         assert_eq!(route("POST", "/v1/permission"), Ok(true));
+        assert_eq!(route("POST", "/v1/worktrees"), Ok(true));
+        assert_eq!(route("POST", "/v1/integrate"), Ok(true));
+        assert_eq!(route("POST", "/v1/integration"), Ok(true));
+        assert_eq!(route("POST", "/v1/discard"), Ok(true));
         assert_eq!(route("GET", "/v1/nada").unwrap_err().code, "not_found");
         assert_eq!(route("GET", "/v1/delegate").unwrap_err().code, "method_not_allowed");
         assert_eq!(route("DELETE", "/v1/agents").unwrap_err().status(), 405);

@@ -104,6 +104,33 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
 - **`atic_discard`**: saca sesiones de la integración pendiente (`sessions` no
   puede ir vacío); `delete_branch` y `remove_worktree` borran rama y worktree.
 
+## La fusión (qué pasa al integrar)
+
+- **Cuándo.** `atic_integrate` fusiona cuando tú lo pides (`manual`, el
+  defecto). Con `integrate: "auto"` al delegar, la pill fusiona sola cuando
+  termina el último hijo que trabaja, y te avisa. En ambos casos tu checkout
+  no se toca nunca: el conjunto queda en el worktree de integración
+  (`<datos>/worktrees/<repo>-…/integration-<padre>/`, rama
+  `atic/integration/<padre>`).
+- **Cómo.** En segundo plano, en orden de término, una fusión `--no-ff` por
+  rama, para que el historial muestre qué aportó cada hijo. `atic_integrate`
+  contesta `running` al tiro y el informe te llega solo como mensaje:
+  fusionadas, conflictos (con sus archivos), omitidas y la carpeta del
+  conjunto.
+- **Ante un conflicto**, se aborta esa fusión (la rama del hijo queda intacta
+  y lo ya fusionado sigue), y salvo `resolve_conflicts: false` se crea un
+  hijo nuevo de rol `implementation` que trabaja en el worktree de
+  integración, resuelve los marcadores y commitea ahí mismo. Si prefieres
+  resolverlo tú, abre esa carpeta, resuélvelo y commitea en la rama de
+  integración; si la rama no sirve, sácala con `atic_discard`.
+- **Descartar es conservador.** `atic_discard` a secas solo saca sesiones de
+  la integración pendiente (sus ramas no se fusionan). Borrar rama o worktree
+  con trabajo sin fusionar se niega y se explica, salvo `force: true`.
+- **Estados.** En `atic_worktrees` cada hijo sale como `aislado` (trabaja en
+  lo suyo), `sucio` (terminó con cambios sin commitear: no entran en la
+  fusión), `fusionado`, `en conflicto`, `descartado` o `compartido` (va en tu
+  carpeta, sin worktree), más si ya entró en la integración (`integrated`).
+
 ## Cómo se ve
 
 - **En el padre**, la llamada a `atic_delegate` (o `atic_prompt`) no es la fila genérica
