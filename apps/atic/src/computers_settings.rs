@@ -402,21 +402,35 @@ impl Render for ComputersPane {
         }
 
         let clipboard = status.clipboard;
+        let cross_fx = status.cross_fx;
         body.child(heading(t("pill.kvm.add")))
             .child(self.add(&status, cx))
             .child(heading(t("pill.kvm.more")))
-            .child(card().child(row(
-                t("pill.kvm.clipboard"),
-                t("pill.kvm.clipboardHint"),
-                switch(
-                    "kvm-clipboard",
-                    clipboard,
-                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::set_clipboard(!clipboard);
-                        pane.refresh(cx);
-                    }),
-                ),
-            )))
+            .child(card()
+                .child(row(
+                    t("pill.kvm.clipboard"),
+                    t("pill.kvm.clipboardHint"),
+                    switch(
+                        "kvm-clipboard",
+                        clipboard,
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::set_clipboard(!clipboard);
+                            pane.refresh(cx);
+                        }),
+                    ),
+                ))
+                .child(row(
+                    t("pill.kvm.crossFx"),
+                    t("pill.kvm.crossFxHint"),
+                    switch(
+                        "kvm-cross-fx",
+                        cross_fx,
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::set_cross_fx(!cross_fx);
+                            pane.refresh(cx);
+                        }),
+                    ),
+                )))
             .child(note(t(if cfg!(target_os = "macos") { "pill.kvm.escapeMac" } else { "pill.kvm.escape" }).to_string()))
     }
 }

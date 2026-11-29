@@ -49,7 +49,7 @@ const NOTE_FOR: Duration = Duration::from_secs(4);
 /// esto: una conexión que se corta y vuelve, o copiar seguido, no llena el tab.
 const NOTE_QUIET: Duration = Duration::from_secs(30);
 /// Lo más largo de un nombre en el tab (el tab crece con el texto).
-const TAB_NAME: usize = 12;
+const TAB_NAME: usize = 15;
 /// El punto del tab: dónde anda el cursor, en azul; lo que llega, en verde;
 /// lo que se cortó, en gris.
 pub(crate) const TAB_BLUE: u32 = 0x86b6ff;
@@ -65,6 +65,10 @@ struct Prefs {
     enabled: Option<bool>,
     /// El id del equipo con que se comparte este mouse y teclado.
     share: Option<String>,
+    /// El efecto al cruzar (borde que respira y anillo): prendido salvo que
+    /// se apague en Ajustes. `true` también para los `share.json` de antes.
+    #[serde(default = "cross_fx_default")]
+    cross_fx: bool,
     /// De qué lado de este está cada equipo vinculado (por su id) y cuándo
     /// se eligió, aquí o allá. Antes se guardaba solo el lado: se lee igual.
     sides: BTreeMap<String, Placement>,
@@ -73,8 +77,14 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { enabled: None, share: None, sides: BTreeMap::new(), clipboard: true }
+        Self { enabled: None, share: None, sides: BTreeMap::new(), clipboard: true, cross_fx: true }
     }
+}
+
+/// Prendido salvo que se haya apagado a mano (los `share.json` de antes no
+/// traen la clave).
+fn cross_fx_default() -> bool {
+    true
 }
 
 impl Prefs {
@@ -141,6 +151,8 @@ pub struct Status {
     pub id: String,
     pub peers: Vec<PeerRow>,
     pub clipboard: bool,
+    /// El efecto al cruzar (borde que respira y anillo del control).
+    pub cross_fx: bool,
     /// Otro equipo quiere vincularse: su nombre y el código que hay que mostrar aquí.
     pub pair_code: Option<(String, String)>,
     /// Si se atiende a un equipo que pida vincularse con este.
@@ -155,6 +167,24 @@ pub struct Status {
     pub away: Option<String>,
     /// El mouse de otro equipo anda en este (su nombre).
     pub controlled: Option<String>,
+    /// El último cruce del cursor, con el punto exacto (para el efecto).
+    pub crossed: Option<Crossed>,
+}
+
+/// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
+/// después de `Away` o `Controlled`. `seq` cambia en cada cruce, aunque sea por
+/// el mismo lado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crossed {
+    pub seq: u64,
+    /// Entró a este equipo (si no, salió de él).
+    pub arrival: bool,
+    pub side: Side,
+    /// La altura sobre el borde, en milésimas del largo (0 a 1000).
+    pub along_permille: u16,
+    pub at: Instant,
+    /// El otro equipo del cruce es un Mac (para el color del efecto).
+    pub mac: bool,
 }
 
 /// En qué anda todo, en una frase: lo primero del vistazo de la tira.
@@ -271,6 +301,11 @@ struct Live {
     /// Lo copiado en el otro mientras el cursor estaba allá: se avisa al volver
     /// (solo lo último).
     copied_away: Option<(EndpointId, Said)>,
+    /// El último cruce del cursor y cuántos van (`Crossed::seq`).
+    crossed: Option<Crossed>,
+    crossings: u64,
+    /// El nombre del otro equipo del último cruce (de dónde viene o a dónde va).
+    crossed_peer: String,
 }
 
 impl Live {
@@ -314,6 +349,20 @@ impl Live {
                     self.controlled = None;
                 }
                 self.note(*id, name, NoteKind::Disconnected, now);
+                CROSS_DIRTY.store(true, Ordering::SeqCst);
+            }
+            Event::Crossed { arrival, side, along } => {
+                self.crossings += 1;
+                // El otro equipo es al que se fue el cursor o el que lo controla.
+                self.crossed_peer = self.away.as_ref().or(self.controlled.as_ref()).map(|(_, name)| name.clone()).unwrap_or_default();
+                self.crossed = Some(Crossed {
+                    seq: self.crossings,
+                    arrival: *arrival,
+                    side: *side,
+                    along_permille: (along.clamp(0.0, 1.0) * 1000.0).round() as u16,
+                    at: now,
+                    mac: true,
+                });
             }
             Event::Away { id, name } => self.away = Some((*id, name.clone())),
             Event::Home => {
@@ -574,13 +623,26 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::Connected { name, .. } => tracing::info!("computadores: «{name}» conectado"),
             Event::Disconnected { name, .. } => tracing::info!("computadores: «{name}» se desconectó"),
             // Dónde anda el cursor y lo copiado allá: los lleva `Live` (el tab).
-            Event::Away { .. } | Event::Home | Event::Controlled { .. } | Event::Clipboard { .. } => {}
+            // El cruce además ensucia el overlay (`take_cross_dirty`).
+            Event::Away { .. } | Event::Home | Event::Controlled { .. } | Event::Crossed { .. } => {
+                CROSS_DIRTY.store(true, Ordering::SeqCst)
+            }
+            Event::Clipboard { .. } => {}
             // Los archivos que van y vienen: también los dice el tab (`Live`).
             Event::FilesSending { .. } | Event::FilesSent { .. } => {}
             Event::FilesReceived { name, paths, .. } => tracing::info!("computadores: {} archivo(s) de «{name}»", paths.len()),
             Event::FilesFailed { reason } => {
                 tracing::warn!(%reason, "computadores: archivos");
                 set_notice(Some(Notice::Error(tf("pill.kvm.filesFailed", &[("reason", &reason)]))));
+            }
+            // Lo copiado pasa del tope: antes se descartaba sin decir nada.
+            Event::ClipboardTooBig { kind, size } => {
+                let key = match kind {
+                    atic_kvm::ClipKind::Text => "pill.kvm.clipTextTooBig",
+                    atic_kvm::ClipKind::Image => "pill.kvm.clipImageTooBig",
+                };
+                let mb = format!("{:.1}", size as f64 / (1024.0 * 1024.0));
+                set_notice(Some(Notice::Error(tf(key, &[("size", &mb)]))));
             }
             // El lado se eligió allá después que aquí (el servicio ya lo sigue): se guarda.
             Event::PeerLayout { id, side, rev } => {
@@ -607,6 +669,21 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             }
         }
     }
+}
+
+/// El cruce cambió (dónde anda el cursor o quién controla): la pill
+/// sincroniza el overlay en su próximo sondeo ([`take_cross_dirty`]).
+static CROSS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Si el cruce cambió desde la última vez que se preguntó.
+pub fn take_cross_dirty() -> bool {
+    CROSS_DIRTY.swap(false, Ordering::SeqCst)
+}
+
+/// Prende o apaga el efecto al cruzar (borde que respira y anillo).
+pub fn set_cross_fx(on: bool) {
+    edit_prefs(|prefs| prefs.cross_fx = on);
+    CROSS_DIRTY.store(true, Ordering::SeqCst);
 }
 
 /// Si llegó un código para mostrar desde la última vez que se preguntó.
@@ -678,6 +755,10 @@ pub fn status() -> Status {
         }
     };
     let state = STATE.lock_or_recover();
+    let crossed = state.live.crossed.map(|crossed| Crossed {
+        mac: peers.iter().find(|p| p.name == state.live.crossed_peer).map(|p| p.mac).unwrap_or(true),
+        ..crossed
+    });
     Status {
         enabled: running || starting || prefs.enabled == Some(true),
         running,
@@ -685,6 +766,7 @@ pub fn status() -> Status {
         id,
         peers,
         clipboard: prefs.clipboard,
+        cross_fx: prefs.cross_fx,
         pair_code: state
             .pair_code
             .as_ref()
@@ -697,6 +779,7 @@ pub fn status() -> Status {
         notice: state.notice.clone(),
         away: state.live.away.as_ref().map(|(_, name)| name.clone()),
         controlled: state.live.controlled.as_ref().map(|(_, name)| name.clone()),
+        crossed,
     }
 }
 
@@ -714,6 +797,8 @@ pub fn set_enabled(on: bool) {
     }
     PAIR_ON_START.store(false, Ordering::SeqCst);
     let running = RUNNING.lock_or_recover().take();
+    // Sin servicio no hay cruce: el overlay se cierra en el sondeo.
+    CROSS_DIRTY.store(true, Ordering::SeqCst);
     {
         let mut state = STATE.lock_or_recover();
         if let Some(task) = state.pairing.take().and_then(|p| p.task) {
@@ -1017,8 +1102,12 @@ mod tests {
         live.event(&Event::Home, now);
         assert_eq!(live.tab(now), None);
         live.event(&Event::Controlled { id: pc, name: "LENOVOIDEAPAD3".into(), on: true }, now);
-        // El nombre largo se corta: el tab crece con el texto.
-        assert!(text(&live, now).unwrap().contains("LENOVOIDEAP…"));
+        // Un nombre de hasta `TAB_NAME` letras cabe entero; uno más largo se corta.
+        assert!(text(&live, now).unwrap().contains("LENOVOIDEAPAD3") && !text(&live, now).unwrap().contains('…'));
+        let long = Event::Controlled { id: pc, name: "LENOVOIDEAPAD3-OFICINA".into(), on: true };
+        live.event(&long, now);
+        assert!(text(&live, now).unwrap().contains("LENOVOIDEAPAD3…"));
+        live.event(&Event::Controlled { id: pc, name: "LENOVOIDEAPAD3".into(), on: true }, now);
         // Otro equipo que suelta no borra al que sigue aquí.
         live.event(&Event::Controlled { id: mac, name: "Mac de Chris".into(), on: false }, now);
         assert!(live.tab(now).is_some());

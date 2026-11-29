@@ -386,6 +386,25 @@ impl Overlay {
     }
 }
 
+/// Una ventana de efecto (el cruce del cursor): siempre encima sin activarse
+/// y con los clics pasantes. No usa `Overlay::attach`: esa guarda su ventana
+/// como la de la pill (capturas).
+pub fn click_through(window: &Window) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let extra = (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 /// El área cliente en pantalla, en píxeles físicos.
 fn client_rect(hwnd: HWND) -> Option<RECT> {
     let mut origin = POINT::default();

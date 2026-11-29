@@ -22,18 +22,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use iroh::endpoint::Connection;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use crate::clip::{Clip, Copied};
+use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
 use crate::layout::Side;
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, read_msg, write_frame, Incoming, Msg, Os, CAP_HELD, CAP_LAYOUT2, CAP_PING};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Incoming, Msg, Os, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING};
 use crate::source::Grab;
 use crate::sys;
 use crate::target::Target;
@@ -98,8 +99,16 @@ pub enum Event {
     Home,
     /// El mouse y el teclado del otro están (`on`) o dejaron de estar en este equipo.
     Controlled { id: EndpointId, name: String, on: bool },
+    /// El punto exacto del cruce, justo después de `Away` (`arrival: false`, el
+    /// cursor salió de este equipo) o de `Controlled` (`arrival: true`, entró):
+    /// el lado de este equipo por donde cruzó y la altura (`along`, de 0 a 1).
+    /// Sirve para dibujar el efecto donde pasó el cursor.
+    Crossed { arrival: bool, side: Side, along: f64 },
     /// Llegó al portapapeles algo copiado en el otro equipo.
     Clipboard { id: EndpointId, name: String, image: bool },
+    /// Se copió aquí algo que pasa del tope y no se manda (se avisa para que
+    /// la UI lo diga).
+    ClipboardTooBig { kind: ClipKind, size: usize },
     /// Empezaron a irse archivos al otro (copiados o arrastrados al borde).
     FilesSending { id: EndpointId, name: String, count: usize, bytes: u64, purpose: Purpose },
     /// Llegaron archivos del otro: `paths` son las raíces ya escritas aquí
@@ -148,6 +157,10 @@ struct Shared {
     /// Lo que dice un equipo de una versión anterior (que no puede adoptar el
     /// lado de aquí) cuando no coincide: de qué lado de este dice estar.
     claims: Mutex<HashMap<EndpointId, Side>>,
+    /// El mouse de otro equipo está en este: mientras tanto el cursor de aquí
+    /// no cruza, porque el mouse que mueve el otro llega inyectado y el borde
+    /// lo atendería como si fuera el de este (el cursor "volvería" dos veces).
+    controlled_by_peer: AtomicBool,
 }
 
 /// La sesión por la que se le mandan cosas a un equipo.
@@ -161,6 +174,8 @@ struct Link {
     layout2: bool,
     /// El otro manda y entiende [`Msg::Held`]: confirma cuando tiene el cursor.
     held: bool,
+    /// El otro manda y entiende las imágenes del portapapeles por su propia corriente.
+    clip_stream: bool,
 }
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
@@ -169,6 +184,8 @@ struct Cross {
     since: Instant,
     /// La última confirmación ([`Msg::Held`]) de esa sesión.
     held: Option<Instant>,
+    /// Por qué lado de este equipo salió el cursor (para dibujar su regreso).
+    side: Side,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -204,6 +221,7 @@ impl Service {
             clipboard: AtomicBool::new(true),
             layouts: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
+            controlled_by_peer: AtomicBool::new(false),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -214,21 +232,26 @@ impl Service {
         {
             let shared = shared.clone();
             tokio::spawn(async move {
-                while let Some(copied) = clip_rx.recv().await {
+                while let Some(noticed) = clip_rx.recv().await {
                     if !shared.clipboard.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match copied {
-                        Copied::Msg(msg) => {
-                            for link in lock(&shared.links).values() {
-                                let _ = link.tx.send(msg.clone());
+                    match noticed {
+                        Noticed::Copied(copied) => match copied {
+                            Copied::Msg(msg) => {
+                                for link in lock(&shared.links).values() {
+                                    send_copied(link, &msg);
+                                }
                             }
-                        }
-                        Copied::Files(paths) => {
-                            let peers: Vec<EndpointId> = lock(&shared.links).keys().copied().collect();
-                            for peer in peers {
-                                tokio::spawn(send_files(shared.clone(), peer, paths.clone(), Purpose::Clipboard));
+                            Copied::Files(paths) => {
+                                let peers: Vec<EndpointId> = lock(&shared.links).keys().copied().collect();
+                                for peer in peers {
+                                    tokio::spawn(send_files(shared.clone(), peer, paths.clone(), Purpose::Clipboard));
+                                }
                             }
+                        },
+                        Noticed::TooBig { kind, size } => {
+                            let _ = shared.events.send(Event::ClipboardTooBig { kind, size });
                         }
                     }
                 }
@@ -475,11 +498,14 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
         while let Some(msg) = rx.recv().await {
             let Some(share) = *lock(&pump.share) else { continue };
             match &msg {
-                Msg::Enter { .. } => {
+                Msg::Enter { side, along } => {
                     let link = lock(&pump.links).get(&share.peer).map(|l| l.id);
-                    *lock(&pump.cross) = link.map(|link| Cross { link, since: Instant::now(), held: None });
+                    *lock(&pump.cross) = link.map(|link| Cross { link, since: Instant::now(), held: None, side: side.opposite() });
                     let name = pump.node.peer(&share.peer).map(|p| p.name).unwrap_or_default();
                     let _ = pump.events.send(Event::Away { id: share.peer, name });
+                    // `side` es el lado del otro por donde entra: por aquí salió por el opuesto.
+                    tracing::info!(exit = ?side.opposite(), along, "kvm: el cursor sale de este equipo");
+                    let _ = pump.events.send(Event::Crossed { arrival: false, side: side.opposite(), along: *along });
                 }
                 Msg::Leave => {
                     *lock(&pump.cross) = None;
@@ -498,7 +524,8 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
 /// El cursor solo cruza si hay sesión con el equipo con que se comparte.
 fn update_connected(shared: &Shared) {
     let Some(grab) = shared.grab.get() else { return };
-    let up = lock(&shared.share).is_some_and(|s| lock(&shared.links).contains_key(&s.peer));
+    let up = lock(&shared.share).is_some_and(|s| lock(&shared.links).contains_key(&s.peer))
+        && !shared.controlled_by_peer.load(Ordering::Relaxed);
     if up {
         grab.set_connected(true);
     } else {
@@ -679,9 +706,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let layout2 = caps.iter().any(|c| c == CAP_LAYOUT2);
     let ping = caps.iter().any(|c| c == CAP_PING);
     let held = caps.iter().any(|c| c == CAP_HELD);
+    let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -723,19 +751,38 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let writer = {
         let conn = conn.clone();
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if write_frame(&mut send, &msg).await.is_err() {
+            loop {
+                let Some(first) = rx.recv().await else { break };
+                // Todo lo que ya está en la cola va en un solo envío, y los
+                // `Move` seguidos se juntan sumando sus deltas (un evento que
+                // no es `Move` corta la fusión y va después).
+                let mut batch = Vec::with_capacity(4);
+                coalesce(first, &mut rx, &mut batch);
+                let mut buf = Vec::new();
+                let mut ok = true;
+                for msg in &batch {
+                    match encode_frame(msg) {
+                        Ok(bytes) => buf.extend_from_slice(&bytes),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok || send.write_all(&buf).await.is_err() || send.flush().await.is_err() {
                     break;
                 }
             }
             conn.close(0u32.into(), b"");
         })
     };
-    // Los archivos llegan por corrientes aparte.
-    let receiver = tokio::spawn(receive_files(shared.clone(), peer, name.clone(), conn.clone()));
+    // Los archivos y las imágenes del portapapeles llegan por corrientes aparte.
+    let receiver = tokio::spawn(receive_streams(shared.clone(), peer, name.clone(), conn.clone()));
     let mut target = Target::new(os);
     // El mouse del otro está en este equipo.
     let mut controlled = false;
+    // Por qué lado de este entró (para dibujar su salida).
+    let mut entry_side: Option<Side> = None;
     loop {
         let incoming = match read_msg(&mut recv).await {
             Ok(Some(incoming)) => incoming,
@@ -769,8 +816,15 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 let ours = lock(&shared.cross).as_ref().is_none_or(|c| c.link == link_id);
                 if let Some(grab) = shared.grab.get().filter(|_| ours) {
                     if grab.is_remote() {
+                        let exit = lock(&shared.cross).as_ref().map(|c| c.side);
+                        tracing::info!(along, ?exit, "kvm: el otro equipo devuelve el cursor");
                         grab.back(along);
                         *lock(&shared.cross) = None;
+                        // Vuelve por el mismo lado por el que salió; antes de `Home`, para que
+                        // el aviso todavía sepa de qué equipo vuelve.
+                        if let Some(side) = exit {
+                            let _ = shared.events.send(Event::Crossed { arrival: true, side, along });
+                        }
                         let _ = shared.events.send(Event::Home);
                     }
                 }
@@ -791,6 +845,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             msg => {
                 let entering = matches!(msg, Msg::Enter { .. });
                 let leaving = matches!(msg, Msg::Leave);
+                let entry = if let Msg::Enter { side, along } = &msg { Some((*side, *along)) } else { None };
                 let reply = target.handle(msg);
                 // Sin poder inyectar, `Target` no acepta el cursor y lo devuelve: no se cuenta como controlado.
                 let refused = entering && matches!(reply, Some(Msg::Back { .. }));
@@ -800,8 +855,24 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 let entering = entering && !refused;
                 let gone = leaving || matches!(reply, Some(Msg::Back { .. }));
                 if entering != controlled && (entering || gone) {
+                    // Se va devolviendo el cursor por donde entró: la salida, antes de avisar
+                    // que ya no lo controlan (así el aviso sabe de qué equipo se va).
+                    if gone {
+                        if let (Some(Msg::Back { along }), Some(side)) = (&reply, entry_side) {
+                            tracing::info!(?side, along, "kvm: el cursor sale de este equipo de vuelta");
+                            let _ = shared.events.send(Event::Crossed { arrival: false, side, along: *along });
+                        }
+                    }
                     controlled = entering;
+                    entry_side = entry.map(|(side, _)| side).filter(|_| controlled);
+                    tracing::info!(peer = %name, controlled, "kvm: el mouse del otro {}", if controlled { "entra a este equipo" } else { "se va de este equipo" });
+                    shared.controlled_by_peer.store(controlled, Ordering::Relaxed);
+                    update_connected(&shared);
                     let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: controlled });
+                    if let Some((side, along)) = entry.filter(|_| controlled) {
+                        tracing::info!(?side, along, "kvm: el cursor entra a este equipo");
+                        let _ = shared.events.send(Event::Crossed { arrival: true, side, along });
+                    }
                 }
                 if let Some(reply) = reply {
                     let _ = tx.send(reply);
@@ -815,6 +886,8 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         pinger.abort();
     }
     if controlled {
+        shared.controlled_by_peer.store(false, Ordering::Relaxed);
+        update_connected(&shared);
         let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: false });
     }
     writer.abort();
@@ -926,7 +999,9 @@ async fn keep_alive(shared: Arc<Shared>, peer: EndpointId, link_id: u64, tx: Unb
 /// Manda archivos a `peer` por su sesión. Los copiados que pasan de
 /// [`MAX_CLIP_FILES`] no se mandan (se avisa).
 async fn send_files(shared: Arc<Shared>, peer: EndpointId, paths: Vec<PathBuf>, purpose: Purpose) {
-    let Some(conn) = lock(&shared.links).get(&peer).map(|l| l.conn.clone()) else { return };
+    let Some(conn) = lock(&shared.links).get(&peer).map(|l| l.conn.clone()) else {
+        return fail(&shared, "no hay una conexión con ese equipo".into());
+    };
     let name = shared.node.peer(&peer).map(|p| p.name).unwrap_or_default();
     let listed = tokio::task::spawn_blocking(move || files::collect(&paths, purpose)).await;
     let (offer, sources) = match listed {
@@ -954,18 +1029,111 @@ fn fail(shared: &Shared, reason: String) {
     let _ = shared.events.send(Event::FilesFailed { reason });
 }
 
-/// Atiende los envíos de archivos del otro mientras dura la sesión.
-async fn receive_files(shared: Arc<Shared>, peer: EndpointId, name: String, conn: Connection) {
-    while let Ok(stream) = conn.accept_uni().await {
+/// Manda lo copiado a un vínculo: una imagen va por su propia corriente si el
+/// otro la entiende (así no frena el mouse ni el teclado); si no, y todo lo
+/// demás, por el canal de mensajes.
+fn send_copied(link: &Link, msg: &Msg) {
+    if clip_goes_by_stream(msg, link.clip_stream) {
+        let conn = link.conn.clone();
+        let msg = msg.clone();
+        tokio::spawn(async move {
+            if let Err(e) = send_clip_image(&conn, &msg).await {
+                tracing::warn!("no se pudo mandar la imagen por su corriente: {e:#}");
+            }
+        });
+    } else {
+        let _ = link.tx.send(msg.clone());
+    }
+}
+
+/// Si un [`Msg::ClipImage`] va por su propia corriente: solo cuando es una
+/// imagen y el otro anunció que la entiende.
+fn clip_goes_by_stream(msg: &Msg, clip_stream: bool) -> bool {
+    clip_stream && matches!(msg, Msg::ClipImage { .. })
+}
+
+/// Manda una imagen copiada por una corriente propia de un solo sentido, como
+/// los archivos: la imagen (hasta 32 MB) no frena el mouse ni el teclado.
+async fn send_clip_image(conn: &Connection, msg: &Msg) -> Result<()> {
+    let mut stream = conn.open_uni().await.context("no se pudo abrir la corriente")?;
+    write_frame(&mut stream, msg).await?;
+    stream.finish().context("no se pudo cerrar la corriente")?;
+    let _ = stream.stopped().await;
+    Ok(())
+}
+
+/// Junta los `Move` que llegan seguidos: sus deltas se suman en uno solo. Un
+/// mensaje que no es `Move` corta la fusión y se pone después, para no
+/// reordenar eventos. Todo queda en `batch`, en orden.
+fn coalesce(first: Msg, rx: &mut mpsc::UnboundedReceiver<Msg>, batch: &mut Vec<Msg>) {
+    let mut acc: Option<(i32, i32)> = match first {
+        Msg::Move { dx, dy } => Some((dx, dy)),
+        other => {
+            batch.push(other);
+            None
+        }
+    };
+    while let Ok(next) = rx.try_recv() {
+        match next {
+            Msg::Move { dx, dy } => {
+                let a = acc.get_or_insert((0, 0));
+                a.0 += dx;
+                a.1 += dy;
+            }
+            other => {
+                if let Some((dx, dy)) = acc.take() {
+                    batch.push(Msg::Move { dx, dy });
+                }
+                batch.push(other);
+            }
+        }
+    }
+    if let Some((dx, dy)) = acc.take() {
+        batch.push(Msg::Move { dx, dy });
+    }
+}
+
+/// Atiende las corrientes de un solo sentido del otro mientras dura la sesión:
+/// las imágenes del portapapeles (si el otro anunció [`CAP_CLIP_STREAM`]) y los
+/// envíos de archivos.
+async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, conn: Connection) {
+    while let Ok(mut stream) = conn.accept_uni().await {
         let shared = shared.clone();
         let name = name.clone();
         tokio::spawn(async move {
+            // El primer frame dice qué es: una imagen del portapapeles o un envío de archivos.
+            let value: serde_json::Value = match read_frame::<_, serde_json::Value>(&mut stream).await {
+                Ok(Some(value)) => value,
+                Ok(None) => return,
+                Err(e) => return fail(&shared, format!("{e:#}")),
+            };
+            if value.get("t").and_then(|t| t.as_str()) == Some("clip_image") {
+                let msg = match serde_json::from_value::<Msg>(value) {
+                    Ok(msg) => msg,
+                    Err(e) => return fail(&shared, format!("imagen ilegible: {e:#}")),
+                };
+                if shared.clipboard.load(Ordering::Relaxed) {
+                    let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image: true });
+                    let clip = shared.clip.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = clip.apply(&msg) {
+                            tracing::warn!("no se pudo escribir el portapapeles: {e:#}");
+                        }
+                    });
+                }
+                return;
+            }
+            // Archivos: el `Offer` ya va leído.
+            let offer = match serde_json::from_value::<files::Offer>(value) {
+                Ok(offer) => offer,
+                Err(e) => return fail(&shared, format!("{e:#}")),
+            };
             let clip_dir = shared.node.dir().join("clip").join(crate::files::stamp());
             let dest = move |purpose: Purpose| match purpose {
                 Purpose::Clipboard => Ok(clip_dir),
                 Purpose::Drop => files::downloads_dir(),
             };
-            match files::receive(stream, dest).await {
+            match files::receive_offer(stream, offer, dest).await {
                 Ok((purpose, paths)) => {
                     if purpose == Purpose::Clipboard && shared.clipboard.load(Ordering::Relaxed) {
                         let clip = shared.clip.clone();
@@ -1137,7 +1305,7 @@ mod tests {
     }
 
     fn cross_at(link: u64, since: Instant, held: Option<Instant>) -> Cross {
-        Cross { link, since, held }
+        Cross { link, since, held, side: Side::Right }
     }
 
     #[test]
@@ -1311,5 +1479,75 @@ mod tests {
         let new: Placement = serde_json::from_str(r#"{"side":"left","rev":42}"#).unwrap();
         assert_eq!(new, Placement { side: Side::Left, rev: 42 });
         assert_eq!(serde_json::to_string(&new).unwrap(), r#"{"side":"left","rev":42}"#);
+    }
+
+    /// Pantallas de alturas distintas (un PC y un Mac más bajo): la fracción
+    /// del borde se reparte proporcional al lado de cada una. Salir a la mitad
+    /// entra a la mitad, y los extremos caen exactos en los dos.
+    #[test]
+    fn el_cruce_mapea_bien_con_pantallas_de_alturas_distintas() {
+        use crate::layout::{Rect, Screens};
+        let pc = Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]);
+        let mac = Screens(vec![Rect { x: 0., y: 0., w: 1512., h: 982. }]);
+        // Arriba del todo y abajo del todo, en los dos, dan la fracción exacta.
+        assert_eq!(pc.at_edge(Side::Right, 1919., 0.).unwrap(), 0.0);
+        assert_eq!(pc.at_edge(Side::Right, 1919., 1079.).unwrap(), 1.0);
+        assert_eq!(mac.at_edge(Side::Right, 1511., 0.).unwrap(), 0.0);
+        assert_eq!(mac.at_edge(Side::Right, 1511., 981.).unwrap(), 1.0);
+        // A la mitad del PC entra a la mitad del Mac, aunque midan distinto.
+        let along = pc.at_edge(Side::Right, 1919., 540.).unwrap();
+        let (_, y) = mac.entry(Side::Left, along).unwrap();
+        let along_mac = mac.at_edge(Side::Left, 0., y).unwrap();
+        assert!((along_mac - along).abs() < 0.01, "{along} vs {along_mac}");
+        // Y volver cae unos píxeles adentro del borde izquierdo.
+        let (x, _) = mac.inward(Side::Left, along, 2.0).unwrap();
+        assert_eq!(x, 2.0);
+    }
+
+    /// Los `Move` seguidos se juntan sumando sus deltas; un `Key` corta la
+    /// fusión y el `Move` pendiente se manda antes (no se reordena nada).
+    #[test]
+    fn los_move_seguidos_se_juntan_y_un_evento_los_corta() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for m in [
+            Msg::Move { dx: 1, dy: 2 },
+            Msg::Move { dx: 3, dy: 4 },
+            Msg::Key { hid: 0x04, down: true },
+            Msg::Move { dx: 5, dy: 0 },
+        ] {
+            tx.send(m).unwrap();
+        }
+        drop(tx);
+        let first = rx.try_recv().unwrap();
+        let mut batch = Vec::new();
+        coalesce(first, &mut rx, &mut batch);
+        assert_eq!(
+            batch,
+            vec![
+                Msg::Move { dx: 4, dy: 6 },
+                Msg::Key { hid: 0x04, down: true },
+                Msg::Move { dx: 5, dy: 0 },
+            ]
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Un solo `Move` queda igual.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Msg::Move { dx: 7, dy: -1 }).unwrap();
+        drop(tx);
+        let first = rx.try_recv().unwrap();
+        let mut batch = Vec::new();
+        coalesce(first, &mut rx, &mut batch);
+        assert_eq!(batch, vec![Msg::Move { dx: 7, dy: -1 }]);
+    }
+
+    /// La imagen copiada va por su propia corriente solo si es una imagen y el
+    /// otro la entiende; así no bloquea el canal por el que van los `Move`.
+    #[test]
+    fn la_imagen_va_por_su_corriente_solo_si_el_otro_la_entiende() {
+        assert!(clip_goes_by_stream(&Msg::ClipImage { png: "x".into() }, true));
+        assert!(!clip_goes_by_stream(&Msg::ClipImage { png: "x".into() }, false));
+        assert!(!clip_goes_by_stream(&Msg::ClipText { text: "x".into() }, true));
+        assert!(!clip_goes_by_stream(&Msg::Move { dx: 1, dy: 0 }, true));
     }
 }

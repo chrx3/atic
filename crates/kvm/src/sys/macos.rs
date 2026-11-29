@@ -53,14 +53,20 @@ extern "C" {
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: TapCallback, user: *mut c_void) -> CFTypeRef;
     fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
+    fn _CGSDefaultConnection() -> i32;
+    fn CGSSetConnectionProperty(connection: i32, target: i32, key: *const c_void, value: *const c_void) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(object: *const c_void);
+    fn CFStringCreateWithCString(alloc: *const c_void, c_str: *const std::ffi::c_char, encoding: u32) -> *const c_void;
+    static kCFBooleanTrue: *const c_void;
     fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: CFTypeRef, order: isize) -> CFTypeRef;
     fn CFRunLoopGetCurrent() -> CFTypeRef;
     fn CFRunLoopAddSource(run_loop: CFTypeRef, source: CFTypeRef, mode: *const c_void);
@@ -463,6 +469,16 @@ extern "C" fn on_event(_proxy: *mut c_void, kind: u32, event: CGEventRef, _user:
 pub fn hold_cursor(_x: f64, _y: f64) {
     // SAFETY: sin precondiciones.
     unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+    // Congelado en el borde, además se esconde: se ve el cursor del otro lado,
+    // no un segundo cursor parado.
+    if HIDDEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    allow_cursor_in_background();
+    for id in display_ids() {
+        // SAFETY: un id que acaba de dar el sistema.
+        unsafe { CGDisplayHideCursor(id) };
+    }
 }
 
 /// El cursor vuelve a moverse, desde `(x, y)`. Se lleva con un evento y no con
@@ -470,8 +486,52 @@ pub fn hold_cursor(_x: f64, _y: f64) {
 pub fn release_cursor(x: f64, y: f64) {
     // SAFETY: sin precondiciones.
     unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+    if HIDDEN.swap(false, Ordering::SeqCst) {
+        for id in display_ids() {
+            // SAFETY: un id que acaba de dar el sistema.
+            unsafe { CGDisplayShowCursor(id) };
+        }
+    }
     // SAFETY: el evento se crea aquí y `post` lo manda y lo suelta.
     post(unsafe { CGEventCreateMouseEvent(std::ptr::null(), MOVED, CGPoint { x, y }, 0) });
+}
+
+/// Si el cursor de aquí está escondido mientras se usa en el otro equipo
+/// ([`CGDisplayHideCursor`] se acumula, así que se guarda cuántas veces se
+/// escondió para mostrarlo las mismas).
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// La pill no activa la app, y sin esta propiedad de la conexión macOS ignora
+/// `CGDisplayHideCursor` desde una app en segundo plano: el cursor quedaba a la
+/// vista (parado en el borde) mientras se usaba el otro equipo. La pill ya la
+/// usa para el cuentagotas (`HiddenCursor` en `platform/macos/win.rs`).
+fn allow_cursor_in_background() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: crea una cadena que se suelta aquí y fija una propiedad de la
+        // conexión propia; `kCFBooleanTrue` es una constante de CoreFoundation.
+        unsafe {
+            // `kCFStringEncodingUTF8`.
+            let key = CFStringCreateWithCString(std::ptr::null(), c"SetsCursorInBackground".as_ptr(), 0x0800_0100);
+            if key.is_null() {
+                return;
+            }
+            let connection = _CGSDefaultConnection();
+            CGSSetConnectionProperty(connection, connection, key, kCFBooleanTrue);
+            CFRelease(key);
+        }
+    });
+}
+
+/// Los ids de las pantallas activas (para esconder y mostrar el cursor en todas).
+fn display_ids() -> Vec<u32> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    // SAFETY: `ids` tiene lugar para los 16 que se piden.
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
+        return Vec::new();
+    }
+    ids[..count as usize].to_vec()
 }
 
 // ---------------------------------------------------------------- arrastrar

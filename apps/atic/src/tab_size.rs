@@ -676,6 +676,8 @@ impl Pill {
         let vertical = self.rest_vertical();
         let quiet = self.tab_size.quiet;
         let live = if target { self.live.target() } else { self.live.value(now).clamp(0.0, 1.0) };
+        // La presencia del reloj: la ficha y el tab crecen a la par con ella.
+        let clock = if target { self.clock.target() } else { self.clock.value(now).clamp(0.0, 1.0) };
         self.tab_size
             .order
             .iter()
@@ -691,9 +693,14 @@ impl Pill {
                     RestItem::Face => crate::MARK_SIZE,
                     RestItem::Clock if vertical => {
                         self.left_clock()?;
-                        item.sample_w(true)
+                        // Solo el punto: el alto del chip (22, como al pintar).
+                        22.0 * clock
                     }
-                    RestItem::Clock => 15.0 + self.left_clock()?.chars().count() as f32 * 7.0,
+                    RestItem::Clock => {
+                        // El punto (8) con su aire y el texto en LABEL_MEDIUM
+                        // tabular (~7 por letra): igual que al pintar.
+                        (22.0 + self.left_clock()?.chars().count() as f32 * 7.0) * clock
+                    }
                     RestItem::Music if live > 0.01 => crate::LIVE_ART * live,
                     RestItem::Alerts if !quiet && self.tray.chips.any() => {
                         if vertical {

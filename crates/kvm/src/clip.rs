@@ -35,6 +35,22 @@ pub enum Copied {
     Files(Vec<PathBuf>),
 }
 
+/// De qué era lo copiado que quedó sobre el tope y no se manda.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKind {
+    Text,
+    Image,
+}
+
+/// Lo que se encontró al mirar el portapapeles.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Noticed {
+    /// Texto, imagen o archivos listos para mandar.
+    Copied(Copied),
+    /// Se copió algo que pasa del tope: no se manda, pero hay que avisar.
+    TooBig { kind: ClipKind, size: usize },
+}
+
 #[derive(Default)]
 pub struct Clip {
     /// El número del portapapeles después de escribir lo que llegó del otro: ese cambio no se manda.
@@ -43,7 +59,7 @@ pub struct Clip {
 
 impl Clip {
     /// Empieza a mirar el portapapeles; lo que se copie aquí sale por `tx`.
-    pub fn watch(self: &Arc<Self>, tx: UnboundedSender<Copied>) {
+    pub fn watch(self: &Arc<Self>, tx: UnboundedSender<Noticed>) {
         let clip = self.clone();
         let spawned = std::thread::Builder::new().name("atic-kvm-clip".into()).spawn(move || {
             // Lo que ya estaba copiado al empezar no se manda.
@@ -61,8 +77,8 @@ impl Clip {
                 if *clip.own.lock().unwrap_or_else(|e| e.into_inner()) == seq || clipboard_is_sensitive() {
                     continue;
                 }
-                if let Some(msg) = read() {
-                    let _ = tx.send(msg);
+                if let Some(noticed) = read() {
+                    let _ = tx.send(noticed);
                 }
             }
         });
@@ -105,23 +121,31 @@ impl Clip {
 }
 
 /// Lo que hay copiado: los archivos si hay (el Finder también pone su nombre
-/// como texto), si no el texto, si no la imagen.
-fn read() -> Option<Copied> {
+/// como texto), si no el texto, si no la imagen. `None` si no hay nada que
+/// mandar; un [`Noticed::TooBig`] si lo que hay pasa del tope.
+fn read() -> Option<Noticed> {
     try_clipboard_read(|| {
         let mut clipboard = Clipboard::new().ok()?;
         if let Ok(files) = clipboard.get().file_list() {
             if !files.is_empty() {
-                return Some(Copied::Files(files));
+                return Some(Noticed::Copied(Copied::Files(files)));
             }
         }
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
-                return (text.len() <= MAX_CLIP_TEXT).then_some(Copied::Msg(Msg::ClipText { text }));
+                if text.len() <= MAX_CLIP_TEXT {
+                    return Some(Noticed::Copied(Copied::Msg(Msg::ClipText { text })));
+                }
+                return Some(Noticed::TooBig { kind: ClipKind::Text, size: text.len() });
             }
         }
         let image = clipboard.get_image().ok()?;
         let png = encode_png_rgba(&image.bytes, image.width, image.height).ok()?;
-        (png.len() <= MAX_CLIP_PNG).then(|| Copied::Msg(Msg::ClipImage { png: STANDARD.encode(png) }))
+        if png.len() <= MAX_CLIP_PNG {
+            Some(Noticed::Copied(Copied::Msg(Msg::ClipImage { png: STANDARD.encode(png) })))
+        } else {
+            Some(Noticed::TooBig { kind: ClipKind::Image, size: png.len() })
+        }
     })
     .flatten()
 }

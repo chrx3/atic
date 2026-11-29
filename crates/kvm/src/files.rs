@@ -129,18 +129,24 @@ pub async fn send(conn: &Connection, offer: &Offer, sources: &[PathBuf]) -> Resu
 /// Recibe un envío. `dest` decide la carpeta según el propósito. Devuelve el
 /// propósito y las raíces escritas (lo que se mandó, ya en este equipo).
 pub async fn receive(mut stream: RecvStream, dest: impl FnOnce(Purpose) -> Result<PathBuf>) -> Result<(Purpose, Vec<PathBuf>)> {
+    let offer: Offer = read_frame(&mut stream).await?.context("envío vacío")?;
+    receive_offer(stream, offer, dest).await
+}
+
+/// Como [`receive`], con el [`Offer`] ya leído: para cuando hay que mirar la
+/// corriente antes de saber si es de archivos.
+pub async fn receive_offer(mut stream: RecvStream, offer: Offer, dest: impl FnOnce(Purpose) -> Result<PathBuf>) -> Result<(Purpose, Vec<PathBuf>)> {
     let mut roots = Vec::new();
-    let received = write_received(&mut stream, dest, &mut roots).await;
+    if offer.entries.len() > MAX_ENTRIES || offer.total() > MAX_TOTAL {
+        bail!("envío demasiado grande");
+    }
+    let received = write_received(&mut stream, offer, dest, &mut roots).await;
     // También si se cortó a medias: lo que alcanzó a llegar queda marcado.
     quarantine(&roots).await;
     Ok((received?, roots))
 }
 
-async fn write_received(stream: &mut RecvStream, dest: impl FnOnce(Purpose) -> Result<PathBuf>, roots: &mut Vec<PathBuf>) -> Result<Purpose> {
-    let offer: Offer = read_frame(stream).await?.context("envío vacío")?;
-    if offer.entries.len() > MAX_ENTRIES || offer.total() > MAX_TOTAL {
-        bail!("envío demasiado grande");
-    }
+async fn write_received(stream: &mut RecvStream, offer: Offer, dest: impl FnOnce(Purpose) -> Result<PathBuf>, roots: &mut Vec<PathBuf>) -> Result<Purpose> {
     let base = dest(offer.purpose)?;
     std::fs::create_dir_all(&base)?;
     // Cada raíz con un nombre libre en el destino («foto (2).png» si ya hay una).

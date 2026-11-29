@@ -62,6 +62,28 @@ pub struct Appearance {
     pub skin_fill: bool,
     /// Expressive: el tema de la pill y de sus paneles (en Atic, siempre oscura).
     pub pill_theme: PillTheme,
+    /// Qué valores de fábrica se aplicaron ya a este archivo (`migrate_defaults`).
+    /// Un archivo de antes de que existiera no lo trae y queda en 0.
+    #[serde(default = "no_defaults_yet")]
+    pub defaults_rev: u32,
+}
+
+/// Los valores de fábrica de esta versión: Material 3 Expressive en la pill,
+/// piel en degradado de negro a pastel y pill sólida. Se aplican una sola vez a
+/// quien ya tenía un archivo (`migrate_defaults`); después lo que cada uno
+/// elija en Apariencia se respeta. Sube el número para volver a aplicar otros.
+pub const DEFAULTS_REV: u32 = 1;
+
+fn no_defaults_yet() -> u32 {
+    0
+}
+
+/// El pastel de abajo de la piel de fábrica (lavanda).
+pub const DEFAULT_PASTEL: u32 = 0xcdb4ff;
+
+/// La piel de fábrica: negro arriba y pastel abajo.
+pub const fn default_skin() -> Skin {
+    vertical(0x000000, DEFAULT_PASTEL)
 }
 
 /// Expressive: el tema del esquema de la pill. Por defecto, el mismo de las
@@ -100,8 +122,8 @@ impl PillTheme {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PillStyle {
-    #[default]
     Atic,
+    #[default]
     Expressive,
 }
 
@@ -147,9 +169,18 @@ const fn duo(from: u32, to: u32) -> Skin {
     Skin::Gradient { from, to, via: None, angle: GRADIENT_ANGLE }
 }
 
+/// Un degradado de la lista: `from` arriba y `to` abajo (180° en CSS).
+const fn vertical(from: u32, to: u32) -> Skin {
+    Skin::Gradient { from, to, via: None, angle: 180 }
+}
+
 /// Los que se ofrecen en Apariencia, con su nombre.
-const SKINS: [(Skin, &str); 13] = [
+const SKINS: [(Skin, &str); 17] = [
     (Skin::Atic, "pill.appearance.skinAtic"),
+    (default_skin(), "pill.appearance.skinPastelLavender"),
+    (vertical(0x000000, 0xb8f0d2), "pill.appearance.skinPastelMint"),
+    (vertical(0x000000, 0xffd2b3), "pill.appearance.skinPastelPeach"),
+    (vertical(0x000000, 0xb5deff), "pill.appearance.skinPastelSky"),
     (Skin::Solid { color: 0x000000 }, "pill.appearance.skinBlack"),
     (Skin::Solid { color: 0x26272c }, "pill.appearance.skinGraphite"),
     (Skin::Solid { color: 0x14213d }, "pill.appearance.skinNight"),
@@ -423,16 +454,36 @@ impl Default for Appearance {
             windows: WindowStyle::Atic,
             glass_opacity: 0.5,
             linked: false,
-            skin: Skin::Atic,
-            pill: PillStyle::Atic,
+            skin: default_skin(),
+            pill: PillStyle::Expressive,
             custom: CustomColors::default(),
             accent: None,
             scheme: SchemeStyle::TonalSpot,
             contrast: 0.0,
             skin_fill: true,
             pill_theme: PillTheme::System,
+            defaults_rev: DEFAULTS_REV,
         }
     }
+}
+
+/// Pone los valores de fábrica de esta versión en un archivo de antes: la pill
+/// en Material 3 Expressive, con la piel de negro a pastel y sólida (sin
+/// vidrio ni transparencia). Solo una vez por archivo: `defaults_rev` recuerda
+/// cuál se aplicó, así lo que se elija después en Apariencia no se pisa. Dice
+/// si cambió algo (hay que guardar).
+fn migrate_defaults(look: &mut Appearance) -> bool {
+    if look.defaults_rev >= DEFAULTS_REV {
+        return false;
+    }
+    look.defaults_rev = DEFAULTS_REV;
+    look.pill = PillStyle::Expressive;
+    look.skin = default_skin();
+    look.skin_fill = true;
+    look.glass = false;
+    look.rest_tint = 1.0;
+    look.read_tint = 1.0;
+    true
 }
 
 const REST_RANGE: (f32, f32) = (0.15, 1.0);
@@ -516,6 +567,10 @@ fn load() -> Appearance {
         look.windows = WindowStyle::of_code(code.style);
         look.glass_opacity = code.glass_opacity.unwrap_or(crate::code::style::DEFAULT_GLASS_OPACITY) as f32 / 100.0;
         look.linked = true;
+        save(&look);
+    }
+    // Los valores de fábrica de esta versión, una vez, a quien ya tenía archivo.
+    if migrate_defaults(&mut look) {
         save(&look);
     }
     look.rest_tint = look.rest_tint.clamp(REST_RANGE.0, REST_RANGE.1);
@@ -1715,13 +1770,47 @@ mod tests {
     }
 
     #[test]
-    fn un_appearance_json_viejo_queda_con_la_pill_de_atic() {
-        let old: Appearance = serde_json::from_str(r#"{"glass": true, "rest_tint": 0.6, "skin": {"kind": "atic"}}"#).unwrap();
-        assert_eq!(old.pill, PillStyle::Atic);
-        assert_eq!(Appearance::default().pill, PillStyle::Atic);
+    fn la_pill_de_fabrica_es_expressive_en_degradado_de_negro_a_pastel() {
+        let look = Appearance::default();
+        assert_eq!(look.pill, PillStyle::Expressive);
+        assert_eq!(look.defaults_rev, DEFAULTS_REV);
+        assert_eq!(look.skin, Skin::Gradient { from: 0x000000, to: DEFAULT_PASTEL, via: None, angle: 180 });
+        // Está en la lista de Apariencia, así que se ve elegida.
+        assert!(look.skin.is_preset());
+        // Los pasteles de la lista tienen el negro arriba y un color claro abajo.
+        for (skin, _) in SKINS.iter().filter(|(_, key)| key.contains("skinPastel")) {
+            let (from, to) = skin.ends();
+            assert_eq!(from, 0x000000);
+            let luma = |hex: u32| ((hex >> 16) & 0xff) + ((hex >> 8) & 0xff) + (hex & 0xff);
+            assert!(luma(to) > 600, "{to:06x} no es pastel");
+        }
         let chosen: Appearance = serde_json::from_str(r#"{"pill": "expressive"}"#).unwrap();
         assert_eq!(chosen.pill, PillStyle::Expressive);
         assert!(serde_json::to_string(&chosen).unwrap().contains(r#""pill":"expressive""#));
+    }
+
+    #[test]
+    fn un_archivo_de_antes_pasa_una_vez_a_los_valores_de_fabrica() {
+        // Un archivo viejo: pill de Atic, con vidrio y transparencia, sin `defaults_rev`.
+        let mut old: Appearance = serde_json::from_str(
+            r#"{"glass": true, "rest_tint": 0.6, "read_tint": 0.7, "pill": "atic", "skin": {"kind": "atic"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.defaults_rev, 0);
+        assert!(migrate_defaults(&mut old));
+        assert_eq!(old.pill, PillStyle::Expressive);
+        assert_eq!(old.skin, default_skin());
+        assert!(!old.glass);
+        assert_eq!((old.rest_tint, old.read_tint), (1.0, 1.0));
+        assert_eq!(old.defaults_rev, DEFAULTS_REV);
+        // La segunda vez no pisa lo que se elija después.
+        old.pill = PillStyle::Atic;
+        old.glass = true;
+        old.rest_tint = 0.5;
+        assert!(!migrate_defaults(&mut old));
+        assert_eq!((old.pill, old.glass, old.rest_tint), (PillStyle::Atic, true, 0.5));
+        // Una instalación nueva ya parte con los valores de fábrica.
+        assert!(!migrate_defaults(&mut Appearance::default()));
     }
 
     #[test]
@@ -1789,9 +1878,10 @@ mod tests {
 
     #[test]
     fn en_atic_ninguna_piel_de_la_lista_cambia() {
-        // Todas son oscuras: el texto claro se lee sin velo, como antes.
-        for (skin, _) in SKINS {
-            assert!(crate::pill_look::PillTokens::atic(skin).veil.is_none(), "{skin:?}");
+        // Las de siempre son oscuras: el texto claro se lee sin velo, como antes.
+        // Las de negro a pastel tienen la mitad clara y pueden pedir velo.
+        for (skin, key) in SKINS.iter().filter(|(_, key)| !key.contains("skinPastel")) {
+            assert!(crate::pill_look::PillTokens::atic(*skin).veil.is_none(), "{skin:?} {key}");
         }
     }
 

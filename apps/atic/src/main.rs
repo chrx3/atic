@@ -28,6 +28,7 @@ mod color;
 mod computers;
 mod computers_notch;
 mod computers_settings;
+mod cross_overlay;
 mod capture;
 mod scroll_capture;
 #[cfg_attr(target_os = "macos", path = "clip_image_macos.rs")]
@@ -972,7 +973,7 @@ struct Pill {
     /// Grabar la pantalla desde Capturas (`screen_recording.rs`).
     screen_rec: screen_recording::ScreenRecording,
     /// El tab con lo que suena: 0 normal, 1 con carátula (y onda si suena).
-    live: Tween,
+    live: Anim,
     /// Lo que suena está sonando (no en pausa).
     music_playing: bool,
     /// Desde cuándo está en pausa lo que sonaba.
@@ -982,7 +983,11 @@ struct Pill {
     /// Por qué el cursor sobre el tab no abre la tira, para `PILL_DEBUG`.
     strip_block: Option<&'static str>,
     /// El largo que necesita el tab para que quepa lo que muestra (`fit_length`).
-    fit: Tween,
+    fit: Anim,
+    /// Cuánto se ve el reloj de la izquierda (grabar, Pomodoro o
+    /// Computadores): 0 escondido, 1 a la vista. La ficha y el tab crecen a
+    /// la par con él, así el contenido no salta de sitio a mitad de camino.
+    clock: Anim,
     /// La letra que cuelga del tab con lo que suena (`hang.rs`).
     hang: Anim,
     /// El dictado (`dictation.rs`): el motor, su franja en el notch, el
@@ -1256,6 +1261,8 @@ struct Frame {
     /// El reloj de la izquierda del tab y el color de su punto (grabar o
     /// Pomodoro).
     recording: Option<(String, Hsla)>,
+    /// Cuánto se ve ese reloj (`clock`): entra y sale con fundido.
+    rec_alpha: f32,
     /// En pausa: carátula atenuada con ▶ y sin onda.
     paused: bool,
     /// La onda a la derecha (`bars_shown`).
@@ -1651,12 +1658,23 @@ impl Pill {
             kvm_tab: None,
             screen_rec: Default::default(),
             tray: tray::Banner::new(),
-            live: Tween::new(0.0, Duration::from_millis(320), ease_island),
+            live: Anim::new(
+                Tween::new(0.0, Duration::from_millis(320), ease_island),
+                SpringTrack::new(0.0, SpringKind::SpatialFast).leaving(SpringKind::EffectsFast),
+            ),
             music_playing: false,
             paused_since: None,
             track_gone_since: None,
             strip_block: None,
-            fit: Tween::new(TAB_LENGTH, Duration::from_millis(320), ease_island),
+            fit: Anim::new(
+                Tween::new(TAB_LENGTH, Duration::from_millis(320), ease_island),
+                SpringTrack::new(TAB_LENGTH, SpringKind::SpatialFast).leaving(SpringKind::EffectsFast),
+            ),
+            // El reloj entra con el tab y sale más rápido que lo que entró.
+            clock: Anim::new(
+                Tween::new(0.0, Duration::from_millis(240), ease_island),
+                SpringTrack::new(0.0, SpringKind::SpatialFast).leaving(SpringKind::EffectsFast),
+            ),
             hang: Anim::of(Tween::new(0.0, Duration::from_millis(DRAWER_MS), ease_island), SpringKind::Spatial),
             dictation: dictation::Dictation::new(),
             gear: Tween::new(0.0, Duration::from_millis(260), ease_island),
@@ -2009,8 +2027,9 @@ impl Pill {
         }
         let (left_chip, right_chip) = tray::chip_reach(self.tray.chips);
         let left_slot = match self.left_clock() {
-            // El punto (8) y el reloj, en Cascadia Mono de 11 px.
-            Some(clock) => Some(15.0 + clock.chars().count() as f32 * 7.0),
+            // El punto (8) con su aire y el reloj en LABEL_MEDIUM tabular:
+            // lo mismo que la ficha en `rest_items`, con su presencia.
+            Some(text) => Some((22.0 + text.chars().count() as f32 * 7.0) * self.clock.target()),
             None => (self.live.target() == 1.0).then_some(LIVE_ART),
         };
         let privacy = !self.privacy.uses().is_empty();
@@ -2201,6 +2220,9 @@ impl Pill {
             &mut self.pair_open,
             &mut self.peek,
             &mut self.peek_rows,
+            &mut self.live,
+            &mut self.fit,
+            &mut self.clock,
         ] {
             track.restyle(expressive, now);
         }
@@ -4947,12 +4969,20 @@ impl Pill {
             self.open_computers(window, cx);
         }
         // Computadores en el tab: dónde anda el cursor y los avisos cortos.
+        // Se lee en cada tick (barato): el cruce se ve en el tick en que
+        // llega, sin esperar al sondeo de abajo.
+        let tab = computers::tab_status();
+        if tab != self.kvm_tab {
+            self.kvm_tab = tab;
+            cx.notify();
+        }
         if self.ticks.is_multiple_of(6) {
-            let tab = computers::tab_status();
-            if tab != self.kvm_tab {
-                self.kvm_tab = tab;
-                cx.notify();
+            // El momento del cruce: el overlay se sincroniza solo si algo cambió.
+            if computers::take_cross_dirty() {
+                cx.defer(|cx| cross_overlay::sync(cx));
             }
+            // Cierra lo que ya terminó y, con `PILL_CROSS_DEMO=1`, repite cruces de ejemplo.
+            cx.defer(|cx| cross_overlay::tick(cx));
         }
         while let Ok(command) = self.phone.try_recv() {
             match command {
@@ -5404,6 +5434,9 @@ impl Pill {
         // tira trae Ahora suena como siempre).
         let shown = shown && !self.tab_size.quiet && self.rest_shows(tab_size::RestItem::Music);
         self.live.set(if (playing || paused) && shown { 1.0 } else { 0.0 }, now);
+        // El reloj del tab (grabar, Pomodoro, Computadores): su presencia
+        // anima el ancho de su ficha y el largo del tab a la par.
+        self.clock.set(if self.left_clock().is_some() { 1.0 } else { 0.0 }, now);
         self.fit.set(self.fit_length(), now);
         self.update_dictation(now, cx);
         self.update_hang(now);
@@ -5638,6 +5671,8 @@ impl Pill {
             || look_moving
             || self.page_switch.is_some()
             || self.live.is_running(now)
+            || self.fit.is_running(now)
+            || self.clock.is_running(now)
             || self.hang.is_running(now)
             || self.peek_rows.is_running(now)
             || self.dict.is_running(now)
@@ -5993,6 +6028,7 @@ impl Pill {
                 };
                 clock.filter(|_| self.strip.value(now) < 0.5 && !self.panel_visible() && self.resizing.is_none())
             },
+            rec_alpha: self.clock.value(now).clamp(0.0, 1.0),
             paused: !self.music_playing,
             bars: self.bars_shown(),
             fused,
@@ -6588,7 +6624,7 @@ impl Frame {
             );
         }
         match &self.recording {
-            Some((clock, color)) => self.paint_recording(clock, *color, window, cx),
+            Some((clock, color)) => self.paint_recording(clock, *color, self.rec_alpha, window, cx),
             None => self.paint_live(window, cx),
         }
         self.paint_privacy(window);
@@ -6724,31 +6760,47 @@ impl Frame {
         }
     }
 
-    /// Grabando una reunión: un punto rojo y el reloj donde iría la carátula.
+    /// El reloj de la izquierda: grabar, Pomodoro o Computadores. Un chip M3
+    /// Expressive (contenedor tonal en píldora, LABEL_MEDIUM tabular): el
+    /// punto y el texto van centrados en su ficha, con el mismo aire a cada
+    /// lado, y el chip llena la ficha exacta (`RestItem::Clock`) para no
+    /// pisar a los vecinos ni al borde del tab. Entra y sale con `alpha` (la
+    /// presencia `clock`): el texto no salta de sitio a mitad de camino.
     /// En un costado o en la gota no cabe el reloj: solo el punto.
-    fn paint_recording(&self, clock: &str, red: Hsla, window: &mut Window, cx: &mut App) {
+    fn paint_recording(&self, clock: &str, red: Hsla, alpha: f32, window: &mut Window, cx: &mut App) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return;
+        }
         let k = self.places.as_ref().map_or(1.0, |places| places.k);
         // Expressive: el punto y el reloj van en un contenedor; el de la
         // grabación es el de error, con su punto en el color de error.
         let recording = red == Hsla::from(rgb(meetings::RECORD_RED));
         let container = if recording { self.tokens.recording } else { self.tokens.clock };
-        let ink = container.map_or(self.palette.text, |(_, ink)| ink);
+        let ink = container.map_or(self.palette.text, |(_, ink)| ink).opacity(alpha);
         let red = match (&self.tokens.scheme, recording) {
             (Some(scheme), true) => scheme.error,
             _ => red,
-        };
+        }
+        .opacity(alpha);
+        // El chip M3: alto 22 con el punto de 8, texto de 12 y aire de 8 a
+        // cada lado; entre el punto y el texto, 6.
+        const CHIP_H: f32 = 22.0;
+        const DOT: f32 = 8.0;
+        const TEXT_GAP: f32 = 6.0;
+        const EDGE_PAD: f32 = 8.0;
         let chip = |window: &mut Window, left: f32, right: f32, y: f32| {
             if let Some((bg, _)) = container {
-                let h = 20.0 * k;
+                let h = CHIP_H * k;
                 window.paint_quad(
-                    gpui::fill(bounds_of(&Rect::new(left, y - h / 2.0, (right - left).max(h), h)), bg)
+                    gpui::fill(bounds_of(&Rect::new(left, y - h / 2.0, (right - left).max(h), h)), bg.opacity(alpha))
                         .corner_radii(Corners::all(px(h / 2.0))),
                 );
             }
         };
         let dot = |window: &mut Window, center: (f32, f32)| {
             window.paint_quad(
-                gpui::fill(bounds_of(&Rect::centered(center, 8.0 * k, 8.0 * k)), red).corner_radii(Corners::all(px(4. * k))),
+                gpui::fill(bounds_of(&Rect::centered(center, DOT * k, DOT * k)), red).corner_radii(Corners::all(px(DOT * k / 2.0))),
             );
         };
         // Expressive: LABEL_MEDIUM con cifras tabulares (el reloj no baila);
@@ -6760,36 +6812,49 @@ impl Frame {
         if let Some(places) = self.places.as_ref().filter(|places| places.vertical) {
             // En un costado no cabe el reloj: solo el punto.
             if let Some(at) = places.at(tab_size::RestItem::Clock) {
-                chip(window, at.0 - 10.0 * k, at.0 + 10.0 * k, at.1);
+                let r = CHIP_H * k / 2.0;
+                chip(window, at.0 - r, at.0 + r, at.1);
                 dot(window, at);
             }
             return;
         }
-        if let Some((start, y)) = self
-            .places
-            .as_ref()
-            .and_then(|places| places.start_of(tab_size::RestItem::Clock).map(|x| (x, places.cross)))
-        {
-            let size = clock_size * k;
-            let run = gpui::TextRun {
-                len: clock.len(),
-                font: clock_font.clone(),
-                color: ink,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(clock.to_string().into(), px(size), &[run], None);
-            chip(window, start - 6.0 * k, start + 12.0 * k + f32::from(line.width) + 6.0 * k, y);
-            dot(window, (start + 4.0 * k, y));
-            let height = size * 1.3;
-            let _ = line.paint(point(px(start + 12.0 * k), px(y - height / 2.0)), px(height), window, cx);
-            return;
+        if let Some(places) = self.places.as_ref().filter(|places| !places.vertical) {
+            if let Some(start) = places.start_of(tab_size::RestItem::Clock) {
+                let y = places.cross;
+                // La ficha que le toca (el tab ya creció a su medida): el
+                // chip la llena entera y el contenido va centrado en ella.
+                let w = places
+                    .items
+                    .iter()
+                    .find(|(item, ..)| *item == tab_size::RestItem::Clock)
+                    .map(|(_, _, w)| *w)
+                    .unwrap_or(0.0);
+                let size = clock_size * k;
+                let run = gpui::TextRun {
+                    len: clock.len(),
+                    font: clock_font.clone(),
+                    color: ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(clock.to_string().into(), px(size), &[run], None);
+                let content = DOT * k + TEXT_GAP * k + f32::from(line.width);
+                let content_x = start + (w - content) / 2.0;
+                chip(window, start, start + w, y);
+                dot(window, (content_x + DOT * k / 2.0, y));
+                let height = size * 1.3;
+                // Óptico: la caja de la línea trae aire bajo la base y el
+                // texto se ve alto junto al punto; baja 1 px a su eje.
+                let _ =
+                    line.paint(point(px(content_x + DOT * k + TEXT_GAP * k), px(y - height / 2.0 + k)), px(height), window, cx);
+                return;
+            }
         }
         match self.pill {
             PillShape::Tab { edge, rect, .. } if !edge.is_vertical() => {
                 let y = self.mark.1;
-                let size = clock_size;
+                let size = clock_size * k;
                 let run = gpui::TextRun {
                     len: clock.len(),
                     font: clock_font,
@@ -6806,25 +6871,27 @@ impl Frame {
                 // cara, solo el punto.
                 // Fundida, en el ala derecha tras la marca (donde la carátula).
                 let after = self.fused.filter(|notch| self.mark.0 > notch.right()).and(self.art_center);
-                let dot_x = after.map_or(rect.x + 16.0, |art| art.0 - LIVE_ART / 2.0 + 4.0);
-                let text_x = dot_x + 8.0;
+                let dot_x = after.map_or(rect.x + 16.0 * k, |art| art.0 - LIVE_ART * k / 2.0 + DOT * k / 2.0);
+                let text_x = dot_x + DOT * k / 2.0 + TEXT_GAP * k;
                 let room = if after.is_some() { rect.right() } else { self.mark.0 - MARK_SIZE / 2.0 };
-                let fits = text_x + f32::from(line.width) <= room;
+                let fits = text_x + f32::from(line.width) + EDGE_PAD * k <= room;
                 if fits {
-                    chip(window, dot_x - 10.0, text_x + f32::from(line.width) + 8.0, y);
+                    chip(window, dot_x - DOT * k / 2.0 - EDGE_PAD * k, text_x + f32::from(line.width) + EDGE_PAD * k, y);
                 } else {
-                    chip(window, dot_x - 10.0, dot_x + 10.0, y);
+                    let r = DOT * k / 2.0 + EDGE_PAD * k;
+                    chip(window, dot_x - r, dot_x + r, y);
                 }
                 dot(window, (dot_x, y));
                 if !fits {
                     return;
                 }
                 let height = size * 1.3;
-                let _ = line.paint(point(px(text_x), px(y - height / 2.0)), px(height), window, cx);
+                let _ = line.paint(point(px(text_x), px(y - height / 2.0 + k)), px(height), window, cx);
             }
             _ => {
                 if let Some(center) = self.art_center {
-                    chip(window, center.0 - 10.0 * k, center.0 + 10.0 * k, center.1);
+                    let r = DOT * k / 2.0 + EDGE_PAD * k;
+                    chip(window, center.0 - r, center.0 + r, center.1);
                     dot(window, center);
                 }
             }

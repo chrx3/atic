@@ -135,9 +135,11 @@ pub const CAP_LAYOUT2: &str = "layout2";
 pub const CAP_PING: &str = "ping";
 /// Manda y entiende [`Msg::Held`] (supone [`CAP_PING`]).
 pub const CAP_HELD: &str = "held";
+/// Manda y entiende las imágenes del portapapeles por su propia corriente.
+pub const CAP_CLIP_STREAM: &str = "clip_stream";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -159,7 +161,9 @@ pub enum PairMsg {
     Refused { reason: String },
 }
 
-pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
+/// Los bytes de un mensaje ya encuadrado (el largo y el JSON), listos para
+/// escribir. Sirve para juntar varios mensajes y mandarlos en un solo envío.
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(msg)?;
     let len = u32::try_from(body.len()).context("mensaje demasiado grande")?;
     if len > MAX_FRAME {
@@ -168,7 +172,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&body);
-    w.write_all(&buf).await?;
+    Ok(buf)
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
+    w.write_all(&encode_frame(msg)?).await?;
     w.flush().await?;
     Ok(())
 }
@@ -290,6 +298,22 @@ mod tests {
         assert_eq!((name.as_str(), layout), ("PC", None));
         let old: Msg = serde_json::from_str(r#"{"t":"hello","name":"PC","os":"windows","screens":[],"layout":"left"}"#).unwrap();
         assert_eq!(old, Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0 });
+    }
+
+    /// La capacidad de mandar imágenes por su propia corriente va en el saludo
+    /// y una versión anterior la ignora (es un campo que no conoce).
+    #[test]
+    fn la_capacidad_de_imagenes_la_ignora_una_version_anterior() {
+        assert!(caps().iter().any(|c| c == CAP_CLIP_STREAM));
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let json = serde_json::to_string(&new).unwrap();
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Hello { name: String },
+        }
+        let Before::Hello { name } = serde_json::from_str(&json).unwrap();
+        assert_eq!(name, "PC");
     }
 
     /// Un tipo que esta versión no conoce se salta y la sesión sigue.

@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "0.7.10",
+      "date": "2026-11-29",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Material 3 Expressive es ahora el diseño por defecto, con la pill sólida y un degradado de negro a pastel",
+          "en": "Material 3 Expressive is now the default design, with a solid pill and a black-to-pastel gradient"
+        },
+        {
+          "kind": "fixed",
+          "es": "Al usar el mouse en otro equipo, el cursor del Mac se esconde en vez de quedar parado en el borde",
+          "en": "When you use the mouse on another computer, the Mac cursor now hides instead of staying frozen at the edge"
+        },
+        {
+          "kind": "fixed",
+          "es": "Copiar una imagen grande ya no congela el mouse compartido mientras se envía",
+          "en": "Copying a large image no longer freezes the shared mouse while it is sent"
+        }
+      ]
+    },
+    {
       "version": "0.7.9",
       "date": "2026-11-28",
       "items": [

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use atic_kvm::files::Purpose;
-use atic_kvm::{EndpointId, Event, Service, Share, Side};
+use atic_kvm::{ClipKind, EndpointId, Event, Service, Share, Side};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "Uso:
@@ -153,10 +153,18 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             }
             Event::Away { name, .. } => println!("→ el cursor está en «{name}»"),
             Event::Home => println!("← el cursor volvió"),
+            Event::Crossed { .. } => {}
             Event::Controlled { name, on, .. } => {
                 println!("{}", if on { format!("→ «{name}» está usando este equipo") } else { format!("← «{name}» dejó de usar este equipo") })
             }
             Event::Clipboard { name, image, .. } => println!("{} copiada en «{name}»", if image { "Imagen" } else { "Texto" }),
+            Event::ClipboardTooBig { kind, size: bytes } => {
+                let que = match kind {
+                    ClipKind::Text => "texto",
+                    ClipKind::Image => "imagen",
+                };
+                println!("Lo copiado ({} de {}) pasa del tope: no se comparte", que, size(bytes as u64));
+            }
             Event::FilesSending { name, count, bytes, .. } => println!("→ mandando {count} archivo(s) ({}) a «{name}»", size(bytes)),
             Event::FilesReceived { name, paths, purpose, .. } => {
                 let donde = if purpose == Purpose::Clipboard { "listos para pegar" } else { "en Descargas" };

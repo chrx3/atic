@@ -607,6 +607,15 @@ impl Overlay {
     }
 }
 
+/// Una ventana de efecto (el cruce del cursor): los clics la atraviesan
+/// siempre. No usa `Overlay::attach`: esa guarda su ventana como la de la
+/// pill (cursor, capturas).
+pub fn click_through(window: &Window) {
+    if let Some(ns) = ns_window(window) {
+        ns.setIgnoresMouseEvents(true);
+    }
+}
+
 /// `PILL_SHOW_IN_CAPTURES=1`, solo para desarrollo: la mira y sus espejos
 /// salen en las capturas, para poder revisar su diseño con `screencapture`.
 fn show_in_captures() -> bool {
