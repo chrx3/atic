@@ -32,7 +32,7 @@ use super::chat::{AcpConfig, AcpOption, Chat};
 use super::child_worktree::{ChildWorktree, Integrate, IsolateOpts, Isolation};
 use super::config::{ModelMode, ModelPrefs, ModelRef};
 use super::hub::{self, Caller, HubCall, HubFault, HubReply};
-use super::{acp, child_worktree, loose_dir, CodeView, LOOSE};
+use super::{acp, child_worktree, integrate, loose_dir, worktrees, CodeView, LOOSE};
 use crate::i18n::tf;
 
 /// Lo que se le explica a cada agente de Atic Code sobre los subagentes.
@@ -1313,6 +1313,14 @@ impl CodeView {
             "/v1/spawn" => Some(self.hub_spawn(body, &caller)),
             "/v1/rename" => Some(self.hub_rename(body, &caller)),
             "/v1/read" => Some(self.hub_read(body, &caller)),
+            "/v1/worktrees" => Some(self.hub_worktrees(body, &caller)),
+            "/v1/integrate" => {
+                self.hub_integrate(body, &caller, reply, cx);
+                cx.notify();
+                return;
+            }
+            "/v1/integration" => Some(self.hub_integration_status(body, &caller)),
+            "/v1/discard" => Some(self.hub_discard(body, &caller)),
             _ => None,
         };
         let answer = answer.unwrap_or_else(|| Err(HubFault::new("not_found", format!("no existe la ruta {method} {path}"))));
@@ -2477,6 +2485,570 @@ impl CodeView {
         Ok(json!({ "session": request.session, "label": request.label.trim() }))
     }
 
+    // --- Integración de worktrees (fase 3) -----------------------------------------------------
+
+    /// Lo pedido a `/v1/worktrees`: qué sesiones mostrar. Vacío = todas las que delegué.
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct WorktreesBody {
+        sessions: Option<Vec<String>>,
+    }
+
+    /// Lo pedido a `/v1/integrate`: qué fusionar. `sessions` vacío = todos los
+    /// terminados sin fusionar, en orden de término.
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct IntegrateBody {
+        sessions: Option<Vec<String>>,
+        message: Option<String>,
+        resolve_conflicts: Option<bool>,
+    }
+
+    /// Lo pedido a `/v1/integration`: de qué padre. Vacío = quien pide.
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct IntegrationStatusBody {
+        parent: Option<String>,
+    }
+
+    /// Lo pedido a `/v1/discard`. `force` confirma borrar con trabajo sin
+    /// fusionar (sin él, se niega y se explica).
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct DiscardBody {
+        sessions: Vec<String>,
+        delete_branch: Option<bool>,
+        remove_worktree: Option<bool>,
+        force: Option<bool>,
+    }
+
+    /// El padre sobre el que se pide: quien pide, o el descendiente pedido si
+    /// es suyo. Desde fuera, el pedido (o `external`).
+    fn integrate_parent(&self, caller: &Caller, asked: Option<&str>) -> Result<String, HubFault> {
+        let asked = asked.map(str::trim).filter(|padre| !padre.is_empty());
+        match caller {
+            Caller::Session(own) => {
+                let Some(padre) = asked else {
+                    return Ok(own.clone());
+                };
+                if padre == own.as_str() || self.caller_owns(caller, padre) {
+                    return Ok(padre.to_string());
+                }
+                Err(HubFault::new("not_your_child", "esa integración no la pediste tú"))
+            }
+            Caller::External => Ok(asked.unwrap_or(EXTERNAL).to_string()),
+        }
+    }
+
+    /// Una fila de `/v1/worktrees` para el hijo `chat`: siempre contesta, aunque
+    /// git no responda (ahí el estado es `ilegible`). Un padre solo ve lo suyo.
+    fn vista_worktree(&self, parent: &str, chat: &Chat) -> Value {
+        let (backend, rol) = chat
+            .delegation
+            .as_ref()
+            .map(|d| (d.backend.clone(), d.role.clone()))
+            .unwrap_or_default();
+        let mut vista = json!({ "session": chat.key, "backend": backend, "role": rol });
+        let Some(trabajo) = chat.delegation.as_ref().and_then(|d| d.worktree.clone()) else {
+            vista["status"] = json!(integrate::Estado::Compartido.nombre());
+            vista["integrated"] = json!(false);
+            return vista;
+        };
+        vista["branch"] = json!(trabajo.branch);
+        vista["path"] = json!(trabajo.path);
+        vista["base"] = json!(trabajo.base_commit);
+        let en_conflicto = integrate::conflicto_de(parent, &chat.key).is_some();
+        let descartado = integrate::is_discarded(parent, &chat.key);
+        let rama = integrate::foto(parent).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(parent));
+        let fusionado = worktrees::branch_exists(&trabajo.repo_root, &rama).unwrap_or(false)
+            && worktrees::is_ancestor(&trabajo.repo_root, &trabajo.branch, &rama).unwrap_or(false);
+        match worktrees::status(&trabajo.path, &trabajo.base_commit) {
+            Err(error) => {
+                vista["status"] = json!(integrate::Estado::Ilegible.nombre());
+                vista["note"] = json!(format!("no pude leer su worktree: {error}"));
+                vista["integrated"] = json!(fusionado);
+            }
+            Ok(estado) => {
+                let archivos: Vec<Value> = estado
+                    .changed
+                    .iter()
+                    .map(|cambio| {
+                        json!({ "path": cambio.path.to_string_lossy().replace('\\', "/"), "added": cambio.added, "removed": cambio.removed })
+                    })
+                    .collect();
+                vista["ahead"] = json!(estado.ahead);
+                vista["behind"] = json!(estado.behind);
+                vista["files_changed"] = json!(archivos);
+                vista["status"] = json!(integrate::estado_de(estado.dirty, fusionado, en_conflicto, descartado).nombre());
+                vista["integrated"] = json!(fusionado);
+            }
+        }
+        vista
+    }
+
+    /// Lo pedido a `/v1/worktrees`: los worktrees de mis hijos, con su estado.
+    fn hub_worktrees(&self, body: Value, caller: &Caller) -> HubReply {
+        let request: WorktreesBody = parse(body)?;
+        let propias = match caller {
+            Caller::Session(clave) => clave.clone(),
+            Caller::External => EXTERNAL.to_string(),
+        };
+        let pedidas: Option<Vec<String>> = request.sessions.filter(|lista| !lista.is_empty());
+        if let Some(lista) = pedidas.as_ref() {
+            for sesion in lista {
+                if !self.caller_owns(caller, sesion) {
+                    return Err(HubFault::new("not_your_child", format!("«{sesion}» no lo delegaste tú")));
+                }
+            }
+        }
+        let mut vistas = Vec::new();
+        if let Some(lista) = pedidas.as_ref() {
+            for sesion in lista {
+                let Some(chat) = self.chats.iter().find(|chat| &chat.key == sesion) else {
+                    return Err(HubFault::new("not_found", format!("no hay una tarea delegada «{sesion}»")));
+                };
+                let padre = chat.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default();
+                vistas.push(self.vista_worktree(&padre, chat));
+            }
+        } else {
+            for chat in &self.chats {
+                if chat.delegation.as_ref().is_some_and(|d| d.parent == propias) {
+                    vistas.push(self.vista_worktree(&propias, chat));
+                }
+            }
+        }
+        Ok(json!({ "worktrees": vistas }))
+    }
+
+    /// Lo pedido a `/v1/integration`: cómo va la integración del padre. Barato
+    /// y sin efectos: lee git y el registro de la última fusión.
+    fn hub_integration_status(&self, body: Value, caller: &Caller) -> HubReply {
+        let request: IntegrationStatusBody = parse(body)?;
+        let parent = self.integrate_parent(caller, request.parent.as_deref())?;
+        let foto = integrate::foto(&parent);
+        let rama = foto.as_ref().map(|foto| foto.rama.clone()).unwrap_or_else(|| integrate::rama_integracion(&parent));
+        let respaldo = self.chats.iter().filter(|chat| chat.delegation.as_ref().is_some_and(|d| d.parent == parent)).find_map(|chat| {
+            chat.delegation.as_ref().and_then(|d| d.worktree.clone())
+        });
+        let repo = foto.as_ref().map(|foto| foto.repo.clone()).or_else(|| respaldo.as_ref().map(|w| w.repo_root.clone()));
+        let base = foto.as_ref().map(|foto| foto.base.clone()).or_else(|| respaldo.as_ref().map(|w| w.base_commit.clone()));
+        let ruta = foto.as_ref().map(|foto| foto.ruta.clone());
+        let existe = repo.as_ref().is_some_and(|repo| worktrees::branch_exists(repo, &rama).unwrap_or(false));
+        let en_cola = |clave: &str| self.queued_children.iter().any(|(pendiente, _)| pendiente == clave);
+        let mut fusionados = Vec::new();
+        let mut pendientes = Vec::new();
+        for chat in &self.chats {
+            let Some(delegacion) = chat.delegation.as_ref().filter(|d| d.parent == parent) else {
+                continue;
+            };
+            let Some(trabajo) = delegacion.worktree.as_ref() else {
+                continue;
+            };
+            if integrate::is_discarded(&parent, &chat.key) {
+                continue;
+            }
+            let fusionado = existe
+                && repo.as_ref().is_some_and(|repo| worktrees::is_ancestor(repo, &trabajo.branch, &rama).unwrap_or(false));
+            if fusionado {
+                fusionados.push(chat.key.clone());
+            } else if !chat.busy && !en_cola(&chat.key) && delegacion.last.is_some() {
+                pendientes.push(chat.key.clone());
+            }
+        }
+        let conflictos: Vec<Value> = foto
+            .as_ref()
+            .map(|foto| {
+                foto.conflictos
+                    .iter()
+                    .map(|conflicto| json!({ "session": conflicto.session, "branch": conflicto.branch, "files": conflicto.files }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let descartados: Vec<String> = foto.as_ref().map(|foto| foto.descartados.clone()).unwrap_or_default();
+        let (adelante, atras) = match (ruta.as_ref().filter(|ruta| ruta.is_dir()), base.as_ref()) {
+            (Some(ruta), Some(base)) => worktrees::status(ruta, base).map(|estado| (Some(estado.ahead), Some(estado.behind))).unwrap_or((None, None)),
+            _ => (None, None),
+        };
+        let mut respuesta = json!({
+            "parent": parent,
+            "integration_branch": rama,
+            "worktree": ruta,
+            "repo": repo,
+            "merged": fusionados,
+            "pending": pendientes,
+            "conflicts": conflictos,
+            "discarded": descartados,
+            "ahead": adelante,
+            "behind": atras,
+        });
+        if !existe {
+            respuesta["note"] = json!("todavía no hay rama de integración: fusiona con atic_integrate");
+        }
+        Ok(respuesta)
+    }
+
+    /// Reúne las ramas a fusionar del padre y deja la fusión marcada en curso
+    /// (`try_start`). `sessions` vacío = todos los terminados sin fusionar, en
+    /// orden de término. Devuelve el trabajo bloqueante y qué se omitió.
+    fn empezar_integracion(
+        &self,
+        parent: &str,
+        caller: &Caller,
+        sessions: Option<Vec<String>>,
+        message: Option<String>,
+    ) -> Result<(integrate::Mezcla, Vec<String>), HubFault> {
+        let pedidas: Option<Vec<String>> = sessions.filter(|lista| !lista.is_empty());
+        if let Some(lista) = pedidas.as_ref() {
+            for sesion in lista {
+                if !self.caller_owns(caller, sesion) {
+                    return Err(HubFault::new("not_your_child", format!("«{sesion}» no lo delegaste tú")));
+                }
+            }
+        }
+        // Hijos directos con worktree, en orden de término; los que terminaron
+        // después van al final.
+        let orden = integrate::finish_order(parent);
+        let mut candidatos: Vec<&Chat> =
+            self.chats.iter().filter(|chat| chat.delegation.as_ref().is_some_and(|d| d.parent == parent && d.worktree.is_some())).collect();
+        candidatos.sort_by_key(|chat| orden.iter().position(|clave| clave == &chat.key).unwrap_or(usize::MAX));
+        if let Some(lista) = pedidas.as_ref() {
+            candidatos.retain(|chat| lista.contains(&chat.key));
+        }
+        let en_cola = |clave: &str| self.queued_children.iter().any(|(pendiente, _)| pendiente == clave);
+        let mut ramas = Vec::new();
+        let mut omitidos = Vec::new();
+        let mut repo_base: Option<(PathBuf, String)> = None;
+        for chat in candidatos {
+            let Some(delegacion) = chat.delegation.as_ref() else {
+                continue;
+            };
+            let Some(trabajo) = delegacion.worktree.as_ref() else {
+                continue;
+            };
+            let pedida = pedidas.as_ref().is_some_and(|lista| lista.contains(&chat.key));
+            if integrate::is_discarded(parent, &chat.key) && !pedida {
+                omitidos.push(format!("{}: descartado", chat.key));
+                continue;
+            }
+            if chat.busy || en_cola(&chat.key) {
+                omitidos.push(format!("{}: sigue trabajando", chat.key));
+                continue;
+            }
+            if delegacion.last.is_none() {
+                omitidos.push(format!("{}: todavía no terminó su primer turno", chat.key));
+                continue;
+            }
+            if repo_base.is_none() {
+                repo_base = Some((trabajo.repo_root.clone(), trabajo.base_commit.clone()));
+            }
+            ramas.push(integrate::RamaHijo { session: chat.key.clone(), branch: trabajo.branch.clone() });
+        }
+        // Pedidas que ya no están o van compartidas: se avisan, no se inventan.
+        if let Some(lista) = pedidas.as_ref() {
+            for sesion in lista {
+                let conocida = ramas.iter().any(|rama| &rama.session == sesion) || omitidos.iter().any(|nota| nota.starts_with(sesion.as_str()));
+                if !conocida {
+                    omitidos.push(format!("{sesion}: no tiene worktree o ya no está"));
+                }
+            }
+        }
+        if ramas.is_empty() {
+            let detalle = if omitidos.is_empty() {
+                "no tienes hijos con worktree para fusionar".to_string()
+            } else {
+                format!("no queda nada para fusionar ({})", omitidos.join("; "))
+            };
+            return Err(bad_request(detalle));
+        }
+        if !integrate::try_start(parent) {
+            return Err(HubFault::new("busy", "ya hay una fusión en curso para esta integración: espera su aviso"));
+        }
+        let (repo, base) = repo_base.expect("hay ramas: hay repo y base");
+        let ruta = integrate::dir_integracion(&repo, parent)
+            .ok_or_else(|| HubFault::new("worktree_failed", "no encontré la carpeta de datos de Atic"))?;
+        if let Some(mensaje) = message.as_deref().map(str::trim).filter(|mensaje| !mensaje.is_empty()) {
+            omitidos.push(format!("nota: cada fusión commitea como «Fusionar <rama>»; tu mensaje («{mensaje}») no se usa"));
+        }
+        let mezcla = integrate::Mezcla { repo, base, rama: integrate::rama_integracion(parent), ruta, ramas };
+        Ok((mezcla, omitidos))
+    }
+
+    /// La fusión en segundo plano y su informe al terminar (ver `hub_integrate`
+    /// y `maybe_auto_integrate`).
+    fn correr_integracion(&mut self, parent: String, caller: Caller, mezcla: integrate::Mezcla, resolve: bool, cx: &mut Context<Self>) {
+        let copia = mezcla.clone();
+        let scan = cx.background_executor().spawn(async move { integrate::mezclar(&copia) });
+        cx.spawn(async move |this, cx| {
+            let informe = scan.await;
+            let _ = this.update(cx, |view, cx| view.terminar_integracion(parent, caller, informe, mezcla, resolve, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Fusiona las ramas terminadas del padre en su rama de integración, en
+    /// segundo plano: contesta `running` al tiro y despierta al padre con el
+    /// informe (fusionadas, conflictos, omitidas). Como `hub_delegate`.
+    fn hub_integrate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let request: IntegrateBody = match parse(body) {
+            Ok(request) => request,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let parent = match caller {
+            Caller::Session(clave) => clave.clone(),
+            Caller::External => EXTERNAL.to_string(),
+        };
+        let resolve = request.resolve_conflicts.unwrap_or(true);
+        let (mezcla, omitidos) = match self.empezar_integracion(&parent, caller, request.sessions, request.message) {
+            Ok(preparo) => preparo,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let sesiones: Vec<String> = mezcla.ramas.iter().map(|rama| rama.session.clone()).collect();
+        self.correr_integracion(parent, caller.clone(), mezcla, resolve, cx);
+        let mut respuesta = json!({ "status": "running", "hint": "La fusión corre en segundo plano; su informe te llega solo como mensaje. Termina tu turno.", "sessions": sesiones });
+        if !omitidos.is_empty() {
+            respuesta["omitidos"] = json!(omitidos);
+        }
+        let _ = reply.send(Ok(respuesta));
+    }
+
+    /// Llegó la fusión en segundo plano: se guarda, se avisa al padre y, si
+    /// hubo choques y corresponde, se encarga un resolvedor. Corre en el hilo
+    /// de la ventana.
+    fn terminar_integracion(
+        &mut self,
+        parent: String,
+        caller: Caller,
+        informe: worktrees::Result<worktrees::MergeReport>,
+        mezcla: integrate::Mezcla,
+        resolve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        integrate::end_run(&parent);
+        let sesion_de = |rama: &str| {
+            mezcla.ramas.iter().find(|hijo| hijo.branch == rama).map(|hijo| hijo.session.clone()).unwrap_or_default()
+        };
+        match informe {
+            Err(error) => {
+                self.wake_parent(&parent, format!("No pude fusionar en `{}`: {error}. Tu checkout no se tocó.", mezcla.rama), cx);
+            }
+            Ok(report) => {
+                let fusionadas: Vec<String> =
+                    report.merged.iter().map(|rama| sesion_de(rama)).filter(|sesion| !sesion.is_empty()).collect();
+                let conflictos: Vec<integrate::Conflicto> = report
+                    .conflicts
+                    .iter()
+                    .map(|conflicto| integrate::Conflicto {
+                        session: sesion_de(&conflicto.branch),
+                        branch: conflicto.branch.clone(),
+                        files: conflicto.files.iter().map(|ruta| ruta.to_string_lossy().replace('\\', "/")).collect(),
+                    })
+                    .collect();
+                integrate::remember_run(&parent, &report.integration_branch, &report.integration_path, &mezcla.repo, &mezcla.base, &fusionadas, conflictos.clone());
+                let resolvedor = if resolve && !conflictos.is_empty() {
+                    self.lanzar_resolvedor(&parent, &caller, &mezcla.rama, &mezcla.ruta, &conflictos, cx)
+                } else {
+                    None
+                };
+                let texto = integrate::aviso_fusion(&mezcla.rama, &mezcla.ruta, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
+                self.wake_parent(&parent, texto, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Un hijo nuevo de rol `implementation` que resuelve los choques en el
+    /// worktree de integración, con la misma maquinaria que `create_child`: ya
+    /// está en esa carpeta y en esa rama, resuelve los marcadores y commitea.
+    /// `None` si no se pudo crear (los conflictos ya se avisaron igual).
+    fn lanzar_resolvedor(
+        &mut self,
+        parent: &str,
+        caller: &Caller,
+        integracion: &str,
+        ruta: &Path,
+        conflictos: &[integrate::Conflicto],
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let ramas: Vec<String> = conflictos.iter().map(|conflicto| conflicto.branch.clone()).collect();
+        let mut archivos: Vec<String> = conflictos.iter().flat_map(|conflicto| conflicto.files.iter().cloned()).collect();
+        archivos.sort();
+        archivos.dedup();
+        let _ = parent;
+        let texto = format!(
+            "Resuelve los conflictos de la integración en «{}» (rama {}): al fusionar {} chocaron estos archivos: {}. Ya trabajas en esa carpeta y en esa rama: abre cada archivo, resuelve sus marcadores (<<<<<<<, ======= y >>>>>>>) quedándote con lo correcto de ambos lados, y commitea el resultado en esta misma rama. No hagas push, no cambies de rama ni toques otras ramas. Tu última respuesta lista qué archivos resolviste y qué decidiste en cada uno.",
+            ruta.display(),
+            integracion,
+            ramas.join(", "),
+            if archivos.is_empty() { "archivos sin listar".to_string() } else { archivos.join(", ") }
+        );
+        let pedido = DelegateBody {
+            backend: None,
+            cwd: Some(ruta.to_string_lossy().into_owned()),
+            text: texto.clone(),
+            permission_mode: None,
+            model: None,
+            effort: None,
+            label: Some(format!("Resolver conflictos de {integracion}")),
+            parent: None,
+            depth: 0,
+            wait_s: None,
+            mode: None,
+            role: Some("implementation".to_string()),
+            kind: None,
+            isolation: Some("shared".to_string()),
+            owns: Some(archivos),
+            base: None,
+            keep: Some(false),
+            integrate: None,
+        };
+        let (clave, en_cola, _) = self.create_child(&pedido, caller, true).ok()?;
+        let texto = self.child_start_text(&clave, Some("implementation"), &texto);
+        if en_cola {
+            self.queued_children.push((clave.clone(), texto));
+        } else {
+            self.start_child_turn(&clave, texto, cx);
+        }
+        Some(clave)
+    }
+
+    /// Si el hijo que terminó pedía `integrate: "auto"` y ya no queda ninguno
+    /// trabajando ni en cola, se fusiona solo y se avisa al padre.
+    fn maybe_auto_integrate(&mut self, parent: &str, cx: &mut Context<Self>) {
+        if self.chats.iter().find(|chat| chat.key == parent).is_none() {
+            return;
+        }
+        let trabajando = self.chats.iter().any(|chat| chat.busy && chat.delegation.as_ref().is_some_and(|d| d.parent == parent));
+        if trabajando {
+            return;
+        }
+        let en_cola =
+            self.queued_children.iter().any(|(clave, _)| self.chats.iter().any(|chat| &chat.key == clave && chat.delegation.as_ref().is_some_and(|d| d.parent == parent)));
+        if en_cola {
+            return;
+        }
+        let hay_terminados = self.chats.iter().any(|chat| {
+            let Some(delegacion) = chat.delegation.as_ref() else {
+                return false;
+            };
+            delegacion.parent == parent
+                && delegacion.worktree.is_some()
+                && !chat.busy
+                && delegacion.last.is_some()
+                && !integrate::is_discarded(parent, &chat.key)
+        });
+        if !hay_terminados {
+            return;
+        }
+        let caller = Caller::Session(parent.to_string());
+        match self.empezar_integracion(parent, &caller, None, None) {
+            Ok((mezcla, _)) => self.correr_integracion(parent.to_string(), caller, mezcla, true, cx),
+            Err(error) => {
+                tracing::debug!(parent = %parent, mensaje = %error.message, "atic code: no se pudo disparar la integración automática");
+            }
+        }
+    }
+
+    /// Lo pedido a `/v1/discard`: saca hijos de la integración pendiente. Por
+    /// defecto solo marca (sus ramas no se fusionan); con `delete_branch` o
+    /// `remove_worktree` borra, y con trabajo sin fusionar se niega salvo
+    /// `force` explícito. Nada es `--force` sin confirmación.
+    fn hub_discard(&mut self, body: Value, caller: &Caller) -> HubReply {
+        let request: DiscardBody = parse(body)?;
+        let sesiones: Vec<String> =
+            request.sessions.into_iter().map(|sesion| sesion.trim().to_string()).filter(|sesion| !sesion.is_empty()).collect();
+        if sesiones.is_empty() {
+            return Err(bad_request("pasa al menos una sesión en `sessions`: sin sesiones no hay nada que descartar"));
+        }
+        for sesion in &sesiones {
+            if !self.caller_owns(caller, sesion) {
+                return Err(HubFault::new("not_your_child", format!("«{sesion}» no lo delegaste tú")));
+            }
+        }
+        let borrar_rama = request.delete_branch.unwrap_or(false);
+        let quitar_worktree = request.remove_worktree.unwrap_or(false);
+        let fuerza = request.force.unwrap_or(false);
+        // Primero se mira todo: con trabajo sin fusionar y sin `force`, no se toca nada.
+        struct Pendiente {
+            sesion: String,
+            padre: String,
+            trabajo: Option<ChildWorktree>,
+            sin: Option<integrate::SinFusionar>,
+        }
+        let mut pendientes = Vec::new();
+        for sesion in &sesiones {
+            let Some(chat) = self.chats.iter().find(|chat| &chat.key == sesion) else {
+                return Err(HubFault::new("not_found", format!("no hay una tarea delegada «{sesion}»")));
+            };
+            let padre = chat.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default();
+            let trabajo = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
+            let sin = match trabajo.as_ref() {
+                None => None,
+                Some(trabajo) => {
+                    let rama = integrate::foto(&padre).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(&padre));
+                    Some(integrate::sin_fusionar(&trabajo.repo_root, trabajo, Some(&rama)).map_err(|motivo| {
+                        HubFault::new("worktree_failed", format!("no pude revisar «{sesion}»: {motivo}"))
+                    })?)
+                }
+            };
+            pendientes.push(Pendiente { sesion: sesion.clone(), padre, trabajo, sin });
+        }
+        if borrar_rama || quitar_worktree {
+            let mut frenados = Vec::new();
+            for pendiente in &pendientes {
+                if let Some(sin) = pendiente.sin.as_ref() {
+                    if let integrate::Descarte::FaltaConfirmacion(motivo) =
+                        integrate::puede_descartar(sin.sucio, sin.por_delante, sin.fusionado, fuerza)
+                    {
+                        frenados.push(format!("{} ({motivo})", pendiente.sesion));
+                    }
+                }
+            }
+            if !frenados.is_empty() {
+                let mut fault = HubFault::new(
+                    "needs_confirm",
+                    format!(
+                        "no toqué nada: {} tiene trabajo sin fusionar. Pasa `force: true` para borrarlo igual, o fusiona antes con atic_integrate",
+                        frenados.join(", ")
+                    ),
+                );
+                fault.data = Some(json!({ "sessions": frenados }));
+                return Err(fault);
+            }
+        }
+        let mut descartados = Vec::new();
+        let mut quitados = Vec::new();
+        let mut borradas = Vec::new();
+        let mut errores = Vec::new();
+        for pendiente in pendientes {
+            integrate::mark_discarded(&pendiente.padre, &[pendiente.sesion.clone()]);
+            descartados.push(pendiente.sesion.clone());
+            let Some(trabajo) = pendiente.trabajo else {
+                continue;
+            };
+            if quitar_worktree {
+                match worktrees::remove_worktree(&trabajo.repo_root, &trabajo.path, fuerza) {
+                    Ok(()) => quitados.push(pendiente.sesion.clone()),
+                    Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude quitar su worktree: {error}") })),
+                }
+            }
+            if borrar_rama {
+                match worktrees::delete_branch(&trabajo.repo_root, &trabajo.branch, fuerza) {
+                    Ok(()) => borradas.push(pendiente.sesion.clone()),
+                    Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude borrar su rama: {error}") })),
+                }
+            }
+        }
+        Ok(json!({ "discarded": descartados, "worktrees_removed": quitados, "branches_deleted": borradas, "errors": errores }))
+    }
+
+
     /// Terminó el turno de una conversación: si es un hijo, su resultado va a quien lo
     /// espera o despierta al padre.
     pub(super) fn delegate_finished(&mut self, key: &str, ended: Ended, error: Option<String>, cx: &mut Context<Self>) {
@@ -2489,6 +3061,10 @@ impl CodeView {
         // El commit de seguridad y el estado de su worktree (si va aislado):
         // se clona para no retener el préstamo durante los `git`.
         let isolated = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
+        // Fase 3: el padre para la integración (orden de término) y si este hijo
+        // pedía integrarse solo al terminar.
+        let integra_padre = isolated.is_some().then(|| chat.delegation.as_ref().map(|d| d.parent.clone())).flatten();
+        let integra_auto = isolated.as_ref().is_some_and(|w| w.integrate == Integrate::Auto);
         let Some(delegation) = chat.delegation.as_mut() else {
             return;
         };
@@ -2527,6 +3103,14 @@ impl CodeView {
         }
         // El hijo terminó: su cupo es del siguiente en la cola.
         self.start_queued(cx);
+        // Fase 3: se apunta el orden de término y, si el hijo pedía
+        // `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona solo.
+        if let Some(padre) = integra_padre {
+            integrate::note_finished(&padre, key);
+            if integra_auto {
+                self.maybe_auto_integrate(&padre, cx);
+            }
+        }
     }
 
     /// El proceso de un hijo se cerró a mitad de turno: lo que esperaba recibe `failed`.
