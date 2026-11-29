@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use super::child_worktree::ChildWorktree;
 use super::worktrees;
@@ -130,7 +130,7 @@ pub struct Registro {
     pub en_curso: bool,
 }
 
-static REGISTRO: Mutex<HashMap<String, Registro>> = Mutex::new(HashMap::new());
+static REGISTRO: LazyLock<Mutex<HashMap<String, Registro>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn registro() -> std::sync::MutexGuard<'static, HashMap<String, Registro>> {
     REGISTRO.lock().unwrap_or_else(|envenenado| envenenado.into_inner())
@@ -450,11 +450,11 @@ mod tests {
         assert_eq!(rama_integracion("Padre Loco!"), "atic/integration/padre-loco");
         let repo = PathBuf::from("/proyectos/atic");
         let dir = dir_integracion(&repo, "c12").expect("carpeta de datos en tests");
-        let managed = super::child_worktree::managed_root().expect("carpeta de datos en tests");
+        let managed = super::super::child_worktree::managed_root().expect("carpeta de datos en tests");
         assert!(dir.starts_with(&managed), "{}", dir.display());
         assert!(dir.ends_with(Path::new("integration-c12")), "{}", dir.display());
         // Junto a los hijos del mismo repo: misma carpeta madre.
-        let hijo = super::child_worktree::worktree_dir(&repo, "c34").expect("dir del hijo");
+        let hijo = super::super::child_worktree::worktree_dir(&repo, "c34").expect("dir del hijo");
         assert_eq!(dir.parent(), hijo.parent(), "{} frente a {}", dir.display(), hijo.display());
     }
 
@@ -542,7 +542,9 @@ mod tests {
             base_commit: worktrees::head_commit(&dir).unwrap(),
             owns: Vec::new(),
             keep: false,
-            integrate: super::child_worktree::Integrate::Manual,
+            integrate: super::super::child_worktree::Integrate::Manual,
+            env_extra: Vec::new(),
+            setup_note: String::new(),
         };
         // Limpio e igual a la base: se puede descartar sin fuerza.
         let limpio = sin_fusionar(&dir, &trabajo, None).unwrap();

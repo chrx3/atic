@@ -863,6 +863,11 @@ pub fn without_guide(text: &str) -> &str {
         .unwrap_or(text)
 }
 
+/// Las cuatro variables con que `atic-mcp` dice quién lo llama: ninguna config del proyecto las pisa.
+fn is_reserved_env(name: &str) -> bool {
+    matches!(name, "ATIC_SESSION" | "ATIC_DELEGATE_DEPTH" | "ATIC_ROOT" | "ATIC_HUB_TOKEN")
+}
+
 /// Las variables con que `atic-mcp` dice quién lo llama. El hub solo se fía del token
 /// (`hub::session_token`); las otras tres quedan para un hub viejo y para el diagnóstico.
 /// Más las del entorno preparado del worktree (fase 5): el hijo las hereda en su servidor
@@ -877,7 +882,7 @@ fn mcp_env(key: &str, delegation: Option<&Delegation>, token: Option<String>) ->
     ];
     if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
         for (name, value) in &work.env_extra {
-            if !env.iter().any(|(known, _)| known == name) {
+            if !is_reserved_env(name) && !env.iter().any(|(known, _)| known == name) {
                 env.push((name.clone(), value.clone()));
             }
         }
@@ -910,7 +915,9 @@ pub fn worktree_session_env(delegation: Option<&Delegation>) -> Value {
     let mut env = serde_json::Map::new();
     if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
         for (name, value) in &work.env_extra {
-            env.insert(name.clone(), Value::String(value.clone()));
+            if !is_reserved_env(name) {
+                env.insert(name.clone(), Value::String(value.clone()));
+            }
         }
     }
     Value::Object(env)
@@ -1288,6 +1295,41 @@ fn overlap_warnings(chats: &[Chat], queued: &[(String, String)], parent: &str, o
 }
 
 // --- Atic Code ---------------------------------------------------------------------------
+
+/// Lo pedido a `/v1/worktrees`: qué sesiones mostrar. Vacío = todas las que delegué.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WorktreesBody {
+    sessions: Option<Vec<String>>,
+}
+
+/// Lo pedido a `/v1/integrate`: qué fusionar. `sessions` vacío = todos los
+/// terminados sin fusionar, en orden de término.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IntegrateBody {
+    sessions: Option<Vec<String>>,
+    message: Option<String>,
+    resolve_conflicts: Option<bool>,
+}
+
+/// Lo pedido a `/v1/integration`: de qué padre. Vacío = quien pide.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IntegrationStatusBody {
+    parent: Option<String>,
+}
+
+/// Lo pedido a `/v1/discard`. `force` confirma borrar con trabajo sin
+/// fusionar (sin él, se niega y se explica).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DiscardBody {
+    sessions: Vec<String>,
+    delete_branch: Option<bool>,
+    remove_worktree: Option<bool>,
+    force: Option<bool>,
+}
 
 impl CodeView {
     /// Enciende el hub y atiende sus pedidos en el hilo de la ventana.
@@ -2520,41 +2562,6 @@ impl CodeView {
     }
 
     // --- Integración de worktrees (fase 3) -----------------------------------------------------
-
-    /// Lo pedido a `/v1/worktrees`: qué sesiones mostrar. Vacío = todas las que delegué.
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct WorktreesBody {
-        sessions: Option<Vec<String>>,
-    }
-
-    /// Lo pedido a `/v1/integrate`: qué fusionar. `sessions` vacío = todos los
-    /// terminados sin fusionar, en orden de término.
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct IntegrateBody {
-        sessions: Option<Vec<String>>,
-        message: Option<String>,
-        resolve_conflicts: Option<bool>,
-    }
-
-    /// Lo pedido a `/v1/integration`: de qué padre. Vacío = quien pide.
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct IntegrationStatusBody {
-        parent: Option<String>,
-    }
-
-    /// Lo pedido a `/v1/discard`. `force` confirma borrar con trabajo sin
-    /// fusionar (sin él, se niega y se explica).
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct DiscardBody {
-        sessions: Vec<String>,
-        delete_branch: Option<bool>,
-        remove_worktree: Option<bool>,
-        force: Option<bool>,
-    }
 
     /// El padre sobre el que se pide: quien pide, o el descendiente pedido si
     /// es suyo. Desde fuera, el pedido (o `external`).
