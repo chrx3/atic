@@ -285,9 +285,26 @@ fn activate(window: &NSWindow) {
         return;
     };
     let app = NSApplication::sharedApplication(marker);
+    let oculta = app.isHidden();
+    let minimizada = window.isMiniaturized();
+    let en_espacio = window.isOnActiveSpace();
+    tracing::debug!(oculta, minimizada, en_espacio, "ventana: traer al frente");
+    // Oculta (⌘H en el menú Atic): ordenarla al frente no la muestra; primero
+    // se desoculta la app.
+    if oculta {
+        app.unhide(None);
+    }
     // Minimizada o detrás de otra app, igual tiene que verse.
-    if window.isMiniaturized() {
+    if minimizada {
         window.deminiaturize(None);
+    }
+    // En otro escritorio/Space: al activar, que la ventana venga al actual en
+    // vez de quedarse donde está (con el ajuste de Mission Control que cambia
+    // de escritorio al cambiar de app apagado, activar no cambia de
+    // escritorio y parecía que no pasaba nada). A pantalla completa no se le
+    // toca nada: vive en su propio Space y activar ya lleva hasta él.
+    if !en_espacio && !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        window.setCollectionBehavior(window.collectionBehavior() | NSWindowCollectionBehavior::MoveToActiveSpace);
     }
     if app.isActive() {
         window.orderFrontRegardless();

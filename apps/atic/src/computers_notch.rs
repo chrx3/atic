@@ -17,7 +17,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use atic_kvm::Side;
-use gpui::{div, prelude::*, px, rgb, svg, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, rgb, svg, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, SharedString, Window,
+};
 
 use crate::computers::{self, Notice, PeerRow, Status};
 use crate::computers_settings::{side_edge, side_label};
@@ -37,8 +40,13 @@ const CODE_H: f32 = 112.0;
 const SLOT_W: f32 = 50.0;
 const SLOT_H: f32 = 24.0;
 const SLOT_GAP: f32 = 4.0;
-/// Una fila de «Archivos recibidos»: nombre, detalle y acciones.
-const RECEIVED_H: f32 = 96.0;
+/// Una fila de «Archivos recibidos»: una sola línea compacta (ícono, nombre y
+/// detalle) con botones de ícono; el arrastre a otras apps sale de la fila.
+const RECEIVED_H: f32 = 42.0;
+/// El enlace «Ver todos (N)» bajo las filas del notch.
+const MORE_H: f32 = 28.0;
+/// Lo que hay que mover el mouse con el botón apretado para que sea arrastre.
+const DRAG_THRESHOLD: f32 = 6.0;
 /// El del vistazo de la tira, más chico.
 const SLOT_W_COMPACT: f32 = 44.0;
 const SLOT_H_COMPACT: f32 = 20.0;
@@ -48,6 +56,10 @@ pub struct ComputersNotch {
     status: Status,
     /// A la vista en el panel: solo entonces se lee el estado cada segundo.
     visible: bool,
+    /// Armar el arrastre de una fila de recibidos: (índice, origen).
+    received_press: Option<(usize, Point<Pixels>)>,
+    /// Ya se soltó como arrastre: el clic que viene no abre nada.
+    received_dragged: bool,
 }
 
 impl ComputersNotch {
@@ -72,7 +84,7 @@ impl ComputersNotch {
             }
         })
         .detach();
-        Self { status: computers::status(), visible: false }
+        Self { status: computers::status(), visible: false, received_press: None, received_dragged: false }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -126,7 +138,10 @@ impl ComputersNotch {
         if s.received_fresh && !s.received.is_empty() {
             h += NOTE_H;
         }
-        h += (s.received.len().min(crate::received_files::NOTCH_SHOWN) as f32) * RECEIVED_H;
+        h += crate::received_files::shown(&s.received).len() as f32 * RECEIVED_H;
+        if crate::received_files::extra(&s.received) > 0 {
+            h += MORE_H;
+        }
         if s.received.is_empty() {
             h += NOTE_H;
         }
@@ -161,8 +176,12 @@ impl ComputersNotch {
             .child(div().text_size(px(11.)).text_color(c.muted).child(t("pill.kvm.codeHint")))
     }
 
-    /// Un texto corto en una fila, con algo a la derecha.
+    /// Un texto corto en una fila, con algo a la derecha. Si se trunca (nombres
+    /// largos, avisos largos), el globito muestra el texto entero.
     fn note(text: impl Into<SharedString>, color: Hsla, right: Option<gpui::AnyElement>) -> impl IntoElement {
+        let text: SharedString = text.into();
+        // Un id por texto (lo pide el globito): dos avisos distintos no comparten estado.
+        let key = text.chars().fold(0usize, |acc, ch| acc.wrapping_mul(31).wrapping_add(ch as usize));
         div()
             .h(px(NOTE_H))
             .flex_none()
@@ -170,7 +189,17 @@ impl ComputersNotch {
             .items_center()
             .gap(px(8.))
             .px(px(SIDE_PAD + 8.))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(color).child(text.into()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(color)
+                    .id(("kvm-notch-note", key))
+                    .tooltip(crate::hover::tip_text(text.clone()))
+                    .child(text),
+            )
             .children(right)
     }
 
@@ -222,6 +251,8 @@ impl ComputersNotch {
             .gap(px(10.))
             .px(px(8.))
             .h(px(40.))
+            .id(SharedString::from(format!("kvm-notch-who-{}", peer.id)))
+            .tooltip(crate::hover::tip_text(peer.name.clone().into()))
             .child(
                 div()
                     .size(px(26.))
@@ -337,19 +368,54 @@ impl ComputersNotch {
         if status.received.is_empty() {
             return body.child(Self::note(t("pill.kvm.receivedEmpty"), c.muted, None));
         }
-        for (index, file) in status.received.iter().take(crate::received_files::NOTCH_SHOWN).enumerate() {
-            body = body.child(self.received_row(index, file, status.received_fresh && index == 0, c));
+        for (index, file) in crate::received_files::shown(&status.received).iter().enumerate() {
+            body = body.child(self.received_row(index, file, status.received_fresh && index == 0, c, cx));
+        }
+        // Lo demás sigue en Ajustes → Computadores.
+        if crate::received_files::extra(&status.received) > 0 {
+            let extra = crate::received_files::extra(&status.received);
+            body = body.child(
+                div()
+                    .h(px(MORE_H))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(px(SIDE_PAD + 8.))
+                    .child(chip(
+                        "kvm-notch-recv-all",
+                        Some("icons/arrow-right.svg"),
+                        tf("pill.kvm.receivedAll", &[("n", &extra)]),
+                        false,
+                        false,
+                        c,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Computers, cx));
+                        }),
+                    )),
+            );
         }
         body
     }
 
-    /// Una llegada: ícono, nombre, de dónde y hace cuánto, y qué hacer con ella.
+    /// Una llegada en una sola línea compacta: ícono, nombre con elipsis y
+    /// detalle, más tres botones de ícono (abrir, mostrar en carpeta, copiar
+    /// el archivo para pegarlo en otra app). La fila entera se puede arrastrar
+    /// afuera (al Finder, un correo, un chat); el clic en un botón no arrastra.
     /// Si ya no existe en disco, la fila se atenúa y solo dice que se fue.
-    fn received_row(&self, index: usize, file: &crate::received_files::ReceivedFile, fresh: bool, c: Ink) -> impl IntoElement {
+    fn received_row(
+        &self,
+        index: usize,
+        file: &crate::received_files::ReceivedFile,
+        fresh: bool,
+        c: Ink,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let existing: Vec<PathBuf> = file.paths.iter().filter(|p| p.exists()).cloned().collect();
         let title = crate::received_files::received_title(file);
         let subtitle = crate::received_files::subtitle(file);
         let m3 = crate::pill_look::content_scheme();
+        let open_click = existing.clone();
         let actions = if existing.is_empty() {
             div().text_size(px(11.)).text_color(c.faint).child(t("pill.kvm.receivedGone")).into_any_element()
         } else {
@@ -358,55 +424,60 @@ impl ComputersNotch {
             let copy_paths = existing.clone();
             div()
                 .flex()
+                .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .child(chip(
-                    SharedString::from(format!("kvm-notch-recv-open-{index}")),
-                    Some("icons/external-link.svg"),
+                .gap(px(2.))
+                .child(Self::icon_btn(
+                    "kvm-notch-recv-open",
+                    index,
+                    "icons/external-link.svg",
                     t("pill.kvm.receivedOpen"),
-                    false,
-                    false,
-                    c,
-                    move |_: &ClickEvent, _, _| {
+                    c.text,
+                    move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         if let Some(target) = crate::received_files::open_target(&open_paths) {
                             let _ = crate::paths::open(&target);
                         }
                     },
                 ))
-                .child(chip(
-                    SharedString::from(format!("kvm-notch-recv-reveal-{index}")),
-                    Some("icons/folder-open.svg"),
+                .child(Self::icon_btn(
+                    "kvm-notch-recv-reveal",
+                    index,
+                    "icons/folder-open.svg",
                     t("pill.kvm.receivedReveal"),
-                    false,
-                    false,
-                    c,
-                    move |_: &ClickEvent, _, _| {
+                    c.text,
+                    move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         let _ = crate::paths::reveal(&reveal_path);
                     },
                 ))
-                .child(chip(
-                    SharedString::from(format!("kvm-notch-recv-copy-{index}")),
-                    Some("icons/copy.svg"),
-                    t("pill.kvm.receivedCopy"),
-                    false,
-                    false,
-                    c,
+                .child(Self::icon_btn(
+                    "kvm-notch-recv-copy",
+                    index,
+                    "icons/copy.svg",
+                    t("pill.kvm.receivedCopyFile"),
+                    c.text,
                     move |_: &ClickEvent, _, cx: &mut App| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(crate::received_files::copy_text(&copy_paths)));
+                        cx.stop_propagation();
+                        let paths: Vec<String> = copy_paths.iter().map(|p| p.display().to_string()).collect();
+                        // El archivo mismo al portapapeles (para pegarlo en el
+                        // Finder o en un correo); si no cabe, su ruta como texto.
+                        if crate::clip_image::write_files(&paths).is_err() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(crate::received_files::copy_text(&copy_paths)));
+                        }
                     },
                 ))
                 .into_any_element()
         };
         div()
+            .id(("kvm-notch-recv", index))
             .h(px(RECEIVED_H))
             .flex_none()
             .mx(px(SIDE_PAD))
-            .px(px(10.))
-            .py(px(8.))
+            .px(px(8.))
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(4.))
+            .items_center()
+            .gap(px(8.))
             .rounded(px(12.))
             // En M3, cada llegada en su tarjeta; la nueva, resaltada un rato.
             .when_some(m3, |el, s| el.rounded(px(16.)).bg(s.surface_container_high))
@@ -414,23 +485,47 @@ impl ComputersNotch {
             .when(fresh, |el| el.border_1().border_color(c.text.opacity(0.2)))
             .child(
                 div()
+                    .id(("kvm-notch-recv-body", index))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .tooltip(crate::hover::tip_text(title.clone().into()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, _, _| {
+                            view.received_press = Some((index, event.position));
+                            view.received_dragged = false;
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| view.maybe_start_drag(event, cx)))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, _| {
+                        view.received_press = None;
+                        // Clic en la fila (fuera de los botones): abre.
+                        if !view.received_dragged {
+                            if let Some(target) = crate::received_files::open_target(&open_click) {
+                                let _ = crate::paths::open(&target);
+                            }
+                        }
+                    }))
                     .child(
                         div()
-                            .size(px(30.))
+                            .size(px(26.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(10.))
+                            .rounded(px(8.))
                             .bg(c.text.opacity(0.08))
+                            .id(("kvm-notch-recv-icon", index))
+                            .tooltip(crate::hover::tip_text(t("pill.kvm.receivedDragTip").into()))
                             .child(
                                 svg()
                                     .path(crate::icons::themed(received_icon(file.paths.first())))
-                                    .size(px(14.))
-                                    .text_color(c.text),
+                                    .size(px(13.))
+                                    .text_color(if existing.is_empty() { c.faint } else { c.text }),
                             ),
                     )
                     .child(
@@ -459,6 +554,67 @@ impl ComputersNotch {
             )
             .child(actions)
     }
+
+    /// El mouse se movió con el botón apretado sobre una fila de recibidos:
+    /// pasado el umbral, el archivo se arrastra a otra app. Corre en una tarea
+    /// aparte: el loop modal del arrastre (`DoDragDrop`, `NSDraggingSession`)
+    /// sigue atendiendo eventos mientras dura.
+    fn maybe_start_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((index, origin)) = self.received_press else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.received_press = None;
+            return;
+        }
+        let delta = event.position - origin;
+        if f32::from(delta.x).hypot(f32::from(delta.y)) < DRAG_THRESHOLD {
+            return;
+        }
+        self.received_press = None;
+        self.received_dragged = true;
+        let paths: Vec<String> = self
+            .status
+            .received
+            .get(index)
+            .map(|file| file.paths.iter().filter(|p| p.exists()).map(|p| p.display().to_string()).collect())
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |_, _| {
+            if let Err(error) = crate::drag::drag_files(&paths) {
+                tracing::warn!(%error, "computadores: arrastre de recibido");
+            }
+        })
+        .detach();
+    }
+
+    /// Un botón de ícono compacto (28 px) para las filas de recibidos, con su
+    /// globito. El `id` lo hace único por fila y acción. En el notch denso se
+    /// usan botones de 28 px como los redondos de las franjas (26 px): la fila
+    /// de 42 px da el área de toque.
+    pub(crate) fn icon_btn(
+        name: &'static str,
+        index: usize,
+        icon: &'static str,
+        tip: impl Into<SharedString>,
+        fg: Hsla,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id((name, index))
+            .size(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(14.))
+            .cursor_pointer()
+            .tooltip(crate::hover::tip_text(tip.into()))
+            .on_click(on_click)
+            .hover_bg(SharedString::from(format!("{name}-{index}-fx")), fg.opacity(0.0), fg.opacity(0.08))
+    }
 }
 
 /// «123 456»: el código para vincular, en dos grupos (también en el vistazo).
@@ -467,7 +623,7 @@ pub(crate) fn spaced_code(code: &str) -> String {
 }
 
 /// El ícono según lo que llegó: imagen, audio, código, carpeta u otro archivo.
-fn received_icon(first: Option<&PathBuf>) -> &'static str {
+pub(crate) fn received_icon(first: Option<&PathBuf>) -> &'static str {
     let Some(path) = first else {
         return "icons/file.svg";
     };
@@ -513,12 +669,14 @@ pub(crate) fn side_picker(key: &str, peer: &PeerRow, compact: bool, c: Ink, afte
             .px(px(4.))
             .rounded(px(7.))
             .text_size(px(text));
-        // El lado elegido, claro con el nombre del otro.
+        // El lado elegido, claro con el nombre del otro (truncado, con el
+        // nombre entero en el globito).
         if peer.side == Some(side) {
             return el
                 .bg(chosen_bg)
                 .text_color(chosen_fg)
                 .font_weight(FontWeight::SEMIBOLD)
+                .tooltip(crate::hover::tip_text(peer.name.clone().into()))
                 .child(div().min_w_0().truncate().child(peer.name.clone()))
                 .into_any_element();
         }

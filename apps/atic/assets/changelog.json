@@ -16,8 +16,8 @@
         },
         {
           "kind": "new",
-          "es": "Los archivos que te pasa otro equipo vuelan hacia el notch y quedan en una lista para abrirlos o ver su carpeta",
-          "en": "Files another computer sends you fly to the notch and stay in a list so you can open them or show their folder"
+          "es": "Los archivos que te pasa otro equipo vuelan hacia el notch y quedan en una lista compacta para abrirlos, copiarlos o arrastrarlos a otra app",
+          "en": "Files another computer sends you fly to the notch and stay in a compact list to open, copy or drag to another app"
         },
         {
           "kind": "new",
@@ -26,13 +26,13 @@
         },
         {
           "kind": "fixed",
-          "es": "Al usar el mouse en otro equipo, el cursor del Mac se esconde en vez de quedar parado en el borde",
-          "en": "When you use the mouse on another computer, the Mac cursor now hides instead of staying frozen at the edge"
+          "es": "Al usar el mouse en otro equipo, el cursor del Mac se esconde, y copiar una imagen grande ya no congela el mouse compartido",
+          "en": "When you use the mouse on another computer, the Mac cursor now hides, and copying a large image no longer freezes the shared mouse"
         },
         {
           "kind": "fixed",
-          "es": "Copiar una imagen grande ya no congela el mouse compartido mientras se envía",
-          "en": "Copying a large image no longer freezes the shared mouse while it is sent"
+          "es": "Atic Code y Ajustes vuelven al frente aunque estén ocultas o en otro escritorio",
+          "en": "Atic Code and Settings come back to the front even when hidden or on another desktop"
         }
       ]
     },

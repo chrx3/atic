@@ -17,8 +17,8 @@ use crate::i18n::{t, tf};
 
 /// Cuántos se guardan y se muestran, del más nuevo al más viejo.
 pub const MAX_RECEIVED: usize = 30;
-/// En el notch caben pocos: el resto está en Ajustes → Computadores.
-pub const NOTCH_SHOWN: usize = 5;
+/// En el notch caben pocas filas compactas: el resto está en Ajustes → Computadores.
+pub const NOTCH_SHOWN: usize = 3;
 /// Lo que dura el resaltado de la entrada nueva en el notch.
 pub const FRESH_SECS: u64 = 8;
 /// El archivo, junto a `share.json`.
@@ -85,6 +85,16 @@ pub fn save(dir: &Path, files: &[ReceivedFile]) {
         }
         Err(error) => tracing::warn!(%error, "computadores: received.json"),
     }
+}
+
+/// Lo que el notch muestra sin abrir Ajustes: las más recientes, ya acotadas.
+pub fn shown(files: &[ReceivedFile]) -> &[ReceivedFile] {
+    files.get(..NOTCH_SHOWN.min(files.len())).unwrap_or(&[])
+}
+
+/// Cuántas quedan fuera del notch (para «Ver todos (N)»).
+pub fn extra(files: &[ReceivedFile]) -> usize {
+    files.len().saturating_sub(NOTCH_SHOWN)
 }
 
 /// «informe.pdf» o «informe.pdf y 2 más»: lo que llegó, en una frase.
@@ -159,6 +169,26 @@ mod tests {
 
     fn entry(peer: &str, at: u64, paths: Vec<PathBuf>) -> ReceivedFile {
         ReceivedFile { peer: peer.into(), at_millis: at, purpose: Purpose::Drop, paths }
+    }
+
+    #[test]
+    fn el_notch_muestra_3_y_cuenta_el_resto() {
+        let mut files = Vec::new();
+        for i in 0..5 {
+            push(&mut files, entry(&format!("pc{i}"), i, vec![PathBuf::from(format!("/tmp/a{i}"))]));
+        }
+        // Las 3 más nuevas, en orden.
+        let seen = shown(&files);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].peer, "pc4");
+        assert_eq!(seen[2].peer, "pc2");
+        assert_eq!(extra(&files), 2);
+        // Con menos de 3 no sobra ninguna.
+        let few = &files[..2];
+        assert_eq!(shown(few).len(), 2);
+        assert_eq!(extra(few), 0);
+        assert!(shown(&[]).is_empty());
+        assert_eq!(extra(&[]), 0);
     }
 
     #[test]

@@ -46,6 +46,8 @@ const HEADER_H: f32 = 24.0;
 const ROW_H: f32 = 44.0;
 const EMPTY_H: f32 = 44.0;
 const FOOTER_H: f32 = 26.0;
+/// El pie con Computadores: el aviso de escape va en dos renglones fijos.
+const COMPUTERS_FOOTER_H: f32 = 38.0;
 /// Filas de «En curso» antes de cortar: el notch no debe tapar media pantalla.
 const MAX_ROWS: usize = 5;
 /// Filas de «Por revisar» antes de cortar; las demás se cuentan.
@@ -2825,7 +2827,7 @@ impl AgentsPanel {
     /// El alto que necesita el notch, con la franja.
     pub fn desired_height(&self) -> f32 {
         if self.computers_shown() {
-            return (BAND_H + self.computers_h + FOOTER_H + SIDE_PAD).min(self.max_height.unwrap_or(MAX_HEIGHT));
+            return (BAND_H + self.computers_h + COMPUTERS_FOOTER_H + SIDE_PAD).min(self.max_height.unwrap_or(MAX_HEIGHT));
         }
         if self.phone_setup_shown() {
             return (BAND_H + self.setup_h + FOOTER_H + SIDE_PAD).min(self.max_height.unwrap_or(MAX_HEIGHT));
@@ -3587,6 +3589,8 @@ impl Render for AgentsPanel {
             .truncate()
             .child(footer);
         if self.computers_shown() {
+            // El aviso de escape es largo en los dos idiomas: va en dos
+            // renglones fijos (ver `COMPUTERS_FOOTER_H`), no truncado.
             let escape = if cfg!(target_os = "macos") { "pill.kvm.escapeMac" } else { "pill.kvm.escape" };
             return div()
                 .key_context(KEY_CONTEXT)
@@ -3603,15 +3607,14 @@ impl Render for AgentsPanel {
                 .child(div().flex_1().min_h_0().child(self.computers.clone()))
                 .child(
                     div()
-                        .h(px(FOOTER_H))
+                        .h(px(COMPUTERS_FOOTER_H))
                         .flex_none()
                         .flex()
                         .items_center()
                         .px(px(SIDE_PAD + 8.))
                         .small_text(10.)
                         .text_color(self.colors.faint)
-                        .truncate()
-                        .child(crate::i18n::t(escape)),
+                        .child(div().flex_1().min_w_0().child(crate::i18n::t(escape))),
                 );
         }
         if self.phone_setup_shown() {

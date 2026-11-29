@@ -233,8 +233,9 @@ impl ComputersPane {
         )
     }
 
-    /// Una llegada: nombre, de dónde y hace cuánto, y qué hacer con ella.
-    /// Si ya no existe en disco, solo dice que se fue, sin acciones.
+    /// Una llegada en una fila compacta: ícono, nombre y detalle, más abrir,
+    /// mostrar en carpeta y copiar el archivo para pegarlo en otra app. Si ya
+    /// no existe en disco, solo dice que se fue, sin acciones.
     fn received_row(&self, index: usize, file: &ReceivedFile) -> impl IntoElement {
         let existing: Vec<PathBuf> = file.paths.iter().filter(|p| p.exists()).cloned().collect();
         if existing.is_empty() {
@@ -243,31 +244,91 @@ impl ComputersPane {
         let open_paths = existing.clone();
         let reveal_path = received_files::reveal_target(&existing).cloned().unwrap_or_default();
         let copy_paths = existing.clone();
-        let actions = div().flex().items_center().gap(px(8.))
-            .child(button(
-                SharedString::from(format!("kvm-set-recv-open-{index}")),
-                t("pill.kvm.receivedOpen"),
-                move |_: &ClickEvent, _, _| {
-                    if let Some(target) = received_files::open_target(&open_paths) {
-                        let _ = crate::paths::open(&target);
-                    }
-                },
-            ))
-            .child(button(
-                SharedString::from(format!("kvm-set-recv-reveal-{index}")),
-                t("pill.kvm.receivedReveal"),
-                move |_: &ClickEvent, _, _| {
-                    let _ = crate::paths::reveal(&reveal_path);
-                },
-            ))
-            .child(button(
-                SharedString::from(format!("kvm-set-recv-copy-{index}")),
-                t("pill.kvm.receivedCopy"),
-                move |_: &ClickEvent, _, cx: &mut App| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(received_files::copy_text(&copy_paths)));
-                },
-            ));
-        card().child(row(received_files::received_title(file), received_files::subtitle(file), actions)).into_any_element()
+        let title = received_files::received_title(file);
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .bg(hsla(TEXT).opacity(0.08))
+                            .child(
+                                svg()
+                                    .path(crate::icons::themed(crate::computers_notch::received_icon(file.paths.first())))
+                                    .size(px(14.))
+                                    .text_color(hsla(TEXT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .id(("kvm-settings-recv-title", index))
+                            .tooltip(crate::hover::tip_text(title.clone().into()))
+                            .child(div().truncate().type_style(type_scale::BODY_LARGE).child(title))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .type_style(type_scale::BODY_MEDIUM)
+                                    .text_color(hsla(MUTED))
+                                    .child(received_files::subtitle(file)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(crate::computers_notch::ComputersNotch::icon_btn(
+                                "kvm-set-recv-open",
+                                index,
+                                "icons/external-link.svg",
+                                t("pill.kvm.receivedOpen"),
+                                hsla(TEXT),
+                                move |_: &ClickEvent, _, _| {
+                                    if let Some(target) = received_files::open_target(&open_paths) {
+                                        let _ = crate::paths::open(&target);
+                                    }
+                                },
+                            ))
+                            .child(crate::computers_notch::ComputersNotch::icon_btn(
+                                "kvm-set-recv-reveal",
+                                index,
+                                "icons/folder-open.svg",
+                                t("pill.kvm.receivedReveal"),
+                                hsla(TEXT),
+                                move |_: &ClickEvent, _, _| {
+                                    let _ = crate::paths::reveal(&reveal_path);
+                                },
+                            ))
+                            .child(crate::computers_notch::ComputersNotch::icon_btn(
+                                "kvm-set-recv-copy",
+                                index,
+                                "icons/copy.svg",
+                                t("pill.kvm.receivedCopyFile"),
+                                hsla(TEXT),
+                                move |_: &ClickEvent, _, cx: &mut App| {
+                                    let paths: Vec<String> = copy_paths.iter().map(|p| p.display().to_string()).collect();
+                                    if crate::clip_image::write_files(&paths).is_err() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(received_files::copy_text(&copy_paths)));
+                                    }
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Si este equipo atiende a otro que pida vincularse, cuánto le queda y el

@@ -73,8 +73,19 @@ impl Clip {
                 if seq.is_none() || seq == last {
                     continue;
                 }
+                if *clip.own.lock().unwrap_or_else(|e| e.into_inner()) == seq {
+                    last = seq;
+                    continue;
+                }
+                // Por la compuerta del portapapeles, como el historial: `NSPasteboard` no aguanta
+                // que dos hilos pidan sus tipos a la vez (cerraba la app con un SIGSEGV en
+                // `_updateTypeCacheIfNeeded`). Si hay una escritura en curso, esta vuelta se
+                // salta y el cambio se reintenta en la siguiente.
+                let Some(sensitive) = try_clipboard_read(clipboard_is_sensitive) else {
+                    continue;
+                };
                 last = seq;
-                if *clip.own.lock().unwrap_or_else(|e| e.into_inner()) == seq || clipboard_is_sensitive() {
+                if sensitive {
                     continue;
                 }
                 if let Some(noticed) = read() {

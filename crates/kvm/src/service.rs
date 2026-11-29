@@ -820,6 +820,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                         tracing::info!(along, ?exit, "kvm: el otro equipo devuelve el cursor");
                         grab.back(along);
                         *lock(&shared.cross) = None;
+                        // Se lo confirma al otro: si devolvió el cursor con un arrastre de archivos en
+                        // curso (botón apretado, esperando en el borde), solo así suelta el botón y
+                        // termina el arrastre; si ya había soltado todo, no hace nada.
+                        let _ = tx.send(Msg::Leave);
                         // Vuelve por el mismo lado por el que salió; antes de `Home`, para que
                         // el aviso todavía sepa de qué equipo vuelve.
                         if let Some(side) = exit {

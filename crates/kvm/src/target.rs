@@ -193,6 +193,31 @@ mod tests {
         assert!(t.entered.is_none());
     }
 
+    /// El cursor espera en el borde con el botón apretado; cuando el otro confirma que ya
+    /// lo recuperó (`Leave`), se suelta el botón y termina el arrastre: si no, el archivo
+    /// quedaba pegado al mouse y volvía a mandarse al entrar de nuevo.
+    #[test]
+    fn el_leave_tras_un_arrastre_en_el_borde_suelta_el_boton() {
+        use crate::layout::Rect;
+        let mut t = target();
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        t.entered = Some(Side::Left);
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        t.handle(Msg::Move { dx: -5, dy: 0 });
+        assert!(t.take_edge_drag().is_some());
+        assert!(t.buttons.contains(&Button::Left));
+        // El otro recuperó el cursor y lo confirma.
+        assert_eq!(t.handle(Msg::Leave), None);
+        assert!(t.entered.is_none());
+        assert!(t.buttons.is_empty(), "el botón izquierdo debe soltarse");
+        // Al volver a entrar, un empujón al borde sin botón devuelve el cursor sin esperar.
+        t.handle(Msg::Enter { side: Side::Left, along: 0.5 });
+        // `Enter` vuelve a leer las pantallas (en los tests, ninguna): se ponen otra vez.
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        assert!(t.take_edge_drag().is_none());
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+    }
+
     #[test]
     fn sin_el_boton_apretado_el_borde_devuelve_el_cursor_al_tiro() {
         use crate::layout::Rect;
