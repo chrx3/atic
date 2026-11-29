@@ -114,6 +114,21 @@ pub struct SpawnRequest {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Aislamiento del hijo: `worktree` o `shared`. El hub aplica su defecto por rol si falta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// Rutas o globs que el hijo declara poseer, relativas al repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Rama o commit desde donde nace el worktree. Vacío = HEAD actual del padre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Conservar el worktree al cerrar al hijo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    /// `manual` (por defecto) o `auto`: fusionar al pedirlo o al terminar el grupo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default)]
@@ -162,6 +177,21 @@ pub struct DelegateRequest {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Aislamiento del hijo: `worktree` o `shared`. El hub aplica su defecto por rol si falta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// Rutas o globs que el hijo declara poseer, relativas al repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Rama o commit desde donde nace el worktree. Vacío = HEAD actual del padre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Conservar el worktree al cerrar al hijo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    /// `manual` (por defecto) o `auto`: fusionar al pedirlo o al terminar el grupo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default)]
@@ -176,6 +206,48 @@ pub struct DelegateRequest {
 
 fn por_defecto_auto() -> String {
     "auto".into()
+}
+
+/// Lista mis worktrees. `sessions` filtra; vacío o ausente = todos los que delegué.
+/// Nombres en `snake_case` tal cual los espera el hub (`/v1/worktrees`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct WorktreesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<String>>,
+}
+
+/// Fusiona ramas de hijos en la rama de integración (`/v1/integrate`).
+/// `sessions` vacío o ausente = todos los terminados sin fusionar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct IntegrateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Con conflictos, se delega a un agente resolvedor. Por defecto true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_conflicts: Option<bool>,
+}
+
+/// Cómo va la integración del padre (`/v1/integration`). `parent` vacío = quien pide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct IntegrationStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// Saca hijos de la integración pendiente (`/v1/discard`). `sessions` no puede ir vacío.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DiscardRequest {
+    pub sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_branch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_worktree: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,5 +429,104 @@ mod tests {
         assert_eq!(v["decision"], "allow_always");
         assert!(v.get("permissionId").is_none(), "sin id se omite");
         assert_eq!(v["from"], "external:claude-code:1");
+    }
+
+    #[test]
+    fn los_campos_nuevos_viajan_con_los_nombres_del_contrato() {
+        let pedido = DelegateRequest {
+            backend: "auto".into(),
+            kind: None,
+            cwd: None,
+            text: "implementa x".into(),
+            mode: None,
+            role: None,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            label: None,
+            isolation: Some("worktree".into()),
+            owns: Some(vec!["apps/atic/src/code/git*.rs".into()]),
+            base: Some("main".into()),
+            keep: Some(true),
+            integrate: Some("auto".into()),
+            parent: None,
+            depth: 0,
+            root: None,
+            host: None,
+            wait_s: None,
+        };
+        let v = serde_json::to_value(&pedido).unwrap();
+        assert_eq!(v["isolation"], "worktree");
+        assert_eq!(v["owns"], serde_json::json!(["apps/atic/src/code/git*.rs"]));
+        assert_eq!(v["base"], "main");
+        assert_eq!(v["keep"], true);
+        assert_eq!(v["integrate"], "auto");
+        assert_eq!(serde_json::from_value::<DelegateRequest>(v).unwrap(), pedido);
+
+        let apertura = SpawnRequest {
+            backend: "codex".into(),
+            cwd: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            label: None,
+            isolation: Some("shared".into()),
+            owns: None,
+            base: None,
+            keep: None,
+            integrate: Some("manual".into()),
+            parent: None,
+            depth: 0,
+            root: None,
+            host: None,
+        };
+        let v = serde_json::to_value(&apertura).unwrap();
+        assert_eq!(v["isolation"], "shared");
+        assert_eq!(v["integrate"], "manual");
+        assert!(v.get("owns").is_none());
+        assert_eq!(serde_json::from_value::<SpawnRequest>(v).unwrap(), apertura);
+    }
+
+    #[test]
+    fn sin_campos_nuevos_el_pedido_es_el_de_antes() {
+        // Compatibilidad con hubs viejos: lo no dicho no viaja.
+        let pedido: DelegateRequest = serde_json::from_value(serde_json::json!({
+            "text": "Revisa el módulo"
+        })).unwrap();
+        assert!(pedido.isolation.is_none());
+        assert!(pedido.owns.is_none());
+        assert!(pedido.base.is_none());
+        assert!(pedido.keep.is_none());
+        assert!(pedido.integrate.is_none());
+        let v = serde_json::to_value(&pedido).unwrap();
+        for campo in ["isolation", "owns", "base", "keep", "integrate"] {
+            assert!(v.get(campo).is_none(), "{campo} no viaja si no se dice");
+        }
+    }
+
+    #[test]
+    fn los_pedidos_nuevos_viajan_en_snake_case() {
+        let v = serde_json::to_value(&IntegrateRequest {
+            sessions: Some(vec!["s1".into()]),
+            message: Some("junta todo".into()),
+            resolve_conflicts: Some(false),
+        }).unwrap();
+        assert_eq!(v["sessions"], serde_json::json!(["s1"]));
+        assert_eq!(v["message"], "junta todo");
+        assert_eq!(v["resolve_conflicts"], false);
+
+        let v = serde_json::to_value(&DiscardRequest {
+            sessions: vec!["s1".into()],
+            delete_branch: Some(true),
+            remove_worktree: None,
+        }).unwrap();
+        assert_eq!(v["sessions"], serde_json::json!(["s1"]));
+        assert_eq!(v["delete_branch"], true);
+        assert!(v.get("remove_worktree").is_none());
+
+        let v = serde_json::to_value(&WorktreesRequest { sessions: None }).unwrap();
+        assert!(v.get("sessions").is_none(), "sin filtro no viaja");
+        let v = serde_json::to_value(&IntegrationStatusRequest { parent: None }).unwrap();
+        assert!(v.get("parent").is_none());
     }
 }

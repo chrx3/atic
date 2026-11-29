@@ -88,6 +88,22 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   mensaje en vivo y en el historial; `chat::peer_messages`). El mismo texto escrito o pegado
   por el usuario es una burbuja suya.
 
+## Worktrees (un worktree y una rama por subagente)
+
+- **Al delegar**, `atic_delegate` y `atic_spawn` aceptan `isolation` (`worktree` o
+  `shared`), `owns` (rutas o globs que el hijo declara poseer, relativas al repo),
+  `base` (rama o commit de partida; vacío = tu HEAD), `keep` (conservar el
+  worktree al cerrar) e `integrate` (`manual` o `auto`). Sin ellos, todo funciona
+  como antes: el hub aplica su defecto por rol.
+- **`atic_worktrees`**: tus worktrees (rama, carpeta, estado y si ya se
+  integraron). Filtra con `sessions` o míralos todos.
+- **`atic_integrate`**: fusiona las ramas terminadas en `atic/integration/…`
+  (vacío = todas las pendientes). Con conflictos, aborta esa fusión y, salvo
+  `resolve_conflicts: false`, se la encarga a un agente resolvedor.
+- **`atic_integration_status`**: cómo va tu integración (`parent` vacío = tú).
+- **`atic_discard`**: saca sesiones de la integración pendiente (`sessions` no
+  puede ir vacío); `delete_branch` y `remove_worktree` borran rama y worktree.
+
 ## Cómo se ve
 
 - **En el padre**, la llamada a `atic_delegate` (o `atic_prompt`) no es la fila genérica
