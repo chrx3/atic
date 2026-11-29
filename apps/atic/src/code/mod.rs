@@ -88,6 +88,8 @@ mod tools;
 mod usage;
 mod view;
 mod vscode;
+#[allow(dead_code)]
+mod worktrees;
 
 pub(crate) use view::pasted_preview;
 
