@@ -865,18 +865,31 @@ pub fn without_guide(text: &str) -> &str {
 
 /// Las variables con que `atic-mcp` dice quién lo llama. El hub solo se fía del token
 /// (`hub::session_token`); las otras tres quedan para un hub viejo y para el diagnóstico.
-fn mcp_env(key: &str, delegation: Option<&Delegation>, token: Option<String>) -> Vec<(&'static str, String)> {
+/// Más las del entorno preparado del worktree (fase 5): el hijo las hereda en su servidor
+/// MCP. Nunca pisan las cuatro de arriba.
+fn mcp_env(key: &str, delegation: Option<&Delegation>, token: Option<String>) -> Vec<(String, String)> {
     let depth = delegation.map_or(0, |d| d.depth);
     let root = delegation.map_or_else(|| key.to_string(), |d| d.root.clone());
-    let mut env = vec![("ATIC_SESSION", key.to_string()), ("ATIC_DELEGATE_DEPTH", depth.to_string()), ("ATIC_ROOT", root)];
-    env.extend(token.map(|token| ("ATIC_HUB_TOKEN", token)));
+    let mut env = vec![
+        ("ATIC_SESSION".to_string(), key.to_string()),
+        ("ATIC_DELEGATE_DEPTH".to_string(), depth.to_string()),
+        ("ATIC_ROOT".to_string(), root),
+    ];
+    if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
+        for (name, value) in &work.env_extra {
+            if !env.iter().any(|(known, _)| known == name) {
+                env.push((name.clone(), value.clone()));
+            }
+        }
+    }
+    env.extend(token.map(|token| ("ATIC_HUB_TOKEN".to_string(), token)));
     env
 }
 
 /// `atic-mcp --delegate` en los dos formatos: Claude (un mapa por nombre, `env` como
 /// objeto) y ACP (una lista, `env` como pares).
-fn server_specs(exe: &Path, env: &[(&'static str, String)]) -> (Value, Value) {
-    let as_map: serde_json::Map<String, Value> = env.iter().map(|(name, value)| (name.to_string(), json!(value))).collect();
+fn server_specs(exe: &Path, env: &[(String, String)]) -> (Value, Value) {
+    let as_map: serde_json::Map<String, Value> = env.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
     let as_pairs: Vec<Value> = env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
     let claude = json!({ SERVER: { "type": "stdio", "command": exe, "args": ["--delegate"], "env": as_map } });
     let acp = json!([{ "name": SERVER, "command": exe, "args": ["--delegate"], "env": as_pairs }]);
@@ -887,6 +900,20 @@ fn server_specs(exe: &Path, env: &[(&'static str, String)]) -> (Value, Value) {
 pub fn mcp_servers(key: &str, delegation: Option<&Delegation>) -> Option<(Value, Value)> {
     let exe = crate::agents_settings::mcp_binary()?;
     Some(server_specs(&exe, &mcp_env(key, delegation, hub::session_token(key))))
+}
+
+/// Las variables del entorno preparado como objeto, para mandarlas en
+/// `params["env"]` al abrir la sesión del hijo (`ensure_live` en `mod.rs`): en
+/// `agent.mjs` se suman al proceso del agente. Hoy viajan en su servidor MCP
+/// (`mcp_env`); esto es el gancho para que lleguen también a su shell.
+pub fn worktree_session_env(delegation: Option<&Delegation>) -> Value {
+    let mut env = serde_json::Map::new();
+    if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
+        for (name, value) in &work.env_extra {
+            env.insert(name.clone(), Value::String(value.clone()));
+        }
+    }
+    Value::Object(env)
 }
 
 /// Suma el servidor a los `mcpServers` de Claude y lo deja pasar sin preguntar: sus
@@ -1685,6 +1712,8 @@ impl CodeView {
         let mut notes: Vec<String> = note.into_iter().collect();
         // Rutas que dice poseer y ya declara un hermano vivo: se avisa, no se bloquea.
         notes.extend(overlap_warnings(&self.chats, &self.queued_children, &parent_id, &opts.owns));
+        // Con muchos worktrees a la vez, aviso de RAM/disco en el resultado (fase 5).
+        notes.extend(super::worktree_env::resource_note(working + waiting));
         // Lo que vino del predeterminado (no del pedido): si no sirve, se ignora en vez de fallar.
         let wanted_empty = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().is_empty();
         let model_from_pref = wanted_empty(&request.model) && !eff.model.trim().is_empty();
@@ -2169,7 +2198,8 @@ impl CodeView {
     }
 
     /// El encargo como lo recibe el hijo: con su rol delante y, si va aislado,
-    /// con su worktree y su rama (para que commitee ahí y no toque otras).
+    /// con su worktree y su rama (para que commitee ahí y no toque otras). Si el
+    /// preparado del entorno falló, el hijo lo sabe desde el encargo (fase 5).
     fn child_start_text(&self, key: &str, role: Option<&str>, text: &str) -> String {
         let base = role_prefix(role, text);
         let Some(work) = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.as_ref())
@@ -2177,12 +2207,16 @@ impl CodeView {
             return base;
         };
         let corta = work.base_commit.get(..7).unwrap_or(&work.base_commit);
-        format!(
+        let mut text = format!(
             "Trabajas aislado en «{}» (rama {}, base {}). Commitea tu trabajo al terminar y no hagas push ni toques otras ramas.\n\n{base}",
             work.path.display(),
             work.branch,
             corta
-        )
+        );
+        if !work.setup_note.is_empty() {
+            text.push_str(&format!("\n\n{}. Sigue sin él y cuenta al terminar qué te faltó.", work.setup_note));
+        }
+        text
     }
 
     /// Terminó de crearse el worktree en segundo plano: se abre al hijo con él
@@ -3388,10 +3422,10 @@ mod tests {
     #[test]
     fn el_mcp_lleva_quien_llama_en_los_dos_formatos() {
         let env = mcp_env("c3", None, Some("secreto".into()));
-        assert_eq!(env[0], ("ATIC_SESSION", "c3".to_string()));
-        assert_eq!(env[1], ("ATIC_DELEGATE_DEPTH", "0".to_string()));
-        assert_eq!(env[2], ("ATIC_ROOT", "c3".to_string()));
-        assert_eq!(env[3], ("ATIC_HUB_TOKEN", "secreto".to_string()));
+        assert_eq!(env[0], ("ATIC_SESSION".to_string(), "c3".to_string()));
+        assert_eq!(env[1], ("ATIC_DELEGATE_DEPTH".to_string(), "0".to_string()));
+        assert_eq!(env[2], ("ATIC_ROOT".to_string(), "c3".to_string()));
+        assert_eq!(env[3], ("ATIC_HUB_TOKEN".to_string(), "secreto".to_string()));
         // Sin token (el sistema no lo dio), el servidor se registra igual.
         assert_eq!(mcp_env("c3", None, None).len(), 3);
         let (claude, acp) = server_specs(Path::new("atic-mcp"), &env);
@@ -3399,6 +3433,48 @@ mod tests {
         assert_eq!(claude["atic"]["env"]["ATIC_SESSION"], "c3");
         assert_eq!(acp[0]["name"], "atic");
         assert_eq!(acp[0]["env"][1], json!({ "name": "ATIC_DELEGATE_DEPTH", "value": "0" }));
+    }
+
+    #[test]
+    fn el_mcp_hereda_el_entorno_del_worktree() {
+        let delegation = Delegation {
+            parent: "c1".into(),
+            parent_session: None,
+            root: "c1".into(),
+            depth: 1,
+            role: Some("implementation".into()),
+            backend: "claude".into(),
+            permission_mode: None,
+            external: false,
+            started: Instant::now(),
+            wake: true,
+            waiters: Vec::new(),
+            last: None,
+            owns: Vec::new(),
+            worktree: Some(ChildWorktree {
+                repo_root: PathBuf::from("/r"),
+                path: PathBuf::from("/d/wt"),
+                branch: "atic/c1/c2-tema".into(),
+                base_commit: "abc123".into(),
+                owns: Vec::new(),
+                keep: false,
+                integrate: Integrate::Manual,
+                env_extra: vec![
+                    ("CARGO_TARGET_DIR".to_string(), "/d/targets".to_string()),
+                    // Las de arriba nunca se pisan.
+                    ("ATIC_SESSION".to_string(), "otra".to_string()),
+                ],
+                setup_note: String::new(),
+            }),
+        };
+        let env = mcp_env("c2", Some(&delegation), None);
+        assert_eq!(env[0], ("ATIC_SESSION".to_string(), "c2".to_string()));
+        assert!(env.contains(&("CARGO_TARGET_DIR".to_string(), "/d/targets".to_string())), "{env:?}");
+        // Y el gancho para `params["env"]` trae solo las del worktree.
+        let session = worktree_session_env(Some(&delegation));
+        assert_eq!(session["CARGO_TARGET_DIR"], json!("/d/targets"));
+        assert!(session.get("ATIC_SESSION").is_none());
+        assert_eq!(worktree_session_env(None), json!({}));
     }
 
     #[test]
@@ -3980,6 +4056,8 @@ mod tests {
             owns: vec!["apps/x.rs".into()],
             keep: false,
             integrate: Integrate::Manual,
+            env_extra: Vec::new(),
+            setup_note: String::new(),
         };
         let delegation = Delegation {
             parent: "c1-r1".into(),

@@ -131,6 +131,53 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   fusión), `fusionado`, `en conflicto`, `descartado` o `compartido` (va en tu
   carpeta, sin worktree), más si ya entró en la integración (`integrated`).
 
+## Entorno de cada worktree
+
+Un worktree nuevo es una copia limpia: sin `node_modules`, sin `target/`, sin
+`.env` (ignorados por git). El proyecto puede pedir su entorno con
+`.atic/worktree.json` en la raíz del repo (todo opcional):
+
+```json
+{
+  "setup": ["pnpm install --frozen-lockfile", {"run": "cp .env.ejemplo .env", "cwd": ".", "timeout_s": 120}],
+  "link": ["node_modules", ".env"],
+  "copy": [".env.local"],
+  "env": {"SALIDA": "${WORKTREE}/dist", "RAIZ": "${REPO}"}
+}
+```
+
+- **`setup`**: comandos que corren EN el worktree nuevo, en segundo plano, con
+  un tiempo máximo (10 min si no dices otro con `timeout_s`), antes de dar el
+  hijo por listo. Sin shell (sin pipes ni redirecciones): se parte en programa
+  y argumentos. Si un comando falla o se pasa del tiempo, el hijo igual
+  arranca, pero su encargo le dice «El preparado falló: …» y el fallo queda en
+  el log.
+- **`link`**: rutas ignoradas por git que se enlazan (symlink) desde tu
+  checkout al worktree (`node_modules`, `.env`). Si el destino ya existe, se
+  deja como está. En Windows, si el symlink falla por permisos, los archivos
+  chicos se copian y los directorios nunca (y se avisa).
+- **`copy`**: rutas que se copian (p. ej. `.env.local`).
+- **`env`**: variables que hereda el agente hijo (`${WORKTREE}` y `${REPO}` se
+  cambian por sus carpetas). Los comandos de `setup` también las ven.
+- **Seguridad**: `link`, `copy` y el `cwd` del `setup` nunca salen del repo ni
+  del worktree; una ruta absoluta o con `..` se rechaza con un error claro. Los
+  comandos de `setup` vienen de tu propio repo: corren con la misma confianza
+  que un script del proyecto (se ven en el log).
+- **Sin archivo**: si el repo trae `Cargo.toml`, el hijo recibe
+  `CARGO_TARGET_DIR` apuntando a un directorio compartido por repositorio
+  (`<datos>/targets/<repo>-<hash>`); es lo único automático. Con
+  `package.json` (u otros) no se instala ni se copia nada solo: el mensaje al
+  padre sugiere crear el `.atic/worktree.json`.
+- **Este repo (Rust)**: su `.atic/worktree.json` viene vacío a propósito. No
+  hace falta `setup`, no hay nada que enlazar y `CARGO_TARGET_DIR` se
+  autodetecta compartido. Además los hijos no compilan la pill (el hermano
+  `../gpui-m3` por ruta relativa no existe desde un worktree bajo `<datos>`):
+  corren pruebas chicas (`cargo test -p <crate>`) y la compilación pesada se
+  hace una sola vez desde la rama de integración.
+- **Recursos**: con más de 6 worktrees activos de un padre, el resultado de
+  `atic_delegate` avisa de RAM/disco. Sobre 20 no se permite (el tope de
+  siempre).
+
 ## Cómo se ve
 
 - **En el padre**, la llamada a `atic_delegate` (o `atic_prompt`) no es la fila genérica

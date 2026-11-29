@@ -333,6 +333,16 @@ function startSession(params, ctx) {
   for (const k of ["model", "effort", "permissionMode", "resume", "resumeSessionAt", "forkSession", "additionalDirectories", "settings", "mcpServers", "allowedTools"]) {
     if (params[k] !== undefined && params[k] !== null) options[k] = params[k];
   }
+  // Variables del entorno preparado del worktree (`.atic/worktree.json` o
+  // `CARGO_TARGET_DIR` autodetectado): la pill las manda en `params.env` y aquí
+  // se suman al proceso del agente. La pill solo manda sus variables del
+  // worktree, así que pisan lo heredado a propósito (p. ej. un
+  // `CARGO_TARGET_DIR` global); nunca se mezclan con las del servidor MCP.
+  if (params.env && typeof params.env === "object") {
+    for (const [name, value] of Object.entries(params.env)) {
+      if (typeof name === "string" && name && typeof value === "string") options.env[name] = value;
+    }
+  }
   // Como la extensión de VS Code: el modo "Omitir permisos" queda disponible para activarlo en vivo
   // (no se activa solo; el modo inicial es el que eligió el usuario).
   options.allowDangerouslySkipPermissions = true;
