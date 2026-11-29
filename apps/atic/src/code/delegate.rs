@@ -2827,6 +2827,26 @@ impl CodeView {
         cx.notify();
     }
 
+    /// «Fusionar» y «Resolver con agente» de la tarjeta del hijo: lo mismo que
+    /// `atic_integrate` para ese hijo solo. `resolve` encarga el resolvedor si
+    /// choca. El informe llega al padre y un aviso al usuario.
+    pub(super) fn integrate_child(&mut self, child_key: &str, resolve: bool, cx: &mut Context<Self>) {
+        let Some(parent) = self.chats.iter().find(|chat| chat.key == child_key).and_then(|chat| chat.delegation.as_ref()).map(|d| d.parent.clone()) else {
+            return;
+        };
+        let caller = Caller::Session(parent.clone());
+        match self.empezar_integracion(&parent, &caller, Some(vec![child_key.to_string()]), None) {
+            Ok((mezcla, _)) => {
+                self.show_toast(crate::i18n::t("pill.code.worktree.merging"), cx);
+                self.correr_integracion(parent, caller, mezcla, resolve, cx);
+            }
+            Err(fault) => {
+                let reason = fault.message;
+                self.show_toast(tf("pill.code.worktree.mergeFailed", &[("reason", &reason)]), cx);
+            }
+        }
+    }
+
     /// Fusiona las ramas terminadas del padre en su rama de integración, en
     /// segundo plano: contesta `running` al tiro y despierta al padre con el
     /// informe (fusionadas, conflictos, omitidas). Como `hub_delegate`.
@@ -2877,6 +2897,7 @@ impl CodeView {
         };
         match informe {
             Err(error) => {
+                self.show_toast(tf("pill.code.worktree.mergeFailed", &[("reason", &error.to_string())]), cx);
                 self.wake_parent(&parent, format!("No pude fusionar en `{}`: {error}. Tu checkout no se tocó.", mezcla.rama), cx);
             }
             Ok(report) => {
@@ -2898,6 +2919,7 @@ impl CodeView {
                     None
                 };
                 let texto = integrate::aviso_fusion(&mezcla.rama, &mezcla.ruta, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
+                self.show_toast(tf("pill.code.worktree.mergeDone", &[("merged", &fusionadas.len().to_string()), ("conflicts", &conflictos.len().to_string())]), cx);
                 self.wake_parent(&parent, texto, cx);
             }
         }

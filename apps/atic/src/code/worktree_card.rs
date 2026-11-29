@@ -282,14 +282,16 @@ pub fn discard_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
     .detach();
 }
 
-/// «Fusionar»: la fusión la conecta otra fase; hoy solo avisa.
-pub fn merge_soon(view: &mut CodeView, cx: &mut Context<CodeView>) {
-    view.show_toast(tr("pill.code.worktree.mergeSoon"), cx);
-}
-
-/// «Resolver con agente»: lo conecta otra fase; hoy solo avisa.
-pub fn resolve_soon(view: &mut CodeView, cx: &mut Context<CodeView>) {
-    view.show_toast(tr("pill.code.worktree.mergeSoon"), cx);
+/// El estado de integración de un hijo, leído del registro en memoria de
+/// `integrate` (sin tocar git: se llama desde el dibujado).
+pub fn integrate_state_of(parent: &str, child: &str) -> Option<IntegrateState> {
+    if super::integrate::conflicto_de(parent, child).is_some() {
+        return Some(IntegrateState::Conflict);
+    }
+    if super::integrate::is_discarded(parent, child) {
+        return Some(IntegrateState::Discarded);
+    }
+    super::integrate::foto(parent).filter(|foto| foto.fusionados.iter().any(|s| s == child)).map(|_| IntegrateState::Merged)
 }
 
 #[cfg(test)]

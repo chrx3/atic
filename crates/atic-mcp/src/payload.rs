@@ -248,6 +248,8 @@ pub struct DiscardRequest {
     pub delete_branch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -519,6 +521,7 @@ mod tests {
             sessions: vec!["s1".into()],
             delete_branch: Some(true),
             remove_worktree: None,
+            force: None,
         }).unwrap();
         assert_eq!(v["sessions"], serde_json::json!(["s1"]));
         assert_eq!(v["delete_branch"], true);

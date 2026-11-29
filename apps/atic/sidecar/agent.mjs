@@ -1129,7 +1129,20 @@ function procAllowed(program, args) {
   return !!expected && expected.length === rest.length && expected.every((arg, i) => arg === rest[i]);
 }
 
-function procSpawn({ key, program, args, cwd, meta, tag, path }, ctx) {
+// Las variables extra que manda la pill (el entorno preparado del worktree del hijo): solo
+// nombres válidos y valores de texto, y nunca las que identifican la sesión ante el hub.
+function extraEnv(env) {
+  const out = {};
+  if (!env || typeof env !== "object") return out;
+  for (const [name, value] of Object.entries(env)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof value !== "string") continue;
+    if (/^ATIC_(SESSION|ROOT|DELEGATE_DEPTH|HUB_TOKEN)$/.test(name)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+function procSpawn({ key, program, args, cwd, meta, tag, path, env }, ctx) {
   if (!key || !program) throw new Error("procSpawn necesita key y program");
   // Un CLI de npm (`codex.cmd`) busca `node` en el PATH: el fresco de la pill.
   if (path) setPath({ path });
@@ -1148,7 +1161,7 @@ function procSpawn({ key, program, args, cwd, meta, tag, path }, ctx) {
     try {
       child = spawn(program, argv, {
         cwd: cwd || undefined,
-        env: process.env,
+        env: { ...process.env, ...extraEnv(env) },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         // En Unix, su propio grupo: así se mata con sus hijos.

@@ -304,6 +304,9 @@ impl Hub {
             let _ = std::fs::create_dir_all(&cwd);
         }
         let session = Session::new(agent, key, self.events.clone(), false);
+        if let Some(vars) = params.get("env").and_then(Value::as_object) {
+            *session.extra_env.lock_or_recover() = vars.iter().filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string()))).collect();
+        }
         self.sessions.lock_or_recover().insert(key.to_string(), session.clone());
         Ok((session, cwd))
     }
@@ -503,6 +506,8 @@ struct Session {
     /// Mientras se lee una conversación guardada (`history`): lo que repite el agente.
     transcript: Mutex<Option<Transcript>>,
     events: mpsc::UnboundedSender<Incoming>,
+    /// Variables extra para el proceso del agente (el entorno del worktree del hijo).
+    extra_env: Mutex<Vec<(String, String)>>,
 }
 
 impl Session {
@@ -528,6 +533,7 @@ impl Session {
             no_images: AtomicBool::new(false),
             transcript: Mutex::new(None),
             events,
+            extra_env: Mutex::new(Vec::new()),
         })
     }
 
@@ -552,6 +558,7 @@ impl Session {
             // El PATH fresco: un CLI de npm (`codex.cmd`) busca `node` ahí, y el proceso del
             // agente pudo arrancar antes de que se instalara Node.
             "path": atic_agents::exe::cached_path_var().map(|p| p.to_string_lossy().into_owned()),
+            "env": self.extra_env.lock_or_recover().iter().cloned().collect::<std::collections::HashMap<String, String>>(),
         });
         let spawned = futures::executor::block_on(sidecar.call("procSpawn", params)).unwrap_or_else(|_| Err(tr("pill.code.acp.stopped").into()))?;
         // Su pid sirve para reconocer a su `atic-mcp` aunque no traiga el token de la conversación.
@@ -569,6 +576,7 @@ impl Session {
         let (program, args) = self.command_line()?;
         let mut command = Command::new(program);
         atic_agents::exe::apply_fresh_path(&mut command);
+        command.envs(self.extra_env.lock_or_recover().iter().map(|(name, value)| (name.as_str(), value.as_str())));
         command
             .args(args)
             .current_dir(cwd)

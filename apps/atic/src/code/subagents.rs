@@ -300,7 +300,7 @@ impl CodeView {
         // plano y se cachea (`worktree_card`), nunca aquí en el dibujado.
         if let Some(work) = delegation.and_then(|d| d.worktree.as_ref()) {
             super::worktree_card::ensure_fresh(work, cx);
-            body = body.child(self.worktree_section(&format!("{id}-wt"), &state, work, cx));
+            body = body.child(self.worktree_section(&format!("{id}-wt"), &state, work, child.map(|c| c.key.as_str()).unwrap_or_default(), &delegation.map(|d| d.parent.clone()).unwrap_or_default(), cx));
         }
         self.collapsible(id, label, header, under, body, cx)
     }
@@ -310,9 +310,10 @@ impl CodeView {
     /// cuánto cambió, su chip de estado y los cuatro botones. `prefix` distingue
     /// las ids de la tarjeta y del mapa. El estado de integración llega vacío
     /// hasta que la fase de fusión lo informe (`None`).
-    fn worktree_section(&self, prefix: &str, state: &ChildState, work: &super::child_worktree::ChildWorktree, cx: &mut Context<Self>) -> Div {
+    fn worktree_section(&self, prefix: &str, state: &ChildState, work: &super::child_worktree::ChildWorktree, child_key: &str, parent: &str, cx: &mut Context<Self>) -> Div {
         use super::worktree_card as wt;
         let tokens = t();
+        let integrated = wt::integrate_state_of(parent, child_key);
         let summary = wt::cached_summary(&work.path);
         let line = wt::elide_middle(&format!("{} · {}", work.branch, wt::short_dir(&work.path)), wt::BRANCH_LINE_MAX);
         let full = format!("{} · {}", work.branch, work.path.display());
@@ -349,13 +350,12 @@ impl CodeView {
                     .child(div().text_size(px(11.5)).text_color(tokens.muted).child(format!("· {files}")));
             }
         }
-        if let Some(chip) = wt::state_chip(state, summary.as_ref(), None) {
+        if let Some(chip) = wt::state_chip(state, summary.as_ref(), integrated) {
             second = second.child(chip);
         }
         section = section.child(second);
         // Los cuatro botones: ver cambios, descartar (con confirmación en la propia
-        // tarjeta, nunca con `confirm()`), fusionar y resolver (los conecta otra
-        // fase: hoy solo avisan).
+        // tarjeta, nunca con `confirm()`), fusionar y resolver (solo con conflicto).
         let mut buttons = div().flex().flex_wrap().items_center().gap(px(4.));
         {
             let work = work.clone();
@@ -425,8 +425,9 @@ impl CodeView {
                 Box::new(move |event, window, cx| arm(event, window, cx)),
             ));
         }
-        {
-            let merge = cx.listener(move |view, _: &ClickEvent, _, cx| wt::merge_soon(view, cx));
+        if !matches!(integrated, Some(wt::IntegrateState::Merged | wt::IntegrateState::Discarded)) {
+            let key = child_key.to_string();
+            let merge = cx.listener(move |view, _: &ClickEvent, _, cx| view.integrate_child(&key, false, cx));
             buttons = buttons.child(action(
                 SharedString::from(format!("{prefix}-merge")),
                 tr("pill.code.worktree.merge").to_string(),
@@ -434,8 +435,9 @@ impl CodeView {
                 Box::new(move |event, window, cx| merge(event, window, cx)),
             ));
         }
-        {
-            let resolve = cx.listener(move |view, _: &ClickEvent, _, cx| wt::resolve_soon(view, cx));
+        if matches!(integrated, Some(wt::IntegrateState::Conflict)) {
+            let key = child_key.to_string();
+            let resolve = cx.listener(move |view, _: &ClickEvent, _, cx| view.integrate_child(&key, true, cx));
             buttons = buttons.child(action(
                 SharedString::from(format!("{prefix}-resolve")),
                 tr("pill.code.worktree.resolve").to_string(),
@@ -636,7 +638,7 @@ impl CodeView {
             // tarjeta. La fila de integración la agrega otra fase al final.
             let work_section = child.delegation.as_ref().and_then(|d| d.worktree.as_ref()).map(|work| {
                 super::worktree_card::ensure_fresh(work, cx);
-                self.worktree_section(&format!("wtmap-{}", child.key), &state, work, cx)
+                self.worktree_section(&format!("wtmap-{}", child.key), &state, work, &child.key, &child.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default(), cx)
             });
             let row = div()
                 .id(SharedString::from(format!("subagent-row-{}", child.key)))

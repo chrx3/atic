@@ -6,6 +6,11 @@
       "items": [
         {
           "kind": "new",
+          "es": "En Atic Code, cada subagente que escribe código trabaja en su propia carpeta y rama de git, y fusionas sus cambios desde su tarjeta, con un agente que resuelve los conflictos",
+          "en": "In Atic Code, each subagent that writes code works in its own git folder and branch, and you merge its changes from its card, with an agent that resolves conflicts"
+        },
+        {
+          "kind": "new",
           "es": "Material 3 Expressive es ahora el diseño por defecto, con la pill sólida y un degradado de negro a pastel",
           "en": "Material 3 Expressive is now the default design, with a solid pill and a black-to-pastel gradient"
         },

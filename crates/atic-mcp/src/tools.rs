@@ -645,6 +645,9 @@ pub struct Descartar {
     /// Borra también su worktree (con cambios, te pide confirmación).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_worktree: Option<bool>,
+    /// Borra aunque tenga trabajo sin fusionar. Solo si el usuario lo pidió expresamente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 /// Los pedidos malos se frenan acá, antes de llamar al hub: un `owns` con un
@@ -1090,7 +1093,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_discard",
-        description = "Saca hijos de la integración pendiente: sus ramas no se fusionan. Con `delete_branch` borra su rama y con `remove_worktree` su worktree (con cambios, te pide confirmación). No se puede deshacer."
+        description = "Saca hijos de la integración pendiente: sus ramas no se fusionan. Con `delete_branch` borra su rama y con `remove_worktree` su worktree (con trabajo sin fusionar se niega, salvo `force: true`, que solo usas si el usuario lo pidió). No se puede deshacer."
     )]
     async fn atic_discard(
         &self,
@@ -1108,6 +1111,7 @@ impl AticServer {
             sessions: p.sessions,
             delete_branch: p.delete_branch,
             remove_worktree: p.remove_worktree,
+            force: p.force,
         };
         match hub.discard(&pedido).await {
             Ok(r) => Self::exito(&r),

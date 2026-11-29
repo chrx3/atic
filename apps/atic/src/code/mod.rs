@@ -3584,6 +3584,12 @@ impl CodeView {
                 params["mcpServers"] = servers.clone();
             }
         }
+        // El entorno preparado del worktree del hijo (`.atic/worktree.json`, `CARGO_TARGET_DIR`
+        // compartido): llega al proceso del agente, sea Claude o ACP.
+        let worktree_env = delegate::worktree_session_env(chat.delegation.as_ref());
+        if worktree_env.as_object().is_some_and(|vars| !vars.is_empty()) {
+            params["env"] = worktree_env;
+        }
         let text = |field: &str| params.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
         let started = Applied { model: text("model"), effort: text("effort") };
         let key = key.to_string();
