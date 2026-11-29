@@ -26,8 +26,8 @@
         },
         {
           "kind": "fixed",
-          "es": "Al usar el mouse en otro equipo, el cursor del Mac se esconde, y copiar una imagen grande ya no congela el mouse compartido",
-          "en": "When you use the mouse on another computer, the Mac cursor now hides, and copying a large image no longer freezes the shared mouse"
+          "es": "Al compartir el mouse, el cursor del Mac se esconde, el de Windows ya no se traba contra el borde de arriba y copiar una imagen grande no congela el mouse",
+          "en": "When sharing the mouse, the Mac cursor hides, the Windows cursor no longer sticks to the top edge, and copying a large image no longer freezes the mouse"
         },
         {
           "kind": "fixed",
