@@ -40,9 +40,11 @@ mod config_watch;
 mod customize;
 mod dev;
 mod redact;
+mod received_files;
 mod freeze_watch;
 mod release;
 mod emoji;
+mod file_fly;
 mod flip;
 mod flip_board;
 mod flip_export;
@@ -2713,6 +2715,29 @@ impl Pill {
         }
     }
 
+    /// Dónde está la marca en el escritorio, para el vuelo de `file_fly.rs`:
+    /// la fracción de la marca dentro del monitor, llevada al espacio de
+    /// `atic_capture` (físicos en Windows, puntos en macOS: el mismo del
+    /// overlay). `None` si la ventana aún no cubre ningún monitor.
+    fn fly_dest(&self, now: Instant) -> Option<(f32, f32)> {
+        let overlay = self.overlay.as_ref()?;
+        let screen = overlay.screen()?;
+        let mon = screen.monitor;
+        let (mon_w, mon_h) = ((mon.right - mon.left) as f32, (mon.bottom - mon.top) as f32);
+        if mon_w <= 0.0 || mon_h <= 0.0 || self.monitor.w <= 0.0 || self.monitor.h <= 0.0 {
+            return None;
+        }
+        let (mx, my) = self.mark_center(now);
+        let fx = ((mx - self.monitor.x) / self.monitor.w).clamp(0.0, 1.0);
+        let fy = ((my - self.monitor.y) / self.monitor.h).clamp(0.0, 1.0);
+        let mid = (mon.left + (mon_w / 2.0) as i32, mon.top + (mon_h / 2.0) as i32);
+        let cap = atic_capture::monitors::from_point(mid.0, mid.1)?;
+        Some((
+            cap.bounds.x as f32 + fx * cap.bounds.width as f32,
+            cap.bounds.y as f32 + fy * cap.bounds.height as f32,
+        ))
+    }
+
     /// El centro de la ficha `index` a lo largo, tal como se ve en este cuadro
     /// (en Expressive, con el ancho animado del grupo).
     fn strip_tool_along(&self, index: usize, now: Instant) -> f32 {
@@ -4968,6 +4993,19 @@ impl Pill {
         if computers::take_pair_code() {
             self.open_computers(window, cx);
         }
+        // Llegaron archivos arrastrados al borde: se abre Computadores con la
+        // entrada nueva resaltada. No interrumpe una herramienta fijada o que
+        // retiene el notch (ahí basta el aviso del tab y la lista).
+        if computers::take_files_received() && !self.panel_pinned(cx) {
+            self.open_computers(window, cx);
+        }
+        // Lo que pasa otro equipo vuela hacia la pill (`file_fly.rs`): es el
+        // aviso visual también para lo copiado, que no abre el notch. El
+        // destino es la posición real de la marca.
+        if computers::take_fly_new() {
+            let dest = self.fly_dest(now);
+            cx.defer(move |cx| file_fly::sync(cx, dest));
+        }
         // Computadores en el tab: dónde anda el cursor y los avisos cortos.
         // Se lee en cada tick (barato): el cruce se ve en el tick en que
         // llega, sin esperar al sondeo de abajo.
@@ -4983,6 +5021,13 @@ impl Pill {
             }
             // Cierra lo que ya terminó y, con `PILL_CROSS_DEMO=1`, repite cruces de ejemplo.
             cx.defer(|cx| cross_overlay::tick(cx));
+            // El vuelo del archivo recibido: cierra lo que ya aterrizó y, con
+            // `PILL_FLY_DEMO=1`, repite vuelos de ejemplo con el destino real.
+            cx.defer(|cx| file_fly::tick(cx));
+            if std::env::var_os("PILL_FLY_DEMO").is_some() {
+                let dest = self.fly_dest(now);
+                cx.defer(move |cx| file_fly::demo(cx, dest));
+            }
         }
         while let Ok(command) = self.phone.try_recv() {
             match command {

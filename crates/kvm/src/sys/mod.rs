@@ -53,6 +53,8 @@ mod none {
     pub fn dragged_files() -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+    /// El borde por donde un arrastre de archivos de este equipo puede salir hacia el que lo controla.
+    pub fn set_target_edge(_edge: Option<(crate::layout::Side, Screens)>) {}
     pub fn hold_cursor(_x: f64, _y: f64) {}
     pub fn release_cursor(_x: f64, _y: f64) {}
 }

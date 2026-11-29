@@ -10,6 +10,21 @@
           "en": "Material 3 Expressive is now the default design, with a solid pill and a black-to-pastel gradient"
         },
         {
+          "kind": "new",
+          "es": "El cursor cruza entre tus equipos como una gota de agua, y mientras otro equipo te controla verás un marco de color",
+          "en": "The cursor crosses between your computers like a water drop, and while another computer controls yours you will see a colored frame"
+        },
+        {
+          "kind": "new",
+          "es": "Los archivos que te pasa otro equipo vuelan hacia el notch y quedan en una lista para abrirlos o ver su carpeta",
+          "en": "Files another computer sends you fly to the notch and stay in a list so you can open them or show their folder"
+        },
+        {
+          "kind": "new",
+          "es": "Arrastra archivos desde el otro equipo hacia el tuyo mientras controlas su mouse",
+          "en": "Drag files from the other computer to yours while you control its mouse"
+        },
+        {
           "kind": "fixed",
           "es": "Al usar el mouse en otro equipo, el cursor del Mac se esconde en vez de quedar parado en el borde",
           "en": "When you use the mouse on another computer, the Mac cursor now hides instead of staying frozen at the edge"

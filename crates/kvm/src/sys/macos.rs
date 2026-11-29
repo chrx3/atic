@@ -236,6 +236,12 @@ pub fn button(button: Button, down: bool) {
     };
     if down {
         HELD.fetch_or(bit, Ordering::Relaxed);
+        // Un arrastre de archivos que empieza con el mouse del otro equipo: el tap no ve
+        // los eventos propios (llevan `MINE`), así que se marca aquí para saber, al llegar
+        // al borde, si lo que se arrastra se puso en el portapapeles de arrastre después.
+        if button == Button::Left {
+            mark_drag();
+        }
     } else {
         HELD.fetch_and(!bit, Ordering::Relaxed);
     }
@@ -464,6 +470,11 @@ extern "C" fn on_event(_proxy: *mut c_void, kind: u32, event: CGEventRef, _user:
         Verdict::Swallow => std::ptr::null_mut(),
     }
 }
+
+/// Con el mouse del otro equipo en este, un arrastre de archivos puede volver por el
+/// borde por donde entró: en macOS se lee el portapapeles de arrastre y no hace falta
+/// preparar nada.
+pub fn set_target_edge(_edge: Option<(crate::layout::Side, crate::layout::Screens)>) {}
 
 /// El cursor queda quieto aquí mientras se usa en el otro equipo.
 pub fn hold_cursor(_x: f64, _y: f64) {

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, GWL_EXSTYLE,
     GWLP_WNDPROC, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, WM_DPICHANGED, WNDPROC,
     GetForegroundWindow, IsIconic, ShowWindow, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
 
@@ -402,6 +402,31 @@ pub fn click_through(window: &Window) {
         let extra = (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Lleva una ventana de efecto a cubrir `target` (píxeles físicos del escritorio).
+/// GPUI no respeta la posición con que se abre una ventana `PopUp` en Windows (la deja
+/// en una esquina, y el efecto aparecía lejos del borde): se coloca aquí, como en macOS
+/// con `prepare_mirror`.
+pub fn place_overlay(window: &Window, target: RECT) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target.left,
+            target.top,
+            (target.right - target.left).max(1),
+            (target.bottom - target.top).max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 

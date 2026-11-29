@@ -79,12 +79,13 @@ const BALL_RIPPLES: [(f32, f32); 4] = [(0.0, 1.0), (0.56, 0.7), (0.86, 0.45), (1
 const DROP_RIPPLES: [(f32, f32); 3] = [(0.0, 1.0), (0.12, 0.8), (0.26, 0.6)];
 
 /// Un rectángulo en px, para ubicar una pantalla dentro del conjunto.
+/// (`file_fly.rs` lo reutiliza para la ventana del vuelo.)
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Area {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(crate) struct Area {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
 }
 
 /// El efecto del último cruce.
@@ -445,7 +446,8 @@ pub fn tick(cx: &mut App) {
 }
 
 /// Las pantallas, cada una con su rectángulo en el escritorio.
-fn screens() -> Vec<Area> {
+/// (`file_fly.rs` ubica con esto el borde de origen del vuelo.)
+pub(crate) fn screens() -> Vec<Area> {
     atic_capture::monitors::enumerate()
         .into_iter()
         .filter(|m| !m.bounds.is_empty())
@@ -453,8 +455,26 @@ fn screens() -> Vec<Area> {
         .collect()
 }
 
+/// Cuántos píxeles nativos hay por píxel lógico de GPUI en la pantalla que cubre el punto
+/// `(x, y)` del escritorio: 1 en macOS (sus coordenadas ya son puntos) y la escala de la
+/// pantalla en Windows (125 %, 150 %…), donde las ventanas se abren con tamaño lógico pero
+/// se colocan en píxeles nativos.
+pub(crate) fn scale_at(x: f32, y: f32) -> f32 {
+    if !cfg!(windows) {
+        return 1.0;
+    }
+    atic_capture::monitors::enumerate()
+        .into_iter()
+        .find(|m| {
+            let (mx, my, mw, mh) = (m.bounds.x as f32, m.bounds.y as f32, m.bounds.width as f32, m.bounds.height as f32);
+            x >= mx && x <= mx + mw && y >= my && y <= my + mh
+        })
+        .map_or(1.0, |m| (m.scale as f32).max(1.0))
+}
+
 /// El rectángulo que cubre todas las pantallas.
-fn desk_of(screens: &[Area]) -> Option<Area> {
+/// (`file_fly.rs` saca de acá el punto de origen del vuelo.)
+pub(crate) fn desk_of(screens: &[Area]) -> Option<Area> {
     let first = screens.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
     for s in screens {
@@ -467,14 +487,24 @@ fn desk_of(screens: &[Area]) -> Option<Area> {
 }
 
 /// Una ventana `PopUp` transparente en `rect`, con los clics pasantes y sin foco.
-/// Como la de la pill y los espejos de `spread.rs`.
-fn open_popup<V: Render + 'static>(
+/// Como la de la pill y los espejos de `spread.rs`. (`file_fly.rs` abre con
+/// esta la ventana del vuelo: chica y con el mismo comportamiento.)
+///
+/// `rect` va en píxeles nativos del escritorio y `scale` es cuántos nativos hay por píxel
+/// lógico (`scale_at`): GPUI abre la ventana con tamaño lógico y, en Windows, no respeta
+/// su posición (la deja en una esquina y el efecto aparecía lejos del borde), así que se
+/// coloca a mano en nativos con `place_overlay`, como `prepare_mirror` en macOS.
+pub(crate) fn open_popup<V: Render + 'static>(
     cx: &mut App,
     rect: Area,
+    scale: f32,
     build: impl FnOnce(&mut Context<V>) -> V + 'static,
 ) -> Option<WindowHandle<V>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(rect.x), px(rect.y)), size(px(rect.w), px(rect.h))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(rect.x / scale), px(rect.y / scale)),
+            size(px(rect.w / scale), px(rect.h / scale)),
+        ))),
         titlebar: None,
         focus: false,
         show: true,
@@ -496,6 +526,16 @@ fn open_popup<V: Render + 'static>(
             };
             crate::win::prepare_mirror(window, target);
         }
+        #[cfg(windows)]
+        crate::win::place_overlay(
+            window,
+            crate::win::RECT {
+                left: rect.x.round() as i32,
+                top: rect.y.round() as i32,
+                right: (rect.x + rect.w).round() as i32,
+                bottom: (rect.y + rect.h).round() as i32,
+            },
+        );
         crate::win::click_through(window);
         cx.new(build)
     }) {
@@ -509,7 +549,13 @@ fn open_popup<V: Render + 'static>(
 
 /// Una ventana del marco por pantalla.
 fn open_frames(cx: &mut App) -> Vec<WindowHandle<FrameView>> {
-    screens().into_iter().filter_map(|screen| open_popup::<FrameView>(cx, screen, |_| FrameView::new())).collect()
+    screens()
+        .into_iter()
+        .filter_map(|screen| {
+            let scale = scale_at(screen.x + 1.0, screen.y + 1.0);
+            open_popup::<FrameView>(cx, screen, scale, |_| FrameView::new())
+        })
+        .collect()
 }
 
 /// Empieza el efecto de un cruce: una ventana chica en la pantalla y el borde por
@@ -530,7 +576,8 @@ fn start_splash(cx: &mut App, crossed: Crossed) {
     let Some(screen) = screens.iter().copied().find(|screen| contains(*screen, gx, gy)) else {
         return;
     };
-    let rect = splash_rect(crossed.side, (gx, gy), screen);
+    let scale = scale_at(screen.x + 1.0, screen.y + 1.0);
+    let rect = splash_rect(crossed.side, (gx, gy), screen, scale);
     let splash = Splash {
         arrival: crossed.arrival,
         side: crossed.side,
@@ -538,13 +585,15 @@ fn start_splash(cx: &mut App, crossed: Crossed) {
         // Desde cuándo cruzó de verdad, no desde cuándo se abrió la ventana.
         since: crossed.at,
     };
-    let at = (gx - rect.x, gy - rect.y);
-    open_popup::<SplashView>(cx, rect, move |_| SplashView::new(splash, at));
+    // El punto del cruce desde la esquina de la ventana, en píxeles lógicos (lo que dibuja la vista).
+    let at = ((gx - rect.x) / scale, (gy - rect.y) / scale);
+    open_popup::<SplashView>(cx, rect, scale, move |_| SplashView::new(splash, at));
 }
 
 /// El punto del cruce en el escritorio: el lado y la altura (`along`, de 0 a 1)
-/// valen sobre el conjunto de pantallas.
-fn edge_global(side: Side, along: f32, desk: Area) -> (f32, f32) {
+/// valen sobre el conjunto de pantallas. (`file_fly.rs` ubica con esto el
+/// borde de origen del vuelo.)
+pub(crate) fn edge_global(side: Side, along: f32, desk: Area) -> (f32, f32) {
     let along = along.clamp(0.0, 1.0);
     match side {
         Side::Left => (desk.x, desk.y + along * desk.h),
@@ -563,18 +612,20 @@ fn contains(screen: Area, x: f32, y: f32) -> bool {
 /// La ventana del efecto: una franja pegada al `side` de la pantalla, de
 /// `SPLASH_DEPTH` hacia adentro, centrada en el punto del cruce con `SPLASH_SPAN`
 /// a cada lado (sujeta a la pantalla). Es mucho más chica que la pantalla, y
-/// componer menos píxeles a la frecuencia de la pantalla gasta menos.
-fn splash_rect(side: Side, (gx, gy): (f32, f32), screen: Area) -> Area {
+/// componer menos píxeles a la frecuencia de la pantalla gasta menos. Las medidas son
+/// lógicas: en píxeles nativos se multiplican por `scale`.
+fn splash_rect(side: Side, (gx, gy): (f32, f32), screen: Area, scale: f32) -> Area {
+    let (depth, span) = (SPLASH_DEPTH * scale, SPLASH_SPAN * scale);
     match side {
         Side::Left | Side::Right => {
-            let (y0, y1) = ((gy - SPLASH_SPAN).max(screen.y), (gy + SPLASH_SPAN).min(screen.y + screen.h));
-            let depth = SPLASH_DEPTH.min(screen.w);
+            let (y0, y1) = ((gy - span).max(screen.y), (gy + span).min(screen.y + screen.h));
+            let depth = depth.min(screen.w);
             let x = if side == Side::Left { screen.x } else { screen.x + screen.w - depth };
             Area { x, y: y0, w: depth, h: (y1 - y0).max(1.0) }
         }
         Side::Top | Side::Bottom => {
-            let (x0, x1) = ((gx - SPLASH_SPAN).max(screen.x), (gx + SPLASH_SPAN).min(screen.x + screen.w));
-            let depth = SPLASH_DEPTH.min(screen.h);
+            let (x0, x1) = ((gx - span).max(screen.x), (gx + span).min(screen.x + screen.w));
+            let depth = depth.min(screen.h);
             let y = if side == Side::Top { screen.y } else { screen.y + screen.h - depth };
             Area { x: x0, y, w: (x1 - x0).max(1.0), h: depth }
         }
@@ -884,24 +935,28 @@ mod tests {
     fn la_ventana_del_efecto_es_una_franja_pegada_al_borde() {
         let screen = Area { x: 100.0, y: 50.0, w: 3000.0, h: 2000.0 };
         // Por la derecha: pegada al borde derecho, centrada en el punto.
-        let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen);
+        let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen, 1.0);
         assert_eq!((rect.x + rect.w, rect.w), (3100.0, SPLASH_DEPTH));
         assert_eq!((rect.y, rect.h), (1000.0 - SPLASH_SPAN, 2.0 * SPLASH_SPAN));
         // Por la izquierda: pegada al borde izquierdo.
-        let rect = splash_rect(Side::Left, (100.0, 1000.0), screen);
+        let rect = splash_rect(Side::Left, (100.0, 1000.0), screen, 1.0);
         assert_eq!(rect.x, 100.0);
         // Cerca de una esquina se sujeta a la pantalla, sin salirse.
-        let rect = splash_rect(Side::Right, (3100.0, 60.0), screen);
+        let rect = splash_rect(Side::Right, (3100.0, 60.0), screen, 1.0);
         assert!(rect.y >= screen.y && rect.y + rect.h <= screen.y + screen.h + 1e-3);
         // Por arriba y abajo, la franja es horizontal.
-        let top = splash_rect(Side::Top, (1000.0, 50.0), screen);
+        let top = splash_rect(Side::Top, (1000.0, 50.0), screen, 1.0);
         assert_eq!((top.y, top.h, top.w), (50.0, SPLASH_DEPTH, 2.0 * SPLASH_SPAN));
-        let bottom = splash_rect(Side::Bottom, (1000.0, 2050.0), screen);
+        let bottom = splash_rect(Side::Bottom, (1000.0, 2050.0), screen, 1.0);
         assert_eq!(bottom.y + bottom.h, 2050.0);
         // Es mucho más chica que la pantalla: de ahí sale el ahorro.
         assert!(rect.w * rect.h < screen.w * screen.h / 10.0);
+        // Con una pantalla escalada (150 %), la ventana mide lo mismo en lógicos: más nativos.
+        let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen, 1.5);
+        assert_eq!((rect.w, rect.h), (SPLASH_DEPTH * 1.5, 2.0 * SPLASH_SPAN * 1.5));
+        assert_eq!(rect.x + rect.w, 3100.0);
         // Y el punto del cruce queda dentro de su ventana.
-        let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen);
+        let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen, 1.0);
         let (lx, ly) = (3100.0 - rect.x, 1000.0 - rect.y);
         assert!(lx >= 0.0 && lx <= rect.w && ly >= 0.0 && ly <= rect.h);
     }

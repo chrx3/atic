@@ -877,6 +877,20 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 if let Some(reply) = reply {
                     let _ = tx.send(reply);
                 }
+                // Un arrastre con el botón apretado llegó al borde de vuelta: si trae archivos
+                // van al equipo que lo controla (a Descargas, como cuando se arrastra desde
+                // allá), y después el cursor vuelve por donde entró.
+                if let Some(along) = target.take_edge_drag() {
+                    let (shared, tx) = (shared.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let paths = tokio::task::spawn_blocking(sys::dragged_files).await.unwrap_or_default();
+                        if !paths.is_empty() {
+                            tracing::info!(n = paths.len(), "kvm: archivos arrastrados hacia el equipo que controla");
+                            send_files(shared, peer, paths, Purpose::Drop).await;
+                        }
+                        let _ = tx.send(Msg::Back { along });
+                    });
+                }
             }
         }
     }

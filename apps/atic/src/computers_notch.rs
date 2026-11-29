@@ -12,11 +12,12 @@
 //! Computadores de su franja, o sola cuando llega un código. Lee el estado
 //! cada segundo mientras está a la vista.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use atic_kvm::Side;
-use gpui::{div, prelude::*, px, rgb, svg, App, ClickEvent, Context, FontWeight, Hsla, SharedString, Window};
+use gpui::{div, prelude::*, px, rgb, svg, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, SharedString, Window};
 
 use crate::computers::{self, Notice, PeerRow, Status};
 use crate::computers_settings::{side_edge, side_label};
@@ -36,6 +37,8 @@ const CODE_H: f32 = 112.0;
 const SLOT_W: f32 = 50.0;
 const SLOT_H: f32 = 24.0;
 const SLOT_GAP: f32 = 4.0;
+/// Una fila de «Archivos recibidos»: nombre, detalle y acciones.
+const RECEIVED_H: f32 = 96.0;
 /// El del vistazo de la tira, más chico.
 const SLOT_W_COMPACT: f32 = 44.0;
 const SLOT_H_COMPACT: f32 = 20.0;
@@ -116,6 +119,15 @@ impl ComputersNotch {
             h += s.peers.len() as f32 * PEER_H;
         }
         if s.running && s.pairing.is_some() {
+            h += NOTE_H;
+        }
+        // Archivos recibidos: el título, el aviso de lo nuevo y las últimas filas.
+        h += HEADER_H;
+        if s.received_fresh && !s.received.is_empty() {
+            h += NOTE_H;
+        }
+        h += (s.received.len().min(crate::received_files::NOTCH_SHOWN) as f32) * RECEIVED_H;
+        if s.received.is_empty() {
             h += NOTE_H;
         }
         h + 6.0
@@ -294,11 +306,185 @@ impl ComputersNotch {
                 side_picker(&format!("kvm-notch-side-{index}"), peer, false, c, after)
             })
     }
+
+    /// «Archivos recibidos»: el aviso de lo nuevo, el título y las últimas filas.
+    fn received_section(&self, mut body: gpui::Div, status: &Status, c: Ink, cx: &mut Context<Self>) -> gpui::Div {
+        if status.received_fresh {
+            if let Some(file) = status.received.first() {
+                body = body.child(Self::note(crate::received_files::fresh_banner(file), c.text, None));
+            }
+        }
+        let clear = if status.received.is_empty() {
+            None
+        } else {
+            Some(
+                chip(
+                    "kvm-notch-recv-clear",
+                    None,
+                    t("pill.kvm.receivedClear"),
+                    false,
+                    false,
+                    c,
+                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                        computers::clear_received();
+                        view.refresh(cx);
+                    }),
+                )
+                .into_any_element(),
+            )
+        };
+        body = body.child(header(t("pill.kvm.receivedTitle"), clear, c));
+        if status.received.is_empty() {
+            return body.child(Self::note(t("pill.kvm.receivedEmpty"), c.muted, None));
+        }
+        for (index, file) in status.received.iter().take(crate::received_files::NOTCH_SHOWN).enumerate() {
+            body = body.child(self.received_row(index, file, status.received_fresh && index == 0, c));
+        }
+        body
+    }
+
+    /// Una llegada: ícono, nombre, de dónde y hace cuánto, y qué hacer con ella.
+    /// Si ya no existe en disco, la fila se atenúa y solo dice que se fue.
+    fn received_row(&self, index: usize, file: &crate::received_files::ReceivedFile, fresh: bool, c: Ink) -> impl IntoElement {
+        let existing: Vec<PathBuf> = file.paths.iter().filter(|p| p.exists()).cloned().collect();
+        let title = crate::received_files::received_title(file);
+        let subtitle = crate::received_files::subtitle(file);
+        let m3 = crate::pill_look::content_scheme();
+        let actions = if existing.is_empty() {
+            div().text_size(px(11.)).text_color(c.faint).child(t("pill.kvm.receivedGone")).into_any_element()
+        } else {
+            let open_paths = existing.clone();
+            let reveal_path = crate::received_files::reveal_target(&existing).cloned().unwrap_or_default();
+            let copy_paths = existing.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(chip(
+                    SharedString::from(format!("kvm-notch-recv-open-{index}")),
+                    Some("icons/external-link.svg"),
+                    t("pill.kvm.receivedOpen"),
+                    false,
+                    false,
+                    c,
+                    move |_: &ClickEvent, _, _| {
+                        if let Some(target) = crate::received_files::open_target(&open_paths) {
+                            let _ = crate::paths::open(&target);
+                        }
+                    },
+                ))
+                .child(chip(
+                    SharedString::from(format!("kvm-notch-recv-reveal-{index}")),
+                    Some("icons/folder-open.svg"),
+                    t("pill.kvm.receivedReveal"),
+                    false,
+                    false,
+                    c,
+                    move |_: &ClickEvent, _, _| {
+                        let _ = crate::paths::reveal(&reveal_path);
+                    },
+                ))
+                .child(chip(
+                    SharedString::from(format!("kvm-notch-recv-copy-{index}")),
+                    Some("icons/copy.svg"),
+                    t("pill.kvm.receivedCopy"),
+                    false,
+                    false,
+                    c,
+                    move |_: &ClickEvent, _, cx: &mut App| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(crate::received_files::copy_text(&copy_paths)));
+                    },
+                ))
+                .into_any_element()
+        };
+        div()
+            .h(px(RECEIVED_H))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(12.))
+            // En M3, cada llegada en su tarjeta; la nueva, resaltada un rato.
+            .when_some(m3, |el, s| el.rounded(px(16.)).bg(s.surface_container_high))
+            .when(fresh && m3.is_none(), |el| el.bg(c.text.opacity(0.08)))
+            .when(fresh, |el| el.border_1().border_color(c.text.opacity(0.2)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .bg(c.text.opacity(0.08))
+                            .child(
+                                svg()
+                                    .path(crate::icons::themed(received_icon(file.paths.first())))
+                                    .size(px(14.))
+                                    .text_color(c.text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if existing.is_empty() { c.faint } else { c.text })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if existing.is_empty() { c.faint } else { c.muted })
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(actions)
+    }
 }
 
 /// «123 456»: el código para vincular, en dos grupos (también en el vistazo).
 pub(crate) fn spaced_code(code: &str) -> String {
     code.chars().enumerate().flat_map(|(i, ch)| (i == 3).then_some(' ').into_iter().chain([ch])).collect()
+}
+
+/// El ícono según lo que llegó: imagen, audio, código, carpeta u otro archivo.
+fn received_icon(first: Option<&PathBuf>) -> &'static str {
+    let Some(path) = first else {
+        return "icons/file.svg";
+    };
+    if path.is_dir() {
+        return "icons/folder.svg";
+    }
+    match Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+        Some(e) if ["png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "bmp", "tiff"].contains(&e.as_str()) => "icons/image.svg",
+        Some(e) if ["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"].contains(&e.as_str()) => "icons/audio-lines.svg",
+        Some(e)
+            if ["rs", "js", "ts", "tsx", "jsx", "py", "rb", "go", "java", "c", "h", "cpp", "cs", "swift", "kt", "json", "toml", "yaml", "yml", "xml", "html", "css"]
+                .contains(&e.as_str()) =>
+        {
+            "icons/code.svg"
+        }
+        _ => "icons/file.svg",
+    }
 }
 
 /// Este equipo al centro y el otro en uno de los cuatro lados; se toca el
@@ -422,6 +608,8 @@ impl Render for ComputersNotch {
             let text = if *asking { tf("pill.kvm.typeCode", &[("name", name)]) } else { tf("pill.kvm.waiting", &[("name", name)]) };
             body = body.child(Self::note(text, c.muted, None));
         }
+        // Lo último que pasaron otros equipos.
+        body = self.received_section(body, &status, c, cx);
 
         div().id("computers-notch").size_full().overflow_y_scroll().child(body)
     }

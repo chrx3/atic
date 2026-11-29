@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::i18n::{t, tf};
+use crate::file_fly::{self, FlyEvent};
+use crate::received_files::{self, ReceivedFile};
 
 /// Cuánto se escucha la red al buscar computadores.
 const SEARCH: Duration = Duration::from_secs(4);
@@ -167,8 +169,15 @@ pub struct Status {
     pub away: Option<String>,
     /// El mouse de otro equipo anda en este (su nombre).
     pub controlled: Option<String>,
+    /// Lo último que pasaron otros equipos, del más nuevo al más viejo.
+    pub received: Vec<ReceivedFile>,
+    /// Llegó algo hace poco: el notch lo muestra resaltado arriba.
+    pub received_fresh: bool,
     /// El último cruce del cursor, con el punto exacto (para el efecto).
     pub crossed: Option<Crossed>,
+    /// El último vuelo hacia la pill (`file_fly.rs`): lado y altura de
+    /// origen, formato, cuántos y cuándo. Lo mira `file_fly::sync`.
+    pub received_fly: Option<FlyEvent>,
 }
 
 /// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
@@ -253,6 +262,13 @@ struct State {
     nearby: Option<Vec<(String, String)>>,
     notice: Option<Notice>,
     live: Live,
+    /// Lo último que pasaron otros equipos (`received.json` en disco).
+    received: Vec<ReceivedFile>,
+    /// Cuándo llegó lo último (para resaltar la entrada nueva un rato).
+    files_at: Option<Instant>,
+    /// El último vuelo hacia la pill y cuántos van (`FlyEvent::seq`).
+    fly: Option<FlyEvent>,
+    fly_seq: u64,
 }
 
 /// Los avisos cortos del tab.
@@ -440,9 +456,19 @@ fn short_name(name: &str) -> String {
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// Arrancando (abrir la conexión tarda un poco): no se arranca dos veces.
 static STARTING: AtomicBool = AtomicBool::new(false);
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+    // La lista sobrevive a reiniciar la pill (lo que ya no existe se poda).
+    let mut state = State::default();
+    if let Some(dir) = dir() {
+        state.received = received_files::load(&dir);
+    }
+    Mutex::new(state)
+});
 /// Llegó un código para mostrar: la pill abre el notch en Computadores.
 static PAIR_CODE_NEW: AtomicBool = AtomicBool::new(false);
+/// Llegó algo arrastrado al borde: la pill abre el notch en Computadores.
+/// Lo copiado para pegar no lo prende (basta el aviso del tab).
+static FILES_NEW: AtomicBool = AtomicBool::new(false);
 /// El usuario acaba de prender la sección: al arrancar, se abre el vínculo.
 static PAIR_ON_START: AtomicBool = AtomicBool::new(false);
 /// `share.json` se lee y se escribe de a uno.
@@ -599,7 +625,8 @@ fn set_notice(notice: Option<Notice>) {
 
 async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Event>) {
     while let Some(event) = rx.recv().await {
-        STATE.lock_or_recover().live.event(&event, Instant::now());
+        let now = Instant::now();
+        STATE.lock_or_recover().live.event(&event, now);
         match event {
             Event::PairCode { name, code } => {
                 STATE.lock_or_recover().pair_code = Some((name, code, Instant::now()));
@@ -630,7 +657,63 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::Clipboard { .. } => {}
             // Los archivos que van y vienen: también los dice el tab (`Live`).
             Event::FilesSending { .. } | Event::FilesSent { .. } => {}
-            Event::FilesReceived { name, paths, .. } => tracing::info!("computadores: {} archivo(s) de «{name}»", paths.len()),
+            Event::FilesReceived { id, name, paths, purpose, .. } => {
+                tracing::info!("computadores: {} archivo(s) de «{name}»", paths.len());
+                let entry = ReceivedFile {
+                    peer: name.clone(),
+                    at_millis: received_files::now_millis(),
+                    purpose,
+                    paths: paths.clone(),
+                };
+                let files = {
+                    let mut state = STATE.lock_or_recover();
+                    received_files::push(&mut state.received, entry);
+                    state.files_at = Some(now);
+                    state.received.clone()
+                };
+                if let Some(dir) = dir() {
+                    received_files::save(&dir, &files);
+                }
+                // Solo el arrastre abre el notch; lo copiado ya avisa en el tab.
+                if purpose == Purpose::Drop {
+                    FILES_NEW.store(true, Ordering::SeqCst);
+                }
+                // El vuelo hacia la pill (`file_fly.rs`): el aviso visual para
+                // los dos propósitos. El origen es el borde por donde está el
+                // otro equipo, a la altura del último cruce si fue hace poco.
+                {
+                    let mut state = STATE.lock_or_recover();
+                    let id_str = id.to_string();
+                    let side = service
+                        .placement(&id)
+                        .map(|p| p.side)
+                        .or_else(|| load_prefs().side(&id_str))
+                        .or_else(|| state.live.crossed.map(|crossed| crossed.side))
+                        .unwrap_or(Side::Right);
+                    let fresh =
+                        state.live.crossed.filter(|crossed| now.duration_since(crossed.at) < Duration::from_secs(30));
+                    let along = fresh.map(|crossed| crossed.along_permille).unwrap_or(500);
+                    let first = paths.first();
+                    let is_dir = first.is_some_and(|p| p.is_dir());
+                    let fname = first
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let kind = file_fly::kind_of_name(&fname, is_dir);
+                    state.fly_seq += 1;
+                    let seq = state.fly_seq;
+                    state.fly = Some(FlyEvent {
+                        seq,
+                        side,
+                        along_permille: along,
+                        kind,
+                        label: file_fly::label_for(kind, &fname).unwrap_or_default(),
+                        count: paths.len(),
+                        at: now,
+                    });
+                }
+                FLY_NEW.store(true, Ordering::SeqCst);
+            }
             Event::FilesFailed { reason } => {
                 tracing::warn!(%reason, "computadores: archivos");
                 set_notice(Some(Notice::Error(tf("pill.kvm.filesFailed", &[("reason", &reason)]))));
@@ -689,6 +772,28 @@ pub fn set_cross_fx(on: bool) {
 /// Si llegó un código para mostrar desde la última vez que se preguntó.
 pub fn take_pair_code() -> bool {
     PAIR_CODE_NEW.swap(false, Ordering::SeqCst)
+}
+
+/// Si llegó algo arrastrado al borde desde la última vez que se preguntó.
+pub fn take_files_received() -> bool {
+    FILES_NEW.swap(false, Ordering::SeqCst)
+}
+
+/// Llegó algo (arrastrado o copiado): la pill lo muestra volando hacia ella
+/// (`file_fly::sync`, con el destino real de la pill).
+static FLY_NEW: AtomicBool = AtomicBool::new(false);
+
+/// Si llegó algo para volar hacia la pill desde la última vez que se preguntó.
+pub fn take_fly_new() -> bool {
+    FLY_NEW.swap(false, Ordering::SeqCst)
+}
+
+/// Borra la lista de archivos recibidos (también del disco).
+pub fn clear_received() {
+    STATE.lock_or_recover().received.clear();
+    if let Some(dir) = dir() {
+        received_files::save(&dir, &[]);
+    }
 }
 
 /// Los archivos del aviso a la vista en el tab (los que llegaron del otro),
@@ -779,6 +884,9 @@ pub fn status() -> Status {
         notice: state.notice.clone(),
         away: state.live.away.as_ref().map(|(_, name)| name.clone()),
         controlled: state.live.controlled.as_ref().map(|(_, name)| name.clone()),
+        received: state.received.clone(),
+        received_fresh: state.files_at.is_some_and(|at| at.elapsed() < Duration::from_secs(received_files::FRESH_SECS)),
+        received_fly: state.fly.clone(),
         crossed,
     }
 }
@@ -804,7 +912,12 @@ pub fn set_enabled(on: bool) {
         if let Some(task) = state.pairing.take().and_then(|p| p.task) {
             task.abort();
         }
+        // La lista de recibidos sobrevive al apagado (está guardada en disco).
+        let received = std::mem::take(&mut state.received);
+        let fly_seq = state.fly_seq;
         *state = State::default();
+        state.received = received;
+        state.fly_seq = fly_seq;
     }
     // Cortar las sesiones espera un poco: fuera del hilo de la ventana.
     if let Some(running) = running {

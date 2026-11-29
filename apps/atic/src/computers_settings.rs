@@ -3,11 +3,13 @@
 //! este está cada uno y el portapapeles. El servicio vive en `computers.rs`;
 //! aquí se mira su estado cada segundo.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Context, Entity, Focusable, SharedString, Window};
 
 use crate::computers::{self, Notice, PairWindow, PeerRow, Status};
+use crate::received_files::{self, ReceivedFile};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
 use crate::meetings::settings::{button, card, field, heading, row, switch};
@@ -209,6 +211,65 @@ impl ComputersPane {
             ))
     }
 
+    /// «Archivos recibidos»: la lista completa (en el notch van las últimas).
+    fn received_section(&self, mut body: gpui::Div, status: &Status, cx: &mut Context<Self>) -> gpui::Div {
+        body = body.child(heading(t("pill.kvm.receivedTitle")));
+        if status.received.is_empty() {
+            return body.child(card().child(row(t("pill.kvm.receivedEmpty"), "", div())));
+        }
+        let mut list = div().flex().flex_col().gap(px(12.));
+        for (index, file) in status.received.iter().enumerate() {
+            list = list.child(self.received_row(index, file));
+        }
+        body.child(list).child(
+            div().pt(px(8.)).child(button(
+                "kvm-received-clear".into(),
+                t("pill.kvm.receivedClear"),
+                cx.listener(|pane, _: &ClickEvent, _, cx| {
+                    computers::clear_received();
+                    pane.refresh(cx);
+                }),
+            )),
+        )
+    }
+
+    /// Una llegada: nombre, de dónde y hace cuánto, y qué hacer con ella.
+    /// Si ya no existe en disco, solo dice que se fue, sin acciones.
+    fn received_row(&self, index: usize, file: &ReceivedFile) -> impl IntoElement {
+        let existing: Vec<PathBuf> = file.paths.iter().filter(|p| p.exists()).cloned().collect();
+        if existing.is_empty() {
+            return card().child(row(received_files::received_title(file), t("pill.kvm.receivedGone"), div())).into_any_element();
+        }
+        let open_paths = existing.clone();
+        let reveal_path = received_files::reveal_target(&existing).cloned().unwrap_or_default();
+        let copy_paths = existing.clone();
+        let actions = div().flex().items_center().gap(px(8.))
+            .child(button(
+                SharedString::from(format!("kvm-set-recv-open-{index}")),
+                t("pill.kvm.receivedOpen"),
+                move |_: &ClickEvent, _, _| {
+                    if let Some(target) = received_files::open_target(&open_paths) {
+                        let _ = crate::paths::open(&target);
+                    }
+                },
+            ))
+            .child(button(
+                SharedString::from(format!("kvm-set-recv-reveal-{index}")),
+                t("pill.kvm.receivedReveal"),
+                move |_: &ClickEvent, _, _| {
+                    let _ = crate::paths::reveal(&reveal_path);
+                },
+            ))
+            .child(button(
+                SharedString::from(format!("kvm-set-recv-copy-{index}")),
+                t("pill.kvm.receivedCopy"),
+                move |_: &ClickEvent, _, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(received_files::copy_text(&copy_paths)));
+                },
+            ));
+        card().child(row(received_files::received_title(file), received_files::subtitle(file), actions)).into_any_element()
+    }
+
     /// Si este equipo atiende a otro que pida vincularse, cuánto le queda y el
     /// botón para abrirlo o cerrarlo.
     fn pair_window(&self, window: PairWindow, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -400,6 +461,8 @@ impl Render for ComputersPane {
             }
             body = body.child(list);
         }
+
+        body = self.received_section(body, &status, cx);
 
         let clipboard = status.clipboard;
         let cross_fx = status.cross_fx;

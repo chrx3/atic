@@ -95,6 +95,9 @@ pub fn move_to(x: f64, y: f64, _dx: f64, _dy: f64) {
     let nx = ((x - vx) / (vw - 1.0) * 65535.0).round().clamp(0.0, 65535.0) as i32;
     let ny = ((y - vy) / (vh - 1.0) * 65535.0).round().clamp(0.0, 65535.0) as i32;
     send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)]);
+    // Con el mouse del otro equipo en este, el primer movimiento con el botón apretado
+    // es un arrastre que empieza: las franjas del borde se muestran para recibirlo.
+    drop_target::on_move();
 }
 
 pub fn button(button: Button, down: bool) {
@@ -112,6 +115,11 @@ pub fn button(button: Button, down: bool) {
         (Button::Forward, false) => (MOUSEEVENTF_XUP, 2),
     };
     send(&[mouse(flags, 0, 0, data)]);
+    // Los ganchos no ven lo que se inyecta (`LLMHF_INJECTED`): el botón izquierdo del otro
+    // equipo se avisa aquí a las franjas del borde.
+    if button == Button::Left {
+        drop_target::on_left_button(down);
+    }
 }
 
 /// Un salto de rueda son 120 unidades; Windows acepta fracciones (rueda suave).
@@ -448,6 +456,12 @@ pub fn dragged_files() -> Vec<std::path::PathBuf> {
     drop_target::files()
 }
 
+/// El borde por donde un arrastre de archivos puede salir de este equipo hacia el que
+/// lo controla (el lado por donde entró el cursor), o `None` al terminar.
+pub fn set_target_edge(edge: Option<(crate::layout::Side, crate::layout::Screens)>) {
+    drop_target::set_target_edge(edge);
+}
+
 /// Una ventana invisible (casi: transparente al 99 %) y siempre encima, de
 /// dos píxeles, en cada borde hacia el otro equipo, registrada como
 /// `IDropTarget`. Solo se muestra mientras se arrastra con el botón izquierdo,
@@ -496,6 +510,13 @@ mod drop_target {
     static SHOWN: AtomicBool = AtomicBool::new(false);
     /// Lo que trae el arrastre actual: `None` hasta que entra en una franja.
     static DRAGGED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+    /// Con el mouse del otro equipo en este: por qué lado entró y las pantallas (las franjas
+    /// van ahí). `None` mientras el cursor es de este equipo.
+    static TARGET_EDGE: Mutex<Option<(crate::layout::Side, crate::layout::Screens)>> = Mutex::new(None);
+
+    pub fn set_target_edge(edge: Option<(crate::layout::Side, crate::layout::Screens)>) {
+        *lock(&TARGET_EDGE) = edge;
+    }
 
     /// Arranca el hilo de las franjas (una vez, junto con los ganchos).
     pub fn start() {
@@ -591,11 +612,16 @@ mod drop_target {
         class: &[u16],
     ) {
         *lock(&DRAGGED) = None;
-        let Some(grab) = super::grab() else { return };
-        if grab.is_remote() {
-            return;
-        }
-        let Some((side, screens)) = grab.drop_edge() else { return };
+        // Con el mouse del otro en este equipo, las franjas van al borde por donde entró;
+        // si no, al borde hacia el otro equipo con que se comparte.
+        let edge = lock(&TARGET_EDGE).clone().or_else(|| {
+            let grab = super::grab()?;
+            if grab.is_remote() {
+                return None;
+            }
+            grab.drop_edge()
+        });
+        let Some((side, screens)) = edge else { return };
         let rects = screens.exposed_strips(side, THICK);
         while strips.len() < rects.len() {
             // SAFETY: la clase se registró en este hilo; la ventana vive todo el programa.

@@ -17,6 +17,11 @@ pub struct Target {
     swap: bool,
     /// Si este equipo puede inyectar (en macOS, el permiso de Accesibilidad); cambia en los tests.
     can_inject: fn() -> bool,
+    /// Un arrastre con el botón izquierdo llegó al borde de vuelta: espera a que el
+    /// servicio vea si trae archivos antes de devolver el cursor (`take_edge_drag`).
+    edge_drag: Option<f64>,
+    /// Ya se avisó de este arrastre: no se repite mientras sigue empujando el borde.
+    drag_told: bool,
 }
 
 impl Target {
@@ -29,6 +34,8 @@ impl Target {
             buttons: HashSet::new(),
             swap: mac(peer) != mac(Os::current()),
             can_inject: crate::sys::can_inject,
+            edge_drag: None,
+            drag_told: false,
         }
     }
 
@@ -47,6 +54,9 @@ impl Target {
                     crate::sys::move_to(x, y, 0.0, 0.0);
                 }
                 self.entered = Some(side);
+                self.drag_told = false;
+                // Para que un arrastre de archivos aquí pueda salir por este borde hacia el otro.
+                crate::sys::set_target_edge(Some((side, self.screens.clone())));
             }
             Msg::Move { dx, dy } => {
                 let side = self.entered?;
@@ -54,6 +64,16 @@ impl Target {
                 let (x, y) = crate::sys::cursor();
                 if side.outward(dx, dy) > 0.0 {
                     if let Some(along) = self.screens.at_edge(side, x, y) {
+                        // Con el botón izquierdo apretado puede ser un arrastre de archivos hacia
+                        // el otro equipo: el cursor espera en el borde mientras el servicio mira
+                        // qué se arrastra, y después se devuelve (con los archivos ya en camino).
+                        if self.buttons.contains(&Button::Left) {
+                            if !self.drag_told {
+                                self.drag_told = true;
+                                self.edge_drag = Some(along);
+                            }
+                            return None;
+                        }
                         self.release_all();
                         self.entered = None;
                         return Some(Msg::Back { along });
@@ -71,6 +91,9 @@ impl Target {
                     self.buttons.insert(button);
                 } else if !self.buttons.remove(&button) {
                     return None;
+                }
+                if !down && button == Button::Left {
+                    self.drag_told = false;
                 }
                 crate::sys::button(button, down);
             }
@@ -96,8 +119,17 @@ impl Target {
         None
     }
 
+    /// Si un arrastre con el botón apretado llegó al borde de vuelta (y a qué altura):
+    /// el servicio mira si trae archivos, los manda y devuelve el cursor. Una sola vez.
+    pub fn take_edge_drag(&mut self) -> Option<f64> {
+        self.edge_drag.take()
+    }
+
     /// Suelta todo lo que quedó apretado (al devolver el cursor o al cortarse la sesión).
     pub fn release_all(&mut self) {
+        self.edge_drag = None;
+        self.drag_told = false;
+        crate::sys::set_target_edge(None);
         for hid in std::mem::take(&mut self.keys) {
             crate::sys::key(hid, false, false);
         }
@@ -137,6 +169,38 @@ mod tests {
         t.handle(Msg::Key { hid: 0x04, down: true });
         t.handle(Msg::Button { button: Button::Left, down: true });
         assert!(t.keys.contains(&0x04) && t.buttons.contains(&Button::Left));
+    }
+
+    #[test]
+    fn un_arrastre_que_llega_al_borde_de_vuelta_espera_antes_de_devolver_el_cursor() {
+        use crate::layout::Rect;
+        let mut t = target();
+        // Una pantalla; el cursor (que en los tests está en 0,0) en su borde izquierdo.
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        t.entered = Some(Side::Left);
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        // Empujar hacia afuera con el botón apretado no devuelve el cursor: avisa.
+        assert_eq!(t.handle(Msg::Move { dx: -5, dy: 0 }), None);
+        assert!(t.entered.is_some());
+        let along = t.take_edge_drag().expect("debe pedir mirar el arrastre");
+        assert!((0.0..=1.0).contains(&along));
+        // Una sola vez, aunque siga empujando.
+        assert_eq!(t.handle(Msg::Move { dx: -5, dy: 0 }), None);
+        assert!(t.take_edge_drag().is_none());
+        // Soltar el botón y volver a empujar devuelve el cursor como siempre.
+        t.handle(Msg::Button { button: Button::Left, down: false });
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+        assert!(t.entered.is_none());
+    }
+
+    #[test]
+    fn sin_el_boton_apretado_el_borde_devuelve_el_cursor_al_tiro() {
+        use crate::layout::Rect;
+        let mut t = target();
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        t.entered = Some(Side::Left);
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+        assert!(t.take_edge_drag().is_none());
     }
 
     /// Lo que quedó apretado se suelta al irse el cursor; las subidas que
