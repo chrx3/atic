@@ -80,6 +80,14 @@ pub struct ChildWorktree {
     /// Cómo integrar su rama cuando otra fase fusione.
     #[serde(default)]
     pub integrate: Integrate,
+    /// Variables del entorno preparado (`.atic/worktree.json` o `CARGO_TARGET_DIR`
+    /// autodetectado): viajan en el servidor MCP del hijo y, cuando se manden en
+    /// `params["env"]`, en su proceso.
+    #[serde(default)]
+    pub env_extra: Vec<(String, String)>,
+    /// Si el preparado falló o se pasó del tiempo: el resumen que lleva su encargo.
+    #[serde(default)]
+    pub setup_note: String,
 }
 
 /// Lo validado del cuerpo de `/v1/delegate` (y `/v1/spawn`) sobre el
@@ -280,6 +288,26 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     if repo.join(".gitmodules").is_file() {
         notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
     }
+    // El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
+    // preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
+    // en el encargo; el fallo queda en el log.
+    let (env_extra, setup_note) = match super::worktree_env::plan_env(&repo, &creado.path) {
+        Err(error) => return Err(error),
+        Ok(plan) => {
+            let report = super::worktree_env::prepare(&creado.path, &plan);
+            if report.setup_ok {
+                for note in &report.notes {
+                    tracing::info!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
+                }
+            } else {
+                for note in &report.notes {
+                    tracing::warn!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
+                }
+            }
+            notes.extend(report.notes);
+            (report.extra_env, report.child_note)
+        }
+    };
     Ok(BuildOutcome::Worktree(WorktreeBuilt {
         child: ChildWorktree {
             repo_root: repo,
@@ -289,6 +317,8 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
             owns: req.owns.clone(),
             keep: req.keep,
             integrate: req.integrate,
+            env_extra,
+            setup_note,
         },
         notes,
     }))
@@ -775,6 +805,8 @@ mod tests {
             owns: vec!["apps/x.rs".into()],
             keep: true,
             integrate: Integrate::Auto,
+            env_extra: Vec::new(),
+            setup_note: String::new(),
         };
         let json = serde_json::to_value(&child).unwrap();
         assert_eq!(json["integrate"], "auto");

@@ -89,6 +89,7 @@ mod tools;
 mod usage;
 mod view;
 mod vscode;
+pub(crate) mod worktree_env;
 pub(crate) mod worktrees;
 
 pub(crate) use view::pasted_preview;
