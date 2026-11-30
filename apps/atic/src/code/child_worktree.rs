@@ -88,6 +88,10 @@ pub struct ChildWorktree {
     /// Si el preparado falló o se pasó del tiempo: el resumen que lleva su encargo.
     #[serde(default)]
     pub setup_note: String,
+    /// Los comandos de `setup` que quedaron sin ejecutar por falta de
+    /// aprobación: la tarjeta los muestra con su botón de aprobar.
+    #[serde(default)]
+    pub setup_skipped: Vec<String>,
 }
 
 /// Lo validado del cuerpo de `/v1/delegate` (y `/v1/spawn`) sobre el
@@ -293,7 +297,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     // El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
     // preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
     // en el encargo; el fallo queda en el log.
-    let (env_extra, setup_note) = match super::worktree_env::plan_env(&repo, &creado.path) {
+    let (env_extra, setup_note, setup_skipped) = match super::worktree_env::plan_env(&repo, &creado.path) {
         Err(error) => return Err(error),
         Ok(plan) => {
             let report = super::worktree_env::prepare(&creado.path, &plan);
@@ -307,7 +311,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
                 }
             }
             notes.extend(report.notes);
-            (report.extra_env, report.child_note)
+            (report.extra_env, report.child_note, report.setup_skipped)
         }
     };
     Ok(BuildOutcome::Worktree(WorktreeBuilt {
@@ -322,6 +326,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
             integrate: req.integrate,
             env_extra,
             setup_note,
+            setup_skipped,
         },
         notes,
     }))
@@ -828,14 +833,17 @@ mod tests {
             integrate: Integrate::Auto,
             env_extra: Vec::new(),
             setup_note: String::new(),
+            setup_skipped: vec!["pnpm install".into()],
         };
         let json = serde_json::to_value(&child).unwrap();
         assert_eq!(json["integrate"], "auto");
+        assert_eq!(json["setup_skipped"], serde_json::json!(["pnpm install"]));
         let back: ChildWorktree = serde_json::from_value(json).unwrap();
         assert_eq!(back, child);
         // Sin los opcionales, valen sus defectos (tags de antes de esta fase).
         let viejo = serde_json::json!({ "repo_root": "/r", "path": "/d", "branch": "b", "base_commit": "c" });
         let back: ChildWorktree = serde_json::from_value(viejo).unwrap();
         assert!(back.owns.is_empty() && !back.keep && back.integrate == Integrate::Manual);
+        assert!(back.env_extra.is_empty() && back.setup_note.is_empty() && back.setup_skipped.is_empty());
     }
 }

@@ -581,6 +581,7 @@ mod tests {
             integrate: super::super::child_worktree::Integrate::Manual,
             env_extra: Vec::new(),
             setup_note: String::new(),
+            setup_skipped: Vec::new(),
         };
         // Limpio e igual a la base: se puede descartar sin fuerza.
         let limpio = sin_fusionar(&dir, &trabajo, None).unwrap();

@@ -3551,6 +3551,7 @@ mod tests {
                     ("ATIC_SESSION".to_string(), "otra".to_string()),
                 ],
                 setup_note: String::new(),
+                setup_skipped: Vec::new(),
             }),
         };
         let env = mcp_env("c2", Some(&delegation), None);
@@ -4150,6 +4151,7 @@ mod tests {
             integrate: Integrate::Manual,
             env_extra: Vec::new(),
             setup_note: String::new(),
+            setup_skipped: Vec::new(),
         };
         let delegation = Delegation {
             parent: "c1-r1".into(),

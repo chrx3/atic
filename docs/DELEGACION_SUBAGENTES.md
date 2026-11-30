@@ -149,20 +149,32 @@ Un worktree nuevo es una copia limpia: sin `node_modules`, sin `target/`, sin
 - **`setup`**: comandos que corren EN el worktree nuevo, en segundo plano, con
   un tiempo máximo (10 min si no dices otro con `timeout_s`), antes de dar el
   hijo por listo. Sin shell (sin pipes ni redirecciones): se parte en programa
-  y argumentos. Si un comando falla o se pasa del tiempo, el hijo igual
-  arranca, pero su encargo le dice «El preparado falló: …» y el fallo queda en
-  el log.
+  y argumentos. **Solo corren si ya los aprobaste para ese repo**: la primera
+  vez (o si el proyecto cambia su `setup`, p. ej. con un `git pull`), el hijo
+  arranca sin ellos, su encargo dice qué quedó sin ejecutar y su tarjeta
+  muestra el aviso con «Aprobar y ejecutar setup». La aprobación la das solo
+  tú desde la interfaz y queda guardada por repo (`worktree-trust.json` en los
+  datos de Atic); ninguna herramienta MCP ni ningún agente puede aprobar. Si
+  un comando falla o se pasa del tiempo, el hijo igual arranca, pero su
+  encargo le dice «El preparado falló: …» y el fallo queda en el log.
 - **`link`**: rutas ignoradas por git que se enlazan (symlink) desde tu
   checkout al worktree (`node_modules`, `.env`). Si el destino ya existe, se
   deja como está. En Windows, si el symlink falla por permisos, los archivos
   chicos se copian y los directorios nunca (y se avisa).
 - **`copy`**: rutas que se copian (p. ej. `.env.local`).
 - **`env`**: variables que hereda el agente hijo (`${WORKTREE}` y `${REPO}` se
-  cambian por sus carpetas). Los comandos de `setup` también las ven.
+  cambian por sus carpetas). Los comandos de `setup` también las ven. Por
+  seguridad hay nombres reservados que el archivo no puede fijar (`PATH`,
+  `HOME`, `SHELL`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`,
+  `PYTHONPATH`, `PYTHONSTARTUP`, `RUBYOPT`, `PERL5OPT`, `BASH_ENV`, `ENV`, los
+  que empiezan por `DYLD_` y los que empiezan por `ATIC_`): se rechazan con un
+  error claro que nombra la variable.
 - **Seguridad**: `link`, `copy` y el `cwd` del `setup` nunca salen del repo ni
-  del worktree; una ruta absoluta o con `..` se rechaza con un error claro. Los
-  comandos de `setup` vienen de tu propio repo: corren con la misma confianza
-  que un script del proyecto (se ven en el log).
+  del worktree; una ruta absoluta o con `..` se rechaza con un error claro.
+  Los comandos de `setup` vienen del repo, que puede ser ajeno: por eso no
+  corren solos (piden tu aprobación en la tarjeta del hijo) y el `env` no
+  acepta variables reservadas del sistema. `link` y `copy` solo tocan archivos
+  dentro del repo, así que no piden aprobación.
 - **Sin archivo**: si el repo trae `Cargo.toml`, el hijo recibe
   `CARGO_TARGET_DIR` apuntando a un directorio compartido por repositorio
   (`<datos>/targets/<repo>-<hash>`); es lo único automático. Con
