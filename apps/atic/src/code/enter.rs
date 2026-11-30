@@ -11,7 +11,7 @@
 use gpui::{App, ElementId, Styled, Window, px};
 use gpui_m3::Spring;
 use gpui_m3::motion::{entrance, entrance_since, replay};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Enter {
@@ -98,6 +98,43 @@ pub fn stagger(index: usize, step: f32, max: usize) -> f32 {
     index.min(max) as f32 * step
 }
 
+// --- Fondo del inicio -----------------------------------------------------------
+///
+/// Las formas decorativas del inicio (`Shape::breathe`/`spin`/`drift` con
+/// `ambient(true)`) piden un cuadro nuevo a cada temporizador mientras se ven:
+/// en reposo eso es redibujar la ventana entera ~30 veces por segundo sin que
+/// nadie mire. Así que el inicio solo respira un rato tras interactuar con él
+/// (`HERO_AMBIENT`) y quieto del todo en segundo plano o con movimiento
+/// reducido. La pose se congela donde estaba (el reloj ambiental retoma sin
+/// saltar) y la composición no cambia: solo deja de moverse.
+///
+/// `hero_should_animate` decide CUÁNDO animar sin tocar GPUI (pura y con
+/// pruebas); `view.rs` (`hero`) la alimenta con la última interacción y le pasa
+/// el resultado a `Shape::ambient`.
+
+/// Tras este tiempo sin interactuar, el fondo del inicio se queda quieto.
+pub const HERO_AMBIENT: Duration = Duration::from_secs(10);
+/// Mientras respira, basta un cuadro cada ~66 ms: ~15 por segundo (lento y sutil).
+pub const HERO_FRAME_INTERVAL: Duration = Duration::from_millis(66);
+
+/// Si el fondo del inicio anima ahora, con cada cuántos ms pide el próximo
+/// cuadro; `None` si se queda quieto (y no pide ninguno). Pura: sin ventana.
+pub fn hero_should_animate(
+    now: Instant,
+    last_input: Instant,
+    window_active: bool,
+    reduced: bool,
+) -> Option<Duration> {
+    if reduced || !window_active {
+        return None;
+    }
+    if now.saturating_duration_since(last_input) < HERO_AMBIENT {
+        Some(HERO_FRAME_INTERVAL)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +144,44 @@ mod tests {
         assert_eq!(stagger(0, 0.03, 6), 0.);
         assert!((stagger(2, 0.03, 6) - 0.06).abs() < 1e-6);
         assert!((stagger(40, 0.03, 6) - 0.18).abs() < 1e-6);
+    }
+
+    #[test]
+    fn el_fondo_respira_al_interactuar() {
+        let now = Instant::now();
+        assert_eq!(hero_should_animate(now, now, true, false), Some(HERO_FRAME_INTERVAL));
+    }
+
+    #[test]
+    fn el_fondo_sigue_un_rato_tras_interactuar() {
+        let now = Instant::now();
+        let almost = now - HERO_AMBIENT + Duration::from_secs(1);
+        assert!(hero_should_animate(now, almost, true, false).is_some());
+    }
+
+    #[test]
+    fn el_fondo_se_queda_quieto_en_reposo() {
+        let now = Instant::now();
+        assert_eq!(hero_should_animate(now, now - HERO_AMBIENT, true, false), None);
+        assert_eq!(hero_should_animate(now, now - HERO_AMBIENT - Duration::from_secs(60), true, false), None);
+    }
+
+    #[test]
+    fn el_fondo_no_gasta_en_segundo_plano_ni_con_movimiento_reducido() {
+        let now = Instant::now();
+        assert_eq!(hero_should_animate(now, now, false, false), None);
+        assert_eq!(hero_should_animate(now, now, true, true), None);
+        assert_eq!(hero_should_animate(now, now, false, true), None);
+    }
+
+    #[test]
+    fn una_hora_futura_no_reanima_el_fondo() {
+        let now = Instant::now();
+        assert!(hero_should_animate(now, now + Duration::from_secs(5), true, false).is_some());
+    }
+
+    #[test]
+    fn el_fondo_animado_no_pasa_de_15_cuadros() {
+        assert!(HERO_FRAME_INTERVAL.as_millis() >= 66, "a 15 cuadros por segundo o menos");
     }
 }
