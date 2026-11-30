@@ -604,3 +604,130 @@ mod tests {
         assert_eq!(decide_reply(&pending, Decision::Allow).unwrap(), Reply::OpenCodePermission("once"));
     }
 }
+
+// --- Autonomía: trabajar sin pedir permisos -------------------------------------------
+
+/// Las claves de configuración que el prompt de autonomía puede citar entre comillas
+/// invertidas. El prompt solo usa ajustes reales y conocidos de cada cliente; si un ajuste
+/// no está aquí, el prompt le pide al agente que consulte su propia documentación en vez
+/// de inventarlo.
+pub const AUTONOMY_ALLOWED_KEYS: &[&str] = &[
+    "accept-edits",
+    "acceptEdits",
+    "allow",
+    "approval_policy",
+    "ask",
+    "auto",
+    "bypassPermissions",
+    "config.toml",
+    "default",
+    "defaultMode",
+    "deny",
+    "full-access",
+    "opencode.json",
+    "opencode.jsonc",
+    "permission",
+    "permissions",
+    "read-only",
+    "sandbox_mode",
+    "settings.json",
+    "workspace-write",
+];
+
+/// El prompt «Trabajar sin pedir permisos» en español: el usuario lo copia y lo pega en SU
+/// agente (Claude, Codex, OpenCode, Cursor, Antigravity, Grok) para que ese cliente
+/// configure su propio modo autónomo y deje de pedirle permisos. Solo cita ajustes reales
+/// (ver [`AUTONOMY_ALLOWED_KEYS`]) y explica los riesgos y cómo deshacerlo.
+pub fn autonomy_prompt_es() -> String {
+    [
+        "Trabaja sin pedirme permisos en este proyecto",
+        "",
+        "Quiero que configures tu propio cliente (el agente que estás usando ahora) para que dejes de pedirme permisos y trabajes de forma autónoma en este proyecto, que es de confianza y está en git. Usa solo la opción que corresponda a tu cliente; si no reconoces tu cliente o no hay un ajuste seguro para él, dímelo y no inventes nada: consulta tu propia documentación.",
+        "",
+        "- Si usas Claude Code: en `settings.json`, dentro de `permissions`, suma a `allow` lo necesario para este proyecto y pon `defaultMode` en `acceptEdits`. Solo si te lo pido explícitamente usa `bypassPermissions`.",
+        "- Si usas Codex: en `config.toml` ajusta `approval_policy` y `sandbox_mode` al modo que corresponda, de menos a más permisivo: `read-only`, `workspace-write` o `full-access`.",
+        "- Si usas OpenCode: en `opencode.json` u `opencode.jsonc`, dentro de `permission`, pon en `allow` lo necesario para este proyecto.",
+        "- Si usas otro cliente (Cursor, Antigravity, Grok): usa su ajuste de autonomía (en Antigravity valen `auto` y `accept-edits`); si no estás seguro de cuál es, consulta tu propia documentación en vez de inventar.",
+        "",
+        "Reglas: esto vale solo para este proyecto de confianza, con todo commiteado en git para poder revertir. Fuera de él, sigue pidiendo permiso como siempre y no cambies nada fuera de este proyecto.",
+        "",
+        "Riesgos: trabajar sin pedir permisos puede editar, borrar o mover archivos y correr comandos sin que los veas antes. Úsalo solo en proyectos de confianza, con todo en git.",
+        "",
+        "Para deshacerlo: cuando te diga «vuelve a pedir permisos», deja todo como estaba: vuelve a poner `ask` (o `default` en `defaultMode`, o `read-only` en `sandbox_mode`) en el mismo ajuste que cambiaste.",
+    ]
+    .join("\n")
+}
+
+/// Lo mismo, en inglés.
+pub fn autonomy_prompt_en() -> String {
+    [
+        "Work without asking me for permissions in this project",
+        "",
+        "I want you to configure your own client (whichever agent you are running now) so you stop asking me for permissions and work autonomously in this project, which is a trusted one under git. Only use the option for your client; if you do not recognise your client or there is no safe setting for it, tell me and do not make anything up: check your own documentation.",
+        "",
+        "- If you run Claude Code: in `settings.json`, inside `permissions`, add what you need for this project to `allow` and set `defaultMode` to `acceptEdits`. Only use `bypassPermissions` if I explicitly ask for it.",
+        "- If you run Codex: in `config.toml` set `approval_policy` and `sandbox_mode` to the matching mode, from least to most permissive: `read-only`, `workspace-write` or `full-access`.",
+        "- If you run OpenCode: in `opencode.json` or `opencode.jsonc`, inside `permission`, set to `allow` what you need for this project.",
+        "- If you run any other client (Cursor, Antigravity, Grok): use its autonomy setting (Antigravity accepts `auto` and `accept-edits`); if you are not sure which one it is, check your own documentation instead of making it up.",
+        "",
+        "Rules: this applies only to this trusted project, with everything committed in git so it can be reverted. Outside of it, keep asking for permission as usual and do not change anything outside this project.",
+        "",
+        "Risks: working without asking for permissions can edit, delete or move files and run commands without me seeing them first. Only use it in trusted projects, with everything in git.",
+        "",
+        "To undo it: when I tell you \"ask for permissions again\", put everything back: set `ask` again (or `default` in `defaultMode`, or `read-only` in `sandbox_mode`) in the same setting you changed.",
+    ]
+    .join("\n")
+}
+
+/// El prompt de autonomía en el idioma pedido (`en…` en inglés, lo demás en español).
+pub fn autonomy_prompt(lang: &str) -> String {
+    if lang.trim().to_lowercase().starts_with("en") { autonomy_prompt_en() } else { autonomy_prompt_es() }
+}
+
+#[cfg(test)]
+mod autonomy_tests {
+    use super::*;
+
+    fn backticked(text: &str) -> Vec<String> {
+        let mut cited = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            let end = after.find('`').expect("comilla invertida sin cerrar");
+            cited.push(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+        cited
+    }
+
+    #[test]
+    fn el_prompt_de_autonomia_solo_cita_ajustes_conocidos() {
+        for prompt in [autonomy_prompt_es(), autonomy_prompt_en()] {
+            let cited = backticked(&prompt);
+            assert!(!cited.is_empty());
+            for key in &cited {
+                assert!(AUTONOMY_ALLOWED_KEYS.contains(&key.as_str()), "ajuste no permitido: `{key}`");
+            }
+        }
+    }
+
+    #[test]
+    fn el_prompt_de_autonomia_avisa_del_riesgo_y_de_como_deshacerlo() {
+        let es = autonomy_prompt_es().to_lowercase();
+        assert!(es.contains("git") && es.contains("riesgo"));
+        assert!(es.contains("deshacer"));
+        assert!(es.contains("documentación"));
+        let en = autonomy_prompt_en().to_lowercase();
+        assert!(en.contains("git") && en.contains("risk"));
+        assert!(en.contains("undo"));
+        assert!(en.contains("documentation"));
+    }
+
+    #[test]
+    fn el_prompt_de_autonomia_respeta_el_idioma() {
+        assert!(autonomy_prompt("en").contains("Work without asking"));
+        assert!(autonomy_prompt("EN-us").contains("Work without asking"));
+        assert!(autonomy_prompt("es").contains("Trabaja sin pedirme"));
+        assert!(autonomy_prompt("fr").contains("Trabaja sin pedirme"));
+    }
+}

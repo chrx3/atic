@@ -907,6 +907,14 @@ impl CodeView {
         self.show_toast(tr("pill.code.permissions.planCopied"), cx);
     }
 
+    /// Copia el prompt «Trabajar sin pedir permisos» al portapapeles: el usuario lo pega en
+    /// SU agente (Claude, Codex, OpenCode, Antigravity…) para que su cliente configure su
+    /// propio modo autónomo y deje de pedirle permisos.
+    pub(super) fn copy_autonomy_prompt(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(crate::agent_prompts::autonomy_text()));
+        self.show_toast(tr("pill.code.permissions.autonomyCopied"), cx);
+    }
+
     /// Guarda el plan como `.md`: pregunta dónde, empezando en la carpeta de la conversación.
     pub(super) fn save_plan(&mut self, plan: String, cx: &mut Context<Self>) {
         let dir = self.active_chat().map(|chat| chat.cwd.clone()).or_else(|| self.workspaces.active().and_then(|w| w.main().cloned())).unwrap_or_default();
@@ -1335,5 +1343,50 @@ mod plan_name_tests {
     fn el_nombre_no_pasa_de_unos_50_caracteres() {
         let name = plan_file_name(&format!("# {}", "palabra ".repeat(30)));
         assert!(name.chars().count() <= "plan-.md".len() + 50);
+    }
+}
+
+// --- Autonomía: copia de seguridad para «Deshacer» -------------------------------------
+
+/// La copia de seguridad de un archivo ajeno antes de que Atic lo escriba («Deshacer» la
+/// restaura). Pura y en memoria: guarda el texto que había (`None` si el archivo no
+/// existía). Atic solo escribe archivos ajenos con confirmación explícita y mostrando qué
+/// archivo y qué cambio (ver `docs/PERMISOS_AUTONOMOS.md`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileBackup {
+    previous: Option<String>,
+}
+
+impl FileBackup {
+    /// La copia de lo que había antes de escribir (`None` si no existía).
+    pub fn take(previous: Option<String>) -> Self {
+        Self { previous }
+    }
+
+    /// Lo que hay que escribir para deshacer: `Some(texto)` restaura lo que había y `None`
+    /// borra lo que se creó.
+    pub fn restore(&self) -> Option<String> {
+        self.previous.clone()
+    }
+}
+
+#[cfg(test)]
+mod autonomy_backup_tests {
+    use super::FileBackup;
+    use super::super::config::AutonomyLevel;
+
+    #[test]
+    fn la_copia_de_seguridad_se_restaura() {
+        assert_eq!(FileBackup::take(Some("antes".into())).restore(), Some("antes".to_string()));
+        assert_eq!(FileBackup::take(None).restore(), None);
+        assert_eq!(FileBackup::default().restore(), None);
+    }
+
+    #[test]
+    fn el_nivel_autonomo_es_solo_bypass() {
+        assert!(AutonomyLevel::of_mode("bypassPermissions").is_autonomous());
+        assert!(!AutonomyLevel::of_mode("default").is_autonomous());
+        assert!(!AutonomyLevel::of_mode("acceptEdits").is_autonomous());
+        assert!(!AutonomyLevel::of_mode("plan").is_autonomous());
     }
 }

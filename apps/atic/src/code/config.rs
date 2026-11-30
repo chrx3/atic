@@ -62,6 +62,44 @@ pub fn mode_hint(id: &str) -> &'static str {
     }
 }
 
+/// El nivel de autonomía que resume el modo de permisos guardado, en tres niveles
+/// comprensibles: Preguntar siempre / Aceptar ediciones / Autónomo, sin preguntar.
+/// El modo `plan` y los que no se conocen preguntan (lo seguro). El predeterminado de
+/// fábrica sigue siendo preguntar: nadie llega a Autónomo sin elegirlo a propósito.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutonomyLevel {
+    Ask,
+    AcceptEdits,
+    Autonomous,
+}
+
+impl AutonomyLevel {
+    pub const ALL: [AutonomyLevel; 3] = [AutonomyLevel::Ask, AutonomyLevel::AcceptEdits, AutonomyLevel::Autonomous];
+
+    /// El nivel del modo guardado (`default`, `acceptEdits`, `bypassPermissions`…).
+    pub fn of_mode(mode: &str) -> Self {
+        match mode {
+            "acceptEdits" => AutonomyLevel::AcceptEdits,
+            "bypassPermissions" => AutonomyLevel::Autonomous,
+            _ => AutonomyLevel::Ask,
+        }
+    }
+
+    /// El modo guardado que corresponde al nivel.
+    pub fn mode(self) -> &'static str {
+        match self {
+            AutonomyLevel::Ask => "default",
+            AutonomyLevel::AcceptEdits => "acceptEdits",
+            AutonomyLevel::Autonomous => "bypassPermissions",
+        }
+    }
+
+    /// ¿No pregunta nada?
+    pub fn is_autonomous(self) -> bool {
+        matches!(self, AutonomyLevel::Autonomous)
+    }
+}
+
 /// Los modelos mientras el sidecar no diga cuáles hay: los alias de Claude Code.
 pub const MODELS: [(&str, &str); 4] = [("", "Predeterminado"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
 
@@ -1268,5 +1306,27 @@ mod tests {
         assert!(!same_model(&list, "", "opus"));
         // Sin lista, el alias no tiene versión y no se confunde con un id.
         assert!(!same_model(&[], "opus", "claude-opus-4-5"));
+    }
+
+    #[test]
+    fn los_tres_niveles_resumen_el_modo_guardado() {
+        assert_eq!(AutonomyLevel::of_mode("default"), AutonomyLevel::Ask);
+        assert_eq!(AutonomyLevel::of_mode("acceptEdits"), AutonomyLevel::AcceptEdits);
+        assert_eq!(AutonomyLevel::of_mode("bypassPermissions"), AutonomyLevel::Autonomous);
+        // El plan y los que no se conocen preguntan (lo seguro).
+        assert_eq!(AutonomyLevel::of_mode("plan"), AutonomyLevel::Ask);
+        assert_eq!(AutonomyLevel::of_mode("raro"), AutonomyLevel::Ask);
+        // Y vuelven a su modo.
+        for level in AutonomyLevel::ALL {
+            assert_eq!(AutonomyLevel::of_mode(level.mode()), level);
+        }
+        assert!(AutonomyLevel::Autonomous.is_autonomous());
+        assert!(!AutonomyLevel::Ask.is_autonomous() && !AutonomyLevel::AcceptEdits.is_autonomous());
+    }
+
+    #[test]
+    fn de_fabrica_se_pregunta() {
+        assert_eq!(ClaudeConfig::default().permission_mode, "default");
+        assert_eq!(AutonomyLevel::of_mode(&ClaudeConfig::default().permission_mode), AutonomyLevel::Ask);
     }
 }

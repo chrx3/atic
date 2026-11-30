@@ -310,6 +310,21 @@ impl CodeView {
                 ),
             );
         }
+        // El prompt para que SU agente deje de pedirle permisos: se copia y se pega en su
+        // cliente (Claude, Codex, OpenCode…).
+        menu = menu.child(
+            Self::mode_row(
+                SharedString::from("mode-autonomy-copy"),
+                crate::i18n::t("pill.code.permissions.copyAutonomy"),
+                Some(crate::i18n::t("pill.code.permissions.copyAutonomyTip").to_string()),
+                false,
+            )
+            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.copy_autonomy_prompt(cx);
+                view.menu = None;
+                cx.notify();
+            })),
+        );
         menu.into_any_element()
     }
 
@@ -926,6 +941,18 @@ impl CodeView {
                     cx.notify();
                 })));
             }
+            // El prompt para que SU agente deje de pedirle permisos: se copia y se pega en
+            // su cliente (Claude, Codex, OpenCode…).
+            menu = menu.item(
+                MenuItem::new("mode-autonomy-copy", crate::i18n::t("pill.code.permissions.copyAutonomy"))
+                    .icon("copy")
+                    .sublabel(crate::i18n::t("pill.code.permissions.copyAutonomyTip"))
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.copy_autonomy_prompt(cx);
+                        view.menu = None;
+                        cx.notify();
+                    })),
+            );
         }
         // «Permitir todo» vale solo en esta conversación: si está activo, el menú lo dice
         // (elegir un modo lo termina, como ya hace `update_config`).
