@@ -100,8 +100,6 @@ pub(super) const THREAD_W: f32 = 860.0;
 const HERO_W: f32 = 720.0;
 /// Cuántas partes del final del hilo entran animadas.
 pub(super) const ENTER_MAX: usize = 3;
-/// Cuánto respiran las formas del inicio al aparecer o al dejar de pasar el cursor por ellas.
-const HERO_AMBIENT: std::time::Duration = std::time::Duration::from_secs(10);
 const HERO_PLACEHOLDER: &str = "pill.code.view.heroPlaceholder";
 /// Sin proyecto no hay archivos que mencionar.
 const HERO_PLACEHOLDER_LOOSE: &str = "pill.code.view.heroPlaceholderLoose";
@@ -2606,7 +2604,11 @@ impl CodeView {
         // sobre ellas; después se quedan quietas en su pose. Van dentro de la sección del chat:
         // a 30 cuadros por segundo la rehacían entera mientras el inicio estaba a la vista.
         let awake = window.use_keyed_state("hero-awake", cx, |_, _| std::time::Instant::now());
-        let live = hovered || awake.read(cx).elapsed() < HERO_AMBIENT;
+        // Se mueven mientras alguien interactúa (cursor, escritura) y la ventana está activa; después
+        // quedan quietas y la pantalla deja de pedir cuadros (`hero_should_animate`, `enter.rs`).
+        let reduced = gpui_m3::MotionSettings::get(cx).reduced;
+        let live = hovered || super::enter::hero_should_animate(std::time::Instant::now(), *awake.read(cx), window.is_window_active(), reduced).is_some();
+        let awake_move = awake.clone();
         let shapes = div()
             .id("hero-shapes-hover")
             .on_hover(cx.listener(move |view, on: &bool, _, cx| {
@@ -2763,6 +2765,13 @@ impl CodeView {
         });
         div()
             .id("code-hero")
+            // Mover el cursor por el inicio lo «despierta» (como antes solo hacía pasar por las formas).
+            .on_mouse_move(cx.listener(move |_, _: &MouseMoveEvent, _, cx| {
+                if awake_move.read(cx).elapsed() > std::time::Duration::from_millis(500) {
+                    awake_move.update(cx, |at, _| *at = std::time::Instant::now());
+                    cx.notify();
+                }
+            }))
             .relative()
             .flex_1()
             .min_h(px(0.))
