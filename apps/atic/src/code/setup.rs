@@ -413,7 +413,7 @@ impl CodeView {
     /// sin revisar). Lo observado manda sobre lo revisado: si el agente pidió
     /// entrar, consta sin sesión; Antigravity sin evidencia usa el llavero, como
     /// en `provider_states`, para que la tarjeta no diga «Listo» de más.
-    fn setup_row_state(&self, cli: &'static str) -> (bool, Option<bool>) {
+    pub(super) fn setup_row_state(&self, cli: &'static str) -> (bool, Option<bool>) {
         let report = self.setup_reports.get(cli);
         let installed = if cli == "claude" {
             self.setup.is_some_and(|setup| setup.claude) || self.claude_path.is_some() || report.is_some_and(|report| report.cli)

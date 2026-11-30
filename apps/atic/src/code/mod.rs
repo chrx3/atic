@@ -3066,24 +3066,14 @@ impl CodeView {
             .into_iter()
             .map(|provider| {
                 let agent = provider.agent_id();
-                let installed = match provider.cli() {
-                    None => self.setup.is_some_and(|setup| setup.claude) || self.claude_path.is_some() || self.setup_reports.get("claude").is_some_and(|report| report.cli),
-                    Some(cli) => self.acp_installed.contains(&cli),
-                };
-                let signed_in = match provider {
-                    config::Provider::Claude => {
-                        let detected = self.setup.is_some_and(|setup| setup.signed_in)
-                            || self.setup_reports.get("claude").and_then(|report| report.signed_in).unwrap_or(false);
-                        self.observed_signed_in_for(None, detected)
-                    }
-                    // Antigravity no tiene cómo preguntar su sesión: sin
-                    // evidencia vale el llavero, no lo instalado.
-                    config::Provider::Antigravity => self.observed_signed_in_for(Some("agy"), Self::agy_keyring_session()),
-                    _ => {
-                        let detected = self.setup_reports.get(agent).and_then(|report| report.signed_in).unwrap_or(false);
-                        self.observed_signed_in_for(Some(agent), detected)
-                    }
-                };
+                // Una sola fuente con la tarjeta de proveedores (`setup_row_state`): si la
+                // tarjeta dice «Con sesión», el chat no puede decir «ningún agente listo».
+                let (installed, detected) = self.setup_row_state(provider.cli().unwrap_or("claude"));
+                // Sin dato de sesión, como en la tarjeta (`provider_action`): quien no puede
+                // preguntarla (Codex, OpenCode, Cursor, Grok) cuenta con sesión si está
+                // instalado, y el primer error de sesión lo corrige (`ProviderNote`). Claude
+                // sin revisar aún no cuenta, para no partir con él sin saberlo.
+                let signed_in = self.observed_signed_in_for(provider.cli(), detected.unwrap_or(provider != config::Provider::Claude));
                 let quota_ok = !self.migrate_quota_hit(agent, cx).0;
                 config::ProviderState { provider, installed, signed_in, quota_ok }
             })
