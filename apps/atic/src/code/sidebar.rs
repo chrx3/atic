@@ -269,6 +269,11 @@ impl CodeView {
                 },
             )));
         let on_new = cx.listener(|view, _: &ClickEvent, window, cx| view.new_conversation(window, cx));
+        // Sin proyecto activo, la «Nueva conversación» ofrece dónde empezar; sin
+        // ningún proveedor listo, el chat nuevo lo avisa con un botón a Agentes.
+        let pick = self.new_pick.then(|| self.new_pick_panel(cx));
+        let warn = (!self.history_page && self.active_chat().is_none_or(|chat| chat.items.is_empty() && chat.session_id.is_none()) && self.no_provider_ready(cx))
+            .then(|| self.no_provider_panel(cx));
         let nav = div()
             .flex()
             .flex_col()
@@ -276,6 +281,8 @@ impl CodeView {
             .px(px(8.))
             .pb(px(4.))
             .child(div().flex().mt(px(2.)).mb(px(6.)).child(self.new_chat_button("chat-new", crate::i18n::t("pill.code.sidebar.newConversation"), on_new)))
+            .children(pick)
+            .children(warn)
             .child(div().relative().child(crate::glide::mark_on(self.side_glide(cx), super::view::side_key("nav-history"), self.history_page, Some(17.))).child(NavItem::new("nav-history", crate::i18n::t("pill.code.sidebar.history")).icon("history").indicator(false).selected(self.history_page).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
                     view.history_page = true;
@@ -2538,13 +2545,124 @@ impl CodeView {
         });
     }
 
-    /// «Nueva conversación»: en el proyecto activo y fuera del historial.
+    /// «Nueva conversación»: en el proyecto activo y fuera del historial. Sin
+    /// proyecto activo no hay callejón sin salida: se despliega cómo empezar
+    /// (un proyecto, una carpeta nueva o suelta, sin proyecto), lo mismo que
+    /// ofrece el «+» de Chats.
     pub(super) fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_page = false;
         if let Some(id) = self.active_workspace() {
+            self.new_pick = false;
             self.new_chat(id, window, cx);
+            return;
         }
+        // Sin proyecto activo, el botón no exige uno: ofrece las tres salidas.
+        self.new_pick = !self.new_pick;
         cx.notify();
+    }
+
+    /// Cómo empezar sin proyecto activo: elegir un proyecto, abrir una carpeta
+    /// nueva o seguir suelta, sin proyecto (lo mismo que el «+» de Chats).
+    fn new_pick_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = t();
+        let mut list = div().flex().flex_col().gap(px(2.));
+        let ids = self.sidebar_ids();
+        if ids.is_empty() {
+            list = list.child(div().px(px(10.)).py(px(2.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.project.emptyHint")));
+        }
+        for id in ids.into_iter().take(6) {
+            let Some(name) = self.workspaces.get(id).map(|workspace| workspace.name.clone()) else {
+                continue;
+            };
+            list = list.child(
+                Button::new(("new-pick-proj", id as usize), name).text().icon("folder").full_width(true).truncate(true).on_click(cx.listener(
+                    move |view, _: &ClickEvent, window, cx| {
+                        view.new_pick = false;
+                        view.history_page = false;
+                        view.new_chat(id, window, cx);
+                    },
+                )),
+            );
+        }
+        list = list.child(
+            Button::new("new-pick-open", crate::i18n::t("pill.code.menus.openFolder"))
+                .text()
+                .icon("folder-plus")
+                .full_width(true)
+                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                    view.new_pick = false;
+                    view.open_new_space(window, cx);
+                })),
+        );
+        list = list.child(
+            Button::new("new-pick-loose", crate::i18n::t("pill.code.sidebar.newLooseChat"))
+                .text()
+                .icon("chat")
+                .full_width(true)
+                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                    view.new_pick = false;
+                    view.new_loose_chat(window, cx);
+                })),
+        );
+        div()
+            .mx(px(8.))
+            .mb(px(4.))
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded(px(16.))
+            .bg(t.control)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(2.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.sidebar.newChoiceHint")))
+                    .child(IconButton::new("new-pick-close", "x").size(px(24.)).tooltip(crate::i18n::t("pill.code.sidebar.close")).on_click(cx.listener(
+                        |view, _: &ClickEvent, _, cx| {
+                            view.new_pick = false;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Sin ningún proveedor listo, el chat nuevo lo dice con un botón a Agentes.
+    fn no_provider_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = t();
+        div()
+            .mx(px(8.))
+            .mb(px(4.))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(16.))
+            .bg(t.control)
+            .border_1()
+            .border_color(t.warn)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(gpui_m3::Icon::new("alert").size(px(16.)).color(t.warn))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).text_color(t.text).child(crate::i18n::t("pill.code.agentMenu.noProviderReady"))),
+            )
+            .child(
+                Button::new("no-provider-connect-side", crate::i18n::t("pill.code.agentMenu.connectAgent"))
+                    .tonal()
+                    .icon("plug")
+                    .full_width(true)
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.open_settings_at("agents", None, cx);
+                    })),
+            )
+            .into_any_element()
     }
 }
 

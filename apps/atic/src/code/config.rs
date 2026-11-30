@@ -472,6 +472,137 @@ impl ModelPrefs {
     }
 }
 
+/// Un proveedor de Atic Code, en el orden de desempate del predeterminado:
+/// Claude, Codex, OpenCode, Antigravity, Cursor y Grok.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Provider {
+    Claude,
+    Codex,
+    OpenCode,
+    Antigravity,
+    Cursor,
+    Grok,
+}
+
+impl Provider {
+    /// El orden de desempate cuando varios están listos (tras el último usado).
+    pub const ORDER: [Provider; 6] =
+        [Provider::Claude, Provider::Codex, Provider::OpenCode, Provider::Antigravity, Provider::Cursor, Provider::Grok];
+
+    /// El CLI del agente (`None` es Claude, que no va por ACP).
+    pub fn cli(self) -> Option<&'static str> {
+        match self {
+            Provider::Claude => None,
+            Provider::Codex => Some("codex"),
+            Provider::OpenCode => Some("opencode"),
+            Provider::Antigravity => Some("agy"),
+            Provider::Cursor => Some("cursor-agent"),
+            Provider::Grok => Some("grok"),
+        }
+    }
+
+    /// El id para cuotas e informes (`"claude"` o el CLI).
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            _ => self.cli().unwrap_or("claude"),
+        }
+    }
+
+    /// El proveedor de un CLI (`None` es Claude). Uno desconocido cuenta como
+    /// Claude, como en `delegate::backend_of`.
+    pub fn from_cli(cli: Option<&str>) -> Self {
+        match cli.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "codex" => Provider::Codex,
+            "opencode" => Provider::OpenCode,
+            "agy" | "antigravity" => Provider::Antigravity,
+            "cursor" | "cursor-agent" => Provider::Cursor,
+            "grok" => Provider::Grok,
+            _ => Provider::Claude,
+        }
+    }
+
+    /// El proveedor de un texto guardado (`last_agent`): `None` si no se conoce.
+    pub fn parse(text: &str) -> Option<Provider> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Some(Provider::Claude),
+            "codex" => Some(Provider::Codex),
+            "opencode" => Some(Provider::OpenCode),
+            "agy" | "antigravity" => Some(Provider::Antigravity),
+            "cursor" | "cursor-agent" => Some(Provider::Cursor),
+            "grok" => Some(Provider::Grok),
+            _ => None,
+        }
+    }
+}
+
+/// Lo que el predeterminado mira de un proveedor: instalado, con sesión y con
+/// cuota. Pura: la vista lo arma con lo que exponen `agent_setup`, `setup` y
+/// la cuota de la terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderState {
+    pub provider: Provider,
+    pub installed: bool,
+    pub signed_in: bool,
+    pub quota_ok: bool,
+}
+
+impl ProviderState {
+    /// Listo para empezar: instalado, con sesión y con cuota.
+    pub fn ready(self) -> bool {
+        self.installed && self.signed_in && self.quota_ok
+    }
+}
+
+/// Por qué un proveedor no está listo, en el orden en que se revisa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderIssue {
+    NotInstalled,
+    NoSession,
+    NoQuota,
+}
+
+impl ProviderIssue {
+    /// Lo primero que le falta al estado (`None`: listo).
+    pub fn of(state: ProviderState) -> Option<Self> {
+        if !state.installed {
+            Some(ProviderIssue::NotInstalled)
+        } else if !state.signed_in {
+            Some(ProviderIssue::NoSession)
+        } else if !state.quota_ok {
+            Some(ProviderIssue::NoQuota)
+        } else {
+            None
+        }
+    }
+
+    /// La razón corta que se muestra junto al proveedor («sin sesión», «sin cuota»).
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderIssue::NotInstalled => crate::i18n::t("pill.code.agentMenu.notInstalled"),
+            ProviderIssue::NoSession => crate::i18n::t("pill.code.agentMenu.noSession"),
+            ProviderIssue::NoQuota => crate::i18n::t("pill.code.agentMenu.noQuota"),
+        }
+    }
+}
+
+/// El proveedor con que parte un chat nuevo: el primero que cumple (a)
+/// instalado, (b) con sesión y (c) con cuota, respetando antes la preferencia
+/// explícita si sirve. Desempata el último usado con éxito y luego
+/// `Provider::ORDER`: con Claude sin sesión o sin cuota, otro lo reemplaza.
+/// Pura, sin I/O: una preferencia que no sirve se ignora (la vista muestra el
+/// motivo) en vez de dejar el chat sin agente.
+pub fn default_provider(states: &[ProviderState], last_used: Option<Provider>, prefer: Option<Provider>) -> Option<Provider> {
+    let ready = |provider: Provider| states.iter().any(|state| state.provider == provider && state.ready());
+    if prefer.is_some_and(ready) {
+        return prefer;
+    }
+    if last_used.is_some_and(ready) {
+        return last_used;
+    }
+    Provider::ORDER.into_iter().find(ready)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Configs {
     by_workspace: HashMap<u64, ClaudeConfig>,
@@ -1328,5 +1459,140 @@ mod tests {
     fn de_fabrica_se_pregunta() {
         assert_eq!(ClaudeConfig::default().permission_mode, "default");
         assert_eq!(AutonomyLevel::of_mode(&ClaudeConfig::default().permission_mode), AutonomyLevel::Ask);
+    }
+
+    fn states(list: &[(Provider, bool, bool, bool)]) -> Vec<ProviderState> {
+        list.iter().map(|(provider, installed, signed_in, quota_ok)| ProviderState { provider: *provider, installed: *installed, signed_in: *signed_in, quota_ok: *quota_ok }).collect()
+    }
+
+    fn listo(provider: Provider) -> ProviderState {
+        ProviderState { provider, installed: true, signed_in: true, quota_ok: true }
+    }
+
+    #[test]
+    fn sin_sesion_en_ninguno_no_hay_predeterminado() {
+        let all: Vec<ProviderState> = Provider::ORDER.into_iter().map(|provider| ProviderState { provider, installed: true, signed_in: false, quota_ok: true }).collect();
+        assert_eq!(default_provider(&all, None, None), None);
+        // Tampoco con preferencia o último uso si ninguno tiene sesión.
+        assert_eq!(default_provider(&all, Some(Provider::Codex), Some(Provider::Claude)), None);
+        // Y sin estados, nada.
+        assert_eq!(default_provider(&[], None, None), None);
+    }
+
+    #[test]
+    fn solo_codex_con_sesion_gana() {
+        let all: Vec<ProviderState> = Provider::ORDER
+            .into_iter()
+            .map(|provider| ProviderState { provider, installed: true, signed_in: provider == Provider::Codex, quota_ok: true })
+            .collect();
+        assert_eq!(default_provider(&all, None, None), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn claude_con_sesion_pero_sin_cuota_pierde_con_codex() {
+        let all = states(&[
+            (Provider::Claude, true, true, false),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, false, false, true),
+            (Provider::Antigravity, false, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, false, false, true),
+        ]);
+        // Claude no es el predeterminado sin cuota, aunque vaya primero.
+        assert_eq!(default_provider(&all, None, None), Some(Provider::Codex));
+        // Ni pidiéndolo explícito: la preferencia inválida se ignora.
+        assert_eq!(default_provider(&all, None, Some(Provider::Claude)), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn la_preferencia_explicita_valida_gana() {
+        let all = states(&[
+            (Provider::Claude, true, true, true),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, false, false, true),
+            (Provider::Antigravity, false, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, true, true, true),
+        ]);
+        // Grok listo, aunque el último usado sea Codex y Claude vaya primero.
+        assert_eq!(default_provider(&all, Some(Provider::Codex), Some(Provider::Grok)), Some(Provider::Grok));
+    }
+
+    #[test]
+    fn la_preferencia_sin_sesion_se_ignora_con_el_ultimo_usado() {
+        let all = states(&[
+            (Provider::Claude, true, false, true),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, false, false, true),
+            (Provider::Antigravity, false, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, false, false, true),
+        ]);
+        // Claude pedido pero sin sesión: vale el último usado con éxito.
+        assert_eq!(default_provider(&all, Some(Provider::Codex), Some(Provider::Claude)), Some(Provider::Codex));
+        // Y sin último uso, el primero listo en el orden.
+        assert_eq!(default_provider(&all, None, Some(Provider::Claude)), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn el_ultimo_usado_desempata_antes_que_el_orden() {
+        let all = states(&[
+            (Provider::Claude, false, false, true),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, true, true, true),
+            (Provider::Antigravity, false, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, false, false, true),
+        ]);
+        assert_eq!(default_provider(&all, Some(Provider::OpenCode), None), Some(Provider::OpenCode));
+        // Sin último uso, manda el orden: Codex antes que OpenCode.
+        assert_eq!(default_provider(&all, None, None), Some(Provider::Codex));
+        // El último usado sin sesión no vale: sigue el orden.
+        assert_eq!(default_provider(&all, Some(Provider::Grok), None), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn sin_instalar_no_cuenta_aunque_se_prefiera() {
+        let all = states(&[
+            (Provider::Claude, false, false, true),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, false, false, true),
+            (Provider::Antigravity, false, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, false, false, true),
+        ]);
+        assert_eq!(default_provider(&all, None, Some(Provider::OpenCode)), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn el_motivo_sale_del_estado_en_orden() {
+        assert_eq!(ProviderIssue::of(listo(Provider::Claude)), None);
+        let state = ProviderState { provider: Provider::Claude, installed: false, signed_in: false, quota_ok: false };
+        assert_eq!(ProviderIssue::of(state), Some(ProviderIssue::NotInstalled));
+        let state = ProviderState { provider: Provider::Codex, installed: true, signed_in: false, quota_ok: false };
+        assert_eq!(ProviderIssue::of(state), Some(ProviderIssue::NoSession));
+        let state = ProviderState { provider: Provider::Codex, installed: true, signed_in: true, quota_ok: false };
+        assert_eq!(ProviderIssue::of(state), Some(ProviderIssue::NoQuota));
+    }
+
+    #[test]
+    fn los_cli_van_y_vuelven_de_proveedor() {
+        assert_eq!(Provider::from_cli(None), Provider::Claude);
+        assert_eq!(Provider::from_cli(Some("claude-code")), Provider::Claude);
+        assert_eq!(Provider::from_cli(Some(" Codex ")), Provider::Codex);
+        assert_eq!(Provider::from_cli(Some("cursor-agent")), Provider::Cursor);
+        assert_eq!(Provider::from_cli(Some("agy")), Provider::Antigravity);
+        assert_eq!(Provider::from_cli(Some("antigravity")), Provider::Antigravity);
+        assert_eq!(Provider::from_cli(Some("opencode")), Provider::OpenCode);
+        assert_eq!(Provider::from_cli(Some("grok")), Provider::Grok);
+        // Uno que no existe cuenta como Claude, igual que el hub.
+        assert_eq!(Provider::from_cli(Some("raro")), Provider::Claude);
+        assert_eq!(Provider::parse("cursor"), Some(Provider::Cursor));
+        assert_eq!(Provider::parse("claude"), Some(Provider::Claude));
+        assert_eq!(Provider::parse("raro"), None);
+        assert_eq!(Provider::Codex.cli(), Some("codex"));
+        assert_eq!(Provider::Claude.cli(), None);
+        assert_eq!(Provider::Cursor.agent_id(), "cursor-agent");
+        assert_eq!(Provider::Claude.agent_id(), "claude");
     }
 }
