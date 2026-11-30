@@ -128,6 +128,8 @@ pub struct Registro {
     pub descartados: Vec<String>,
     /// Hay una fusión corriendo en segundo plano.
     pub en_curso: bool,
+    /// El agente que resuelve los conflictos de la última fusión, mientras trabaja.
+    pub resolutor: Option<String>,
 }
 
 static REGISTRO: LazyLock<Mutex<HashMap<String, Registro>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -220,6 +222,40 @@ pub fn is_discarded(padre: &str, sesion: &str) -> bool {
 /// El conflicto guardado de la sesión, si chocó en la última fusión.
 pub fn conflicto_de(padre: &str, sesion: &str) -> Option<Conflicto> {
     registro().get(padre)?.conflictos.iter().find(|conflicto| conflicto.session == sesion).cloned()
+}
+
+/// Apunta quién resuelve los conflictos de la integración del padre.
+pub fn set_resolver(padre: &str, sesion: &str) {
+    registro().entry(padre.to_string()).or_default().resolutor = Some(sesion.to_string());
+}
+
+/// Terminó `sesion`: si era el resolutor de ese padre, los conflictos cuya rama ya
+/// quedó dentro de la integración dejan de serlo y pasan a fusionados. Devuelve
+/// las sesiones que se resolvieron.
+pub fn resolver_finished(padre: &str, sesion: &str) -> Vec<String> {
+    let (repo, rama, conflictos) = {
+        let todo = registro();
+        let Some(entrada) = todo.get(padre) else {
+            return Vec::new();
+        };
+        if entrada.resolutor.as_deref() != Some(sesion) {
+            return Vec::new();
+        }
+        (entrada.repo.clone(), entrada.rama.clone(), entrada.conflictos.clone())
+    };
+    let resueltas: Vec<Conflicto> =
+        conflictos.into_iter().filter(|conflicto| worktrees::is_ancestor(&repo, &conflicto.branch, &rama).unwrap_or(false)).collect();
+    let mut todo = registro();
+    if let Some(entrada) = todo.get_mut(padre) {
+        entrada.resolutor = None;
+        for conflicto in &resueltas {
+            entrada.conflictos.retain(|c| c.session != conflicto.session);
+            if !entrada.fusionados.contains(&conflicto.session) {
+                entrada.fusionados.push(conflicto.session.clone());
+            }
+        }
+    }
+    resueltas.into_iter().map(|c| c.session).collect()
 }
 
 /// Una foto del registro para `/v1/integration`; `None` si ese padre nunca fusionó.
@@ -588,6 +624,51 @@ mod tests {
         end_run(&padre);
         assert!(try_start(&padre));
         end_run(&padre);
+    }
+
+    #[test]
+    fn al_terminar_el_resolutor_lo_ya_fusionado_deja_de_estar_en_conflicto() {
+        let Some(dir) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let base = worktrees::current_branch(&dir).unwrap().expect("rama base");
+        // Una rama hija que ya entró en la integración y otra que no.
+        gg(&dir, &["checkout", "-q", "-b", "hija-resuelta"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        gg(&dir, &["add", "-A"]);
+        gg(&dir, &["commit", "-m", "a"]);
+        gg(&dir, &["checkout", "-q", &base]);
+        gg(&dir, &["checkout", "-q", "-b", "hija-pendiente"]);
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        gg(&dir, &["add", "-A"]);
+        gg(&dir, &["commit", "-m", "b"]);
+        gg(&dir, &["checkout", "-q", &base]);
+        gg(&dir, &["checkout", "-q", "-b", "integra"]);
+        gg(&dir, &["merge", "--no-ff", "-m", "Fusionar hija-resuelta", "hija-resuelta"]);
+        let padre = format!("padre-{}-{}", std::process::id(), SIGUIENTE.fetch_add(1, Ordering::Relaxed));
+        remember_run(
+            &padre,
+            "integra",
+            Path::new("/tmp/int"),
+            &dir,
+            "base",
+            &[],
+            vec![
+                Conflicto { session: "c1".to_string(), branch: "hija-resuelta".to_string(), files: vec!["a.txt".to_string()] },
+                Conflicto { session: "c2".to_string(), branch: "hija-pendiente".to_string(), files: vec!["b.txt".to_string()] },
+            ],
+        );
+        set_resolver(&padre, "c9");
+        // Otro agente que termina no toca nada.
+        assert!(resolver_finished(&padre, "c8").is_empty());
+        assert!(conflicto_de(&padre, "c1").is_some());
+        // El resolutor termina: solo la rama que ya está dentro deja de estar en conflicto.
+        assert_eq!(resolver_finished(&padre, "c9"), vec!["c1".to_string()]);
+        assert!(conflicto_de(&padre, "c1").is_none());
+        assert!(conflicto_de(&padre, "c2").is_some());
+        assert!(foto(&padre).unwrap().fusionados.contains(&"c1".to_string()));
+        limpiar_repo(&dir);
     }
 
     #[test]

@@ -2918,6 +2918,9 @@ impl CodeView {
                 } else {
                     None
                 };
+                if let Some(clave) = resolvedor.as_deref() {
+                    integrate::set_resolver(&parent, clave);
+                }
                 let texto = integrate::aviso_fusion(&mezcla.rama, &mezcla.ruta, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
                 self.show_toast(tf("pill.code.worktree.mergeDone", &[("merged", &fusionadas.len().to_string()), ("conflicts", &conflictos.len().to_string())]), cx);
                 self.wake_parent(&parent, texto, cx);
@@ -3128,6 +3131,7 @@ impl CodeView {
         // pedía integrarse solo al terminar.
         let integra_padre = isolated.is_some().then(|| chat.delegation.as_ref().map(|d| d.parent.clone())).flatten();
         let integra_auto = isolated.as_ref().is_some_and(|w| w.integrate == Integrate::Auto);
+        let parent_of_child = chat.delegation.as_ref().map(|d| d.parent.clone());
         let Some(delegation) = chat.delegation.as_mut() else {
             return;
         };
@@ -3179,6 +3183,12 @@ impl CodeView {
         self.start_queued(cx);
         // Fase 3: se apunta el orden de término y, si el hijo pedía
         // `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona solo.
+        // Si era el agente que resolvía conflictos, lo que ya quedó fusionado deja de estar en conflicto.
+        if let Some(padre) = parent_of_child.as_deref() {
+            if !integrate::resolver_finished(padre, key).is_empty() {
+                cx.notify();
+            }
+        }
         if let Some(padre) = integra_padre {
             integrate::note_finished(&padre, key);
             if integra_auto {
