@@ -809,7 +809,8 @@ impl CodeView {
     }
 }
 
-fn step_title(step: Step, cli: &str) -> String {
+/// El título corto de un paso para la lista compacta del panel («Node.js y npm»).
+pub(super) fn step_title(step: Step, cli: &str) -> String {
     match step {
         Step::Node => tr("pill.code.agentSetup.nodeTitle").to_string(),
         Step::Cli => cli_name(cli).to_string(),

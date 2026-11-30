@@ -1,9 +1,10 @@
 //! «Conecta un proveedor para chatear»: lo que el chat necesita en la máquina, por
 //! proveedor (Node para correrlos, su CLI y su sesión). Si ningún proveedor está listo,
-//! el inicio muestra la tarjeta con la lista de los seis para elegir cuál conectar;
-//! al elegir uno se ven sus pasos (`agent_setup.rs`): uno por uno o «Instalar lo que
-//! falta», en la terminal integrada, a la vista, y la tarjeta se revisa sola hasta que
-//! alguno queda listo.
+//! el inicio muestra la tarjeta con una cuadrícula compacta de los seis para elegir
+//! cuál conectar; debajo, el panel de acción del elegido: sus pasos compactos y un
+//! solo botón principal («Instalar lo que falta», «Iniciar sesión», «Abrir» o
+//! «Usar»). Toda celda es el objetivo del clic y ninguna se deshabilita mientras
+//! corre un paso; lo que corre sigue en su terminal y se ve en su celda.
 //!
 //! Basta un proveedor conectado: no tiene que ser Claude. La primera revisión elige
 //! con qué agente parte una conversación nueva: el último que se usó o, si Claude no
@@ -12,11 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, svg, AnyElement, ClickEvent, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, svg, AnyElement, ClickEvent, Context, Corners, ElementId, FontWeight, SharedString};
 
 use super::style::t;
 use super::{acp, agent_setup, sidecar, CodeView};
 use crate::i18n::{t as tr, tf};
+use gpui_m3::interaction::keyboard_focus;
 
 /// Cada cuánto se revisa mientras un paso corre en la terminal, y hasta cuándo.
 const POLL: Duration = Duration::from_secs(3);
@@ -114,10 +116,73 @@ pub(super) fn setup_order() -> Vec<&'static str> {
     super::config::Provider::ORDER.iter().map(|provider| provider.agent_id()).collect()
 }
 
-/// De quién se ven los pasos: un paso corriendo o que falló manda; si no, el elegido.
-/// Pura: sin elección no hay pasos, no se asume ninguno.
-pub(super) fn setup_steps_for(selected: Option<&'static str>, run: Option<&'static str>, failed: Option<&'static str>) -> Option<&'static str> {
-    run.or(failed).or(selected)
+/// Lo que el panel de acción ofrece para el proveedor elegido. Todo proveedor es
+/// elegible, también uno ya listo: elegirlo lo pone como agente del chat nuevo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SetupPanel {
+    /// No está: instalarlo con su flujo completo.
+    Install,
+    /// Instalado sin sesión confirmada: entrar con su comando.
+    SignIn,
+    /// Antigravity sin sesión confirmada: se abre y se entra con Google ahí.
+    Open,
+    /// Instalado, con sesión y con cuota: confirmar para chatear con él.
+    Ready,
+    /// Instalado y con sesión, pero sin cuota hoy: avisar y dejar elegir otro.
+    NoQuota,
+}
+
+/// Qué acción corresponde a cada estado, en el orden en que se revisa (primero lo
+/// que falta para instalar, luego la cuota). Pura.
+pub(super) fn setup_panel_for(cli: &'static str, installed: bool, signed_in: Option<bool>, quota_ok: bool) -> SetupPanel {
+    if !installed {
+        return SetupPanel::Install;
+    }
+    if signed_in == Some(false) {
+        return SetupPanel::SignIn;
+    }
+    if !quota_ok {
+        return SetupPanel::NoQuota;
+    }
+    match agent_setup::provider_action(cli, installed, signed_in) {
+        agent_setup::ProviderAction::Install => SetupPanel::Install,
+        agent_setup::ProviderAction::SignIn => SetupPanel::SignIn,
+        agent_setup::ProviderAction::Open => SetupPanel::Open,
+        agent_setup::ProviderAction::Ready => SetupPanel::Ready,
+    }
+}
+
+/// De quién es el panel de acción: el elegido manda; sin elegido, un paso que corre
+/// o que falló; sin nada no hay panel. Pura: sin elegido no hay acción.
+pub(super) fn setup_panel_target(
+    selected: Option<&'static str>,
+    run: Option<&'static str>,
+    failed: Option<&'static str>,
+) -> Option<&'static str> {
+    selected.or(run).or(failed)
+}
+
+/// Preselección para la pantalla: si hay exactamente un proveedor listo, ese; si
+/// no, ninguno (no se asume ninguno). Pura.
+pub(super) fn setup_preselect(ready: &[&'static str]) -> Option<&'static str> {
+    if ready.len() == 1 { Some(ready[0]) } else { None }
+}
+
+/// El botón principal se deshabilita solo si ese mismo proveedor ya tiene un paso
+/// corriendo: lo que corre en otro no impide actuar. «Usar» no corre pasos y nunca
+/// se deshabilita por eso. Pura.
+pub(super) fn setup_primary_disabled(panel: SetupPanel, own_run: bool) -> bool {
+    match panel {
+        SetupPanel::Ready | SetupPanel::NoQuota => false,
+        SetupPanel::Install | SetupPanel::SignIn | SetupPanel::Open => own_run,
+    }
+}
+
+/// Los pasos que le faltan al proveedor, en orden. La sesión sin dato cuenta como
+/// pendiente: «Instalar lo que falta» la pide al llegar a ella. Pura: para la lista
+/// compacta del panel.
+pub(super) fn setup_pending(cli: &'static str, report: &agent_setup::Report) -> Vec<agent_setup::Step> {
+    agent_setup::steps(cli).into_iter().filter(|step| !report.done(*step, cli)).collect()
 }
 
 /// Si algún proveedor sirve (instalado y sin sesión ausente): con uno la tarjeta sobra.
@@ -239,85 +304,95 @@ impl CodeView {
 
     /// La tarjeta del inicio cuando ningún proveedor está listo; `None` si alguno sirve
     /// (el chat usa ese) o aún no se revisa (así no parpadea para quien ya tiene todo).
-    /// Lista los seis proveedores para elegir cuál conectar; al elegir uno se ven sus
-    /// pasos debajo. Un paso corriendo o que falló manda: se ven los pasos de su agente.
-    pub(super) fn setup_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Cuadrícula compacta para elegir proveedor (toda la celda es el clic; la elegida
+    /// lleva borde de acento y anillo marcado) y, debajo a ancho completo, el panel de
+    /// acción del elegido: sus pasos y un solo botón principal. Un paso que corre o que
+    /// falló se ve en su propia celda y en su panel al elegirlo; elegir otro mientras
+    /// tanto está permitido y no pierde lo que ya corre.
+    pub(super) fn setup_card(&self, window: &mut gpui::Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.setup_run.as_ref().map(|run| run.agent);
         let failed = self.setup_failed.as_ref().map(|failed| failed.agent);
         if run.or(failed).is_none() && (self.setup.is_none() || !self.no_provider_ready(cx)) {
             return None;
         }
-        let steps_for = setup_steps_for(self.setup_selected, run, failed);
         let t = t();
-        let busy = self.setup_run.is_some();
-        let checking: SharedString = if self.setup_checking { tr("pill.code.setup.checking").into() } else { tr("pill.code.setup.recheck").into() };
-        let mut list = div().flex().flex_col().gap(px(6.));
-        for (index, cli) in setup_order().into_iter().enumerate() {
+        // Estado por proveedor: la cuadrícula y el panel usan lo mismo (instalado,
+        // sesión y cuota, como `provider_states`, sin cambiarlo).
+        let mut cells: Vec<(&'static str, SetupPanel)> = Vec::new();
+        for cli in setup_order() {
             let (installed, signed_in) = self.setup_row_state(cli);
-            let action = agent_setup::provider_action(cli, installed, signed_in);
-            let state: SharedString = if let Some(short) = agent_setup::missing_status(cli, self.setup_reports.get(cli)) {
+            let quota_ok = !self.migrate_quota_hit(cli, cx).0;
+            cells.push((cli, setup_panel_for(cli, installed, signed_in, quota_ok)));
+        }
+        // Sin elegido, un único proveedor listo viene preseleccionado en pantalla:
+        // elegirlo de verdad lo confirma como agente del chat nuevo.
+        let ready: Vec<&'static str> = cells.iter().filter(|cell| cell.1 == SetupPanel::Ready).map(|cell| cell.0).collect();
+        let selected = self.setup_selected.or(setup_preselect(&ready));
+        // Cuadrícula adaptable (3 columnas en ancho normal, 2 si es angosto): cada
+        // celda es el objetivo del clic, sin botones dentro, y nunca se deshabilita.
+        let mut grid = div().flex().flex_wrap().gap(px(8.));
+        for (index, (cli, panel)) in cells.iter().enumerate() {
+            let cli = *cli;
+            let panel = *panel;
+            let chosen = selected == Some(cli);
+            let running = run == Some(cli);
+            // El color nunca va solo: siempre con su texto de estado.
+            let status: SharedString = if running {
+                tr("pill.code.setup.installing").into()
+            } else if let Some(short) = agent_setup::missing_status(cli, self.setup_reports.get(cli)) {
                 short.into()
             } else {
-                match action {
-                    agent_setup::ProviderAction::Install => tr("pill.code.setup.statusNotInstalled").into(),
-                    agent_setup::ProviderAction::SignIn | agent_setup::ProviderAction::Open => tr("pill.code.setup.statusNoSession").into(),
-                    agent_setup::ProviderAction::Ready => tr("pill.code.setup.statusReady").into(),
+                match panel {
+                    SetupPanel::Install => tr("pill.code.setup.statusNotInstalled").into(),
+                    SetupPanel::SignIn | SetupPanel::Open => tr("pill.code.setup.statusNoSession").into(),
+                    SetupPanel::Ready => tr("pill.code.setup.statusReady").into(),
+                    SetupPanel::NoQuota => tr("pill.code.setup.statusNoQuota").into(),
+                }
+            };
+            let dot = if running {
+                t.accent
+            } else {
+                match panel {
+                    SetupPanel::Install => t.muted,
+                    SetupPanel::SignIn | SetupPanel::Open | SetupPanel::NoQuota => t.warn,
+                    SetupPanel::Ready => t.ok,
                 }
             };
             let (name, logo) =
                 crate::agents::AGENTS.iter().find(|agent| agent.cli == cli).map(|agent| (agent.name, agent.logo)).unwrap_or((cli, "icons/agents/claude.svg"));
-            let doing: AnyElement = match action {
-                agent_setup::ProviderAction::Ready => div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(gpui_m3::Icon::new("check").size(px(16.)).color(t.accent))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child(tr("pill.code.setup.ready")))
-                    .into_any_element(),
-                agent_setup::ProviderAction::Open => {
-                    let line = agent_setup::connect_command_resolved(cli);
-                    div()
-                        .flex_none()
-                        .child(
-                            gpui_m3::Button::new(("setup-provider-open", index), tr("pill.code.setup.open"))
-                                .tonal()
-                                .size(gpui_m3::ButtonSize::Small)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                                    view.choose_setup_provider(cli, cx);
-                                    if let Some(line) = line.as_ref() {
-                                        view.run_agent_command(line, &tf("pill.code.agentDetails.loginTitle", &[("name", &name)]), window, cx);
-                                    }
-                                })),
-                        )
-                        .into_any_element()
-                }
-                _ => {
-                    let label = if action == agent_setup::ProviderAction::SignIn { tr("pill.code.setup.signIn") } else { tr("pill.code.setup.install") };
-                    div()
-                        .flex_none()
-                        .child(
-                            gpui_m3::Button::new(("setup-provider-go", index), label)
-                                .tonal()
-                                .size(gpui_m3::ButtonSize::Small)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.choose_setup_provider(cli, cx))),
-                        )
-                        .into_any_element()
-                }
+            let state_mark = if running {
+                gpui_m3::LoadingIndicator::new().size(px(12.)).into_any_element()
+            } else {
+                div().size(px(8.)).flex_none().rounded_full().bg(dot).into_any_element()
             };
-            list = list.child(
+            let ring = div()
+                .size(px(18.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(chosen, |el| el.border_2().border_color(t.accent).child(div().size(px(8.)).rounded_full().bg(t.accent)))
+                .when(!chosen, |el| el.border_1().border_color(t.muted.opacity(0.5)));
+            // Tab llega a cada proveedor y Enter o Espacio lo eligen (su `on_click`),
+            // con el anillo de foco de M3.
+            let cell_id = ElementId::from(("setup-provider", index));
+            grid = grid.child(keyboard_focus(
                 div()
-                    .id(("setup-provider", index))
+                    .id(cell_id.clone())
+                    .flex_1()
+                    .min_w(px(160.))
+                    .min_h(px(72.))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
-                    .px(px(14.))
+                    .gap(px(10.))
+                    .px(px(12.))
                     .py(px(10.))
-                    .rounded(px(t.r_ctl.min(14.)))
-                    .bg(t.control)
-                    .child(svg().path(logo).size(px(22.)).flex_none().text_color(t.text))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .when(chosen, |el| el.border_2().border_color(t.accent).bg(t.accent_soft))
+                    .when(!chosen, |el| el.border_1().border_color(t.border).bg(t.control).hover(|hover| hover.bg(t.hover)))
+                    .child(svg().path(logo).size(px(28.)).flex_none().text_color(t.text))
                     .child(
                         div()
                             .flex_1()
@@ -325,12 +400,29 @@ impl CodeView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
-                            .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(state)),
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text).truncate().child(name))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(t.muted)
+                                    .truncate()
+                                    .child(state_mark)
+                                    .child(status),
+                            ),
                     )
-                    .child(doing),
-            );
+                    .child(ring)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.choose_setup_provider(cli, cx))),
+                &cell_id,
+                Corners::all(px(12.)),
+                false,
+                window,
+                cx,
+            ));
         }
+        let checking: SharedString = if self.setup_checking { tr("pill.code.setup.checking").into() } else { tr("pill.code.setup.recheck").into() };
         let mut card = div()
             .id("code-setup")
             .w_full()
@@ -377,16 +469,178 @@ impl CodeView {
                         ),
                     ),
             )
-            .child(list);
-        if let Some(cli) = steps_for {
-            let intro: SharedString = tf("pill.code.agentSetup.intro", &[("name", &agent_setup::agent_name(cli))]).into();
-            let body: AnyElement = match self.agent_setup_steps(cli, cx) {
-                Some(steps) => steps,
-                None => div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.checking")).into_any_element(),
-            };
-            card = card.child(div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.muted).child(intro)).child(body));
-        }
+            .child(grid);
+        // El panel de acción, a ancho completo y pegado a la cuadrícula: sin cajas
+        // dentro de cajas, solo una línea que lo separa.
+        card = card.child(div().h(px(1.)).w_full().bg(t.border));
+        let target = setup_panel_target(selected, run, failed);
+        let body: AnyElement = match selected {
+            Some(cli) => self.setup_action_panel(cli, cx),
+            None => match target {
+                Some(cli) => match self.agent_setup_steps(cli, cx) {
+                    Some(steps) => steps,
+                    None => div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.checking")).into_any_element(),
+                },
+                None => div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.pickNone")).into_any_element(),
+            },
+        };
+        card = card.child(body);
         Some(card.into_any_element())
+    }
+
+    /// El panel de acción del proveedor elegido: título con el botón principal a la
+    /// derecha y, si le falta algo, sus pasos en una lista compacta. Con un paso suyo
+    /// corriendo o fallado, los pasos completos (con su estado, su error y su reintento).
+    fn setup_action_panel(&self, cli: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let t = t();
+        let (installed, signed_in) = self.setup_row_state(cli);
+        let quota_ok = !self.migrate_quota_hit(cli, cx).0;
+        let panel = setup_panel_for(cli, installed, signed_in, quota_ok);
+        let own_run = self.setup_run.as_ref().is_some_and(|run| run.agent == cli);
+        let failed_here = self.setup_failed.as_ref().is_some_and(|failed| failed.agent == cli);
+        if own_run || failed_here {
+            if let Some(steps) = self.agent_setup_steps(cli, cx) {
+                return steps;
+            }
+        }
+        let name = agent_setup::agent_name(cli);
+        let disabled = setup_primary_disabled(panel, own_run);
+        let (title, action): (SharedString, Option<AnyElement>) = match panel {
+            SetupPanel::Install => (
+                tf("pill.code.setup.installTitle", &[("name", &name)]).into(),
+                Some(
+                    gpui_m3::Button::new("setup-primary", tr("pill.code.agentSetup.installAll"))
+                        .filled()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .icon("import")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.start_agent_setup(cli, None, window, cx)))
+                        .into_any_element(),
+                ),
+            ),
+            SetupPanel::SignIn => (
+                tf("pill.code.agentSetup.signInTitle", &[("name", &name)]).into(),
+                Some(
+                    gpui_m3::Button::new("setup-primary", tr("pill.code.setup.signIn"))
+                        .filled()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.start_agent_setup(cli, Some(agent_setup::Step::SignIn), window, cx)
+                        }))
+                        .into_any_element(),
+                ),
+            ),
+            SetupPanel::Open => {
+                let line = agent_setup::connect_command_resolved(cli);
+                (
+                    tf("pill.code.setup.openTitle", &[("name", &name)]).into(),
+                    Some(
+                        gpui_m3::Button::new("setup-primary", tr("pill.code.setup.open"))
+                            .filled()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                                if let Some(line) = line.as_ref() {
+                                    view.run_agent_command(line, &tf("pill.code.agentDetails.loginTitle", &[("name", &name)]), window, cx);
+                                }
+                            }))
+                            .into_any_element(),
+                    ),
+                )
+            }
+            SetupPanel::Ready => (
+                tf("pill.code.setup.useName", &[("name", &name)]).into(),
+                Some(
+                    gpui_m3::Button::new("setup-primary", tf("pill.code.setup.useButton", &[("name", &name)]))
+                        .filled()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .icon("check")
+                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.choose_setup_provider(cli, cx)))
+                        .into_any_element(),
+                ),
+            ),
+            SetupPanel::NoQuota => (tf("pill.code.setup.quotaTitle", &[("name", &name)]).into(), None),
+        };
+        let mut panel_el = div().flex().flex_col().gap(px(6.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(title),
+                )
+                .when_some(action, |el, action| el.child(div().flex_none().child(action))),
+        );
+        match panel {
+            SetupPanel::Install | SetupPanel::SignIn | SetupPanel::Open => {
+                match self.setup_reports.get(cli) {
+                    Some(report) => {
+                        let pending = setup_pending(cli, report);
+                        for (position, step) in agent_setup::steps(cli).into_iter().enumerate() {
+                            let done = !pending.contains(&step);
+                            let mark = if done {
+                                div()
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .child(gpui_m3::Icon::new("check").size(px(12.)).color(t.on_accent))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(t.muted.opacity(0.5))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.muted)
+                                    .child((position + 1).to_string())
+                                    .into_any_element()
+                            };
+                            panel_el = panel_el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(mark)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(12.5))
+                                            .text_color(if done { t.muted } else { t.text })
+                                            .truncate()
+                                            .child(agent_setup::step_title(step, cli)),
+                                    ),
+                            );
+                        }
+                    }
+                    None => {
+                        panel_el = panel_el.child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.checking")));
+                    }
+                }
+            }
+            SetupPanel::NoQuota => {
+                panel_el = panel_el.child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.quotaHint")));
+            }
+            SetupPanel::Ready => {}
+        }
+        panel_el.into_any_element()
     }
 }
 
@@ -420,14 +674,92 @@ mod tests {
     }
 
     #[test]
-    fn sin_elegido_no_hay_pasos_y_lo_que_corre_manda() {
+    fn el_panel_es_del_elegido_y_sin_elegido_no_hay_accion() {
         // Sin proveedor elegido no se asume ninguno.
-        assert_eq!(setup_steps_for(None, None, None), None);
-        assert_eq!(setup_steps_for(Some("codex"), None, None), Some("codex"));
-        // Un paso corriendo o que falló manda sobre lo elegido.
-        assert_eq!(setup_steps_for(Some("codex"), Some("claude"), None), Some("claude"));
-        assert_eq!(setup_steps_for(Some("codex"), None, Some("opencode")), Some("opencode"));
-        assert_eq!(setup_steps_for(Some("codex"), Some("claude"), Some("opencode")), Some("claude"));
+        assert_eq!(setup_panel_target(None, None, None), None);
+        assert_eq!(setup_panel_target(Some("codex"), None, None), Some("codex"));
+        // El elegido manda sobre lo que corre o falló de otro.
+        assert_eq!(setup_panel_target(Some("codex"), Some("claude"), None), Some("codex"));
+        assert_eq!(setup_panel_target(Some("codex"), None, Some("opencode")), Some("codex"));
+        // Sin elegido, un paso que corre o falló sí muestra de quién es.
+        assert_eq!(setup_panel_target(None, Some("claude"), Some("opencode")), Some("claude"));
+        assert_eq!(setup_panel_target(None, None, Some("opencode")), Some("opencode"));
+    }
+
+    #[test]
+    fn cada_estado_tiene_su_panel() {
+        // Sin instalar: instalar, haya o no cuota.
+        assert_eq!(setup_panel_for("codex", false, None, true), SetupPanel::Install);
+        assert_eq!(setup_panel_for("codex", false, Some(false), false), SetupPanel::Install);
+        // Instalado sin sesión: entrar, aunque tenga cuota.
+        assert_eq!(setup_panel_for("codex", true, Some(false), true), SetupPanel::SignIn);
+        assert_eq!(setup_panel_for("claude", true, Some(false), false), SetupPanel::SignIn);
+        // Instalado con sesión pero sin cuota: aviso, no instalación.
+        assert_eq!(setup_panel_for("codex", true, Some(true), false), SetupPanel::NoQuota);
+        assert_eq!(setup_panel_for("opencode", true, None, false), SetupPanel::NoQuota);
+        // Instalado con sesión y cuota: listo...
+        assert_eq!(setup_panel_for("codex", true, Some(true), true), SetupPanel::Ready);
+        assert_eq!(setup_panel_for("cursor-agent", true, None, true), SetupPanel::Ready);
+        // ...salvo Antigravity sin sesión confirmada, que se abre.
+        assert_eq!(setup_panel_for("agy", true, None, true), SetupPanel::Open);
+        assert_eq!(setup_panel_for("agy", true, Some(true), true), SetupPanel::Ready);
+    }
+
+    #[test]
+    fn todo_proveedor_se_puede_elegir() {
+        // Los seis tienen panel instalados o no, con sesión o sin ella: ninguno es
+        // inelegible. Elegir uno listo lo pone como agente del chat nuevo.
+        for cli in setup_order() {
+            let _ = setup_panel_for(cli, false, None, true);
+            let _ = setup_panel_for(cli, true, None, true);
+            let _ = setup_panel_for(cli, true, Some(true), true);
+        }
+        assert_eq!(setup_panel_for("codex", true, Some(true), true), SetupPanel::Ready);
+    }
+
+    #[test]
+    fn ocupado_no_impide_elegir_solo_frena_su_propio_boton() {
+        // Nada se deshabilita por lo que corre en otro: el principal solo espera si
+        // el paso en curso es de ese mismo proveedor. «Usar» no corre pasos.
+        assert!(setup_primary_disabled(SetupPanel::Install, true));
+        assert!(setup_primary_disabled(SetupPanel::SignIn, true));
+        assert!(setup_primary_disabled(SetupPanel::Open, true));
+        assert!(!setup_primary_disabled(SetupPanel::Install, false));
+        assert!(!setup_primary_disabled(SetupPanel::SignIn, false));
+        assert!(!setup_primary_disabled(SetupPanel::Open, false));
+        assert!(!setup_primary_disabled(SetupPanel::Ready, true));
+        assert!(!setup_primary_disabled(SetupPanel::Ready, false));
+    }
+
+    #[test]
+    fn el_panel_muestra_los_pasos_de_cada_proveedor() {
+        use super::super::agent_setup::{Report, Step};
+        fn report(node: bool, npm: bool, cli: bool, signed_in: Option<bool>) -> Report {
+            Report {
+                node: node.then(|| std::path::PathBuf::from("/x/node")),
+                npm: npm.then(|| std::path::PathBuf::from("/x/npm")),
+                broken_node: false,
+                cli,
+                desktop: false,
+                signed_in,
+            }
+        }
+        // Fresco: Node, el CLI y la sesión, en orden...
+        assert_eq!(setup_pending("codex", &report(false, false, false, None)), vec![Step::Node, Step::Cli, Step::SignIn]);
+        // ...salvo Antigravity, que no tiene inicio de sesión por comando.
+        assert_eq!(setup_pending("agy", &report(false, false, false, None)), vec![Step::Node, Step::Cli]);
+        // Con Node y CLI, la sesión pendiente si no hay dato o se sabe que falta.
+        assert_eq!(setup_pending("codex", &report(true, true, true, None)), vec![Step::SignIn]);
+        assert_eq!(setup_pending("codex", &report(true, true, true, Some(false))), vec![Step::SignIn]);
+        // Todo listo: nada pendiente.
+        assert!(setup_pending("opencode", &report(true, true, true, Some(true))).is_empty());
+    }
+
+    #[test]
+    fn uno_solo_listo_viene_preseleccionado() {
+        assert_eq!(setup_preselect(&[]), None);
+        assert_eq!(setup_preselect(&["codex"]), Some("codex"));
+        assert_eq!(setup_preselect(&["codex", "opencode"]), None);
     }
 
     #[test]
