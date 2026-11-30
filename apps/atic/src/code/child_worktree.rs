@@ -705,6 +705,42 @@ mod tests {
     }
 
     #[test]
+    fn con_cwd_en_una_subcarpeta_el_worktree_es_del_repo_y_recuerda_la_subcarpeta() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        // Una subcarpeta versionada: el padre pidió trabajar ahí (`cwd`).
+        let web = repo.join("apps").join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<h1>web</h1>\n").unwrap();
+        gg(&repo, &["add", "-A"]);
+        gg(&repo, &["commit", "-m", "web"]);
+        let mut req = request(&repo, "hijo");
+        req.parent_cwd = web.clone();
+        req.explicit_worktree = false;
+        let built = match build_blocking(&req) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            otro => panic!("una subcarpeta del repo también se aísla: {otro:?}"),
+        };
+        // Es el worktree de TODO el repo (no de la subcarpeta) y recuerda dónde arrancar.
+        assert!(built.child.path.join("base.txt").is_file(), "el worktree es del repo entero");
+        assert_eq!(built.subdir, PathBuf::from("apps").join("web"));
+        assert!(built.child.path.join(&built.subdir).join("index.html").is_file(), "la subcarpeta existe dentro de su worktree");
+        // El checkout del padre no se tocó.
+        assert!(!worktrees::is_dirty(&repo).unwrap(), "el padre sigue limpio");
+        // Sin subcarpeta pedida, arranca en la raíz.
+        let raiz = match build_blocking(&request(&repo, "otro")) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            otro => panic!("{otro:?}"),
+        };
+        assert!(raiz.subdir.as_os_str().is_empty());
+        let _ = worktrees::remove_worktree(&repo, &raiz.child.path, true);
+        let _ = worktrees::remove_worktree(&repo, &built.child.path, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
     fn una_base_que_no_existe_es_error() {
         let Some(repo) = repo_temporal() else {
             eprintln!("salta: git no está instalado");
