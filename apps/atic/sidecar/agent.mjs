@@ -259,8 +259,21 @@ const AUTO_TURN_MS = 15_000;
 // Cuánto se espera el turno de un mensaje que quedó en la cola de Claude Code (ver `endTurn`).
 const QUEUED_TURN_MS = Number(process.env.ATIC_SIDECAR_QUEUED_TURN_MS) || 30_000;
 
+// Lo fresco que la pill manda al abrir una sesión (`start`): el PATH que resolvió al
+// abrir el chat y la ruta de Claude Code. `null` si no trae nada nuevo. Pura, para
+// probarla sin levantar nada: `startSession` lo aplica con `setPath`.
+export function freshFrom(params = {}) {
+  const path = typeof params.path === "string" && params.path ? params.path : null;
+  const claude = typeof params.claude === "string" && params.claude ? params.claude : null;
+  return path || claude ? { path, claude } : null;
+}
+
 function startSession(params, ctx) {
   const { key, cwd } = params;
+  // Este proceso sobrevive a la pill y a reiniciar Atic: pudo arrancar antes de que se
+  // instalaran Node o Claude Code. Lo que la pill resolvió al abrir el chat vale ahora.
+  const fresh = freshFrom(params);
+  if (fresh) setPath(fresh);
   // Chats sueltos: su carpeta propia se crea la primera vez.
   if (params.createCwd) mkdirSync(cwd, { recursive: true });
   const live = sessions.get(key);

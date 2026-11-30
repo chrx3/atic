@@ -10,7 +10,7 @@ import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { shouldReap } from "./agent.mjs";
+import { freshFrom, shouldReap } from "./agent.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
@@ -221,6 +221,14 @@ test("un agente ACP inactivo se cierra solo: el de una delegación pronto, el de
   } finally {
     child.kill();
   }
+});
+
+test("freshFrom saca lo fresco de un start, sin inventar nada", () => {
+  assert.deepEqual(freshFrom({}), null);
+  assert.deepEqual(freshFrom({ path: "", claude: "" }), null);
+  assert.deepEqual(freshFrom({ path: 7, claude: null }), null, "lo que no es texto no vale");
+  assert.deepEqual(freshFrom({ path: "/a:/b" }), { path: "/a:/b", claude: null });
+  assert.deepEqual(freshFrom({ claude: "/x/claude" }), { path: null, claude: "/x/claude" });
 });
 
 test("shouldReap cierra al cumplir el plazo y respeta el turno y el tipo", () => {

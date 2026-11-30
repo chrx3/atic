@@ -1830,7 +1830,14 @@ impl CodeView {
                 self.menu_sub = Some(Sub::Mcp);
                 self.load_mcp(cx);
             }
-            Act::Open(sub) => self.menu_sub = Some(sub),
+            Act::Open(sub) => {
+                // Al abrir el selector de proveedor (modelo) se vuelve a mirar en segundo
+                // plano: lo instalado o iniciado fuera aparece sin reiniciar (nunca en `render`).
+                if sub == Sub::Model {
+                    self.refresh_provider_presence(cx);
+                }
+                self.menu_sub = Some(sub);
+            }
             Act::Ultracode => self.set_config(|c| c.ultracode = !c.ultracode, cx),
             Act::Thinking => self.set_config(|c| c.thinking = !c.thinking, cx),
             Act::SwitchOnFlag => self.set_config(|c| c.switch_model_on_flag = !c.switch_model_on_flag, cx),
