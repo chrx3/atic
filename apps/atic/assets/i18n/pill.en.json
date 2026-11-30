@@ -2856,6 +2856,7 @@
  "pill.quota.agy.apiStatus": "the Antigravity API responded {status}",
  "pill.quota.agy.credUnreadable": "Antigravity credential is unreadable",
  "pill.quota.agy.httpClient": "could not create the HTTP client: {e}",
+ "pill.quota.agy.no5h": "Antigravity doesn't report a 5 h window",
  "pill.quota.agy.noAccessToken": "no Antigravity session; open agy to sign in",
  "pill.quota.agy.noModelQuotas": "the response has no per-model quotas",
  "pill.quota.agy.noSession": "no Antigravity session (credential missing)",

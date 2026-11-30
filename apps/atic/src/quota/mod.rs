@@ -496,8 +496,10 @@ fn antigravity_from(u: antigravity_usage::AntigravityAccountUsage) -> AgentQuota
             .windows
             .into_iter()
             .map(|w| QuotaWindow {
-                // Viaja como semanal por modelo (`7d:<grupo>`): la vista ya
-                // sabe pintar esas etiquetas sin aprender un id nuevo.
+                // La API (`fetchAvailableModels`) solo publica la fracción
+                // semanal por grupo (`remainingFraction` + `resetTime` por
+                // modelo): no hay ventana de 5 h que mostrar y no se inventa
+                // ninguna. La tarjeta lo dice con su nota al pie.
                 kind: format!("7d:{}", w.group),
                 minutes: Some(10_080),
                 used_percent: w.used_percent,
@@ -659,5 +661,36 @@ mod tests {
             }),
             cursor_from,
         )
+    }
+
+    /// Antigravity publica dos grupos semanales y nada más: la tarjeta muestra
+    /// esas dos barras y ninguna ventana corta inventada.
+    #[test]
+    fn antigravity_muestra_solo_semanales_sin_inventar_5h() {
+        let quota = antigravity_from(super::antigravity_usage::AntigravityAccountUsage {
+            windows: vec![
+                super::antigravity_usage::GroupWindow {
+                    group: "gemini".into(),
+                    used_percent: 7.08,
+                    resets_at: Some("2026-09-08T14:22:38Z".into()),
+                },
+                super::antigravity_usage::GroupWindow {
+                    group: "claude+GPT".into(),
+                    used_percent: 0.0,
+                    resets_at: Some("2026-09-08T14:31:44Z".into()),
+                },
+            ],
+            fetched_at: 1_788_000_000_000,
+        });
+        assert_eq!(quota.agent, "agy");
+        assert_eq!(quota.windows.len(), 2);
+        assert!(quota.windows.iter().all(|w| w.kind.starts_with("7d:")));
+        assert!(quota.windows.iter().all(|w| w.minutes == Some(10_080)));
+        assert!(
+            !quota.windows.iter().any(|w| w.minutes == Some(300)),
+            "la API no publica ventana de 5 h: no se inventa ninguna"
+        );
+        assert_eq!(quota.windows[0].resets_at, Some(1788877358000));
+        assert!(quota.error.is_none());
     }
 }

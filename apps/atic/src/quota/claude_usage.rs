@@ -241,8 +241,11 @@ fn parse_usage_body(body: &str) -> Result<ClaudeAccountUsage, String> {
         serde_json::from_str(body).map_err(|e| crate::i18n::tf("pill.quota.claude.badJson", &[("e", &e)]))?;
     let map_win = |w: Option<ApiWindow>| -> Option<UsageWindow> {
         let w = w?;
+        // Sin `utilization` no hay ventana que mostrar: pintar 0 % sería
+        // inventar un dato donde la API no dijo nada.
+        let utilization = w.utilization?;
         Some(UsageWindow {
-            utilization: w.utilization.unwrap_or(0.0).clamp(0.0, 100.0),
+            utilization: utilization.clamp(0.0, 100.0),
             resets_at: w.resets_at.filter(|s| !s.is_empty()),
         })
     };
@@ -708,6 +711,31 @@ mod tests {
         let u = parse_usage_body(body).unwrap();
         assert!(u.seven_day_models.is_empty());
         assert_eq!(u.five_hour.as_ref().unwrap().utilization, 10.0);
+    }
+
+    /// Una ventana sin `utilization` no es un 0 %: es que la API no dijo nada
+    /// y no se muestra. Solo `seven_day` trae dato en este cuerpo.
+    #[test]
+    fn ventana_sin_utilization_no_inventa_cero() {
+        let body = r#"{
+            "five_hour": {},
+            "seven_day": { "utilization": 40.0, "resets_at": "2026-08-10T12:00:00Z" }
+        }"#;
+        let u = parse_usage_body(body).unwrap();
+        assert!(u.five_hour.is_none(), "sin utilization no hay ventana");
+        assert_eq!(u.seven_day.as_ref().unwrap().utilization, 40.0);
+    }
+
+    /// Si ninguna ventana trae `utilization`, no hay cupo que mostrar (y no
+    /// una fila de ceros inventados).
+    #[test]
+    fn sin_utilization_en_ninguna_ventana_es_error() {
+        let body = r#"{
+            "five_hour": {},
+            "seven_day": {},
+            "seven_day_opus": null
+        }"#;
+        assert!(parse_usage_body(body).is_err());
     }
 
     #[test]
