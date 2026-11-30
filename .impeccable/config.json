@@ -1,0 +1,35 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cream-palette",
+        "value": "*",
+        "files": [
+          "docs/demos/compartir/*.html"
+        ],
+        "createdAt": "2026-11-29T02:37:13.664Z",
+        "reason": "agent: #FDF8F3 es la superficie M3 Expressive de Atic (AGENTS.md, Diseno); no es un beige elegido por reflejo. Sin confirmacion explicita del usuario"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "docs/demos/compartir/celular-pantalla.html"
+        ],
+        "createdAt": "2026-11-29T02:37:13.678Z",
+        "reason": "agent: falso positivo; etiqueta absoluta con 10px/12px de margen sobre una superficie tactil"
+      },
+      {
+        "rule": "nested-cards",
+        "value": "*",
+        "files": [
+          "docs/demos/compartir/indicadores-de-control.html"
+        ],
+        "createdAt": "2026-11-29T15:37:35.572Z",
+        "reason": "agent: la página muestra pantallas de equipos (marcos) con indicadores flotantes encima; el anidado es el mock, no el diseño. Sin confirmación explícita del usuario"
+      }
+    ]
+  }
+}

@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>8 · Celular como cámara web — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .card h2{font-size:20px}
+  .lead{font-size:14px; color:var(--on-variant); max-width:72ch}
+  .phone{
+    position:relative; width:250px; height:520px; border-radius:34px; background:#101318;
+    padding:12px; border:1px solid var(--outline-var); margin:0 auto;
+  }
+  .phone .scr{position:relative; width:100%; height:330px; border-radius:22px; overflow:hidden; background:#0a0f18}
+  .phone .scr canvas{width:100%; height:100%; display:block}
+  .phone .notch{position:absolute; top:20px; left:50%; transform:translateX(-50%); width:88px; height:22px; border-radius:999px; background:#000; z-index:6}
+  .phone .flash{position:absolute; inset:12px 12px auto 12px; height:330px; border-radius:22px; background:#fff; opacity:0; pointer-events:none; z-index:5;
+    transition:opacity 120ms var(--ease-out)}
+  .phone .flash.go{opacity:0.9}
+  .focusbox{position:absolute; width:64px; height:64px; margin:-32px 0 0 -32px; border:2px solid #7cc4ff; border-radius:10px; z-index:6; pointer-events:none;
+    transition:opacity 220ms var(--ease-out)}
+  .notif{
+    margin-top:12px; border-radius:16px; background:#1c2330; color:#fff; padding:12px 14px;
+    font-size:13px; display:flex; gap:10px; align-items:center;
+  }
+  .notif button{min-height:40px; border-radius:999px; border:0; padding:8px 16px; font-weight:700; font-size:13px; cursor:pointer;
+    background:var(--error); color:#fff; transition:transform 120ms var(--ease-out)}
+  .notif button:active{transform:scale(0.96)}
+  .req{
+    position:absolute; inset:12px; z-index:10; display:flex; flex-direction:column; gap:10px; align-items:stretch; justify-content:center;
+    background:var(--scrim); border-radius:22px; padding:18px; text-align:center; color:#fff;
+    opacity:0; pointer-events:none; transition:opacity 220ms var(--ease-out);
+  }
+  .req.show{opacity:1; pointer-events:auto}
+  .req .row{display:flex; gap:8px}
+  .req .row button{flex:1; min-height:44px; border-radius:999px; border:0; font-weight:700; font-size:14px; cursor:pointer;
+    transition:transform 120ms var(--ease-out)}
+  .req .row button:active{transform:scale(0.96)}
+  .req .yes{background:var(--primary); color:#fff}
+  .req .no{background:rgba(255,255,255,0.16); color:#fff}
+  .pcwin{border-radius:18px; overflow:hidden; border:1px solid var(--outline-var); background:var(--surface-low); box-shadow:var(--shadow-2)}
+  .pcbar{display:flex; align-items:center; gap:8px; padding:10px 14px; background:var(--surface-c-high); font-size:13px; font-weight:700}
+  .pcbar .lights{display:flex; gap:6px}
+  .pcbar .lights i{width:11px; height:11px; border-radius:50%}
+  .pcview{position:relative; height:300px; background:#0a0f18; overflow:hidden}
+  .pcview canvas{width:100%; height:100%; display:block}
+  .rec{
+    position:absolute; top:12px; left:12px; z-index:5; display:inline-flex; align-items:center; gap:8px;
+    background:rgba(0,0,0,0.62); color:#fff; font-size:12.5px; font-weight:700;
+    padding:7px 14px; border-radius:999px;
+  }
+  .rec .blink{width:9px; height:9px; border-radius:50%; background:#ff5f57}
+  .pcview .empty{position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
+    color:#cdd6e4; font-size:13.5px; padding:20px}
+  .steps{list-style:none; margin:12px 0 0; padding:0; display:flex; flex-direction:column; gap:8px}
+  .steps li{display:flex; gap:10px; align-items:flex-start; font-size:13.5px}
+  .steps .st{flex:none; width:26px; height:26px; border-radius:50%; display:grid; place-items:center;
+    background:var(--surface-c-high); font-size:13px; font-weight:800}
+  .steps li.done .st{background:var(--tertiary-container); color:var(--on-tertiary-container)}
+  .where{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-top:10px}
+  @media (max-width:760px){.where{grid-template-columns:1fr}}
+  .where div{border:1px solid var(--outline-var); border-radius:16px; padding:14px; background:var(--surface-c-low)}
+  .where b{display:block; font-size:14px; margin-bottom:2px}
+  .where span{font-size:12.5px; color:var(--on-variant)}
+  .heat{display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px}
+  .thermo{flex:1; min-width:140px; height:12px; border-radius:999px; background:var(--surface-c-highest); overflow:hidden}
+  .thermo i{display:block; height:100%; width:30%; border-radius:999px; background:var(--tertiary);
+    transition:width 380ms var(--ease-out),background 380ms var(--ease-out)}
+  .tempval{font-size:13px; font-weight:700; font-variant-numeric:tabular-nums}
+  .honest{border-top:1px solid var(--outline-var); padding:14px 18px; font-size:13px; color:var(--on-variant)}
+  .honest b{color:var(--on-surface)}
+  .zoomval{font-size:13px; font-weight:700; font-variant-numeric:tabular-nums; min-width:44px}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>8 · Celular como cámara web</h1><div class="sub">El Pixel presta su cámara al PC · el PC pide, tú aceptas por sesión</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <p class="lead">El PC nunca enciende la cámara a escondidas: la pide, y tú la aceptas en el celular por esta sesión.
+  La vista previa es un patrón generado (nunca pide tu cámara real). Toca la imagen para enfocar, cambia de lente, haz zoom y mira cómo se calienta.</p>
+
+  <div class="grid2" style="margin-top:16px">
+    <div class="card">
+      <h2>Pixel de Chris · cámara</h2>
+      <p class="lede">Toca la imagen para enfocar. La orientación queda fija en horizontal para el PC.</p>
+      <div class="phone" aria-label="Pixel de Chris prestando su cámara (simulado)">
+        <div class="scr" id="scr" tabindex="0" role="application" aria-label="Vista previa simulada. Toca para enfocar.">
+          <div class="notch"></div>
+          <canvas id="cam" width="220" height="300"></canvas>
+          <div class="focusbox hidden" id="focusbox"></div>
+          <div class="flash" id="flash"></div>
+          <div class="req" id="req">
+            <p style="font-weight:700">El PC del taller pide tu cámara</p>
+            <p class="hint" style="color:#dbe2ef">Solo por esta sesión. Puedes parar cuando quieras.</p>
+            <div class="row">
+              <button class="yes" id="reqYes" type="button">Aceptar</button>
+              <button class="no" id="reqNo" type="button">Rechazar</button>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; margin-top:10px; justify-content:center">
+          <span class="tag warn">Horizontal fija</span>
+          <span class="tag info" id="lensTag">Trasera</span>
+          <span class="tag" id="resTag">720p</span>
+        </div>
+        <div class="notif" id="notif">
+          <span style="flex:1">Prestando cámara al PC · <b>toca Parar para cortar</b></span>
+          <button id="stopBtn" type="button">Parar</button>
+        </div>
+      </div>
+      <div class="divider"></div>
+      <div class="chiprow" role="group" aria-label="Lente">
+        <button class="chip" id="lensBack" aria-pressed="true" type="button">Trasera</button>
+        <button class="chip" id="lensFront" aria-pressed="false" type="button">Frontal</button>
+      </div>
+      <div class="chiprow" style="margin-top:8px" role="group" aria-label="Resolución">
+        <button class="chip" id="res720" aria-pressed="true" type="button">720p</button>
+        <button class="chip" id="res1080" aria-pressed="false" type="button">1080p</button>
+      </div>
+      <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-top:10px">
+        <button class="switch" id="flashSw" type="button" role="switch" aria-checked="false"><span class="track"><span class="thumb"></span></span>Flash</button>
+        <label for="zoom" style="font-size:13px; font-weight:600">Zoom</label>
+        <input type="range" id="zoom" min="1" max="4" step="0.5" value="1" style="width:130px" />
+        <span class="zoomval num" id="zoomVal">1×</span>
+      </div>
+      <div class="heat">
+        <span class="hint">Temperatura (simulada)</span>
+        <div class="thermo" aria-hidden="true"><i id="thermoBar"></i></div>
+        <span class="tempval num" id="tempVal">34 °C</span>
+        <button class="btn tonal small" id="coolBtn" type="button">Bajar a 720p30</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="pcwin">
+        <div class="pcbar"><span class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></span>
+          <span style="flex:1">Reunión de Atic — ventana de cámara</span>
+          <button class="chip" id="closeCam" type="button" style="min-height:36px; padding:4px 12px">Cerrar</button></div>
+        <div class="pcview">
+          <canvas id="pcCam" width="480" height="300"></canvas>
+          <span class="rec" id="recPill"><span class="blink"></span>Recibiendo cámara de Pixel de Chris</span>
+          <div class="empty hidden" id="camEmpty">Sin cámara: el Pixel no aceptó o cerraste la ventana.<br />Pídela de nuevo cuando quieras.</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
+        <h2>El consentimiento, paso a paso</h2>
+        <p class="lede">Maqueta del flujo real que pide el plan: el PC pide, el celular acepta por sesión.</p>
+        <ol class="steps">
+          <li id="st1"><span class="st">1</span><span>El PC del taller <b>pide</b> la cámara. Nada se enciende solo.</span></li>
+          <li id="st2"><span class="st">2</span><span>El Pixel muestra el pedido y <b>tú aceptas por esta sesión</b>.</span></li>
+          <li id="st3"><span class="st">3</span><span>Mientras presta, el celular muestra una <b>notificación persistente con «Parar»</b>.</span></li>
+        </ol>
+        <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn small" id="askBtn" type="button">Pedir cámara desde el PC</button>
+        </div>
+        <p class="hint" style="margin-top:10px">En Android 14+ el PC no puede encender la cámara a escondidas: exige un servicio visible. Si cierras la ventana del PC, se corta.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <h2>Dónde se ve</h2>
+    <p class="lede">Sin instalar nada en el sistema: la cámara sirve a Atic y, vía OBS, al resto.</p>
+    <div class="where">
+      <div><b>Atic · reuniones</b><span>Tu cámara del Pixel como pista de la reunión, con tu nombre.</span></div>
+      <div><b>OBS · fuente</b><span>La ventana sirve de fuente para grabar o mezclar.</span></div>
+      <div><b>Zoom · Meet · Teams</b><span>Vía OBS Virtual Camera. Cámara virtual propia solo si se instala (fase 6).</span></div>
+    </div>
+    <div class="honest" style="border:0; padding:14px 0 0"><b>Maqueta honesta.</b> Patrón generado con canvas, sin <span class="kbd">getUserMedia</span>: tu cámara real nunca se pide. 150–250 ms de latencia estimada, sin medir (plan, fase 5).</div>
+  </div>
+
+  <nav class="chiprow" style="margin-top:16px" aria-label="Seguir explorando">
+    <a class="chip" href="index.html">← Índice</a>
+    <a class="chip" href="celular-monitor.html">← Celular como monitor</a>
+    <a class="chip" href="celular-microfono.html">Siguiente: celular como micrófono →</a>
+  </nav>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var themeBtn = document.getElementById("themeBtn");
+  function syncT() { themeBtn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; }
+  themeBtn.addEventListener("click", function () { t.toggle(); syncT(); }); syncT();
+
+  var cam = document.getElementById("cam"), cx = cam.getContext("2d");
+  var pcCam = document.getElementById("pcCam"), px = pcCam.getContext("2d");
+  var scr = document.getElementById("scr");
+  var focusbox = document.getElementById("focusbox");
+  var flashEl = document.getElementById("flash");
+  var lensTag = document.getElementById("lensTag"), resTag = document.getElementById("resTag");
+  var recPill = document.getElementById("recPill"), camEmpty = document.getElementById("camEmpty");
+  var pcCanvas = pcCam;
+  var req = document.getElementById("req");
+
+  var lens = "back", res = "720p", zoom = 1, flash = false, streaming = true;
+  var frame = 0, temp = 34;
+
+  /* Patrón generado: nunca cámara real, nunca getUserMedia. */
+  function drawFrame(c, W, H, mirror) {
+    c.fillStyle = "#0e1626";
+    c.fillRect(0, 0, W, H);
+    var cx0 = W / 2 + Math.sin(frame / 22) * W * 0.18;
+    var cy0 = H * 0.42 + Math.cos(frame / 30) * H * 0.05;
+    c.fillStyle = lens === "back" ? "#274b7a" : "#3c5a3c";
+    c.beginPath(); c.arc(mirror ? W - cx0 : cx0, cy0, W * 0.32, 0, Math.PI * 2); c.fill();
+    c.fillStyle = "rgba(124,196,255,0.85)";
+    c.beginPath(); c.arc(mirror ? W - cx0 : cx0, cy0, W * 0.12, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = "rgba(255,255,255,0.35)"; c.lineWidth = 1;
+    for (var i = 1; i < 5; i++) { c.beginPath(); c.moveTo(0, (H / 5) * i); c.lineTo(W, (H / 5) * i); c.stroke(); }
+    c.save();
+    c.translate(W / 2, H / 2); c.scale(zoom, zoom); c.translate(-W / 2, -H / 2);
+    c.strokeStyle = "rgba(255,255,255,0.5)"; c.lineWidth = 1;
+    c.strokeRect(10, 10, W - 20, H - 20);
+    c.restore();
+    c.fillStyle = "rgba(255,255,255,0.92)"; c.font = "bold 12px sans-serif";
+    c.fillText((lens === "back" ? "trasera" : "frontal · espejo") + " · " + res, 10, 18);
+    c.font = "10px sans-serif"; c.fillStyle = "rgba(255,255,255,0.65)";
+    c.fillText("patrón generado · sin cámara real", 10, H - 10);
+  }
+  function tick() {
+    frame++;
+    if (streaming) {
+      drawFrame(cx, cam.width, cam.height, lens === "front");
+      if (frame % 2 === 0) drawFrame(px, pcCam.width, pcCam.height, lens === "front");
+    }
+    /* calor simulado: 1080p calienta, 720p enfría */
+    var target = res === "1080p" ? 41 : 34;
+    temp += (target - temp) * 0.02;
+    syncTemp();
+  }
+  var timer = setInterval(tick, 66); /* ~15 cps basta para la maqueta */
+  if (Compartir.reducedMotion) { clearInterval(timer); drawFrame(cx, cam.width, cam.height, false); }
+
+  /* enfoque al tocar */
+  scr.addEventListener("pointerdown", function (ev) {
+    if (!streaming) return;
+    var r = scr.getBoundingClientRect();
+    focusbox.style.left = (ev.clientX - r.left) + "px";
+    focusbox.style.top = (ev.clientY - r.top) + "px";
+    focusbox.classList.remove("hidden");
+    focusbox.style.opacity = "1";
+    setTimeout(function () { focusbox.style.opacity = "0"; }, 1200);
+    if (flash) { flashEl.classList.add("go"); setTimeout(function () { flashEl.classList.remove("go"); }, 180); }
+    Compartir.toast("Enfocando aquí" + (flash ? " · con flash" : ""));
+  });
+
+  /* lente y resolución */
+  var lensBack = document.getElementById("lensBack"), lensFront = document.getElementById("lensFront");
+  function setLens(l) {
+    lens = l;
+    lensBack.setAttribute("aria-pressed", String(l === "back"));
+    lensFront.setAttribute("aria-pressed", String(l === "front"));
+    lensTag.textContent = l === "back" ? "Trasera" : "Frontal";
+    Compartir.toast(l === "back" ? "Cámara trasera" : "Cámara frontal (imagen espejada)");
+  }
+  lensBack.addEventListener("click", function () { setLens("back"); });
+  lensFront.addEventListener("click", function () { setLens("front"); });
+  var res720 = document.getElementById("res720"), res1080 = document.getElementById("res1080");
+  function setRes(r) {
+    res = r;
+    res720.setAttribute("aria-pressed", String(r === "720p"));
+    res1080.setAttribute("aria-pressed", String(r === "1080p"));
+    resTag.textContent = r;
+    Compartir.toast(r === "720p" ? "720p: liviana y fresca" : "1080p: más nítida, más calor");
+  }
+  res720.addEventListener("click", function () { setRes("720p"); });
+  res1080.addEventListener("click", function () { setRes("1080p"); });
+
+  var flashSw = document.getElementById("flashSw");
+  flashSw.addEventListener("click", function () {
+    flash = !flash;
+    flashSw.setAttribute("aria-checked", String(flash));
+  });
+  var zoomEl = document.getElementById("zoom"), zoomVal = document.getElementById("zoomVal");
+  zoomEl.addEventListener("input", function () {
+    zoom = parseFloat(zoomEl.value);
+    zoomVal.textContent = String(zoom).replace(".", ",") + "×";
+  });
+
+  /* temperatura */
+  var thermoBar = document.getElementById("thermoBar"), tempVal = document.getElementById("tempVal");
+  function syncTemp() {
+    tempVal.textContent = Math.round(temp) + " °C";
+    var k = Math.min(1, Math.max(0, (temp - 30) / 15));
+    thermoBar.style.width = Math.round(20 + k * 80) + "%";
+    thermoBar.style.background = temp > 39 ? "var(--error)" : (temp > 36 ? "var(--tertiary2)" : "var(--tertiary)");
+  }
+  syncTemp();
+  document.getElementById("coolBtn").addEventListener("click", function () {
+    setRes("720p"); temp = Math.min(temp, 36);
+    Compartir.toast("A 720p30: baja el calor y cuida la batería");
+  });
+
+  /* consentimiento + parar + cerrar */
+  var st1 = document.getElementById("st1"), st2 = document.getElementById("st2"), st3 = document.getElementById("st3");
+  function mark(el, done) { el.classList.toggle("done", !!done); }
+  function startStream() {
+    streaming = true;
+    pcCanvas.classList.remove("hidden"); recPill.classList.remove("hidden"); camEmpty.classList.add("hidden");
+    mark(st1, true); mark(st2, true); mark(st3, true);
+  }
+  function stopStream(msg) {
+    streaming = false;
+    pcCanvas.classList.add("hidden"); recPill.classList.add("hidden"); camEmpty.classList.remove("hidden");
+    mark(st3, false);
+    Compartir.toast(msg);
+  }
+  document.getElementById("askBtn").addEventListener("click", function () {
+    mark(st1, true); mark(st2, false);
+    req.classList.add("show");
+    Compartir.toast("Pedido enviado al Pixel: míralo aceptar");
+  });
+  document.getElementById("reqYes").addEventListener("click", function () {
+    req.classList.remove("show"); startStream();
+    Compartir.toast("Aceptada por esta sesión");
+  });
+  document.getElementById("reqNo").addEventListener("click", function () {
+    req.classList.remove("show"); stopStream("El Pixel rechazó: el PC se queda sin cámara");
+  });
+  document.getElementById("stopBtn").addEventListener("click", function () {
+    stopStream("Cámara detenida desde el Pixel");
+  });
+  document.getElementById("closeCam").addEventListener("click", function () {
+    stopStream("Ventana cerrada: se cortó la cámara");
+  });
+  startStream();
+})();
+</script>
+</body>
+</html>

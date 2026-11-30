@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>1 · Celular como pantalla de verdad — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .modes{display:flex; gap:8px; flex-wrap:wrap; margin:16px 0}
+  .pcwin{border-radius:18px; overflow:hidden; border:1px solid var(--outline-var); background:var(--surface-low); box-shadow:var(--shadow-2)}
+  .pcbar{display:flex; align-items:center; gap:8px; padding:10px 14px; background:var(--surface-c-high); font-size:13px; font-weight:700}
+  .pcbar .lights{display:flex; gap:6px}
+  .pcbar .lights i{width:11px; height:11px; border-radius:50%}
+  .desk{display:grid; grid-template-columns:1fr 300px; gap:0}
+  @media (max-width:760px){.desk{grid-template-columns:1fr}}
+  .pcside{padding:22px; background:var(--surface-c-low)}
+  .pcside .file{border:1px dashed var(--outline); border-radius:12px; padding:12px; font-size:13px; color:var(--on-variant); background:var(--surface-low)}
+  .phonewrap{padding:22px; display:flex; justify-content:center; background:var(--surface-c-low); border-left:1px solid var(--outline-var)}
+  @media (max-width:760px){.phonewrap{border-left:0; border-top:1px solid var(--outline-var)}}
+  .phone{
+    position:relative; width:236px; height:500px; border-radius:34px; background:#0c0c10; padding:12px;
+    box-shadow:var(--shadow-3); border:1px solid var(--outline-var);
+  }
+  .phone .scr{
+    position:relative; width:100%; height:100%; border-radius:24px; overflow:hidden; cursor:none;
+    background:linear-gradient(180deg,#1d3a6e,#0e1c38 55%,#0a1428);
+  }
+  .phone .notch{position:absolute; top:10px; left:50%; transform:translateX(-50%); width:88px; height:22px; border-radius:999px; background:#000; z-index:5}
+  .android{position:absolute; inset:0; padding:40px 14px 14px; color:#fff}
+  .android .clock{font-size:30px; font-weight:700; letter-spacing:-0.02em}
+  .android .date{font-size:12px; opacity:0.75; margin-bottom:12px}
+  .appgrid{display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-top:10px}
+  .appgrid .a{aspect-ratio:1; border-radius:14px; display:grid; place-items:center; font-size:11px; font-weight:700; color:#10243f}
+  .note{margin-top:12px; background:rgba(255,255,255,0.94); color:#17202b; border-radius:14px; padding:10px 12px; font-size:13px; min-height:76px}
+  .note.focus{outline:3px solid var(--primary); outline-offset:1px}
+  .note .caret{display:inline-block; width:2px; height:15px; background:var(--primary); vertical-align:-2px; animation:blink 1s steps(2) infinite}
+  @keyframes blink{50%{opacity:0}}
+  #pcPointer{position:absolute; z-index:20; pointer-events:none; width:20px; height:20px; margin:-2px 0 0 -1px;
+    filter:drop-shadow(0 1px 2px rgba(0,0,0,0.5)); transition:opacity 120ms ease-out}
+  .fps{position:absolute; right:8px; bottom:8px; z-index:6; font-size:11px; font-weight:700; color:#fff;
+    background:rgba(0,0,0,0.55); border-radius:999px; padding:3px 9px; font-variant-numeric:tabular-nums}
+  .strip{display:flex; gap:0; align-items:stretch; padding:26px; overflow-x:auto}
+  .strip .pc{
+    flex:0 0 420px; height:250px; border-radius:16px; background:linear-gradient(160deg,#2b3a55,#141c2e);
+    border:1px solid var(--outline-var); position:relative; color:#fff; padding:14px; font-size:13px; font-weight:600;
+  }
+  .strip .gap{flex:0 0 26px; position:relative}
+  .strip .gap::after{content:""; position:absolute; inset:20px 12px; border-radius:8px; border:2px dashed var(--outline)}
+  .strip .ext{flex:0 0 120px; height:250px; border-radius:16px; overflow:hidden; position:relative;
+    background:linear-gradient(180deg,#1d3a6e,#0a1428); border:2px solid var(--outline); color:#fff}
+  .strip .ext.hot{border-color:var(--primary); box-shadow:0 0 0 4px var(--primary-container)}
+  .pad{display:grid; grid-template-columns:220px 1fr; gap:16px; padding:22px}
+  @media (max-width:760px){.pad{grid-template-columns:1fr}}
+  .trackpad{height:220px; border-radius:20px; background:var(--surface-c-high); border:1px solid var(--outline-var);
+    position:relative; cursor:none; overflow:hidden; touch-action:none}
+  .trackpad .finger{position:absolute; width:34px; height:34px; border-radius:50%; background:var(--primary-container);
+    border:2px solid var(--primary); margin:-17px 0 0 -17px; pointer-events:none}
+  .pcmini{height:220px; border-radius:20px; background:linear-gradient(160deg,#2b3a55,#141c2e); position:relative; overflow:hidden; color:#fff}
+  .legend{display:flex; gap:8px; flex-wrap:wrap; margin-top:12px}
+  kbd.kbd{cursor:default}
+  .hidden{display:none !important}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>1 · Celular como pantalla de verdad</h1><div class="sub">Pixel de Chris controlado desde el PC · puntero local a 60 Hz sobre video</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <div class="modes chiprow" role="tablist" aria-label="Modos">
+    <button class="chip" role="tab" aria-selected="true" data-mode="ventana" type="button">Ventana en el PC</button>
+    <button class="chip" role="tab" aria-selected="false" data-mode="extra" type="button">Segunda pantalla</button>
+    <button class="chip" role="tab" aria-selected="false" data-mode="pad" type="button">Al revés: celular trackpad</button>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="pill-ind on" id="ctrlPill"><span class="dot"></span><span id="ctrlTxt">El teclado y el mouse del PC están en el Pixel</span></span>
+      <button class="switch" id="ctrlSw" type="button" role="switch" aria-checked="true"><span class="track"><span class="thumb"></span></span>Control del PC</button>
+      <span class="hint">Prueba: mueve el mouse sobre el celular, haz clic, y escribe con tu teclado.</span>
+    </div>
+  </div>
+
+  <!-- MODO VENTANA -->
+  <section class="stage" id="m-ventana" role="tabpanel" aria-label="Ventana en el PC">
+    <div class="toolbar">
+      <span class="tag ok">Video 720p · 28 cps</span>
+      <span class="tag info">Puntero local · 60 Hz</span>
+      <span class="hint">El puntero celeste lo dibuja el PC: sigue fluido aunque el video baje cuadros.</span>
+    </div>
+    <div class="pcwin">
+      <div class="pcbar"><span class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></span>
+        Escritorio del PC — ventana «Pixel de Chris»</div>
+      <div class="desk">
+        <div class="pcside">
+          <p style="font-weight:700;margin-bottom:6px">Documento en el PC</p>
+          <p class="hint" style="margin-bottom:10px">Lo que escribas con <span class="kbd">Tab</span> pasa al celular. <span class="kbd">Esc</span> devuelve el control al PC.</p>
+          <div class="file">Informe-taller.txt — «…y el repuesto llega el jueves.»</div>
+          <div class="legend"><span class="tag" id="focusTag">Foco: PC</span></div>
+        </div>
+        <div class="phonewrap">
+          <div class="phone" aria-label="Pixel de Chris (simulado)">
+            <div class="scr" id="scr" tabindex="0" role="application" aria-label="Pantalla del Pixel. Usa el mouse y el teclado.">
+              <div class="notch"></div>
+              <div class="android">
+                <div class="clock num" id="clock">09:41</div>
+                <div class="date">sáb 28 de nov</div>
+                <div class="appgrid" id="apps"></div>
+                <div class="note" id="note" aria-live="polite"><b>Nota del Pixel</b><br><span id="noteTxt">Comprar cable USB-C </span><span class="caret" id="caret"></span></div>
+              </div>
+              <svg id="pcPointer" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="#7cc4ff" stroke="#062e6f" stroke-width="1.6"/></svg>
+              <span class="fps num" id="fps">28 cps · 640 kb/s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODO SEGUNDA PANTALLA -->
+  <section class="stage hidden" id="m-extra" role="tabpanel" aria-label="Segunda pantalla">
+    <div class="toolbar"><span class="tag info">El cursor cruza el borde derecho y aparece en el Pixel</span>
+      <span class="hint">Arrastra el cursor de prueba (o tu mouse) hacia la franja del Pixel.</span></div>
+    <div class="strip" id="strip">
+      <div class="pc">PC del taller<span class="hint" style="display:block;color:#cdd6e4">1680 × 1050 · borde derecho activo</span></div>
+      <div class="gap"></div>
+      <div class="ext" id="ext"><div style="padding:12px 8px;font-size:11px;font-weight:700">Pixel<br><span style="font-weight:400;opacity:0.7">pantalla extra</span></div>
+        <div class="appgrid" style="padding:0 10px" id="apps2"></div></div>
+    </div>
+    <div style="padding:14px 18px;border-top:1px solid var(--outline-var);display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="btn tonal small" id="probeBtn" type="button">Mover cursor de prueba al Pixel</button>
+      <span class="hint">El cursor de prueba muestra por dónde entraría el tuyo; entra por el punto exacto del borde.</span>
+      <svg id="probe" class="ghost-cursor" viewBox="0 0 24 24" width="22" height="22" style="color:var(--primary)"><path d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="currentColor"/></svg>
+    </div>
+  </section>
+
+  <!-- MODO TRACKPAD -->
+  <section class="stage hidden" id="m-pad" role="tabpanel" aria-label="Celular como trackpad">
+    <div class="toolbar"><span class="tag warn">Inverso: el Pixel maneja el PC</span>
+      <span class="hint">Arrastra en el pad: el punto se mueve en el PC. Doble toque = clic.</span></div>
+    <div class="pad">
+      <div>
+        <div class="trackpad" id="trackpad" tabindex="0" aria-label="Trackpad del Pixel. Arrastra para mover el cursor del PC.">
+          <div style="position:absolute;top:10px;left:12px;font-size:12px;font-weight:700;color:var(--on-variant)">Pixel · trackpad</div>
+          <div class="finger hidden" id="finger"></div>
+        </div>
+        <div class="legend"><span class="tag" id="padTag">Sin contacto</span>
+          <button class="btn ghost small" id="tapBtn" type="button">Toque (clic)</button></div>
+      </div>
+      <div class="pcmini" id="pcmini"><div style="padding:12px;font-size:13px;font-weight:700">PC del taller</div>
+        <svg id="remoteCursor" viewBox="0 0 24 24" width="22" height="22" style="position:absolute;left:60px;top:80px"><path d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="#fff" stroke="#333" stroke-width="1.4"/></svg>
+      </div>
+    </div>
+  </section>
+
+  <p class="hint" style="margin-top:14px">Teclas: <span class="kbd">1</span><span class="kbd">2</span><span class="kbd">3</span> cambian de modo · <span class="kbd">Esc</span> devuelve el control al PC.</p>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  function syncT() { btn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; }
+  btn.addEventListener("click", function () { t.toggle(); syncT(); }); syncT();
+
+  /* Iconos de apps falsos */
+  var cols = ["#c2e7ff", "#c4eed0", "#ffe08d", "#ffdad6", "#d3e3fd", "#e3dfe9", "#c2e7ff", "#c4eed0"];
+  ["apps", "apps2"].forEach(function (id) {
+    var g = document.getElementById(id);
+    if (!g) return;
+    cols.forEach(function (c, i) {
+      var d = document.createElement("div");
+      d.className = "a"; d.style.background = c; d.textContent = "App" + (i + 1);
+      g.appendChild(d);
+    });
+  });
+  var clock = document.getElementById("clock");
+  function tick() {
+    var d = new Date();
+    clock.textContent = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+  tick(); setInterval(tick, 20000);
+
+  /* Modos */
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  var panes = { ventana: document.getElementById("m-ventana"), extra: document.getElementById("m-extra"), pad: document.getElementById("m-pad") };
+  function setMode(m) {
+    tabs.forEach(function (b) {
+      var on = b.dataset.mode === m;
+      b.setAttribute("aria-pressed", String(on));
+      b.setAttribute("aria-selected", String(on));
+      b.style.background = on ? "var(--primary-container)" : "";
+    });
+    Object.keys(panes).forEach(function (k) { panes[k].classList.toggle("hidden", k !== m); });
+  }
+  tabs.forEach(function (b) { b.addEventListener("click", function () { setMode(b.dataset.mode); }); });
+
+  /* Control PC <-> Pixel */
+  var control = true;
+  var pill = document.getElementById("ctrlPill"), ctrlTxt = document.getElementById("ctrlTxt");
+  var sw = document.getElementById("ctrlSw");
+  var focusTag = document.getElementById("focusTag");
+  function syncCtrl() {
+    sw.setAttribute("aria-checked", String(control));
+    pill.classList.toggle("on", control);
+    ctrlTxt.textContent = control ? "El teclado y el mouse del PC están en el Pixel" : "Control en el PC — el Pixel solo muestra video";
+    focusTag.textContent = control ? "Foco: Pixel (teclado del PC)" : "Foco: PC";
+    focusTag.className = "tag " + (control ? "info" : "");
+  }
+  sw.addEventListener("click", function () { control = !control; syncCtrl(); Compartir.toast(control ? "Controlando el Pixel desde el PC" : "Control devuelto al PC"); });
+  syncCtrl();
+
+  /* Puntero local sobre el video + toques */
+  var scr = document.getElementById("scr");
+  var ptr = document.getElementById("pcPointer");
+  var note = document.getElementById("note"), noteTxt = document.getElementById("noteTxt");
+  var fps = document.getElementById("fps");
+  var inScr = false;
+  scr.addEventListener("pointerenter", function () { inScr = true; ptr.style.opacity = "1"; });
+  scr.addEventListener("pointerleave", function () { inScr = false; ptr.style.opacity = "0"; note.classList.remove("focus"); });
+  scr.addEventListener("pointermove", function (ev) {
+    var r = scr.getBoundingClientRect();
+    ptr.style.transform = "translate(" + (ev.clientX - r.left) + "px," + (ev.clientY - r.top) + "px)";
+  });
+  ptr.style.opacity = "0";
+  scr.addEventListener("pointerdown", function (ev) {
+    if (!control) { Compartir.toast("Activa «Control del PC» para tocar el Pixel"); return; }
+    var r = scr.getBoundingClientRect();
+    Compartir.tapWave(scr, ev.clientX - r.left, ev.clientY - r.top);
+    note.classList.add("focus");
+    scr.focus();
+  });
+  /* El teclado del PC escribe en la nota del celular */
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") { if (control) { control = false; syncCtrl(); } return; }
+    if (ev.key === "1") setMode("ventana");
+    if (ev.key === "2") setMode("extra");
+    if (ev.key === "3") setMode("pad");
+    if (!control || panes.ventana.classList.contains("hidden")) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.key.length === 1) { noteTxt.textContent += ev.key; note.classList.add("focus"); ev.preventDefault(); }
+    else if (ev.key === "Backspace") { noteTxt.textContent = noteTxt.textContent.slice(0, -1); ev.preventDefault(); }
+    else if (ev.key === "Enter") { noteTxt.textContent += " "; ev.preventDefault(); }
+  });
+  /* fps simulado que respira */
+  var f = 28, kb = 640;
+  setInterval(function () {
+    f = Math.round(24 + Math.random() * 8); kb = Math.round(520 + Math.random() * 320);
+    fps.textContent = f + " cps · " + kb + " kb/s";
+  }, 1500);
+
+  /* Segunda pantalla: cursor de prueba */
+  var probe = document.getElementById("probe"), ext = document.getElementById("ext"), strip = document.getElementById("m-extra");
+  var probeBtn = document.getElementById("probeBtn");
+  probe.style.left = "60px"; probe.style.top = "120px";
+  function moveProbe(x, y) { probe.style.transform = "translate(" + x + "px," + y + "px)"; }
+  moveProbe(60, 60);
+  probeBtn.addEventListener("click", function () {
+    var r = strip.getBoundingClientRect(), e = ext.getBoundingClientRect();
+    var x = e.left - r.left + 40, y = e.top - r.top + 90;
+    if (!Compartir.reducedMotion) {
+      var sx = 60, sy = 60, t0 = null;
+      function anim(now) {
+        if (!t0) t0 = now;
+        var k = Math.min(1, (now - t0) / 700);
+        var e2 = 1 - Math.pow(1 - k, 3);
+        moveProbe(sx + (x - sx) * e2, sy + (y - sy) * e2);
+        if (k < 1) requestAnimationFrame(anim);
+        else { ext.classList.add("hot"); setTimeout(function () { ext.classList.remove("hot"); }, 900); }
+      }
+      requestAnimationFrame(anim);
+    } else { moveProbe(x, y); ext.classList.add("hot"); setTimeout(function () { ext.classList.remove("hot"); }, 900); }
+    Compartir.toast("El cursor entra al Pixel por ese punto del borde");
+  });
+
+  /* Trackpad inverso */
+  var pad = document.getElementById("trackpad"), finger = document.getElementById("finger");
+  var rc = document.getElementById("remoteCursor"), pcmini = document.getElementById("pcmini");
+  var padTag = document.getElementById("padTag");
+  var rx = 60, ry = 80;
+  function drawRemote() { rc.style.left = rx + "px"; rc.style.top = ry + "px"; }
+  drawRemote();
+  pad.addEventListener("pointerdown", function (ev) {
+    try { pad.setPointerCapture(ev.pointerId); } catch (e) {}
+    finger.classList.remove("hidden");
+    movePad(ev);
+  });
+  pad.addEventListener("pointermove", function (ev) { if (!finger.classList.contains("hidden")) movePad(ev); });
+  function endPad() {
+    finger.classList.add("hidden");
+    padTag.textContent = "Sin contacto"; padTag.className = "tag";
+  }
+  pad.addEventListener("pointerup", endPad);
+  pad.addEventListener("pointercancel", endPad);
+  function movePad(ev) {
+    var r = pad.getBoundingClientRect();
+    var fx = ev.clientX - r.left, fy = ev.clientY - r.top;
+    finger.style.left = fx + "px"; finger.style.top = fy + "px";
+    var pr = pcmini.getBoundingClientRect();
+    rx = Math.max(0, Math.min(pr.width - 24, (fx / r.width) * pr.width));
+    ry = Math.max(30, Math.min(pr.height - 24, (fy / r.height) * pr.height));
+    drawRemote();
+    padTag.textContent = "Moviendo el cursor del PC"; padTag.className = "tag info";
+  }
+  document.getElementById("tapBtn").addEventListener("click", function () {
+    Compartir.ripple(pcmini, rx + 4, ry + 4);
+    Compartir.toast("Clic en el PC desde el Pixel");
+  });
+})();
+</script>
+</body>
+</html>

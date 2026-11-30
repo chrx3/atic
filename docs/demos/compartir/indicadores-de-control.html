@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>10 · Indicadores de control — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  /* ——— Arena de dos pantallas ——— */
+  .arena{position:relative; display:grid; grid-template-columns:1fr 44px 1fr; gap:0;
+    padding:26px 22px 20px; min-height:360px; cursor:none; overflow:hidden}
+  @media (max-width:760px){.arena{grid-template-columns:1fr; gap:14px; cursor:auto}}
+  .screenbox{position:relative; border-radius:20px; border:2.5px solid var(--outline);
+    background:var(--surface-low); min-height:280px; padding:14px 14px 56px; overflow:hidden;
+    box-shadow:var(--shadow-1)}
+  .screenbox h2{font-size:15px; display:flex; gap:8px; align-items:center}
+  .screenbox .res{font-size:12px; color:var(--on-variant); margin:2px 0 8px}
+  .screenbox .fake{border-top:1px solid var(--outline-var); padding:10px 2px 0;
+    font-size:12.5px; color:var(--on-variant)}
+  .seam{position:relative; display:grid; place-items:center; color:var(--on-variant);
+    font-size:11px; font-weight:800}
+  .seam::before{content:""; position:absolute; top:14px; bottom:14px; left:50%; width:2px;
+    background:var(--outline-var); border-radius:2px}
+  .seam span{position:relative; background:var(--surface-c-low); border:1px solid var(--outline-var);
+    border-radius:999px; padding:4px 10px}
+  @media (max-width:760px){.seam{display:none}}
+
+  /* Cursor de la demo */
+  #cursor{position:absolute; z-index:40; width:24px; height:24px; margin:-3px 0 0 -2px;
+    pointer-events:none; will-change:transform}
+
+  /* Capas del overlay (todo pointer-events:none: el overlay real no recibe clics) */
+  .ovl{position:absolute; inset:0; pointer-events:none; z-index:10}
+  .frame{position:absolute; inset:8px; border-radius:16px; border:0 solid transparent; opacity:0;
+    transition:opacity 160ms var(--ease-out)}
+  .frame.show{opacity:1}
+  .frame.mac{border:7px solid var(--primary-container); box-shadow:inset 0 0 0 1.5px var(--primary)}
+  .frame.pc{border:7px solid var(--tertiary-container); box-shadow:inset 0 0 0 1.5px var(--tertiary)}
+  .frame .corner{position:absolute; width:14px; height:14px; border-radius:50%}
+  .frame.mac .corner{background:var(--primary)}
+  .frame.pc .corner{background:var(--tertiary)}
+  .frame .c1{top:-9px; left:-9px}.frame .c2{top:-9px; right:-9px}
+  .frame .c3{bottom:-9px; left:-9px}.frame .c4{bottom:-9px; right:-9px}
+  .frame.spin-once .corner{animation:spinpop 900ms var(--ease-out) 1}
+  @keyframes spinpop{0%{transform:scale(0) rotate(0)}55%{transform:scale(1.5) rotate(180deg)}100%{transform:scale(1) rotate(360deg)}}
+
+  /* Ola en el borde: barra ondulada pegada al canto */
+  .wave{position:absolute; top:10px; bottom:10px; width:12px; border-radius:8px; opacity:0;
+    transition:opacity 180ms var(--ease-out)}
+  .screenbox.left .wave{right:6px}
+  .screenbox.right .wave{left:6px}
+  .wave.show{opacity:1}
+  .wave svg{display:block; width:100%; height:100%}
+  .wave.spike svg{animation:wspike 700ms var(--ease-spring)}
+  @keyframes wspike{0%{transform:scaleY(0.35)}45%{transform:scaleY(1.35)}70%{transform:scaleY(0.92)}100%{transform:scaleY(1)}}
+
+  /* Galleta que asoma en el punto de cruce */
+  .cookie{position:absolute; width:58px; height:58px; margin:-29px 0 0 -29px; z-index:12;
+    display:grid; place-items:center; font-size:22px; font-weight:800; color:var(--on-primary-container);
+    background:var(--primary-container); border:2px solid var(--primary);
+    border-radius:50%; transform:scale(0); opacity:0}
+  .screenbox.right .cookie{color:var(--on-tertiary-container); background:var(--tertiary-container);
+    border-color:var(--tertiary)}
+  .cookie.pop{animation:cookiepop 640ms var(--ease-spring) forwards}
+  @keyframes cookiepop{
+    0%{transform:scale(0); opacity:0; border-radius:50%}
+    45%{transform:scale(1.18); opacity:1; border-radius:38% 62% 55% 45% / 48% 42% 58% 52%}
+    70%{transform:scale(0.96); opacity:1; border-radius:42% 58% 48% 52% / 55% 45% 55% 45%}
+    100%{transform:scale(1); opacity:1; border-radius:40% 60% 52% 48% / 52% 46% 54% 48%}
+  }
+  .cookie.leave{transition:transform 200ms var(--ease-in),opacity 200ms var(--ease-in); transform:scale(0); opacity:0}
+
+  /* Isla de control arriba al centro */
+  .island{position:absolute; top:10px; left:50%; transform:translate(-50%,-140%); z-index:14;
+    display:flex; align-items:center; gap:8px; max-width:92%;
+    background:var(--surface-c-high); border:1px solid var(--outline-var); border-radius:999px;
+    padding:8px 14px; font-size:12.5px; font-weight:700; box-shadow:var(--shadow-2);
+    transition:transform 300ms var(--ease-spring)}
+  .island.show{transform:translate(-50%,0)}
+  .island .mdot{width:12px; height:12px; border-radius:4px; flex:none; background:var(--primary);
+    transition:border-radius 220ms var(--ease-spring),transform 220ms var(--ease-spring)}
+  .screenbox.right .island .mdot{background:var(--tertiary)}
+  .island.shrink .mdot{border-radius:50%; transform:scale(0.8)}
+  .island kbd{font-family:var(--mono); font-size:11px}
+
+  /* Asa en el borde */
+  .handle{position:absolute; top:50%; width:26px; height:64px; margin-top:-32px; z-index:12;
+    display:grid; place-items:center; font-size:15px; color:var(--on-primary-container);
+    background:var(--primary-container); border:1.5px solid var(--primary); opacity:0;
+    transition:opacity 180ms var(--ease-out),height 220ms var(--ease-spring)}
+  .screenbox.left .handle{right:0; border-radius:12px 0 0 12px; border-right:0}
+  .screenbox.right .handle{left:0; border-radius:0 12px 12px 0; border-left:0}
+  .screenbox.right .handle{color:var(--on-tertiary-container); background:var(--tertiary-container);
+    border-color:var(--tertiary)}
+  .handle.show{opacity:1}
+  .handle.open{height:96px}
+  .handlebanner{position:absolute; top:50%; transform:translateY(-50%); z-index:13;
+    background:var(--surface-c-high); border:1px solid var(--outline-var); border-radius:14px;
+    padding:10px 14px; font-size:12.5px; font-weight:600; box-shadow:var(--shadow-2);
+    opacity:0; transition:opacity 160ms var(--ease-out); max-width:70%}
+  .screenbox.left .handlebanner{right:30px}
+  .screenbox.right .handlebanner{left:30px}
+  .handlebanner.show{opacity:1}
+
+  /* Persistente genérico: esquina o línea inferior */
+  .persist{position:absolute; z-index:11; display:none; align-items:center; gap:8px;
+    font-size:12.5px; font-weight:700}
+  .persist.show{display:inline-flex}
+  .persist.cornertag{top:10px; right:10px; padding:6px 12px 6px 6px; border-radius:999px;
+    background:var(--primary-container); color:var(--on-primary-container);
+    border:1.5px solid var(--primary)}
+  .screenbox.right .persist.cornertag{background:var(--tertiary-container);
+    color:var(--on-tertiary-container); border-color:var(--tertiary)}
+  .persist.cornerblob{top:8px; right:8px; width:34px; height:34px; padding:0;
+    border-radius:42% 58% 52% 48% / 52% 46% 54% 48%; display:none;
+    align-items:center; justify-content:center; font-size:16px;
+    background:var(--primary-container); border:2px solid var(--primary)}
+  .screenbox.right .persist.cornerblob{background:var(--tertiary-container); border-color:var(--tertiary)}
+  .persist.cornerblob.show{display:flex}
+  .persist.bottomline{left:12px; right:12px; bottom:10px; padding:8px 12px; border-radius:12px;
+    background:var(--surface-c-high); border:1px solid var(--outline-var); color:var(--on-surface)}
+  .persist .sdot{width:10px; height:10px; border-radius:50%; flex:none; background:var(--primary)}
+  .screenbox.right .persist .sdot{background:var(--tertiary)}
+
+  /* Destello corto del cruce */
+  .flash{position:absolute; top:8px; bottom:8px; width:14px; border-radius:9px; opacity:0; z-index:11}
+  .screenbox.left .flash{right:4px; background:var(--primary)}
+  .screenbox.right .flash{left:4px; background:var(--tertiary)}
+  .flash.go{animation:flashgo 380ms var(--ease-out)}
+  @keyframes flashgo{0%{opacity:0.9}100%{opacity:0}}
+
+  /* Selector de propuestas */
+  .props{display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin-top:12px}
+  .prop{display:flex; gap:8px; align-items:flex-start; text-align:left; border:1.5px solid var(--outline-var);
+    background:var(--surface-c-low); border-radius:14px; padding:10px 12px; cursor:pointer;
+    font-size:13px; font-weight:600; min-height:44px;
+    transition:border-color 120ms var(--ease-out),background 120ms var(--ease-out),transform 120ms var(--ease-out)}
+  .prop:hover{background:var(--surface-c-high)}
+  .prop:active{transform:scale(0.98)}
+  .prop[aria-pressed="true"]{border-color:var(--primary); background:var(--primary-container);
+    color:var(--on-primary-container)}
+  .prop small{display:block; font-weight:400; font-size:11.5px; opacity:0.85}
+  .prop .key{flex:none; width:24px; height:24px; border-radius:8px; display:grid; place-items:center;
+    background:var(--surface-c-highest); font-size:13px; font-weight:800}
+
+  .pdesc{border-left:4px solid var(--primary); padding-left:14px; margin:16px 0}
+  .pdesc h3{font-size:16px; margin-bottom:4px}
+  .pdesc p{font-size:13.5px; color:var(--on-variant); margin-bottom:6px}
+  .pdesc code{font-family:var(--mono); font-size:12px}
+  .cards6{display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin-top:14px}
+  .mini{border-radius:18px; border:1px solid var(--outline-var); background:var(--surface-low); padding:14px}
+  .mini h3{margin:0 0 2px; font-size:14px}
+  .mini p{font-size:12.5px; color:var(--on-variant); margin-bottom:10px}
+  table.cost{width:100%; border-collapse:collapse; font-size:12.5px; margin-top:10px}
+  table.cost th,table.cost td{text-align:left; padding:8px 10px; border-bottom:1px solid var(--outline-var);
+    vertical-align:top}
+  table.cost th{font-size:12px; color:var(--on-variant)}
+  table.cost code{font-family:var(--mono); font-size:11.5px}
+  .rec{border:1.5px solid var(--tertiary); border-radius:18px; padding:16px; background:var(--surface-low)}
+  .rec h3{font-size:15px; margin-bottom:6px}
+  .slowmo .cookie.pop{animation-duration:1600ms}
+  .slowmo .wave.spike svg{animation-duration:1750ms}
+  .slowmo .flash.go{animation-duration:950ms}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>10 · Indicadores de control</h1>
+  <div class="sub">6 propuestas M3 Expressive · el anillo de 2–4 px no basta · maqueta clicable</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button" aria-pressed="false">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <section class="card" style="margin-bottom:14px">
+    <h2 style="font-size:19px">El problema: «¿quién me está moviendo el mouse?»</h2>
+    <p class="lede" style="margin-top:6px">Hoy el overlay dibuja un borde con resplandor y un anillo de 2–4 px en el equipo
+    controlado. Es tan fino que apenas se nota, y la animación del cruce se ve «fea» porque es solo una línea
+    que se enciende. Abajo hay 6 propuestas con la misma mecánica —cruce por el borde a una altura
+    <code>along</code> 0–1, entrada por el borde opuesto— pero con identidad M3 Expressive:
+    formas con nombre (<code>Cookie9</code>, <code>Sunny</code>, <code>SoftBurst</code>, <code>Pill</code>, <code>Arch</code>),
+    <code>Morph</code> con resorte, color tonal por equipo. Mac = primary (celeste), PC = tertiary (verde).</p>
+    <p class="hint">Restricción real: el overlay es una ventana transparente por pantalla, con clics pasantes y sin foco.
+    No se puede clicar ni arrastrar nada de lo que dibuja. Todo lo de abajo solo <b>se ve</b>. Si una propuesta necesita
+    un botón —por ejemplo «Devolver el control»—, ese botón vive en la pill o el notch, nunca en el overlay.</p>
+  </section>
+
+  <section class="card" style="margin-bottom:14px" aria-label="Controles de la demo">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="pill-ind" id="owner"><span class="dot"></span><span id="ownerTxt">Control: MacBook de Chris</span></span>
+      <button class="btn tonal small" id="playBtn" type="button">Reproducir ejemplo</button>
+      <button class="btn ghost small" id="slowBtn" type="button" aria-pressed="false">Cámara lenta</button>
+      <span class="tag info" id="phaseTag">Fase: en el Mac</span>
+    </div>
+    <div class="props" role="group" aria-label="Elegir propuesta" id="propGroup">
+      <button class="prop" type="button" data-p="1" aria-pressed="true"><span class="key">1</span><span>Galleta que asoma<small><code>Cookie9</code> + avatar · esquina</small></span></button>
+      <button class="prop" type="button" data-p="2" aria-pressed="false"><span class="key">2</span><span>Ola en el borde<small><code>WavyProgress</code> · marco grueso</small></span></button>
+      <button class="prop" type="button" data-p="3" aria-pressed="false"><span class="key">3</span><span>Isla de control<small><code>Chip</code> + <code>MorphDot</code></small></span></button>
+      <button class="prop" type="button" data-p="4" aria-pressed="false"><span class="key">4</span><span>Marco tonal grueso<small>7 px + <code>LoadingIndicator</code></small></span></button>
+      <button class="prop" type="button" data-p="5" aria-pressed="false"><span class="key">5</span><span>Asa en el borde<small><code>Pill</code>/<code>Arch</code> → <code>Banner</code></small></span></button>
+      <button class="prop" type="button" data-p="6" aria-pressed="false"><span class="key">6</span><span>Mínima<small><code>Toast</code> + <code>StatusMark</code></small></span></button>
+    </div>
+    <p class="hint" style="margin-top:10px">Mueve tu mouse real entre pantallas: cruza por el borde interior. En celular
+    apilado usa los botones «Pasar el control». Con «reducir movimiento» del sistema se salta la animación y queda el estado final.</p>
+    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+      <button class="btn ghost small" id="toPc" type="button">Pasar el control al PC →</button>
+      <button class="btn ghost small" id="toMac" type="button">← Devolver al Mac</button>
+    </div>
+  </section>
+
+  <section class="stage" aria-label="Arena de dos pantallas">
+    <div class="arena" id="arena">
+      <div class="screenbox left" id="boxL">
+        <div class="ovl">
+          <div class="frame mac" id="frameL"><i class="corner c1"></i><i class="corner c2"></i><i class="corner c3"></i><i class="corner c4"></i></div>
+          <div class="wave" id="waveL" aria-hidden="true"><svg viewBox="0 0 12 100" preserveAspectRatio="none"><path id="wavePathL" d="M6 0 C10 12 2 24 6 36 C10 48 2 60 6 72 C10 84 2 92 6 100 L12 100 L12 0 Z" fill="var(--primary)" opacity="0.85"/></svg></div>
+          <div class="cookie" id="cookieL" aria-hidden="true">💻</div>
+          <div class="island" id="islandL"><span class="mdot"></span><span>Controlado desde el PC · <kbd>Ctrl+Alt+Esc</kbd> para recuperar</span></div>
+          <div class="handle" id="handleL">🖥</div>
+          <div class="handlebanner" id="hbL">🖥 PC del taller · te está controlando · el botón para recuperar vive en la pill</div>
+          <div class="persist cornerblob" id="pbL">💻</div>
+          <div class="persist cornertag" id="ptL"><span class="sdot"></span><span>Lo controla el PC</span></div>
+          <div class="persist bottomline" id="blL"><span class="sdot"></span><span>Controlado desde PC del taller</span></div>
+          <div class="flash" id="flashL"></div>
+        </div>
+        <h2><span style="color:var(--primary)">●</span> MacBook de Chris</h2>
+        <div class="res">1512 × 982 · este equipo · primary</div>
+        <div class="fake">Tu documento, tu editor… el contenido real queda debajo del overlay y se sigue viendo.</div>
+      </div>
+      <div class="seam"><span>borde</span></div>
+      <div class="screenbox right" id="boxR">
+        <div class="ovl">
+          <div class="frame pc" id="frameR"><i class="corner c1"></i><i class="corner c2"></i><i class="corner c3"></i><i class="corner c4"></i></div>
+          <div class="wave" id="waveR" aria-hidden="true"><svg viewBox="0 0 12 100" preserveAspectRatio="none"><path id="wavePathR" d="M6 0 C10 12 2 24 6 36 C10 48 2 60 6 72 C10 84 2 92 6 100 L12 100 L12 0 Z" fill="var(--tertiary)" opacity="0.85"/></svg></div>
+          <div class="cookie" id="cookieR" aria-hidden="true">🖥</div>
+          <div class="island" id="islandR"><span class="mdot"></span><span>Controlado desde MacBook · <kbd>Ctrl+Alt+Esc</kbd> para recuperar</span></div>
+          <div class="handle" id="handleR">💻</div>
+          <div class="handlebanner" id="hbR">💻 MacBook de Chris · te está controlando · el botón para recuperar vive en la pill</div>
+          <div class="persist cornerblob" id="pbR">🖥</div>
+          <div class="persist cornertag" id="ptR"><span class="sdot"></span><span>Lo controla el Mac</span></div>
+          <div class="persist bottomline" id="blR"><span class="sdot"></span><span>Controlado desde MacBook de Chris</span></div>
+          <div class="flash" id="flashR"></div>
+        </div>
+        <h2><span style="color:var(--tertiary)">●</span> PC del taller</h2>
+        <div class="res">1920 × 1080 · red directa · 4 ms · tertiary</div>
+        <div class="fake">El juego, la terminal… nada de lo persistente tapa el centro ni recibe clics.</div>
+      </div>
+      <svg id="cursor" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <path id="curPath" d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="#7cc4ff" stroke="var(--surface)" stroke-width="1.2"/>
+      </svg>
+    </div>
+    <div style="padding:12px 18px;border-top:1px solid var(--outline-var);display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="tag info" id="phaseTag2">Propuesta 1 · Galleta que asoma</span>
+      <span class="hint">El overlay conoce lado, altura (<code>along</code>), nombre y sistema del otro equipo.</span>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:14px" aria-label="Descripción de la propuesta">
+    <h2 style="font-size:19px">La propuesta elegida</h2>
+    <div class="pdesc" id="pdesc">
+      <h3 id="pdTitle">1 · Galleta que asoma</h3>
+      <p id="pdCross"><b>Cruce:</b> al salir, una forma <code>Cookie9</code> con el ícono del equipo destino brota del borde
+      justo a la altura del cursor (<code>Morph</code> Circle→Cookie9 con <code>Spring::SPATIAL</code>, ~9 % de rebote) y se recoge;
+      al entrar, la galleta del otro equipo hace lo mismo desde el borde opuesto.</p>
+      <p id="pdPersist"><b>Persistente:</b> la galleta se achica a 34 px y queda en la esquina superior del equipo controlado,
+      con el avatar del dueño (<code>Avatar</code> + <code>avatar_for</code>). Quieta en reposo: 0 fps.</p>
+      <p class="hint" id="pdNote">En GPUI: <code>Shape::new(Circle).breathe_on_hover(id, Cookie9).hovered(controlado)</code> +
+      <code>animate_f32</code> para la escala. Sin <code>continuous_at</code>: el resorte se asienta y se detiene.</p>
+    </div>
+  </section>
+
+  <section style="margin-top:18px" aria-label="Las seis propuestas comparables">
+    <h2 style="font-size:19px; margin-bottom:4px">Las 6, comparables</h2>
+    <p class="hint" style="margin-bottom:10px">Cada tarjeta prueba su propuesta en la arena de arriba.</p>
+    <div class="cards6" id="cards6"></div>
+  </section>
+
+  <section class="card" style="margin-top:14px" aria-label="Tabla de costo">
+    <h2 style="font-size:19px">Elemento de gpui-m3 → cómo lo usaríamos → costo</h2>
+    <p class="lede">Nombres reales del repo <code>gpui-m3</code>. «Costo render» = trabajo por cuadro del overlay a ≤30 fps;
+    «complejidad» = trabajo en GPUI (S/M/L). El overlay debe quedar quieto en reposo.</p>
+    <div style="overflow-x:auto">
+    <table class="cost">
+      <thead><tr><th>Elemento (gpui-m3)</th><th>Cómo lo usaríamos en el overlay</th><th>Costo render</th><th>Complejidad</th></tr></thead>
+      <tbody>
+        <tr><td><code>Shape</code> + <code>Morph</code> (<code>shapes.rs</code>)</td><td>Galleta/esquina que brota del borde; morph Circle→<code>Cookie9</code>/<code>Sunny</code>/<code>SoftBurst</code> con <code>Spring::SPATIAL</code></td><td>Barato (un path de 120 puntos, solo mientras se mueve)</td><td>S</td></tr>
+        <tr><td><code>Avatar</code> + <code>avatar_for</code> (<code>visual.rs</code>)</td><td>Carita del otro equipo dentro de la galleta / asa; forma y <code>Tone</code> estables por nombre</td><td>Barato (estático)</td><td>S</td></tr>
+        <tr><td><code>MorphDot</code> (<code>visual.rs</code>)</td><td>Punto de la isla: cuadrado→círculo→rombo según estado (entrando / controlado / recuperando)</td><td>Barato</td><td>S</td></tr>
+        <tr><td><code>WavyProgress</code> (<code>visual.rs</code>)</td><td>Ola de 8–12 px pegada al canto; amplitud con resorte al cruzar, aplanada en reposo (<code>still(true)</code>)</td><td>Medio (onda animada; fijarla en reposo)</td><td>M</td></tr>
+        <tr><td><code>Chip</code> + <code>Badge</code> (<code>chip.rs</code>)</td><td>Isla «Controlado desde X · atajo para recuperar»; <code>Badge::pop</code> al aparecer</td><td>Barato</td><td>S</td></tr>
+        <tr><td><code>StatusMark</code> (<code>status.rs</code>)</td><td>Marca pendiente→controlado→recuperado en la línea mínima y el asa</td><td>Barato</td><td>S</td></tr>
+        <tr><td><code>LoadingIndicator</code> (<code>visual.rs</code>)</td><td>Una vuelta en las esquinas del marco justo al cruzar; después estático (nada continuo en reposo)</td><td>Medio (15 fps, y solo ~1 s)</td><td>M (capa hermana, nunca en la vista raíz)</td></tr>
+        <tr><td><code>Banner</code> (<code>feedback.rs</code>)</td><td>Asa expandida con nombre + atajo; entra con <code>presence</code> (<code>EFFECTS_FAST</code> sale más rápido)</td><td>Barato</td><td>S</td></tr>
+        <tr><td><code>Toast</code> + <code>LinearProgress</code> (<code>overlays.rs</code>)</td><td>Propuesta mínima: aviso abajo + destello; <code>LinearProgress</code> solo anima el relleno con resorte</td><td>Barato</td><td>S</td></tr>
+        <tr><td><code>pop_in</code> / <code>pop_in_toward</code> (<code>surfaces.rs</code>)</td><td>Entrada de la isla y del banner desde el borde por donde entra el cursor</td><td>Barato (una vez)</td><td>S</td></tr>
+        <tr><td><code>pulse</code> / <code>ambient_clock</code> (<code>motion.rs</code>)</td><td>Solo respiración lenta con tope y apagable («reducir movimiento»); prohibido en reposo permanente</td><td>Medio si se deja; 0 si se apaga</td><td>S + regla de corte</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section style="margin-top:14px" aria-label="Recomendación">
+    <div class="rec">
+      <h2 style="font-size:19px">Recomendación: marco grueso siempre + galleta al cruzar + isla que se pliega</h2>
+      <p class="hint" style="margin-bottom:8px">Ninguna propuesta sola resuelve los dos momentos (el cruce de 600 ms y las horas de control).
+      Combinaría tres, cada una en su momento:</p>
+      <p style="font-size:13.5px"><b>Base persistente = propuesta 4</b> (marco tonal de 7 px con esquinas del color del equipo).
+      Es lo único que se lee a 3 metros, no tapa contenido (vive en el borde), no recibe clics y queda a 0 fps en reposo.
+      <b> Cruce = propuesta 1</b> (galleta <code>Cookie9</code> que brota justo al <code>along</code> del cursor): marca el punto
+      exacto de entrada/salida, que es lo que el anillo actual no explica.
+      <b>Aviso = propuesta 3</b> (isla <code>Chip</code> + <code>MorphDot</code>) visible ~4 s al empezar el control y luego
+      plegada a un punto: informa sin vivir para siempre en el centro.</p>
+      <p style="font-size:13.5px; margin-top:8px"><b>Lo que quiero que valides tú:</b>
+      1) ¿7 px te basta o quieres 8–10 px en pantallas grandes? 2) ¿La isla se pliega sola a los 4 s o queda hasta que
+      recuperes el control? 3) ¿El botón «Devolver el control» vive en la pill (recomendado, el overlay no es clicable)
+      o también en el notch?</p>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:14px">
+    <h2 style="font-size:17px">Lo que es solo maqueta (honesto)</h2>
+    <p class="hint">Las formas de esta página son <code>border-radius</code> animado que imita el <code>Morph</code> real de
+    <code>shapes.rs</code> (120 puntos interpolados en GPUI); la ola es un SVG, no <code>WavyProgress</code>; el cursor y los
+    nombres son simulados y ningún byte cruza la red. Lo que sí es fiel: los tokens M3 claro/oscuro, los resortes
+    (<code>--ease-spring</code>), los nombres de componentes y la regla de reposo (todo queda quieto; con
+    <code>prefers-reduced-motion</code> solo cambia el estado). No verificado con lector de pantalla más allá de roles y etiquetas.</p>
+  </section>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  function syncTheme() {
+    btn.textContent = t.dark ? "Tema claro" : "Tema oscuro";
+    btn.setAttribute("aria-pressed", String(t.dark));
+  }
+  btn.addEventListener("click", function () { t.toggle(); syncTheme(); });
+  syncTheme();
+
+  var arena = document.getElementById("arena");
+  var boxL = document.getElementById("boxL"), boxR = document.getElementById("boxR");
+  var cursor = document.getElementById("cursor"), curPath = document.getElementById("curPath");
+  var owner = document.getElementById("owner"), ownerTxt = document.getElementById("ownerTxt");
+  var phaseTag = document.getElementById("phaseTag"), phaseTag2 = document.getElementById("phaseTag2");
+  var slow = false, slowBtn = document.getElementById("slowBtn");
+  slowBtn.addEventListener("click", function () {
+    slow = !slow;
+    slowBtn.setAttribute("aria-pressed", String(slow));
+    slowBtn.textContent = slow ? "Velocidad normal" : "Cámara lenta";
+    arena.classList.toggle("slowmo", slow);
+  });
+
+  var G = function (id) { return document.getElementById(id); };
+  var L = { frame: G("frameL"), wave: G("waveL"), cookie: G("cookieL"), island: G("islandL"),
+    handle: G("handleL"), hb: G("hbL"), pb: G("pbL"), pt: G("ptL"), bl: G("blL"), flash: G("flashL") };
+  var R = { frame: G("frameR"), wave: G("waveR"), cookie: G("cookieR"), island: G("islandR"),
+    handle: G("handleR"), hb: G("hbR"), pb: G("pbR"), pt: G("ptR"), bl: G("blR"), flash: G("flashR") };
+
+  var NAMES = {
+    1: ["Galleta que asoma", "Cookie9 + Avatar que brota al along y queda en la esquina.",
+        "<b>Cruce:</b> una forma <code>Cookie9</code> con el ícono del equipo destino brota del borde justo a la altura del cursor (<code>Morph</code> Circle→Cookie9 con <code>Spring::SPATIAL</code>) y se recoge; al entrar, la del otro equipo hace lo mismo.",
+        "<b>Persistente:</b> la galleta se achica a 34 px en la esquina (<code>Avatar</code> + <code>avatar_for</code>). Quieta: 0 fps.",
+        "En GPUI: <code>Shape::new(Circle).breathe_on_hover(id, Cookie9).hovered(controlado)</code> + <code>animate_f32</code> de escala."],
+    2: ["Ola en el borde", "WavyProgress de 12 px que se dispara y se aplana a marco grueso.",
+        "<b>Cruce:</b> la ola pegada al canto dispara su amplitud con resorte (<code>WavyProgress</code>, resorte espacial) justo al cruzar.",
+        "<b>Persistente:</b> marco tonal grueso de 8 px con las esquinas de la pantalla (<code>Tone</code> del equipo). La ola queda plana (<code>still(true)</code>).",
+        "En GPUI: ola en capa hermana (nunca en la raíz); en reposo no pide cuadros."],
+    3: ["Isla de control", "Chip arriba al centro que entra con pop_in_toward y se encoge a un punto.",
+        "<b>Cruce:</b> la isla entra desde el borde de entrada con <code>pop_in_toward</code> + <code>Badge::pop</code>: «Controlado desde Mac · Ctrl+Alt+Esc para recuperar».",
+        "<b>Persistente:</b> se encoge a un <code>MorphDot</code> en la esquina: visible sin tapar nada.",
+        "En GPUI: <code>Chip</code> + <code>MorphDot</code> + <code>presence</code> (la salida usa <code>EFFECTS_FAST</code>)."],
+    4: ["Marco tonal grueso", "Marco de 7 px del container del equipo que se llena desde el borde de entrada.",
+        "<b>Cruce:</b> el marco «se llena» desde el borde por donde entra el cursor y las 4 esquinas dan una vuelta de <code>LoadingIndicator</code> (una sola vez).",
+        "<b>Persistente:</b> marco de 7 px (<code>primary/tertiary_container</code> + filo del color). Quieto en reposo.",
+        "En GPUI: <code>animate_f32</code> del progreso de llenado + <code>LoadingIndicator contained</code> en capa hermana solo ~1 s."],
+    5: ["Asa en el borde", "Pestaña Pill/Arch pegada al borde que se expande en Banner y vuelve a plegarse.",
+        "<b>Cruce:</b> el asa (<code>Pill</code>/<code>Arch</code> con el ícono del equipo) se desliza a la altura del cursor y se expande en <code>Banner</code> con nombre + atajo.",
+        "<b>Persistente:</b> el asa plegada queda a medio borde: 26 × 64 px, siempre visible, nunca clicable (el botón real vive en la pill).",
+        "En GPUI: <code>expand(id, open, …)</code> + <code>presence</code>; el asa sigue el <code>along</code> con <code>animate</code>."],
+    6: ["Mínima", "Toast + StatusMark abajo y un destello corto. Para quien quiere lo discreto.",
+        "<b>Cruce:</b> destello de 380 ms en el borde + <code>Toast</code> «Control: PC del taller».",
+        "<b>Persistente:</b> línea inferior con <code>StatusMark</code> y nombre del dueño. Lo más chico que sigue siendo legible (≥11 px).",
+        "En GPUI: <code>Toast</code> + <code>StatusMark</code> + <code>LinearProgress</code> si hay traspaso en curso. Barato siempre."]
+  };
+
+  var prop = 1;
+  var group = document.getElementById("propGroup");
+  var cards6 = document.getElementById("cards6");
+  var pdTitle = document.getElementById("pdTitle"),
+      pdCross = document.getElementById("pdCross"),
+      pdPersist = document.getElementById("pdPersist"),
+      pdNote = document.getElementById("pdNote");
+
+  function clearAll() {
+    [L, R].forEach(function (S) {
+      S.frame.classList.remove("show", "spin-once");
+      S.wave.classList.remove("show", "spike");
+      S.cookie.classList.remove("pop", "leave");
+      S.cookie.style.top = ""; S.cookie.style.left = ""; S.cookie.style.right = "";
+      S.island.classList.remove("show", "shrink");
+      S.handle.classList.remove("show", "open");
+      S.handle.style.top = "";
+      S.hb.classList.remove("show");
+      S.pb.classList.remove("show");
+      S.pt.classList.remove("show");
+      S.bl.classList.remove("show");
+      S.flash.classList.remove("go");
+    });
+  }
+
+  function describe() {
+    var N = NAMES[prop];
+    pdTitle.textContent = prop + " · " + N[0];
+    pdCross.innerHTML = N[2];
+    pdPersist.innerHTML = N[3];
+    pdNote.innerHTML = N[4];
+    phaseTag2.textContent = "Propuesta " + prop + " · " + N[0];
+  }
+
+  function applyPersistent() {
+    // La pantalla controlada (la que NO tiene el teclado/mouse) muestra el
+    // persistente de la propuesta; la del dueño no muestra nada.
+    var controlled = side === "L" ? R : L;
+    if (prop === 1) controlled.pb.classList.add("show");
+    else if (prop === 2 || prop === 4) controlled.frame.classList.add("show");
+    else if (prop === 3) controlled.island.classList.add("show", "shrink");
+    else if (prop === 5) { controlled.handle.classList.add("show"); controlled.pt.classList.add("show"); }
+    else if (prop === 6) controlled.bl.classList.add("show");
+  }
+
+  function crossAnim(exitBox, enterBox, y) {
+    var dur = slow ? 2.6 : 1;
+    if (Compartir.reducedMotion) return;
+    if (prop === 1) {
+      [["cookie", exitBox], ["cookie", enterBox]].forEach(function (pair, i) {
+        var el = pair[1][pair[0]];
+        var box = pair[1] === L ? boxL : boxR;
+        var r = box.getBoundingClientRect(), a = arena.getBoundingClientRect();
+        var edgeLeft = pair[1] === L ? (r.right - a.left - 4) : (r.left - a.left + 4);
+        el.style.top = (y - (r.top - a.top)) + "px";
+        el.style.left = (edgeLeft - (r.left - a.left)) + "px";
+        el.classList.remove("pop");
+        void el.offsetWidth;
+        setTimeout(function () {
+          el.classList.add("pop");
+          setTimeout(function () { el.classList.add("leave"); }, 620 * dur);
+        }, i * 260 * dur);
+      });
+    } else if (prop === 2) {
+      [exitBox, enterBox].forEach(function (S, i) {
+        setTimeout(function () {
+          S.wave.classList.add("show", "spike");
+          setTimeout(function () { S.wave.classList.remove("spike"); }, 750 * dur);
+        }, i * 200 * dur);
+      });
+    } else if (prop === 3) {
+      var isl = enterBox.island;
+      isl.classList.remove("shrink");
+      isl.classList.add("show");
+      setTimeout(function () { isl.classList.add("shrink"); }, 2400 * dur);
+    } else if (prop === 4) {
+      enterBox.frame.classList.add("show", "spin-once");
+      setTimeout(function () { enterBox.frame.classList.remove("spin-once"); }, 950 * dur);
+      enterBox.flash.classList.remove("go"); void enterBox.flash.offsetWidth;
+      enterBox.flash.classList.add("go");
+    } else if (prop === 5) {
+      [exitBox, enterBox].forEach(function (S, i) {
+        var box = S === L ? boxL : boxR;
+        var r = box.getBoundingClientRect(), a = arena.getBoundingClientRect();
+        var yy = Math.max(50, Math.min(r.height - 50, y - (r.top - a.top)));
+        setTimeout(function () {
+          S.handle.style.top = yy + "px";
+          S.handle.classList.add("show", "open");
+          S.hb.classList.add("show");
+          setTimeout(function () {
+            S.hb.classList.remove("show");
+            S.handle.classList.remove("open");
+          }, 2100 * dur);
+        }, i * 220 * dur);
+      });
+    } else if (prop === 6) {
+      enterBox.flash.classList.remove("go"); void enterBox.flash.offsetWidth;
+      enterBox.flash.classList.add("go");
+      Compartir.toast(enterBox === L ? "Control: MacBook de Chris" : "Control: PC del taller");
+    }
+  }
+
+  var side = "L", cx = 120, cy = 150;
+  function place() { cursor.style.transform = "translate(" + cx + "px," + cy + "px)"; }
+  place();
+
+  function setOwner(s, phase) {
+    side = s;
+    var l = s === "L";
+    owner.classList.toggle("remote", !l);
+    owner.classList.toggle("on", !l);
+    ownerTxt.textContent = "Control: " + (l ? "MacBook de Chris" : "PC del taller");
+    curPath.setAttribute("fill", l ? "#7cc4ff" : "#8fe3a8");
+    phaseTag.textContent = "Fase: " + phase;
+    clearAll();
+    applyPersistent();
+  }
+
+  function edgeX(box, which) {
+    var a = arena.getBoundingClientRect(), r = box.getBoundingClientRect();
+    return which === "right" ? r.right - a.left - 12 : r.left - a.left + 4;
+  }
+  function insideY(box, y) {
+    var a = arena.getBoundingClientRect(), r = box.getBoundingClientRect();
+    return y >= r.top - a.top && y <= r.bottom - a.top;
+  }
+  function cross(side2, y, label) {
+    var exitBox = side2 === "L" ? L : R, enterBox = side2 === "L" ? R : L;
+    var r = arena.getBoundingClientRect();
+    var eb = (side2 === "L" ? boxR : boxL).getBoundingClientRect();
+    cx = side2 === "L" ? (eb.left - r.left + 16) : (eb.right - r.left - 22);
+    cy = Math.max(eb.top - r.top + 20, Math.min(eb.bottom - r.top - 20, y));
+    place();
+    setOwner(side2 === "L" ? "R" : "L", label);
+    crossAnim(exitBox, enterBox, cy);
+  }
+
+  arena.addEventListener("pointermove", function (ev) {
+    var r = arena.getBoundingClientRect();
+    var x = ev.clientX - r.left, y = ev.clientY - r.top;
+    if (window.innerWidth <= 760) { cx = x; cy = y; place(); return; }
+    if (side === "L") {
+      var ex = edgeX(boxL, "right");
+      if (x > ex - 50 && insideY(boxR, y) && x < ex + 40) phaseTag.textContent = "Fase: el PC respira — suelta para cruzar";
+      if (x >= ex + 8 && insideY(boxL, y)) { cross("L", y, "cruzó al PC por el punto exacto"); return; }
+      cx = x; cy = y; place();
+    } else {
+      var ex2 = edgeX(boxR, "left");
+      if (x < ex2 + 50 && insideY(boxL, y) && x > ex2 - 40) phaseTag.textContent = "Fase: el Mac respira — suelta para volver";
+      if (x <= ex2 - 8 && insideY(boxR, y)) { cross("R", y, "volvió al Mac"); return; }
+      cx = x; cy = y; place();
+    }
+  });
+
+  function manual(to) {
+    var r = arena.getBoundingClientRect();
+    var eb = (to === "R" ? boxR : boxL).getBoundingClientRect();
+    cross(to === "R" ? "L" : "R", eb.top - r.top + eb.height / 2,
+      to === "R" ? "cruzó al PC (botón)" : "volvió al Mac (botón)");
+  }
+  document.getElementById("toPc").addEventListener("click", function () { if (side === "L") manual("R"); });
+  document.getElementById("toMac").addEventListener("click", function () { if (side === "R") manual("L"); });
+
+  // Reproducir ejemplo: vaivén con 2 cruces
+  var playing = false;
+  document.getElementById("playBtn").addEventListener("click", function () {
+    if (playing) return;
+    playing = true;
+    var r = arena.getBoundingClientRect();
+    var x0 = boxL.getBoundingClientRect().left - r.left + 60;
+    var x1 = boxR.getBoundingClientRect().right - r.left - 60;
+    var y = r.height / 2, t0 = null, D = slow ? 5600 : 2800;
+    setOwner("L", "ejemplo en curso…");
+    function fr(now) {
+      if (!t0) t0 = now;
+      var k = Math.min(1, (now - t0) / D);
+      var x = x0 + (x1 - x0) * (0.5 - 0.5 * Math.cos(k * Math.PI * 2));
+      var ev = { clientX: r.left + x, clientY: r.top + y };
+      arena.dispatchEvent(new PointerEvent("pointermove", ev));
+      if (k < 1) requestAnimationFrame(fr);
+      else { playing = false; phaseTag.textContent = "Fase: ejemplo terminado — mueve tu mouse"; }
+    }
+    requestAnimationFrame(fr);
+  });
+
+  // Selector + tarjetas
+  var btns = Array.prototype.slice.call(group.querySelectorAll(".prop"));
+  btns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      prop = parseInt(b.dataset.p, 10);
+      btns.forEach(function (o) { o.setAttribute("aria-pressed", String(o === b)); });
+      describe();
+      setOwner(side, side === "L" ? "en el Mac" : "en el PC");
+    });
+  });
+  Object.keys(NAMES).forEach(function (k) {
+    var N = NAMES[k];
+    var d = document.createElement("div");
+    d.className = "mini";
+    d.innerHTML = "<h3>" + k + " · " + N[0] + "</h3><p>" + N[1] + "</p>";
+    var b = document.createElement("button");
+    b.className = "btn tonal small"; b.type = "button"; b.textContent = "Probar esta";
+    b.addEventListener("click", function () {
+      prop = parseInt(k, 10);
+      btns.forEach(function (o) { o.setAttribute("aria-pressed", String(o.dataset.p === k)); });
+      describe();
+      setOwner(side, side === "L" ? "en el Mac" : "en el PC");
+      arena.scrollIntoView({ block: "nearest" });
+    });
+    d.appendChild(b);
+    cards6.appendChild(d);
+  });
+
+  describe();
+  setOwner("L", "en el Mac");
+})();
+</script>
+</body>
+</html>

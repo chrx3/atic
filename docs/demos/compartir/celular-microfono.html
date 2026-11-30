@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>9 · Celular como micrófono — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .card h2{font-size:20px}
+  .lead{font-size:14px; color:var(--on-variant); max-width:72ch}
+  .meter{position:relative; height:170px; border-radius:18px; overflow:hidden; padding:12px;
+    background:var(--surface-c-high); border:1px solid var(--outline-var)}
+  .meter canvas{width:100%; height:100%; display:block}
+  .meter .db{position:absolute; top:18px; right:24px; font-size:12px; font-weight:700;
+    font-variant-numeric:tabular-nums; color:var(--on-variant)}
+  .mute-on{background:var(--error-container) !important; color:var(--error) !important; border-color:transparent !important}
+  .track{display:flex; gap:10px; align-items:center; border:1px solid var(--outline-var);
+    border-radius:16px; padding:12px 14px; background:var(--surface-c-low)}
+  .track .av{width:40px; height:40px; border-radius:50%; flex:none; display:grid; place-items:center;
+    background:var(--tertiary-container); color:var(--on-tertiary-container); font-weight:800; font-size:14px}
+  .track .bars{display:flex; gap:3px; align-items:flex-end; height:26px; flex:none}
+  .track .bars i{width:4px; border-radius:2px; background:var(--primary); height:6px;
+    transition:height 120ms var(--ease-out)}
+  .transcript{margin-top:10px; border-radius:16px; background:var(--surface-c-low);
+    border:1px solid var(--outline-var); padding:12px 14px; font-size:13.5px; min-height:120px}
+  .transcript p{margin-bottom:6px}
+  .transcript .who{font-weight:700}
+  .transcript .live{color:var(--on-variant)}
+  .sync{position:relative; height:120px; border-radius:18px; background:var(--surface-c-low);
+    border:1px solid var(--outline-var); overflow:hidden; margin-top:10px; padding:12px 24px}
+  .sync .lane{position:absolute; left:0; right:0; height:2px; background:var(--outline-var)}
+  .sync .dot{position:absolute; top:-7px; width:16px; height:16px; border-radius:50%; background:var(--primary)}
+  .sync .dot.mic{background:var(--tertiary)}
+  .sync .lbl{position:absolute; left:0; font-size:12px; font-weight:700; color:var(--on-variant)}
+  .warnbox{border:1px solid var(--tertiary2); border-radius:16px; padding:14px 16px; font-size:13.5px;
+    background:var(--tertiary2-container); color:var(--on-tertiary2-container); margin-top:10px}
+  .warnbox b{display:block; margin-bottom:4px}
+  .steps{list-style:none; margin:10px 0 0; padding:0; display:flex; flex-direction:column; gap:8px; font-size:13.5px}
+  .steps li{display:flex; gap:10px; align-items:flex-start}
+  .steps .st{flex:none; width:26px; height:26px; border-radius:50%; display:grid; place-items:center;
+    background:var(--surface-c-high); font-size:13px; font-weight:800}
+  .delayval{font-size:13px; font-weight:700; font-variant-numeric:tabular-nums; min-width:70px}
+  .honest{border-top:1px solid var(--outline-var); padding:14px 18px; font-size:13px; color:var(--on-variant)}
+  .honest b{color:var(--on-surface)}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>9 · Celular como micrófono</h1><div class="sub">El Pixel presta su micrófono al PC · nivel en vivo, sincronía y micrófono virtual</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <p class="lead">Habla (de mentira: el nivel es simulado con ondas) y mira el medidor. Ajusta la ganancia, el retardo
+  para ir a la par del video, la cancelación de ruido y el silencio. Abajo: cómo entra a tu reunión de Atic y la
+  advertencia honesta del micrófono virtual.</p>
+
+  <div class="grid2" style="margin-top:16px">
+    <div class="card">
+      <h2>Nivel en vivo (simulado)</h2>
+      <p class="lede">Ondas generadas: ningún audio real se graba ni viaja.</p>
+      <div class="meter" aria-label="Medidor de nivel simulado">
+        <canvas id="meter" width="520" height="170"></canvas>
+        <span class="db num" id="dbLbl">−24 dB</span>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:12px">
+        <button class="btn small" id="muteBtn" type="button" aria-pressed="false">Silenciar</button>
+        <button class="switch" id="nrSw" type="button" role="switch" aria-checked="true"><span class="track"><span class="thumb"></span></span>Cancelación de ruido</button>
+      </div>
+      <div class="divider"></div>
+      <label class="field">Ganancia
+        <input type="range" id="gain" min="0" max="100" step="1" value="65" />
+      </label>
+      <p class="hint">Ganancia <span class="num" id="gainVal">65 %</span> · si saturas, el medidor se pone rojo.</p>
+      <div class="divider"></div>
+      <label class="field">Retardo para ir a la par del video (simulado)
+        <input type="range" id="delay" min="0" max="400" step="10" value="120" />
+      </label>
+      <p class="hint">Retardo <span class="delayval num" id="delayVal">120 ms</span> · el video de la cámara llega con ~150–250 ms; aquí lo compensas.</p>
+      <button class="btn tonal small" id="syncBtn" type="button" style="margin-top:8px">Probar sincronía</button>
+      <div class="sync" aria-label="Prueba de sincronía audio y video">
+        <span class="lbl" style="top:14px">Video (cámara)</span>
+        <div class="lane" style="top:44px"><span class="dot hidden" id="dotV"></span></div>
+        <span class="lbl" style="top:62px">Audio (micrófono, con tu retardo)</span>
+        <div class="lane" style="top:92px"><span class="dot mic hidden" id="dotM"></span></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>En tu reunión de Atic</h2>
+        <p class="lede">El micrófono del Pixel entra como una pista más, con transcripción.</p>
+        <div class="track">
+          <span class="av">Px</span>
+          <div style="flex:1">
+            <div style="font-size:14px; font-weight:700">Pixel de Chris <span class="tag ok" id="trkTag">al aire</span></div>
+            <div class="hint">Opus por un canal nuevo · reloj común con el video</div>
+          </div>
+          <div class="bars" id="miniBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="transcript" aria-live="polite" id="transcript">
+          <p><span class="who">Pixel de Chris: </span><span class="live" id="liveLine">…</span></p>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
+        <h2>Micrófono virtual (opcional)</h2>
+        <p class="lede">Para que Zoom o el navegador lo vean como «micrófono del sistema».</p>
+        <div class="warnbox"><b>Advertencia honesta</b>Atic no trae driver propio: usa VB-Cable (Windows) o BlackHole (macOS) ya instalados. Un driver propio exigiría firma y es de lo más caro del plan.</div>
+        <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn tonal small" id="detectBtn" type="button">Detectar e instalar</button>
+        </div>
+        <ol class="steps hidden" id="detectSteps">
+          <li><span class="st">1</span><span>Buscando VB-Cable o BlackHole en este equipo… (simulado)</span></li>
+          <li><span class="st">2</span><span id="detectRes">No se encontró ninguno. Instálalo tú (2 min) y vuelve: Atic lo usa tal cual.</span></li>
+          <li><span class="st">3</span><span>Elige «Atic Mic» como entrada en Zoom, Meet o Teams.</span></li>
+        </ol>
+      </div>
+    </div>
+  </div>
+
+  <section class="stage" style="margin-top:14px" aria-label="Nota de honestidad">
+    <div class="honest" style="border:0"><b>Maqueta honesta.</b> Nivel, transcripción, temperatura de la prueba y detección simulados.
+    Lo real exigiría: AudioRecord a 48 kHz + Opus por un canal nuevo, pista en <span class="kbd">crates/audio</span>, y VB-Cable/BlackHole ya instalados (fase 5 y 6 del plan).</div>
+  </section>
+
+  <nav class="chiprow" style="margin-top:16px" aria-label="Seguir explorando">
+    <a class="chip" href="index.html">← Índice</a>
+    <a class="chip" href="celular-monitor.html">← Celular como monitor</a>
+    <a class="chip" href="celular-camara.html">← Celular como cámara</a>
+  </nav>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var themeBtn = document.getElementById("themeBtn");
+  function syncT() { themeBtn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; }
+  themeBtn.addEventListener("click", function () { t.toggle(); syncT(); }); syncT();
+
+  var meter = document.getElementById("meter"), m = meter.getContext("2d");
+  var dbLbl = document.getElementById("dbLbl");
+  var miniBars = document.getElementById("miniBars").children;
+
+  var muted = false, nr = true, gain = 0.65;
+  var phase = 0, level = 0;
+
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+  function drawMeter() {
+    phase += 0.25;
+    var W = meter.width, H = meter.height;
+    var target = muted ? 0 : (0.35 + 0.3 * Math.sin(phase) * Math.sin(phase * 0.37 + 1) + Math.random() * 0.25) * (0.3 + gain);
+    if (nr) target *= 0.82; /* el ruido de fondo baja */
+    level += (target - level) * 0.3;
+    m.clearRect(0, 0, W, H);
+    var n = 48, bw = W / n;
+    var hot = gain > 0.88 && level > 0.75;
+    for (var i = 0; i < n; i++) {
+      var h = Math.max(3, level * H * (0.35 + 0.65 * Math.abs(Math.sin(i * 0.55 + phase * 0.7))));
+      m.fillStyle = hot ? "#ba1a1a" : (i / n < 0.7 ? "#146c2e" : (i / n < 0.88 ? "#7a5900" : "#ba1a1a"));
+      m.fillRect(i * bw + 1, H - h, bw - 2, h);
+    }
+    var db = muted ? "−∞" : Math.round(-42 + level * 36);
+    dbLbl.textContent = muted ? "silenciado" : db + " dB" + (hot ? " · ¡satura!" : "");
+    for (var j = 0; j < miniBars.length; j++) {
+      miniBars[j].style.height = Math.max(4, Math.min(26, level * 30 * (0.4 + Math.random() * 0.8))) + "px";
+    }
+  }
+  var timer = setInterval(drawMeter, 66);
+  if (Compartir.reducedMotion) { clearInterval(timer); level = 0.4; drawMeter(); }
+
+  var muteBtn = document.getElementById("muteBtn");
+  var trkTag = document.getElementById("trkTag");
+  muteBtn.addEventListener("click", function () {
+    muted = !muted;
+    muteBtn.textContent = muted ? "Activar" : "Silenciar";
+    muteBtn.setAttribute("aria-pressed", String(muted));
+    muteBtn.classList.toggle("mute-on", muted);
+    trkTag.textContent = muted ? "silenciado" : "al aire";
+    trkTag.className = "tag " + (muted ? "err" : "ok");
+    Compartir.toast(muted ? "Micrófono silenciado" : "Micrófono al aire");
+  });
+
+  var nrSw = document.getElementById("nrSw");
+  nrSw.addEventListener("click", function () {
+    nr = !nr;
+    nrSw.setAttribute("aria-checked", String(nr));
+    Compartir.toast(nr ? "Cancelación de ruido activada" : "Ruido ambiente audible (simulado)");
+  });
+
+  var gainEl = document.getElementById("gain"), gainVal = document.getElementById("gainVal");
+  gainEl.addEventListener("input", function () {
+    gain = gainEl.value / 100;
+    gainVal.textContent = gainEl.value + " %";
+  });
+
+  /* sincronía A/V */
+  var delayEl = document.getElementById("delay"), delayVal = document.getElementById("delayVal");
+  delayEl.addEventListener("input", function () { delayVal.textContent = delayEl.value + " ms"; });
+  var dotV = document.getElementById("dotV"), dotM = document.getElementById("dotM");
+  document.getElementById("syncBtn").addEventListener("click", function () {
+    var d = parseInt(delayEl.value, 10);
+    dotV.classList.remove("hidden");
+    dotV.style.transition = "none"; dotV.style.left = "0px";
+    void dotV.offsetWidth;
+    dotV.style.transition = "left 600ms cubic-bezier(0.16,1,0.3,1)";
+    dotV.style.left = "calc(100% - 16px)";
+    dotM.classList.add("hidden");
+    setTimeout(function () {
+      dotM.classList.remove("hidden");
+      dotM.style.transition = "none"; dotM.style.left = "0px";
+      void dotM.offsetWidth;
+      dotM.style.transition = "left 600ms cubic-bezier(0.16,1,0.3,1)";
+      dotM.style.left = "calc(100% - 16px)";
+    }, Math.min(d, 1200));
+    Compartir.toast(d <= 60 ? "casi juntos: buen ajuste" : "el audio llega " + d + " ms después (simulado)");
+    setTimeout(function () { dotV.classList.add("hidden"); dotM.classList.add("hidden"); }, Math.min(d, 1200) + 900);
+  });
+
+  /* transcripción simulada */
+  var lines = [
+    "ya estoy en el taller, ¿me escuchan bien?",
+    "el repuesto llega el jueves en la mañana",
+    "comparto la planilla y seguimos",
+    "¿pruebo el zoom de la cámara ahora?"
+  ];
+  var li = 0, liveLine = document.getElementById("liveLine"), transcript = document.getElementById("transcript");
+  setInterval(function () {
+    if (muted || document.hidden) return;
+    var p = document.createElement("p");
+    var frag = lines[li % lines.length]; li++;
+    p.innerHTML = "";
+    var who = document.createElement("span"); who.className = "who"; who.textContent = "Pixel de Chris: ";
+    var txt = document.createElement("span"); txt.textContent = frag;
+    p.appendChild(who); p.appendChild(txt);
+    transcript.insertBefore(p, transcript.lastElementChild);
+    while (transcript.children.length > 5) transcript.removeChild(transcript.firstElementChild);
+    liveLine.textContent = "…";
+  }, 7000);
+
+  /* detectar VB-Cable / BlackHole */
+  document.getElementById("detectBtn").addEventListener("click", function () {
+    document.getElementById("detectSteps").classList.remove("hidden");
+    Compartir.toast("Simulado: no se encontró driver virtual");
+  });
+})();
+</script>
+</body>
+</html>

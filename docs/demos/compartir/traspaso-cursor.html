@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>3 · El momento del traspaso — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .arena{position:relative; display:grid; grid-template-columns:1fr 44px 1fr; gap:0; padding:30px 22px 22px; min-height:340px; cursor:none; overflow:hidden}
+  @media (max-width:760px){.arena{grid-template-columns:1fr; gap:14px; cursor:auto}}
+  .screenbox{
+    position:relative; border-radius:20px; border:2.5px solid var(--outline); background:var(--surface-low);
+    min-height:260px; padding:16px; overflow:hidden; box-shadow:var(--shadow-1);
+    transition:border-color var(--d-ui) var(--ease-out),box-shadow var(--d-ui) var(--ease-out),transform var(--d-ui) var(--ease-spring);
+  }
+  .screenbox:hover{transform:translateY(-2px)}
+  .screenbox.active{border-color:var(--primary)}
+  .screenbox h2{font-size:14px; display:flex; gap:8px; align-items:center}
+  .screenbox .res{font-size:12px; color:var(--on-variant); margin:2px 0 10px}
+  .screenbox .edge-glow{position:absolute; top:8px; bottom:8px; width:10px; border-radius:8px; opacity:0; pointer-events:none;
+    background:var(--primary); filter:blur(2px);
+    transition:opacity var(--d-ui) var(--ease-out)}
+  .screenbox.left .edge-glow{right:5px}
+  .screenbox.right .edge-glow{left:5px}
+  .screenbox.breathe .edge-glow{opacity:1; animation:breathe 900ms ease-in-out infinite}
+  @keyframes breathe{50%{opacity:0.35; transform:scaleY(0.92)}}
+  .seam{position:relative; display:grid; place-items:center; color:var(--on-variant); font-size:11px; font-weight:800}
+  .seam::before{content:""; position:absolute; top:14px; bottom:14px; left:50%; width:2px; background:var(--outline-var); border-radius:2px}
+  .seam span{position:relative; background:var(--surface-c-low); border:1px solid var(--outline-var); border-radius:999px; padding:4px 10px}
+  #cursor{position:absolute; z-index:20; width:24px; height:24px; margin:-3px 0 0 -2px; pointer-events:none; will-change:transform}
+  #cursor .stretch{position:absolute; left:8px; top:9px; height:3px; width:0; border-radius:3px; background:var(--primary); opacity:0}
+  #trail{position:absolute; z-index:19; pointer-events:none}
+  .puff{position:absolute; width:30px; height:30px; margin:-15px 0 0 -15px; border-radius:50%;
+    border:2.5px solid var(--primary); animation:rip 480ms var(--ease-out) forwards; pointer-events:none}
+  @keyframes rip{from{transform:scale(0.3);opacity:0.9}to{transform:scale(1.3);opacity:0}}
+  .cards3{display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:14px}
+  @media (max-width:760px){.cards3{grid-template-columns:1fr}}
+  .mini{border-radius:18px; border:1px solid var(--outline-var); background:var(--surface-low); padding:14px;
+    transition:transform var(--d-quick) var(--ease-spring),box-shadow var(--d-quick) var(--ease-out)}
+  .mini:hover{transform:translateY(-2px); box-shadow:var(--shadow-2)}
+  .mini:active{transform:scale(0.97)}
+  .mini h3{margin:0 0 2px; font-size:13.5px}
+  .mini p{font-size:12.5px; color:var(--on-variant)}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>3 · El momento del traspaso</h1><div class="sub">Mueve tu mouse entre pantallas · estela, borde que respira, materialización</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <div class="card" style="margin-bottom:14px">
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="pill-ind" id="owner"><span class="dot"></span><span id="ownerTxt">Control: MacBook de Chris</span></span>
+      <button class="btn tonal small" id="playBtn" type="button">Reproducir ejemplo</button>
+      <button class="btn ghost small" id="slowBtn" type="button" aria-pressed="false">Cámara lenta</button>
+      <span class="hint">El cursor real desaparece sobre la arena y lo reemplaza el cursor de la demo para poder «estirarlo».</span>
+    </div>
+  </div>
+
+  <section class="stage" aria-label="Arena del traspaso">
+    <div class="arena" id="arena">
+      <div class="screenbox left active" id="boxL">
+        <div class="edge-glow"></div>
+        <h2><span style="color:var(--primary)">●</span> MacBook de Chris</h2>
+        <div class="res">1512 × 982 · este equipo</div>
+        <p class="hint">Sal por el borde derecho para pasar el control al PC.</p>
+      </div>
+      <div class="seam"><span>borde</span></div>
+      <div class="screenbox right" id="boxR">
+        <div class="edge-glow"></div>
+        <h2><span style="color:var(--tertiary)">●</span> PC del taller</h2>
+        <div class="res">1920 × 1080 · red directa · 4 ms</div>
+        <p class="hint">Entrás por el mismo punto vertical del borde izquierdo.</p>
+      </div>
+      <svg id="cursor" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+        <path id="curPath" d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="var(--primary)" stroke="var(--surface)" stroke-width="1.2"/>
+        <rect class="stretch" id="stretch" x="0" y="0" width="0" height="0" style="display:none"/>
+      </svg>
+      <div id="trail"></div>
+    </div>
+    <div style="padding:12px 18px;border-top:1px solid var(--outline-var);display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="tag info" id="phaseTag">Fase: en el Mac</span>
+      <span class="hint">Secuencia: <b>estela</b> → <b>estirón al borde</b> → <b>el otro borde respira</b> → <b>aparece en el punto exacto</b>.</span>
+    </div>
+  </section>
+
+  <div class="cards3">
+    <div class="mini"><h3>Estela al salir</h3><p>El cursor deja 5 fantasmas que se desvanecen: se lee la dirección sin ruido.</p></div>
+    <div class="mini"><h3>Borde que respira</h3><p>El equipo que recibe enciende justo el tramo por donde entrarás. Si no hay solape, no hay cruce.</p></div>
+    <div class="mini"><h3>Anillo del equipo activo</h3><p>La pantalla con el control lleva borde de su color y la etiqueta de arriba cambia. Nunca dudas dónde escribe tu teclado.</p></div>
+  </div>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  btn.addEventListener("click", function () { t.toggle(); btn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; });
+
+  var arena = document.getElementById("arena");
+  var boxL = document.getElementById("boxL"), boxR = document.getElementById("boxR");
+  var cursor = document.getElementById("cursor"), curPath = document.getElementById("curPath");
+  var trail = document.getElementById("trail");
+  var owner = document.getElementById("owner"), ownerTxt = document.getElementById("ownerTxt");
+  var phaseTag = document.getElementById("phaseTag");
+  var slow = false, slowBtn = document.getElementById("slowBtn");
+  slowBtn.addEventListener("click", function () {
+    slow = !slow;
+    slowBtn.setAttribute("aria-pressed", String(slow));
+    slowBtn.textContent = slow ? "Velocidad normal" : "Cámara lenta";
+  });
+
+  var side = "L", cx = 120, cy = 140, ghosts = [];
+  var MAC = "var(--primary)", PC = "var(--tertiary)";
+  function place() { cursor.style.transform = "translate(" + cx + "px," + cy + "px)"; }
+  place();
+
+  function setOwner(s, phase) {
+    side = s;
+    var l = s === "L";
+    boxL.classList.toggle("active", l);
+    boxR.classList.toggle("active", !l);
+    owner.classList.add(l ? "remote" : "on");
+    owner.classList.toggle("remote", l);
+    owner.classList.toggle("on", !l);
+    ownerTxt.textContent = "Control: " + (l ? "MacBook de Chris" : "PC del taller");
+    curPath.setAttribute("fill", l ? "#7cc4ff" : "#8fe3a8");
+    phaseTag.textContent = "Fase: " + phase;
+  }
+
+  function puff(x, y) {
+    if (Compartir.reducedMotion) return;
+    var p = document.createElement("div");
+    p.className = "puff";
+    p.style.left = x + "px"; p.style.top = y + "px";
+    arena.appendChild(p);
+    setTimeout(function () { p.remove(); }, 520);
+  }
+
+  function ghost(x, y) {
+    if (Compartir.reducedMotion) return;
+    var g = document.createElement("div");
+    g.style.cssText = "position:absolute;width:10px;height:10px;border-radius:50%;background:" +
+      (side === "L" ? "var(--primary)" : "var(--tertiary)") + ";opacity:0.5;left:" + x + "px;top:" + y + "px;transition:opacity 300ms ease-out,transform 300ms ease-out";
+    trail.appendChild(g);
+    requestAnimationFrame(function () { g.style.opacity = "0"; g.style.transform = "scale(0.3)"; });
+    setTimeout(function () { g.remove(); }, 340);
+    ghosts.push(g);
+    if (ghosts.length > 14) { var o = ghosts.shift(); if (o.parentNode) o.remove(); }
+  }
+
+  function edgeX(box, which) {
+    var a = arena.getBoundingClientRect(), r = box.getBoundingClientRect();
+    return which === "right" ? r.right - a.left - 14 : r.left - a.left + 6;
+  }
+  function insideY(box, y) {
+    var a = arena.getBoundingClientRect(), r = box.getBoundingClientRect();
+    return y >= r.top - a.top && y <= r.bottom - a.top;
+  }
+
+  var last = 0;
+  arena.addEventListener("pointermove", function (ev) {
+    var r = arena.getBoundingClientRect();
+    var x = ev.clientX - r.left, y = ev.clientY - r.top;
+    var now = performance.now();
+    if (now - last > (slow ? 90 : 34)) { ghost(x, y); last = now; }
+    if (side === "L") {
+      var ex = edgeX(boxL, "right");
+      boxR.classList.toggle("breathe", x > ex - 46 && insideY(boxR, y));
+      if (x > ex - 46 && insideY(boxR, y)) phaseTag.textContent = "Fase: el PC respira — suelta para cruzar";
+      else if (x < ex - 120) phaseTag.textContent = "Fase: en el Mac";
+      if (x >= ex + 6 && insideY(boxR, y)) {
+        /* cruza: aparece en el punto exacto del otro borde */
+        var ry = boxR.getBoundingClientRect();
+        cx = ry.left - r.left + 14; cy = y;
+        place(); puff(cx, cy);
+        setOwner("R", "cruzó al PC por el punto exacto");
+        boxR.classList.remove("breathe");
+        Compartir.toast("Control: PC del taller");
+      } else { cx = x; cy = y; place(); }
+    } else {
+      var ex2 = edgeX(boxR, "left");
+      boxL.classList.toggle("breathe", x < ex2 + 46 && insideY(boxL, y));
+      if (x < ex2 + 46 && insideY(boxL, y)) phaseTag.textContent = "Fase: el Mac respira — suelta para volver";
+      else phaseTag.textContent = "Fase: en el PC";
+      if (x <= ex2 - 6 && insideY(boxL, y)) {
+        var ly = boxL.getBoundingClientRect();
+        cx = ly.right - r.left - 20; cy = y;
+        place(); puff(cx, cy);
+        setOwner("L", "volvió al Mac");
+        boxL.classList.remove("breathe");
+        Compartir.toast("Control: MacBook de Chris");
+      } else { cx = x; cy = y; place(); }
+    }
+  });
+  arena.addEventListener("pointerleave", function () {
+    boxL.classList.remove("breathe"); boxR.classList.remove("breathe");
+  });
+
+  /* Reproducir ejemplo: vaivén automático */
+  var playing = false;
+  document.getElementById("playBtn").addEventListener("click", function () {
+    if (playing) return;
+    playing = true;
+    var r = arena.getBoundingClientRect();
+    var x0 = boxL.getBoundingClientRect().left - r.left + 80;
+    var x1 = boxR.getBoundingClientRect().right - r.left - 80;
+    var y = 150, t0 = null, D = slow ? 5200 : 2600;
+    setOwner("L", "ejemplo en curso…");
+    function fr(now) {
+      if (!t0) t0 = now;
+      var k = Math.min(1, (now - t0) / D);
+      var x = x0 + (x1 - x0) * (0.5 - 0.5 * Math.cos(k * Math.PI * 2));
+      var ev = { clientX: r.left + x, clientY: r.top + y };
+      arena.dispatchEvent(new PointerEvent("pointermove", ev));
+      if (k < 1) requestAnimationFrame(fr);
+      else { playing = false; phaseTag.textContent = "Fase: ejemplo terminado — mueve tu mouse"; }
+    }
+    requestAnimationFrame(fr);
+  });
+
+  setOwner("L", "en el Mac");
+})();
+</script>
+</body>
+</html>

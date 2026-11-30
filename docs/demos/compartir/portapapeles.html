@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>4 · Copiar y pegar entre equipos — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .pair{display:grid; grid-template-columns:1fr 120px 1fr; gap:0; align-items:stretch; padding:22px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr; gap:14px}}
+  .clipboard{
+    border-radius:18px; border:2px solid var(--outline-var); background:var(--surface-low);
+    padding:16px; min-height:230px; position:relative; overflow:hidden;
+    transition:border-color var(--d-ui) var(--ease-out),box-shadow var(--d-ui) var(--ease-out);
+  }
+  .clipboard.flash{border-color:var(--ok); box-shadow:0 0 0 4px var(--tertiary-container)}
+  .clipboard h2{font-size:14px; display:flex; gap:8px; align-items:center; margin-bottom:2px}
+  .clipboard .cur{font-size:13px; background:var(--surface-c-low); border:1px solid var(--outline-var); border-radius:12px; padding:10px 12px; margin-top:10px; min-height:64px}
+  .clipboard .cur img{max-width:100%; border-radius:8px; display:block}
+  .lane{position:relative; display:grid; place-items:center; min-height:120px}
+  .packet{
+    position:absolute; border-radius:14px; padding:8px 12px; font-size:12px; font-weight:700;
+    background:var(--primary-container); color:var(--on-primary-container); box-shadow:var(--shadow-2);
+    white-space:nowrap; max-width:220px; overflow:hidden; text-overflow:ellipsis; z-index:6;
+    transition:opacity var(--d-quick) var(--ease-out);
+  }
+  .lane .wire{position:absolute; left:8px; right:8px; top:50%; height:3px; border-radius:3px; background:var(--outline-var)}
+  .lane .wire.fill{overflow:hidden}
+  .lane .wire.fill::after{content:""; display:block; height:100%; width:0; background:var(--primary); border-radius:3px; transition:width 120ms linear}
+  .hist{margin-top:14px; display:flex; flex-direction:column; gap:8px}
+  .hitem{
+    display:grid; grid-template-columns:40px 1fr auto; gap:10px; align-items:center;
+    border:1px solid var(--outline-var); background:var(--surface-low); border-radius:14px; padding:8px 12px 8px 8px;
+    animation:tin 260ms var(--ease-spring);
+  }
+  @keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+  .hitem .th{width:40px; height:40px; border-radius:10px; display:grid; place-items:center; font-size:11px; font-weight:800; overflow:hidden}
+  .hitem .th img{width:100%; height:100%; object-fit:cover}
+  .hitem .tx{font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .hitem .tx small{display:block; color:var(--on-variant); font-size:11.5px}
+  .prog{height:6px; border-radius:4px; background:var(--surface-c-high); overflow:hidden; margin-top:6px}
+  .prog i{display:block; height:100%; width:0; background:var(--primary); border-radius:4px; transition:width 100ms linear}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>4 · Copiar y pegar entre equipos</h1><div class="sub">Lo copiado viaja visible · historial de 5 · límites 1 MB texto / 20 MB imagen</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <div class="card" style="margin-bottom:14px">
+    <div class="chiprow">
+      <button class="chip" data-copy="texto" type="button">Copiar texto en el Mac</button>
+      <button class="chip" data-copy="imagen" type="button">Copiar imagen en el Mac</button>
+      <button class="chip" data-copy="grande" type="button">Copiar texto gigante (falla)</button>
+      <button class="chip" data-copy="imggrande" type="button">Copiar imagen gigante (falla)</button>
+    </div>
+    <p class="hint" style="margin-top:10px">Copia en el Mac y mira cómo viaja al PC. El historial guarda los últimos 5. <span class="kbd">C</span> copia texto, <span class="kbd">I</span> imagen.</p>
+  </div>
+
+  <section class="stage" aria-label="Portapapeles compartido">
+    <div class="toolbar">
+      <span class="pill-ind remote" id="sendPill"><span class="dot"></span><span id="sendTxt">Listo para copiar</span></span>
+      <span class="hint">Origen → destino, con estado en cada paso.</span>
+    </div>
+    <div class="pair">
+      <div class="clipboard" id="clipMac">
+        <h2>MacBook de Chris · origen</h2>
+        <span class="tag info">Portapapeles local</span>
+        <div class="cur" id="macCur">Nada copiado todavía.</div>
+      </div>
+      <div class="lane" id="lane" aria-hidden="true"><div class="wire"></div><div class="wire fill" id="wireFill"></div></div>
+      <div class="clipboard" id="clipPc">
+        <h2>PC del taller · destino</h2>
+        <span class="tag">Portapapeles remoto</span>
+        <div class="cur" id="pcCur">Vacío — esperando lo que copies.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:14px">
+    <h2>Historial compartido</h2>
+    <p class="lede">Los últimos 5, con miniatura. Toca uno para volver a pegarlo.</p>
+    <div class="hist" id="hist"></div>
+    <div class="divider"></div>
+    <dl class="kv">
+      <dt>Límite texto</dt><dd>1 MB — pasado eso se avisa y no se envía</dd>
+      <dt>Límite imagen</dt><dd>20 MB en PNG — pasado eso se ofrece bajar la calidad</dd>
+      <dt>Falla</dt><dd>El paquete vuelve al origen con el error, no queda a medias</dd>
+    </dl>
+  </section>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  btn.addEventListener("click", function () { t.toggle(); btn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; });
+
+  var macCur = document.getElementById("macCur"), pcCur = document.getElementById("pcCur");
+  var lane = document.getElementById("lane"), wireFill = document.getElementById("wireFill");
+  var clipPc = document.getElementById("clipPc");
+  var sendPill = document.getElementById("sendPill"), sendTxt = document.getElementById("sendTxt");
+  var hist = document.getElementById("hist");
+
+  var IMG = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" rx="10" fill="#c2e7ff"/><circle cx="38" cy="30" r="12" fill="#ffe08d"/><path d="M0 62l30-24 22 16 18-12 20 14v14H0z" fill="#146c2e"/></svg>');
+
+  var SAMPLES = {
+    texto: { kind: "texto", label: "«Nos vemos a las 3 en el taller»", body: "Nos vemos a las 3 en el taller — trae el cable.", size: "48 B" },
+    imagen: { kind: "imagen", label: "Foto del repuesto (320 KB)", body: IMG, size: "320 KB" },
+    grande: { kind: "texto", label: "Registro de 4,2 MB", body: null, size: "4,2 MB", fail: "Pasa el límite de 1 MB de texto" },
+    imggrande: { kind: "imagen", label: "Captura de 48 MB", body: null, size: "48 MB", fail: "Pasa el límite de 20 MB de imagen" }
+  };
+  var history = [];
+
+  function setPill(mode, txt) {
+    sendPill.className = "pill-ind " + mode;
+    sendTxt.textContent = txt;
+  }
+
+  function renderCur(el, s) {
+    if (s.kind === "imagen" && s.body) {
+      el.innerHTML = "";
+      var im = document.createElement("img");
+      im.src = s.body; im.alt = s.label;
+      el.appendChild(im);
+    } else {
+      el.textContent = s.body || s.label;
+    }
+  }
+
+  function pushHist(s, ok) {
+    history.unshift({ s: s, ok: ok, at: new Date() });
+    history = history.slice(0, 5);
+    hist.innerHTML = "";
+    history.forEach(function (h) {
+      var d = document.createElement("button");
+      d.type = "button"; d.className = "hitem"; d.style.width = "100%"; d.style.textAlign = "left"; d.style.cursor = "pointer";
+      var th = h.s.kind === "imagen" && h.s.body
+        ? '<span class="th"><img src="' + h.s.body + '" alt=""></span>'
+        : '<span class="th" style="background:var(--primary-container);color:var(--on-primary-container)">Aa</span>';
+      d.innerHTML = th + '<span class="tx">' + h.s.label + "<small>" + h.s.size + " · " + h.at.toLocaleTimeString("es-CL", { hour: "2-digit", minute: "2-digit" }) +
+        (h.ok ? " · enviado" : " · falló") + "</small></span>" +
+        '<span class="tag ' + (h.ok ? "ok" : "err") + '">' + (h.ok ? "Pegar" : "Reintentar") + "</span>";
+      d.addEventListener("click", function () {
+        if (h.ok) { renderCur(pcCur, h.s); Compartir.toast("Pegado en el PC: " + h.s.label); }
+        else send(h.s);
+      });
+      hist.appendChild(d);
+    });
+    if (!history.length) hist.innerHTML = '<p class="hint">Todavía no copiaste nada.</p>';
+  }
+  pushHistPlaceholder();
+  function pushHistPlaceholder() { hist.innerHTML = '<p class="hint">Todavía no copiaste nada.</p>'; }
+
+  function send(s) {
+    renderCur(macCur, s);
+    setPill("remote", "Copiando en el Mac…");
+    var p = document.createElement("div");
+    p.className = "packet";
+    p.textContent = (s.kind === "imagen" ? "Imagen · " : "Texto · ") + s.size;
+    lane.appendChild(p);
+    var horizontal = lane.getBoundingClientRect().width > 200;
+    var from = 6, to = Math.max(60, lane.getBoundingClientRect().width - 90);
+    var t0 = null, D = Compartir.reducedMotion ? 60 : 1100;
+    function frame(now) {
+      if (!t0) t0 = now;
+      var k = Math.min(1, (now - t0) / D);
+      p.style.left = (from + (to - from) * k) + "px";
+      p.style.top = "50%"; p.style.transform = "translateY(-50%)";
+      wireFill.style.width = (k * 100) + "%";
+      if (k < 0.55) setPill("remote", "Enviando al PC… " + Math.round(k * 100) + "%");
+      if (k < 1) requestAnimationFrame(frame);
+      else {
+        wireFill.style.width = "0";
+        if (s.fail) {
+          setPill("", "Falló: " + s.fail);
+          p.style.background = "var(--error-container)";
+          p.style.color = "var(--error)";
+          p.textContent = "Falló · " + s.size;
+          Compartir.toast("No se envió: " + s.fail);
+          pushHist(s, false);
+          setTimeout(function () { p.remove(); setPill("", "Listo para copiar"); }, 1400);
+        } else {
+          setPill("on", "Ya está en el PC");
+          renderCur(pcCur, s);
+          clipPc.classList.add("flash");
+          setTimeout(function () { clipPc.classList.remove("flash"); }, 900);
+          p.style.opacity = "0";
+          setTimeout(function () { p.remove(); }, 200);
+          pushHist(s, true);
+          Compartir.toast("Pegalo en el PC con Ctrl+V");
+          setTimeout(function () { setPill("", "Listo para copiar"); }, 2200);
+        }
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  document.querySelectorAll("[data-copy]").forEach(function (b) {
+    b.addEventListener("click", function () { send(SAMPLES[b.dataset.copy]); });
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (/INPUT|TEXTAREA/.test(document.activeElement.tagName)) return;
+    if (ev.key.toLowerCase() === "c") send(SAMPLES.texto);
+    if (ev.key.toLowerCase() === "i") send(SAMPLES.imagen);
+  });
+})();
+</script>
+</body>
+</html>

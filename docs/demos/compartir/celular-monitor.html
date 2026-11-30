@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>7 · Celular como monitor extra — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .card h2{font-size:20px}
+  .lead{font-size:14px; color:var(--on-variant); max-width:72ch}
+  .modes{display:flex; gap:8px; flex-wrap:wrap; margin:16px 0}
+  .lienzo{
+    position:relative; height:420px; border-radius:var(--r-xl);
+    background:var(--surface-c-low);
+    overflow:hidden; touch-action:none;
+  }
+  .pc-rect{
+    position:absolute; left:36px; top:60px; width:520px; height:300px; border-radius:14px;
+    background:var(--surface-low); border:1px solid var(--outline-var);
+    padding:12px 14px; font-size:13px; font-weight:700;
+  }
+  .pc-rect .res{font-weight:400; font-size:12px; color:var(--on-variant)}
+  .edge{
+    position:absolute; top:0; right:-7px; width:14px; height:100%; border-radius:8px;
+    background:var(--primary); opacity:0;
+    transition:opacity 220ms var(--ease-out);
+  }
+  .edge.hot{opacity:0.9}
+  .win-chip{
+    position:absolute; left:30px; top:80px; padding:10px 16px; border-radius:12px; cursor:grab;
+    background:var(--primary-container); color:var(--on-primary-container);
+    font-size:13px; font-weight:700; border:1px solid transparent; user-select:none; touch-action:none;
+    transition:box-shadow 120ms var(--ease-out),transform 120ms var(--ease-out);
+  }
+  .win-chip.is-dragging{box-shadow:var(--shadow-3); cursor:grabbing}
+  .phone-rect{
+    position:absolute; left:640px; top:90px; width:150px; height:300px; border-radius:26px;
+    background:#101318; border:1px solid var(--outline-var);
+    padding:8px; cursor:grab; touch-action:none;
+  }
+  .phone-rect .vlabel{
+    position:absolute; left:50%; top:-32px; transform:translateX(-50%); white-space:nowrap;
+    font-size:12px; font-weight:700; color:var(--on-variant); font-variant-numeric:tabular-nums;
+    background:var(--surface-c-high); border:1px solid var(--outline-var);
+    padding:3px 12px; border-radius:999px;
+  }
+  .phone-rect.landscape{width:300px; height:150px; border-radius:22px}
+  .phone-rect canvas{width:100%; height:100%; border-radius:18px; display:block; background:#101318}
+  .phone-rect.landscape canvas{border-radius:14px}
+  .cursor60{
+    position:absolute; width:20px; height:20px; margin:-1px 0 0 -1px; z-index:20;
+    pointer-events:none; will-change:transform;
+  }
+  .gest{position:absolute; width:44px; height:44px; margin:-22px 0 0 -22px; border-radius:50%;
+    border:3px solid #7cc4ff; pointer-events:none; z-index:21;
+    animation:rip 560ms var(--ease-out) forwards}
+  .scan{
+    position:absolute; left:36px; top:34px; z-index:5; font-size:12px; font-weight:700;
+    color:var(--on-variant); font-variant-numeric:tabular-nums;
+  }
+  .veil{
+    position:absolute; inset:0; z-index:30; display:flex; flex-direction:column; gap:10px;
+    align-items:center; justify-content:center; text-align:center; padding:20px;
+    background:var(--scrim); color:#fff;
+    opacity:0; pointer-events:none;
+    transition:opacity 220ms var(--ease-out);
+  }
+  .veil.show{opacity:1; pointer-events:auto}
+  .veil p{font-size:14px; max-width:44ch}
+  .spin{
+    width:34px; height:34px; border-radius:50%; border:4px solid rgba(255,255,255,0.35);
+    border-top-color:#fff; animation:sp 800ms linear infinite;
+  }
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .toolbar-row{display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding:12px 16px;
+    border-top:1px solid var(--outline-var); background:var(--surface-low)}
+  .toolbar-row .grp{display:flex; gap:8px; flex-wrap:wrap; align-items:center}
+  .toolbar-row .sep{width:1px; align-self:stretch; background:var(--outline-var)}
+  .zoomval{font-size:13px; font-weight:700; font-variant-numeric:tabular-nums; min-width:52px}
+  .honest{border-top:1px solid var(--outline-var); padding:14px 18px; font-size:13px; color:var(--on-variant)}
+  .honest b{color:var(--on-surface)}
+  .stat{font-size:12.5px; font-weight:700; font-variant-numeric:tabular-nums}
+  @media (max-width:860px){ .lienzo{height:480px} .pc-rect{left:12px; width:330px} .phone-rect{left:120px; top:120px} }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>7 · Celular como monitor extra</h1><div class="sub">El Pixel como segunda pantalla del PC · puntero a 60 Hz sobre video a 30 cps</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <p class="lead">Mueve tu mouse por el lienzo: al cruzar el borde derecho del PC el cursor «entra» al Pixel.
+  El cursor lo dibuja el PC a 60 Hz por encima del video; el video corre a 30 cps simulados para que notes la diferencia.
+  Apaga el interruptor y el puntero pasa a ir dentro del video: se ve a saltos.</p>
+
+  <div class="modes chiprow" role="tablist" aria-label="Modo de monitor">
+    <button class="chip" role="tab" aria-selected="true" data-mode="espejo" type="button">Espejo (sin driver)</button>
+    <button class="chip" role="tab" aria-selected="false" data-mode="virtual" type="button">Monitor virtual (con driver)</button>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <h2>Estado de la conexión</h2>
+    <p class="lede">Todo es simulado: cambia el estado para ver cómo se comporta la maqueta.</p>
+    <div class="chiprow" role="group" aria-label="Estado simulado">
+      <button class="chip" data-conn="ok" aria-pressed="true" type="button">Conectado</button>
+      <button class="chip" data-conn="baja" aria-pressed="false" type="button">Calidad baja</button>
+      <button class="chip" data-conn="corte" aria-pressed="false" type="button">Sin conexión</button>
+      <button class="chip" data-conn="re" aria-pressed="false" type="button">Reconexión</button>
+    </div>
+    <div class="divider"></div>
+    <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center">
+      <button class="switch" id="ptrSw" type="button" role="switch" aria-checked="true"><span class="track"><span class="thumb"></span></span>Puntero aparte (60 Hz)</button>
+      <button class="chip" id="rotBtn" type="button">Rotar el celular</button>
+      <span class="stat" id="rateLbl">Video 30 cps · puntero 60 Hz</span>
+    </div>
+    <div id="bitrateRow" class="hidden" style="margin-top:10px">
+      <label class="field" style="max-width:340px">Bitrate adaptable (simulado)
+        <input type="range" id="bitrate" min="200" max="4000" step="100" value="600" />
+      </label>
+      <p class="hint"><span id="bitrateVal" class="num">600 kb/s</span> · la nitidez baja con el bitrate. Maqueta: el ajuste real lo haría el codificador.</p>
+    </div>
+  </div>
+
+  <section class="stage" aria-label="Lienzo: PC y Pixel">
+    <div class="toolbar">
+      <span class="tag info" id="modeTag">Espejo: arrastra las ventanas a mano</span>
+      <span class="hint" id="resLbl">Pixel vertical · monitor virtual de 1080 × 2400</span>
+    </div>
+    <div class="lienzo" id="lienzo">
+      <span class="scan num" id="scanLbl">cursor del PC: fuera del lienzo</span>
+      <div class="pc-rect" id="pcRect">
+        PC del taller
+        <span class="res">1680 × 1050 · borde derecho activo</span>
+        <div class="edge" id="edge"></div>
+        <div class="win-chip" id="winChip" title="Arrástrame">Planilla-costos.xlsx</div>
+      </div>
+      <div class="phone-rect" id="phoneRect" tabindex="0" role="application" aria-label="Pixel como monitor. Toca para simular un toque; arrástrame para mover el monitor virtual.">
+        <span class="vlabel num" id="phoneLbl">Pixel · 1080 × 2400</span>
+        <canvas id="video" width="180" height="360"></canvas>
+        <svg class="cursor60 hidden" id="cursor60" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="#7cc4ff" stroke="#062e6f" stroke-width="1.6"/></svg>
+      </div>
+      <svg class="cursor60" id="cursorPc" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="color:var(--primary)"><path d="M6 3l14 7-6.5 1.5L10 18 6 3z" fill="currentColor"/></svg>
+      <div class="veil" id="veil"><div class="spin hidden" id="spin"></div><p id="veilTxt"></p><button class="btn small hidden" id="retryBtn" type="button">Reintentar</button></div>
+    </div>
+    <div class="toolbar-row">
+      <div class="grp" role="group" aria-label="Gestos táctiles simulados">
+        <button class="chip" id="gTap" type="button">Toque</button>
+        <button class="chip" id="gRight" type="button">Clic derecho (2 dedos)</button>
+        <button class="chip" id="gScroll" type="button">Scroll (2 dedos)</button>
+      </div>
+      <span class="sep"></span>
+      <div class="grp">
+        <label for="pinch" style="font-size:13px; font-weight:600">Pellizco (zoom)</label>
+        <input type="range" id="pinch" min="100" max="200" step="5" value="100" style="width:130px" />
+        <span class="zoomval num" id="pinchVal">100 %</span>
+      </div>
+    </div>
+    <div class="honest"><b>Maqueta honesta.</b> <span id="honestTxt">En espejo las ventanas no se «mudan»: hay que arrastrarlas a mano a la región del celular. El puntero a 60 Hz, el video a 30 cps, el bitrate y la reconexión son simulados; ningún byte cruza la red.</span></div>
+  </section>
+
+  <nav class="chiprow" style="margin-top:16px" aria-label="Seguir explorando">
+    <a class="chip" href="index.html">← Índice</a>
+    <a class="chip" href="celular-camara.html">Siguiente: celular como cámara →</a>
+    <a class="chip" href="celular-microfono.html">Celular como micrófono →</a>
+  </nav>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var themeBtn = document.getElementById("themeBtn");
+  function syncT() { themeBtn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; }
+  themeBtn.addEventListener("click", function () { t.toggle(); syncT(); }); syncT();
+
+  var lienzo = document.getElementById("lienzo");
+  var pcRect = document.getElementById("pcRect");
+  var edge = document.getElementById("edge");
+  var phoneRect = document.getElementById("phoneRect");
+  var canvas = document.getElementById("video");
+  var ctx = canvas.getContext("2d");
+  var cursorPc = document.getElementById("cursorPc");
+  var cursor60 = document.getElementById("cursor60");
+  var scanLbl = document.getElementById("scanLbl");
+  var resLbl = document.getElementById("resLbl");
+  var phoneLbl = document.getElementById("phoneLbl");
+  var modeTag = document.getElementById("modeTag");
+  var honestTxt = document.getElementById("honestTxt");
+  var rateLbl = document.getElementById("rateLbl");
+  var veil = document.getElementById("veil");
+  var veilTxt = document.getElementById("veilTxt");
+  var retryBtn = document.getElementById("retryBtn");
+  var spin = document.getElementById("spin");
+
+  var mode = "espejo";
+  var conn = "ok";
+  var ptrSeparate = true;
+  var landscape = false;
+  var inside = false;      /* cursor dentro del Pixel */
+  var pcPos = { x: 120, y: 160 };
+  var phPos = { x: 40, y: 60 };  /* posición relativa dentro del Pixel */
+  var ptrInVideo = { x: 90, y: 180 }; /* puntero dibujado dentro del video (modo OFF) */
+  var zoom = 1;
+  var frame = 0;
+
+  /* --- Video simulado a 30 cps: patrón generado, nunca cámara real --- */
+  function drawVideo() {
+    frame++;
+    var w = canvas.width, h = canvas.height;
+    ctx.fillStyle = "#182234";
+    ctx.fillRect(0, 0, w, h);
+    var cols = ["#0b57d0", "#146c2e", "#7a5900", "#9334e6"];
+    for (var i = 0; i < 4; i++) {
+      var y = ((frame * 2 + i * 90) % (h + 60)) - 60;
+      ctx.fillStyle = cols[i];
+      ctx.globalAlpha = 0.85;
+      ctx.fillRect(10 + i * 12, y, w - 20 - i * 24, 44);
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "bold 13px sans-serif";
+    ctx.fillText(landscape ? "2400 × 1080" : "1080 × 2400", 12, 24);
+    ctx.font = "11px sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText("video simulado · 30 cps", 12, h - 12);
+    /* contenido con zoom de pellizco */
+    ctx.save();
+    ctx.translate(w / 2, h / 2); ctx.scale(zoom, zoom); ctx.translate(-w / 2, -h / 2);
+    ctx.strokeStyle = "rgba(124,196,255,0.8)"; ctx.lineWidth = 2;
+    ctx.strokeRect(20, 44, w - 40, h - 110);
+    ctx.restore();
+    /* puntero dentro del video solo si el interruptor está OFF */
+    if (!ptrSeparate && inside && conn === "ok") {
+      ctx.fillStyle = "#7cc4ff";
+      ctx.beginPath();
+      ctx.moveTo(ptrInVideo.x, ptrInVideo.y);
+      ctx.lineTo(ptrInVideo.x + 14, ptrInVideo.y + 7);
+      ctx.lineTo(ptrInVideo.x + 7, ptrInVideo.y + 8.6);
+      ctx.lineTo(ptrInVideo.x + 4.6, ptrInVideo.y + 15);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  function videoTick() {
+    if (conn === "ok" || conn === "baja") drawVideo();
+  }
+  drawVideo();
+  var videoTimer = setInterval(videoTick, 33); /* ~30 cps */
+  if (Compartir.reducedMotion) { clearInterval(videoTimer); }
+
+  /* nitidez según bitrate */
+  var bitrate = document.getElementById("bitrate");
+  var bitrateVal = document.getElementById("bitrateVal");
+  var bitrateRow = document.getElementById("bitrateRow");
+  bitrate.addEventListener("input", function () {
+    bitrateVal.textContent = bitrate.value + " kb/s";
+    var blur = bitrate.value < 800 ? "2.5px" : (bitrate.value < 2000 ? "1px" : "0px");
+    canvas.style.filter = "blur(" + blur + ")";
+  });
+
+  /* --- Cursor del PC a 60 Hz (rAF): un objeto aparte del video --- */
+  var mouse = { x: -100, y: -100, seen: false };
+  lienzo.addEventListener("pointermove", function (ev) {
+    var r = lienzo.getBoundingClientRect();
+    mouse.x = ev.clientX - r.left; mouse.y = ev.clientY - r.top; mouse.seen = true;
+  });
+  lienzo.addEventListener("pointerleave", function () { mouse.seen = false; });
+  function loop60() {
+    var lr = lienzo.getBoundingClientRect();
+    var pr = phoneRect.getBoundingClientRect();
+    var px = pr.left - lr.left, py = pr.top - lr.top;
+    var overPhone = mouse.seen && mouse.x >= px && mouse.x <= px + pr.width &&
+      mouse.y >= py && mouse.y <= py + pr.height;
+    var pcR = pcRect.getBoundingClientRect();
+    var edgeX = pcR.right - lr.left;
+    var nearEdge = mouse.seen && !overPhone && Math.abs(mouse.x - edgeX) < 26 &&
+      mouse.y > pcR.top - lr.top && mouse.y < pcR.bottom - lr.top;
+    edge.classList.toggle("hot", nearEdge || overPhone);
+    if (conn !== "ok" && conn !== "baja") {
+      cursorPc.style.opacity = "0"; cursor60.classList.add("hidden");
+      scanLbl.textContent = "sin conexión: el cursor no cruza";
+    } else if (overPhone) {
+      inside = true;
+      cursorPc.style.opacity = "0";
+      phPos.x = mouse.x - px; phPos.y = mouse.y - py;
+      ptrInVideo.x = phPos.x * (canvas.width / pr.width);
+      ptrInVideo.y = phPos.y * (canvas.height / pr.height);
+      if (ptrSeparate) {
+        cursor60.classList.remove("hidden");
+        cursor60.style.transform = "translate(" + phPos.x + "px," + phPos.y + "px)";
+        if (!ptrSeparate) { /* no-op guardia */ }
+        scanLbl.textContent = "cursor en el Pixel · " + Math.round(ptrInVideo.x) + ", " + Math.round(ptrInVideo.y);
+      } else {
+        cursor60.classList.add("hidden");
+        scanLbl.textContent = "puntero dentro del video (30 cps) · se ve a saltos";
+      }
+    } else {
+      inside = false;
+      cursor60.classList.add("hidden");
+      if (mouse.seen) {
+        cursorPc.style.opacity = "1";
+        cursorPc.style.transform = "translate(" + mouse.x + "px," + mouse.y + "px)";
+        scanLbl.textContent = "cursor del PC: " + Math.round(mouse.x) + ", " + Math.round(mouse.y) +
+          (nearEdge ? " · al borde: cruza al Pixel" : "");
+      } else { cursorPc.style.opacity = "0"; scanLbl.textContent = "cursor del PC: fuera del lienzo"; }
+    }
+    requestAnimationFrame(loop60);
+  }
+  cursorPc.style.opacity = "0";
+  if (!Compartir.reducedMotion) requestAnimationFrame(loop60);
+  else { cursorPc.style.opacity = "1"; }
+
+  /* --- Modos espejo / virtual --- */
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  tabs.forEach(function (b) {
+    b.addEventListener("click", function () {
+      mode = b.dataset.mode;
+      tabs.forEach(function (x) {
+        var on = x === b;
+        x.setAttribute("aria-selected", String(on));
+        x.setAttribute("aria-pressed", String(on));
+      });
+      if (mode === "espejo") {
+        modeTag.textContent = "Espejo: arrastra las ventanas a mano";
+        honestTxt.textContent = "En espejo las ventanas no se «mudan»: hay que arrastrarlas a mano a la región del celular. El puntero a 60 Hz, el video a 30 cps, el bitrate y la reconexión son simulados; ningún byte cruza la red.";
+      } else {
+        modeTag.textContent = "Monitor virtual: al borde, la ventana se muda sola";
+        honestTxt.textContent = "En virtual el sistema ve al Pixel como un monitor más: al soltar junto al borde la ventana se muda sola. Maqueta: el monitor virtual real exigiría un driver (fase 6 del plan).";
+      }
+      Compartir.toast(mode === "espejo" ? "Modo espejo: todo a mano" : "Modo virtual: mudanza automática");
+    });
+  });
+
+  /* --- Ventana arrastrable: a mano en espejo, se muda sola en virtual --- */
+  var winChip = document.getElementById("winChip");
+  Compartir.drag(winChip, winChip, {
+    keepCursor: true,
+    onMove: function (x, y) {
+      if (mode !== "virtual") return;
+      var lr = lienzo.getBoundingClientRect();
+      var pr = phoneRect.getBoundingClientRect();
+      var wx = x + winChip.offsetWidth / 2 + pcRect.offsetLeft;
+      if (wx > pr.left - lr.left - 30) {
+        winChip.style.left = "30px"; winChip.style.top = "80px";
+        Compartir.toast("La ventana se mudó sola al monitor virtual");
+      }
+    },
+    onEnd: function () {
+      if (mode === "espejo") Compartir.toast("Es espejo: la dejaste donde la soltaste, nada se muda solo");
+    }
+  });
+
+  /* --- El rectángulo del Pixel se arrastra por el lienzo --- */
+  Compartir.drag(phoneRect, phoneRect, {
+    onEnd: function () { Compartir.toast(landscape ? "Monitor virtual: 2400 × 1080" : "Monitor virtual: 1080 × 2400"); }
+  });
+
+  /* --- Interruptor puntero aparte --- */
+  var ptrSw = document.getElementById("ptrSw");
+  ptrSw.addEventListener("click", function () {
+    ptrSeparate = !ptrSeparate;
+    ptrSw.setAttribute("aria-checked", String(ptrSeparate));
+    rateLbl.textContent = ptrSeparate ? "Video 30 cps · puntero 60 Hz" : "Todo a 30 cps: el puntero va dentro del video";
+    Compartir.toast(ptrSeparate ? "Puntero aparte: fluido a 60 Hz" : "Puntero dentro del video: se ve a saltos");
+  });
+
+  /* --- Rotación: cambia la resolución del monitor virtual --- */
+  document.getElementById("rotBtn").addEventListener("click", function () {
+    landscape = !landscape;
+    phoneRect.classList.toggle("landscape", landscape);
+    if (landscape) { canvas.width = 360; canvas.height = 180; }
+    else { canvas.width = 180; canvas.height = 360; }
+    phoneLbl.textContent = landscape ? "Pixel · 2400 × 1080" : "Pixel · 1080 × 2400";
+    resLbl.textContent = landscape ? "Pixel horizontal · monitor virtual de 2400 × 1080"
+      : "Pixel vertical · monitor virtual de 1080 × 2400";
+    drawVideo();
+    Compartir.toast(landscape ? "Rotado: el monitor virtual ahora es apaisado" : "Vertical de nuevo: 1080 × 2400");
+  });
+
+  /* --- Gestos táctiles simulados --- */
+  function waveAt(dx, dy) {
+    var pr = phoneRect.getBoundingClientRect(), lr = lienzo.getBoundingClientRect();
+    var g = document.createElement("div");
+    g.className = "gest";
+    g.style.left = (pr.left - lr.left + (dx == null ? pr.width / 2 : dx)) + "px";
+    g.style.top = (pr.top - lr.top + (dy == null ? pr.height / 2 : dy)) + "px";
+    lienzo.appendChild(g);
+    setTimeout(function () { g.remove(); }, 620);
+  }
+  document.getElementById("gTap").addEventListener("click", function () {
+    waveAt(); Compartir.toast("Toque: un dedo, un clic");
+  });
+  document.getElementById("gRight").addEventListener("click", function () {
+    waveAt(50, 140); waveAt(90, 140);
+    Compartir.toast("Dos dedos: clic derecho");
+  });
+  document.getElementById("gScroll").addEventListener("click", function () {
+    waveAt(70, 200); waveAt(70, 160);
+    Compartir.toast("Dos dedos: scroll en el Pixel");
+  });
+  phoneRect.addEventListener("pointerdown", function (ev) {
+    if (ev.target.closest("canvas")) {
+      var pr = phoneRect.getBoundingClientRect(), lr = lienzo.getBoundingClientRect();
+      waveAt(ev.clientX - pr.left, ev.clientY - pr.top);
+    }
+  });
+  var pinch = document.getElementById("pinch"), pinchVal = document.getElementById("pinchVal");
+  pinch.addEventListener("input", function () {
+    zoom = pinch.value / 100;
+    pinchVal.textContent = pinch.value + " %";
+    drawVideo();
+  });
+
+  /* --- Estados de conexión --- */
+  var connBtns = Array.prototype.slice.call(document.querySelectorAll("[data-conn]"));
+  function setConn(c) {
+    conn = c;
+    connBtns.forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.conn === c)); });
+    bitrateRow.classList.toggle("hidden", c !== "baja");
+    veil.classList.remove("show"); retryBtn.classList.add("hidden"); spin.classList.add("hidden");
+    if (c === "ok") { veilTxt.textContent = ""; Compartir.toast("Conectado al Pixel"); }
+    if (c === "baja") {
+      canvas.style.filter = "blur(2.5px)";
+      Compartir.toast("Calidad baja: el bitrate adaptable bajó la nitidez");
+    } else if (c !== "baja") { canvas.style.filter = ""; }
+    if (c === "corte") {
+      veil.classList.add("show"); retryBtn.classList.remove("hidden");
+      veilTxt.textContent = "Se perdió la conexión con el Pixel. Nada se congela en silencio: toca Reintentar.";
+    }
+    if (c === "re") {
+      veil.classList.add("show"); spin.classList.remove("hidden");
+      veilTxt.textContent = "Reconectando con el Pixel…";
+      setTimeout(function () { if (conn === "re") setConn("ok"); }, 2500);
+    }
+  }
+  connBtns.forEach(function (b) { b.addEventListener("click", function () { setConn(b.dataset.conn); }); });
+  retryBtn.addEventListener("click", function () {
+    veil.classList.add("show"); spin.classList.remove("hidden"); retryBtn.classList.add("hidden");
+    veilTxt.textContent = "Reconectando con el Pixel…";
+    setTimeout(function () { setConn("ok"); }, 1800);
+  });
+})();
+</script>
+</body>
+</html>

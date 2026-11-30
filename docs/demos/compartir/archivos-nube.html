@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>5 · Archivos y carpeta común — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .dropzone{display:grid; grid-template-columns:1fr 90px 1fr; gap:0; align-items:stretch; padding:20px}
+  @media (max-width:760px){.dropzone{grid-template-columns:1fr; gap:12px}}
+  .devbox{border-radius:18px; border:2px solid var(--outline-var); background:var(--surface-low); padding:14px; min-height:210px}
+  .devbox.over{border-color:var(--primary); box-shadow:0 0 0 4px var(--primary-container)}
+  .devbox h2{font-size:14px; display:flex; gap:8px; align-items:center}
+  .filechip{
+    display:flex; align-items:center; gap:10px; border:1px solid var(--outline-var); background:var(--surface-c-low);
+    border-radius:14px; padding:10px 12px; margin-top:8px; cursor:grab; user-select:none; touch-action:none;
+    transition:box-shadow var(--d-quick) var(--ease-out),transform var(--d-quick) var(--ease-out);
+  }
+  .filechip:hover{box-shadow:var(--shadow-1)}
+  .filechip.is-dragging{box-shadow:var(--shadow-3); transform:scale(1.03); cursor:grabbing}
+  .filechip .ic{width:36px; height:36px; border-radius:11px; display:grid; place-items:center; flex:none;
+    background:var(--secondary-container); color:var(--on-secondary-container)}
+  .filechip .nm{font-size:13px; font-weight:700}
+  .filechip .sz{font-size:12px; color:var(--on-variant)}
+  .midlane{position:relative; display:grid; place-items:center; font-size:11.5px; font-weight:800; color:var(--on-variant)}
+  .transfer{border:1px solid var(--outline-var); border-radius:16px; padding:14px 16px; margin:0 20px 20px; background:var(--surface-low)}
+  .transfer .bar2{height:10px; border-radius:6px; background:var(--surface-c-high); overflow:hidden; margin:10px 0 6px}
+  .transfer .bar2 i{display:block; height:100%; width:0; background:var(--primary); border-radius:6px; transition:width 120ms linear}
+  .transfer.err .bar2 i{background:var(--error)}
+  .meters{display:flex; gap:14px; flex-wrap:wrap; font-size:12.5px; color:var(--on-variant)}
+  .meters b{color:var(--on-surface)}
+  .drive{display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:14px}
+  @media (max-width:760px){.drive{grid-template-columns:1fr}}
+  .disk{border:1px solid var(--outline-var); border-radius:18px; background:var(--surface-low); padding:14px}
+  .disk.full{border-color:var(--error)}
+  .disk h3{margin:0 0 2px; font-size:13.5px; display:flex; gap:8px; align-items:center}
+  .meter{height:10px; border-radius:6px; background:var(--surface-c-high); overflow:hidden; margin:8px 0 4px}
+  .meter i{display:block; height:100%; border-radius:6px; background:var(--ok)}
+  .meter.hot i{background:var(--error)}
+  .dfile{display:flex; align-items:center; gap:8px; font-size:12.5px; padding:7px 0; border-top:1px dashed var(--outline-var)}
+  .dfile .sp{flex:1}
+  .scope{font-size:11px; font-weight:800; border-radius:999px; padding:4px 10px; border:1px solid var(--outline-var); background:var(--surface-c-low); cursor:pointer; min-height:32px}
+  .scope.all{background:var(--primary-container); border-color:transparent; color:var(--on-primary-container)}
+  .empty{border:1.5px dashed var(--outline); border-radius:14px; padding:18px; text-align:center; color:var(--on-variant); font-size:13px; margin-top:8px}
+  .banner{border-radius:16px; padding:12px 16px; font-size:13.5px; margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+  .banner.warn{background:var(--tertiary2-container); color:var(--on-tertiary2-container)}
+  .banner.ok{background:var(--tertiary-container); color:var(--on-tertiary-container)}
+  .banner.err{background:var(--error-container); color:var(--error)}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>5 · Archivos y carpeta común</h1><div class="sub">Arrastra al borde para enviar · Atic Drive en tus 3 equipos</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <section class="stage" aria-label="Enviar archivo">
+    <div class="toolbar">
+      <span class="pill-ind on"><span class="dot"></span>Red directa PC ↔ Mac · 90 MB/s</span>
+      <span class="hint">Arrastra un archivo del Mac al PC (o toca «Enviar»).</span>
+    </div>
+    <div class="dropzone">
+      <div class="devbox" id="boxMac">
+        <h2>MacBook de Chris</h2>
+        <div class="filechip" data-file="video" data-size="240"><span class="ic">MP4</span><span><span class="nm">viaje-sur.mp4</span><br><span class="sz num">240 MB · video</span></span></div>
+        <div class="filechip" data-file="zip" data-size="18"><span class="ic">ZIP</span><span><span class="nm">planos-taller.zip</span><br><span class="sz num">18 MB</span></span></div>
+      </div>
+      <div class="midlane">arrastra →<br>o</div>
+      <div class="devbox" id="boxPc">
+        <h2>PC del taller</h2>
+        <div class="empty" id="pcEmpty">Vacío: lo que mandes aparece aquí.</div>
+        <div id="pcFiles"></div>
+      </div>
+    </div>
+    <div class="transfer hidden" id="transfer" aria-live="polite">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <b id="tName">viaje-sur.mp4</b><span class="tag info" id="tState">Enviando…</span>
+        <span style="flex:1"></span>
+        <button class="btn ghost small" id="tCancel" type="button">Cancelar</button>
+        <button class="btn tonal small hidden" id="tRetry" type="button">Reintentar</button>
+      </div>
+      <div class="bar2"><i id="tFill"></i></div>
+      <div class="meters num"><span><b id="tPct">0%</b></span><span id="tSpeed">— MB/s</span><span id="tEta">quedan —</span></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:14px">
+    <h2>Atic Drive — tu carpeta común</h2>
+    <p class="lede">La misma carpeta en los 3 equipos. Marca qué vive <b>en todos</b> y qué queda <b>solo en este equipo</b>. El Pixel está casi lleno.</p>
+    <div class="banner warn" id="spaceBanner"><b>Pixel casi lleno:</b> queda 1,2 GB de 128 GB. <button class="btn small" id="optBtn" type="button">Optimizar: liberar 6,4 GB</button></div>
+    <div class="banner ok hidden" id="optDone"><b>Listo:</b> se liberaron 6,4 GB — los videos quedaron como marcadores en la nube.</div>
+    <div class="drive">
+      <div class="disk" id="diskMac"><h3>MacBook · 512 GB</h3><div class="meter"><i style="width:38%"></i></div>
+        <small class="muted num">196 GB usados</small><div id="fMac"></div></div>
+      <div class="disk" id="diskPc"><h3>PC del taller · 1 TB</h3><div class="meter"><i style="width:55%"></i></div>
+        <small class="muted num">563 GB usados</small><div id="fPc"></div></div>
+      <div class="disk full" id="diskPixel"><h3>Pixel · 128 GB</h3><div class="meter hot"><i style="width:96%"></i></div>
+        <small class="muted num" id="pixelUse">122,8 GB usados · quedan 1,2 GB</small><div id="fPixel"></div></div>
+    </div>
+  </section>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  btn.addEventListener("click", function () { t.toggle(); btn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; });
+
+  /* ---- Envío con progreso ---- */
+  var boxPc = document.getElementById("boxPc"), pcFiles = document.getElementById("pcFiles"), pcEmpty = document.getElementById("pcEmpty");
+  var transfer = document.getElementById("transfer"), tName = document.getElementById("tName"),
+      tFill = document.getElementById("tFill"), tPct = document.getElementById("tPct"),
+      tSpeed = document.getElementById("tSpeed"), tEta = document.getElementById("tEta"),
+      tState = document.getElementById("tState"), tCancel = document.getElementById("tCancel"), tRetry = document.getElementById("tRetry");
+  var running = false, cancelled = false, current = null;
+
+  function fmtMB(mb) { return mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : Math.round(mb) + " MB"; }
+
+  function send(name, sizeMB) {
+    if (running) { Compartir.toast("Ya hay un envío en curso"); return; }
+    running = true; cancelled = false; current = { name: name, size: sizeMB };
+    transfer.classList.remove("hidden"); transfer.classList.remove("err");
+    tName.textContent = name; tRetry.classList.add("hidden"); tCancel.classList.remove("hidden");
+    tState.textContent = "Enviando…"; tState.className = "tag info";
+    var done = 0, t0 = performance.now(), failAt = name === "planos-taller.zip" && !send.retried ? 0.45 : -1;
+    send.retried = false;
+    var speed = 60 + Math.random() * 50; /* MB/s */
+    function frame(now) {
+      if (cancelled) {
+        running = false;
+        tState.textContent = "Cancelado"; tState.className = "tag warn";
+        tCancel.classList.add("hidden"); tRetry.classList.remove("hidden");
+        Compartir.toast("Envío cancelado — nada quedó a medias");
+        return;
+      }
+      var dt = 0.12;
+      done += speed * dt * (0.85 + Math.random() * 0.3);
+      var k = Math.min(1, done / sizeMB);
+      if (failAt > 0 && k >= failAt) { /* error simulado una vez */
+        running = false;
+        transfer.classList.add("err");
+        tState.textContent = "Error de red — reintenta"; tState.className = "tag err";
+        tCancel.classList.add("hidden"); tRetry.classList.remove("hidden");
+        Compartir.toast("Se cortó a la mitad: reintenta sin perder lo avanzado");
+        return;
+      }
+      var el = (now - t0) / 1000;
+      var inst = done / Math.max(el, 0.2);
+      tFill.style.width = (k * 100) + "%";
+      tPct.textContent = Math.round(k * 100) + "% · " + fmtMB(done) + " de " + fmtMB(sizeMB);
+      tSpeed.textContent = Math.round(inst) + " MB/s";
+      tEta.textContent = k >= 1 ? "terminando…" : "quedan " + Math.max(1, Math.round((sizeMB - done) / inst)) + " s";
+      if (k < 1) setTimeout(function () { requestAnimationFrame(frame); }, 120);
+      else {
+        running = false;
+        tState.textContent = "Recibido en el PC"; tState.className = "tag ok";
+        tCancel.classList.add("hidden");
+        pcEmpty.style.display = "none";
+        var d = document.createElement("div");
+        d.className = "filechip"; d.innerHTML = '<span class="ic">OK</span><span><span class="nm">' + name + '</span><br><span class="sz num">' + fmtMB(sizeMB) + " · recién llegado</span></span>";
+        pcFiles.appendChild(d);
+        Compartir.toast(name + " ya está en el PC del taller");
+        setTimeout(function () { transfer.classList.add("hidden"); }, 4000);
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  tCancel.addEventListener("click", function () { cancelled = true; });
+  tRetry.addEventListener("click", function () { send.retried = true; if (current) send(current.name, current.size); });
+
+  document.querySelectorAll(".filechip[data-file]").forEach(function (chip) {
+    chip.addEventListener("click", function () {
+      var nm = chip.querySelector(".nm").textContent;
+      send(nm, parseFloat(chip.dataset.size));
+    });
+    /* arrastrar de verdad entre cajas */
+    chip.addEventListener("pointerdown", function (ev) {
+      ev.preventDefault();
+      var ghost = chip.cloneNode(true);
+      ghost.style.cssText = "position:fixed;z-index:99;pointer-events:none;opacity:0.92;width:" + chip.offsetWidth + "px;left:" + ev.clientX + "px;top:" + ev.clientY + "px";
+      document.body.appendChild(ghost);
+      chip.classList.add("is-dragging");
+      function mv(e2) { ghost.style.left = (e2.clientX - 20) + "px"; ghost.style.top = (e2.clientY - 20) + "px";
+        var r = boxPc.getBoundingClientRect();
+        boxPc.classList.toggle("over", e2.clientX > r.left && e2.clientX < r.right && e2.clientY > r.top && e2.clientY < r.bottom);
+      }
+      function up(e2) {
+        document.removeEventListener("pointermove", mv); document.removeEventListener("pointerup", up);
+        ghost.remove(); chip.classList.remove("is-dragging"); boxPc.classList.remove("over");
+        var r = boxPc.getBoundingClientRect();
+        if (e2.clientX > r.left && e2.clientX < r.right && e2.clientY > r.top && e2.clientY < r.bottom) {
+          send(chip.querySelector(".nm").textContent, parseFloat(chip.dataset.size));
+        }
+      }
+      document.addEventListener("pointermove", mv); document.addEventListener("pointerup", up);
+    });
+  });
+
+  /* ---- Drive ---- */
+  var FILES = [
+    { n: "viaje-sur.mp4", s: "4,1 GB", big: true },
+    { n: "clases-agus.zip", s: "2,3 GB", big: true },
+    { n: "informe-taller.pdf", s: "3 MB" },
+    { n: "lista-compras.txt", s: "12 KB" }
+  ];
+  function renderDrive() {
+    [["fMac"], ["fPc"], ["fPixel"]].forEach(function ([id], di) {
+      var box = document.getElementById(id);
+      box.innerHTML = "";
+      FILES.forEach(function (f, i) {
+        if (optimized && di === 2 && f.big) {
+          var m = document.createElement("div");
+          m.className = "dfile";
+          m.innerHTML = "<span>" + f.n + ' <span class="tag">en la nube</span></span><span class="sp"></span><small class="muted num">' + f.s + "</small>";
+          box.appendChild(m);
+          return;
+        }
+        var d = document.createElement("div");
+        d.className = "dfile";
+        var all = (driveScope[i] === true);
+        d.innerHTML = "<span><b>" + (f.n.endsWith(".mp4") ? "MP4" : f.n.endsWith(".zip") ? "ZIP" : "DOC") + "</b></span><span>" + f.n + "</span><span class='sp'></span>";
+        var b = document.createElement("button");
+        b.type = "button"; b.className = "scope" + (all ? " all" : "");
+        b.textContent = all ? "en todos" : "solo aquí";
+        b.setAttribute("aria-pressed", String(all));
+        b.addEventListener("click", (function (idx) { return function () {
+          driveScope[idx] = !driveScope[idx];
+          renderDrive();
+          Compartir.toast(FILES[idx].n + (driveScope[idx] ? " ahora vive en todos" : " ahora solo queda aquí"));
+        }; })(i));
+        var sz = document.createElement("small");
+        sz.className = "muted num"; sz.textContent = f.s;
+        d.appendChild(sz); d.appendChild(b);
+        box.appendChild(d);
+      });
+    });
+  }
+  var driveScope = [true, false, true, true];
+  var optimized = false;
+  renderDrive();
+
+  document.getElementById("optBtn").addEventListener("click", function () {
+    optimized = true;
+    renderDrive();
+    document.getElementById("spaceBanner").classList.add("hidden");
+    document.getElementById("optDone").classList.remove("hidden");
+    var m = document.querySelector("#diskPixel .meter");
+    m.classList.remove("hot"); m.firstElementChild.style.width = "46%";
+    document.getElementById("pixelUse").textContent = "59,2 GB usados · quedan 7,6 GB";
+    document.getElementById("diskPixel").classList.remove("full");
+    Compartir.toast("Pixel optimizado: 6,4 GB libres");
+  });
+})();
+</script>
+</body>
+</html>

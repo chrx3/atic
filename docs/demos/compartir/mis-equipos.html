@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>6 · Tablero «Mis equipos» — Atic Compartir</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .viewtabs{display:flex; gap:8px; margin:16px 0}
+  .board{display:grid; grid-template-columns:1.1fr 1fr; gap:14px}
+  @media (max-width:860px){.board{grid-template-columns:1fr}}
+  .minimap{position:relative; height:260px; border-radius:16px; background:
+    linear-gradient(var(--outline-var) 1px,transparent 1px) 0 0/24px 24px,
+    linear-gradient(90deg,var(--outline-var) 1px,transparent 1px) 0 0/24px 24px, var(--surface-c-low);
+    border:1px solid var(--outline-var); overflow:hidden}
+  .mdev{position:absolute; border-radius:10px; border:2px solid var(--outline); font-size:10.5px; font-weight:800;
+    display:grid; place-items:center; background:var(--surface-low); box-shadow:var(--shadow-1)}
+  .mdev.me{border-color:var(--primary)}
+  .mdev .wake{position:absolute; top:-9px; right:-9px; width:18px; height:18px; border-radius:50%; background:var(--tertiary2); border:2px solid var(--surface)}
+  .devlist{display:flex; flex-direction:column; gap:10px}
+  .devrow{display:grid; grid-template-columns:44px 1fr auto; gap:12px; align-items:center;
+    border:1px solid var(--outline-var); background:var(--surface-low); border-radius:16px; padding:12px 14px;
+    transition:transform var(--d-quick) var(--ease-spring),box-shadow var(--d-quick) var(--ease-out)}
+  .devrow:hover{transform:translateY(-1px); box-shadow:var(--shadow-1)}
+  .devrow .av{width:44px; height:44px; border-radius:15px; display:grid; place-items:center; background:var(--primary-container); color:var(--on-primary-container)}
+  .devrow h4{margin:0; font-size:14px}
+  .devrow .meta{font-size:12px; color:var(--on-variant)}
+  .acts{display:flex; gap:6px; margin-top:8px; flex-wrap:wrap}
+  .acts button{border:1px solid var(--outline-var); background:var(--surface-c-low); border-radius:999px;
+    font-size:12px; font-weight:700; min-height:36px; padding:6px 12px; cursor:pointer; display:inline-flex; gap:6px; align-items:center;
+    transition:transform var(--d-quick) var(--ease-out),background var(--d-quick) var(--ease-out)}
+  .acts button:hover{background:var(--surface-c-high)}
+  .acts button:active{transform:scale(0.95)}
+  /* Marco de celular 390x844 */
+  .phoneframe{width:390px; max-width:100%; margin:0 auto; border-radius:44px; background:#0b0b0e; padding:12px; box-shadow:var(--shadow-3)}
+  .phonescreen{background:var(--surface); border-radius:32px; overflow:hidden; height:700px; display:flex; flex-direction:column}
+  .phead{padding:16px 16px 10px}
+  .phead h3{font-size:19px}
+  .plist{flex:1; overflow-y:auto; padding:0 12px 12px; display:flex; flex-direction:column; gap:8px}
+  .prow{border:1px solid var(--outline-var); background:var(--surface-low); border-radius:16px; padding:10px 12px}
+  .prow h5{margin:0; font-size:13.5px}
+  .prow .meta{font-size:11.5px; color:var(--on-variant)}
+  .pnav{display:flex; border-top:1px solid var(--outline-var); background:var(--surface-low)}
+  .pnav button{flex:1; border:0; background:none; padding:12px 4px; font-size:11px; font-weight:800; color:var(--on-variant); cursor:pointer; min-height:52px}
+  .pnav button.on{color:var(--primary)}
+  .hidden{display:none !important}
+  .thumbbar{display:flex; gap:8px; align-items:center; font-size:12.5px; color:var(--on-variant); margin-top:8px}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="back" href="index.html">← Prototipos</a>
+  <div><h1>6 · Tablero «Mis equipos»</h1><div class="sub">Escritorio y celular · todo junto y coherente</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <div class="viewtabs chiprow" role="tablist" aria-label="Vista">
+    <button class="chip" id="tabDesk" type="button" aria-pressed="true">Ventana de Ajustes · Equipos</button>
+    <button class="chip" id="tabMob" type="button" aria-pressed="false">App Android · 390 × 844</button>
+  </div>
+
+  <!-- ESCRITORIO -->
+  <div id="vDesk">
+    <div class="board">
+      <section class="card">
+        <h2>Lienzo</h2>
+        <p class="lede">Miniatura viva del orden actual — la franja celeste es por donde pasa el cursor.</p>
+        <div class="minimap" id="minimap" aria-label="Mini lienzo de equipos"></div>
+        <div class="thumbbar"><span class="tag ok">Red directa Mac ↔ PC</span><span class="tag warn">Pixel por relay · 68 ms</span></div>
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+          <a class="btn tonal small" href="ordenar-pantallas.html">Ordenar pantallas</a>
+          <a class="btn ghost small" href="traspaso-cursor.html">Ver el traspaso</a>
+        </div>
+      </section>
+      <section class="devlist" id="devlist" aria-label="Equipos"></section>
+    </div>
+  </div>
+
+  <!-- CELULAR -->
+  <div id="vMob" class="hidden">
+    <div class="phoneframe" role="img" aria-label="Marco de celular con la app de Atic">
+      <div class="phonescreen">
+        <div class="phead"><h3>Mis equipos</h3><p class="hint">3 conectados · red de la casa</p></div>
+        <div class="plist" id="plist"></div>
+        <nav class="pnav" aria-label="Navegación"><button type="button">Inicio</button><button type="button" class="on">Equipos</button><button type="button">Drive</button><button type="button">Ajustes</button></nav>
+      </div>
+    </div>
+    <p class="hint" style="text-align:center;margin-top:10px">Al pulgar: estados y acciones en tarjetas de 1 mano. <a href="archivos-nube.html">Atic Drive</a> · <a href="portapapeles.html">Portapapeles</a> · <a href="celular-pantalla.html">Pantalla</a></p>
+  </div>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+(function () {
+  "use strict";
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  btn.addEventListener("click", function () { t.toggle(); btn.textContent = t.dark ? "Tema claro" : "Tema oscuro"; });
+
+  var DEVS = [
+    { id: "mac", name: "MacBook de Chris", sub: "Este equipo · macOS", net: "Red directa", ms: "4 ms", bat: "78%", state: "ok", stateTxt: "Conectado", color: "var(--primary-container)", icon: "mac" },
+    { id: "pc", name: "PC del taller", sub: "Windows · compartir prendido", net: "Red directa", ms: "6 ms", bat: "—", state: "ok", stateTxt: "Conectado", color: "var(--secondary-container)", icon: "pc" },
+    { id: "pixel", name: "Pixel de Chris", sub: "Android · pantalla y archivos", net: "Relay (fuera de casa)", ms: "68 ms", bat: "14% · batería baja", state: "warn", stateTxt: "Batería baja", color: "var(--tertiary2-container)", icon: "phone" },
+    { id: "tab", name: "Tablet del living", sub: "Android · dormida", net: "—", ms: "despertar con tap", bat: "100%", state: "", stateTxt: "Dormida", color: "var(--tertiary-container)", icon: "tablet" }
+  ];
+
+  var list = document.getElementById("devlist");
+  DEVS.forEach(function (d) {
+    var row = document.createElement("div");
+    row.className = "devrow";
+    row.innerHTML = '<span class="av" style="background:' + d.color + '">' + Compartir.icon(d.icon) + "</span>" +
+      "<div><h4>" + d.name + "</h4><div class='meta'>" + d.sub + " · " + d.net + " · " + d.ms + " · " + d.bat + "</div>" +
+      '<div class="acts"><button type="button" data-a="pantalla">Pantalla</button><button type="button" data-a="copiar">Copiar</button><button type="button" data-a="archivos">Archivos</button>' +
+      (d.id === "tab" ? '<button type="button" data-a="despertar">Despertar</button>' : "") + "</div></div>" +
+      '<span class="tag ' + d.state + '">' + d.stateTxt + "</span>";
+    row.querySelectorAll("button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var a = b.dataset.a;
+        if (a === "pantalla") location.href = "celular-pantalla.html";
+        else if (a === "copiar") location.href = "portapapeles.html";
+        else if (a === "archivos") location.href = "archivos-nube.html";
+        else { b.closest(".devrow").querySelector(".tag").textContent = "Despertando…"; Compartir.toast("Despertando la tablet…"); }
+      });
+    });
+    list.appendChild(row);
+  });
+
+  /* Miniliento */
+  var mm = document.getElementById("minimap");
+  var POS = { mac: [26, 60, 150, 96], pc: [186, 46, 190, 106], pixel: [250, 160, 40, 88], tab: [60, 170, 128, 80] };
+  Object.keys(POS).forEach(function (k) {
+    var p = POS[k], d = DEVS.filter(function (x) { return x.id === k; })[0];
+    var el = document.createElement("div");
+    el.className = "mdev" + (k === "mac" ? " me" : "");
+    el.style.cssText = "left:" + p[0] + "px;top:" + p[1] + "px;width:" + p[2] + "px;height:" + p[3] + "px;background:" + d.color;
+    el.textContent = d.name.split(" ").slice(-1)[0] === "Chris" ? d.name.split(" ")[0] : d.name.split(" ")[0];
+    if (k === "tab") { var w = document.createElement("span"); w.className = "wake"; w.title = "Dormida"; el.appendChild(w); }
+    mm.appendChild(el);
+  });
+  var cross = document.createElement("div");
+  cross.style.cssText = "position:absolute;left:176px;top:70px;width:12px;height:60px;background:var(--primary-container);border:1.5px dashed var(--primary);border-radius:5px";
+  mm.appendChild(cross);
+
+  /* Vista móvil */
+  var pl = document.getElementById("plist");
+  DEVS.forEach(function (d) {
+    var r = document.createElement("div");
+    r.className = "prow";
+    r.innerHTML = "<h5>" + d.name + ' <span class="tag ' + d.state + '" style="margin-left:6px">' + d.stateTxt + "</span></h5>" +
+      "<div class='meta'>" + d.sub + " · " + d.bat + "</div>" +
+      '<div class="acts"><button type="button">Pantalla</button><button type="button">Copiar</button><button type="button">Drive</button></div>';
+    r.querySelectorAll("button").forEach(function (b, i) {
+      b.addEventListener("click", function () {
+        location.href = ["celular-pantalla.html", "portapapeles.html", "archivos-nube.html"][i];
+      });
+    });
+    pl.appendChild(r);
+  });
+
+  var tabDesk = document.getElementById("tabDesk"), tabMob = document.getElementById("tabMob");
+  function setView(mob) {
+    document.getElementById("vDesk").classList.toggle("hidden", mob);
+    document.getElementById("vMob").classList.toggle("hidden", !mob);
+    tabDesk.setAttribute("aria-pressed", String(!mob));
+    tabMob.setAttribute("aria-pressed", String(mob));
+  }
+  tabDesk.addEventListener("click", function () { setView(false); });
+  tabMob.addEventListener("click", function () { setView(true); });
+})();
+</script>
+</body>
+</html>

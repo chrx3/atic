@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Atic · Compartir mouse y teclado — prototipos</title>
+<link rel="stylesheet" href="compartir.css" />
+<style>
+  .hero{
+    border-radius:26px; border:1px solid var(--outline-var); padding:26px 26px 22px;
+    background:linear-gradient(180deg,var(--surface-c-low),var(--surface-low));
+    box-shadow:var(--shadow-1); margin-bottom:18px;
+  }
+  .hero h1{font-size:clamp(24px,3.4vw,34px); margin-bottom:8px}
+  .hero h1 .tint{
+    background:var(--primary-container); color:var(--on-primary-container);
+    padding:2px 14px; border-radius:999px; white-space:nowrap;
+  }
+  .hero p{color:var(--on-variant); font-size:14px; max-width:70ch}
+  .hero .row{display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; align-items:center}
+  .cards{display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:14px}
+  .demo{
+    display:flex; flex-direction:column; gap:10px; text-decoration:none; color:inherit;
+    background:var(--surface-low); border:1px solid var(--outline-var); border-radius:22px;
+    padding:20px; box-shadow:var(--shadow-1);
+    transition:transform var(--d-ui) var(--ease-spring),box-shadow var(--d-ui) var(--ease-out),border-color var(--d-ui) var(--ease-out);
+  }
+  .demo:hover{transform:translateY(-3px); box-shadow:var(--shadow-2); border-color:var(--primary)}
+  .demo:active{transform:scale(0.98)}
+  .demo .n{
+    width:38px; height:38px; border-radius:14px; display:grid; place-items:center;
+    font-weight:800; font-size:15px; background:var(--primary-container); color:var(--on-primary-container);
+  }
+  .demo:nth-child(2) .n{background:var(--secondary-container); color:var(--on-secondary-container)}
+  .demo:nth-child(3) .n{background:var(--tertiary-container); color:var(--on-tertiary-container)}
+  .demo:nth-child(4) .n{background:var(--tertiary2-container); color:var(--on-tertiary2-container)}
+  .demo:nth-child(5) .n{background:var(--secondary-container); color:var(--on-secondary-container)}
+  .demo:nth-child(7) .n{background:var(--tertiary-container); color:var(--on-tertiary-container))}
+  .demo:nth-child(8) .n{background:var(--tertiary2-container); color:var(--on-tertiary2-container)}
+  .demo:nth-child(9) .n{background:var(--primary-container); color:var(--on-primary-container)}
+  .demo h2{font-size:16.5px}
+  .demo p{font-size:13.5px; color:var(--on-variant)}
+  .demo .go{margin-top:auto; padding-top:6px; font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px}
+  .swatch{display:flex; gap:6px; margin-top:4px}
+  .swatch i{width:22px; height:22px; border-radius:8px; border:1px solid var(--outline-var)}
+  .foot{margin-top:18px; font-size:13px; color:var(--on-variant)}
+  .foot code{font-family:var(--mono); font-size:12px}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <span class="pill-ind on"><span class="dot"></span>Atic · Compartir</span>
+  <div><h1>Próxima generación de «compartir»</h1><div class="sub">10 prototipos clicables · doble clic por <span class="kbd">file://</span> · sin build</div></div>
+  <span class="sp"></span>
+  <button class="chip" id="themeBtn" type="button" aria-pressed="false">Tema oscuro</button>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <h1>Tu mouse y tu teclado, <span class="tint">en todos tus equipos</span></h1>
+    <p>Hoy el cursor ya cruza del Mac al PC por el borde. Estos prototipos exploran lo que sigue:
+    el celular como pantalla de verdad, ordenar las pantallas arrastrando, el momento del traspaso,
+    el portapapeles que viaja, los archivos y la carpeta común, el celular como monitor extra,
+    como cámara web y como micrófono, y todo junto en un tablero.
+    Todo con datos simulados: toca, arrastra, escribe.</p>
+    <div class="row">
+      <span class="tag info">MacBook de Chris</span>
+      <span class="tag ok">PC del taller</span>
+      <span class="tag warn">Pixel de Chris</span>
+      <span class="swatch" aria-label="Roles de color M3">
+        <i style="background:var(--primary-container)" title="primary"></i>
+        <i style="background:var(--secondary-container)" title="secondary"></i>
+        <i style="background:var(--tertiary-container)" title="tertiary"></i>
+        <i style="background:var(--tertiary2-container)" title="extra"></i>
+      </span>
+    </div>
+  </section>
+
+  <nav class="cards" aria-label="Prototipos">
+    <a class="demo" href="celular-pantalla.html"><span class="n">1</span>
+      <h2>Celular como pantalla de verdad</h2>
+      <p>El Pixel dentro de una ventana del PC: tu puntero se dibuja fluido sobre el video, tocas con clic, escribes con el teclado. Y al revés: el celular como trackpad.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="ordenar-pantallas.html"><span class="n">2</span>
+      <h2>Ordenar pantallas</h2>
+      <p>Lienzo estilo Windows/«Monitores»: arrastras cada equipo a escala, con imán, guías, franja de cruce, rotación del celular e «Identificar».</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="traspaso-cursor.html"><span class="n">3</span>
+      <h2>El momento del traspaso</h2>
+      <p>El cursor se estira al borde, el equipo que recibe respira justo donde entrará y aparece el indicador de quién tiene el control. Con tu mouse de verdad.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="portapapeles.html"><span class="n">4</span>
+      <h2>Copiar y pegar entre equipos</h2>
+      <p>Lo copiado viaja visible del origen al destino, con historial de los últimos 5 y estados: copiando, enviado, falló o muy grande.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="archivos-nube.html"><span class="n">5</span>
+      <h2>Archivos y carpeta común</h2>
+      <p>Arrastrás un archivo al borde y cruza con progreso real. «Atic Drive» en todos tus equipos, y el celular casi lleno que se libera optimizando.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="mis-equipos.html"><span class="n">6</span>
+      <h2>Tablero «Mis equipos»</h2>
+      <p>Todo junto: lienzo, estado de cada equipo (red directa o relay, batería), accesos a pantalla, copiar y archivos. En escritorio y en celular.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="celular-monitor.html"><span class="n">7</span>
+      <h2>Celular como monitor extra</h2>
+      <p>El Pixel como segunda pantalla: el cursor cruza el borde, el puntero va aparte a 60 Hz sobre video a 30 cps, rotación, gestos y espejo vs monitor virtual.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="celular-camara.html"><span class="n">8</span>
+      <h2>Celular como cámara web</h2>
+      <p>El Pixel presta su cámara al PC: vista previa generada, frontal o trasera, zoom y flash, con consentimiento por sesión y dónde se ve.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="celular-microfono.html"><span class="n">9</span>
+      <h2>Celular como micrófono</h2>
+      <p>Nivel en vivo simulado, sincronía con el video, cancelación de ruido y ganancia; pista de la reunión con transcripción y micrófono virtual honesto.</p>
+      <span class="go">Abrir →</span></a>
+    <a class="demo" href="indicadores-de-control.html"><span class="n">10</span>
+      <h2>Indicadores de control</h2>
+      <p>6 propuestas M3 Expressive para el cruce del cursor y el equipo controlado: galleta, ola, isla, marco grueso, asa y mínima. Con tu mouse de verdad.</p>
+      <span class="go">Abrir →</span></a>
+  </nav>
+
+  <p class="foot">Hecho con <code>compartir.css</code> + <code>compartir.js</code> (script clásico, sin módulos para que abra por <code>file://</code>).
+  Detalles de decisiones y protocolo en <code>README.md</code>. Prueba también con <code>#oscuro</code> en la URL.</p>
+</main>
+
+<script src="compartir.js"></script>
+<script>
+  var t = Compartir.theme();
+  var btn = document.getElementById("themeBtn");
+  function sync() {
+    btn.textContent = t.dark ? "Tema claro" : "Tema oscuro";
+    btn.setAttribute("aria-pressed", String(t.dark));
+  }
+  btn.addEventListener("click", function () { t.toggle(); sync(); });
+  sync();
+</script>
+</body>
+</html>
