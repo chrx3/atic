@@ -426,7 +426,7 @@ impl CodeView {
         if self.provider_note(Some(cli)).is_some_and(|note| note.failure == super::provider_error::ProviderFailure::NeedsLogin) {
             signed_in = Some(false);
         } else if cli == "agy" && signed_in.is_none() {
-            signed_in = Some(super::agy_keyring_session());
+            signed_in = Some(Self::agy_keyring_session());
         }
         (installed, signed_in)
     }

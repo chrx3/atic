@@ -75,8 +75,8 @@ pub fn should_record_note(failure: ProviderFailure) -> bool {
     matches!(failure, ProviderFailure::NeedsLogin | ProviderFailure::CantStart)
 }
 
-static NOTES: std::sync::Mutex<std::collections::HashMap<&'static str, ProviderNote>> =
-    std::sync::Mutex::new(std::collections::HashMap::new());
+static NOTES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, ProviderNote>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn store() -> std::sync::MutexGuard<'static, std::collections::HashMap<&'static str, ProviderNote>> {
     NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
