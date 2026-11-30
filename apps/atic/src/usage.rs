@@ -551,6 +551,15 @@ fn live_windows(quota: &AgentQuota) -> Vec<&quota::QuotaWindow> {
     quota.windows.iter().filter(|w| w.resets_at.is_none_or(|at| at > now)).collect()
 }
 
+/// Mayúscula inicial («gemini» → «Gemini»).
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
 /// El nombre corto de una ventana, como en Atic (`pillQuota.ts`).
 pub(crate) fn window_label(kind: &str, minutes: Option<u64>) -> String {
     let by_kind = match kind {
@@ -570,9 +579,22 @@ pub(crate) fn window_label(kind: &str, minutes: Option<u64>) -> String {
         return label.into();
     }
     if let Some(model) = kind.strip_prefix("7d:") {
-        let mut chars = model.chars();
-        let model = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
-        return crate::i18n::tf("pill.quota.window.modelWeek", &[("model", &model)]);
+        return crate::i18n::tf(
+            "pill.quota.window.modelWeek",
+            &[("model", &capitalize(model))],
+        );
+    }
+    if let Some(group) = kind.strip_prefix("5h:") {
+        let group = capitalize(group);
+        // «Gemini 5 h» en español, «Gemini 5h» en inglés.
+        if crate::i18n::english() {
+            return format!("{group} 5h");
+        }
+        return format!("{group} 5 h");
+    }
+    if let Some(group) = kind.strip_prefix("unknown:") {
+        // Sin ventana conocida no se inventa período: el grupo a secas.
+        return capitalize(group);
     }
     match minutes {
         Some(300) => crate::i18n::t("pill.quota.window.5h").into(),
@@ -828,6 +850,9 @@ mod tests {
         assert_eq!(window_label("secondary", Some(10080)), "Semana");
         assert_eq!(window_label("7d:gemini", None), "Gemini sem.");
         assert_eq!(window_label("7d:claude+GPT", Some(10_080)), "Claude+GPT sem.");
+        assert_eq!(window_label("5h:gemini", Some(300)), "Gemini 5 h");
+        assert_eq!(window_label("5h:claude+GPT", Some(300)), "Claude+GPT 5 h");
+        assert_eq!(window_label("unknown:gemini", None), "Gemini");
         assert_eq!(window_label("primary", Some(120)), "2 h");
         // OpenCode Go: la ventana móvil es la de 5 horas.
         assert_eq!(window_label("rolling", Some(300)), "5 h");
