@@ -702,6 +702,16 @@ pub fn wake_message(key: &str, title: &str, backend: &str, role: Option<&str>, s
     subagent_message(&lead, key, title, backend, role, status, elapsed, reply)
 }
 
+/// El «agente» de los avisos que manda la propia app, no un subagente.
+const ATIC_NOTICE: &str = "atic";
+
+/// El informe de una fusión para el padre: la misma etiqueta que los avisos de subagentes, para
+/// que la vista lo dibuje como una tarjeta («Atic avisó: …») y no como un mensaje del usuario.
+fn integration_message(report: &str) -> String {
+    let lead = "Atic te avisa de la integración de tus ramas (no es un mensaje del usuario). El informe va abajo, en result: úsalo para seguir con tu tarea.";
+    subagent_message(lead, "integracion", "Fusión de ramas", ATIC_NOTICE, None, "event", Duration::ZERO, report)
+}
+
 /// El mensaje que le avisa al padre que un hijo parece pegado (`stalled`): la misma etiqueta
 /// que el despertar, pero el hijo sigue en su turno y `result` es el aviso, no su respuesta.
 /// En la etiqueta el estado va como `event`, que la tarjeta ya dibuja como un aviso («Codex
@@ -739,6 +749,10 @@ fn subagent_message(lead: &str, key: &str, title: &str, backend: &str, role: Opt
 
 /// El nombre legible de un proveedor (`codex` → «Codex»).
 pub fn agent_label(backend: &str) -> &'static str {
+    // Los avisos de la propia app (la fusión de ramas) no vienen de un agente.
+    if backend == ATIC_NOTICE {
+        return "Atic";
+    }
     match backend_cli(backend) {
         Some(Some(cli)) => acp::agent(cli).map_or("Claude", |agent| agent.name),
         _ => "Claude",
@@ -2898,7 +2912,7 @@ impl CodeView {
         match informe {
             Err(error) => {
                 self.show_toast(tf("pill.code.worktree.mergeFailed", &[("reason", &error.to_string())]), cx);
-                self.wake_parent(&parent, format!("No pude fusionar en `{}`: {error}. Tu checkout no se tocó.", mezcla.rama), cx);
+                self.wake_parent(&parent, integration_message(&format!("No pude fusionar en `{}`: {error}. Tu checkout no se tocó.", mezcla.rama)), cx);
             }
             Ok(report) => {
                 let fusionadas: Vec<String> =
@@ -2923,7 +2937,7 @@ impl CodeView {
                 }
                 let texto = integrate::aviso_fusion(&mezcla.rama, &mezcla.ruta, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
                 self.show_toast(tf("pill.code.worktree.mergeDone", &[("merged", &fusionadas.len().to_string()), ("conflicts", &conflictos.len().to_string())]), cx);
-                self.wake_parent(&parent, texto, cx);
+                self.wake_parent(&parent, integration_message(&texto), cx);
             }
         }
         cx.notify();
@@ -3525,6 +3539,15 @@ mod tests {
         assert_eq!(session["CARGO_TARGET_DIR"], json!("/d/targets"));
         assert!(session.get("ATIC_SESSION").is_none());
         assert_eq!(worktree_session_env(None), json!({}));
+    }
+
+    #[test]
+    fn el_informe_de_la_fusion_se_dibuja_como_tarjeta_y_no_como_mensaje_del_usuario() {
+        let message = integration_message("Fusioné 2 ramas en `atic/integration/c2`.\nConflicto en c10 (a.txt).");
+        let note = super::super::chat::subagent_message(&message).expect("es una tarjeta, no un mensaje del usuario");
+        assert_eq!(note.status, "event");
+        assert_eq!(note.heading(), "Atic avisó: Fusión de ramas");
+        assert!(note.result.as_deref().is_some_and(|text| text.contains("Conflicto en c10")), "{note:?}");
     }
 
     #[test]
