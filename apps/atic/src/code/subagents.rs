@@ -354,6 +354,43 @@ impl CodeView {
             second = second.child(chip);
         }
         section = section.child(second);
+        // El `setup` quedó sin ejecutar por falta de aprobación: aviso corto y
+        // botón para aprobarlo y correrlo (solo la persona desde aquí).
+        if !work.setup_skipped.is_empty() {
+            let pendientes = work.setup_skipped.join(", ");
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .rounded(px(tokens.r_btn.min(13.)))
+                    .bg(tokens.warn.opacity(0.12))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(12.))
+                    .text_color(tokens.muted)
+                    .child(tr("pill.code.worktree.setupUntrusted").to_string())
+                    .child(
+                        div()
+                            .font_family(tokens.mono)
+                            .text_size(px(11.5))
+                            .text_color(tokens.muted)
+                            .child(pendientes),
+                    )
+                    .child({
+                        let work = work.clone();
+                        let approve = cx.listener(move |_view, _: &ClickEvent, _, cx| {
+                            super::worktree_card::approve_and_run_setup(work.clone(), cx);
+                        });
+                        action(
+                            SharedString::from(format!("{prefix}-setup-approve")),
+                            tr("pill.code.worktree.approveSetup").to_string(),
+                            "check",
+                            Box::new(move |event, window, cx| approve(event, window, cx)),
+                        )
+                    }),
+            );
+        }
         // Los cuatro botones: ver cambios, descartar (con confirmación en la propia
         // tarjeta, nunca con `confirm()`), fusionar y resolver (solo con conflicto).
         let mut buttons = div().flex().flex_wrap().items_center().gap(px(4.));

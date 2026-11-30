@@ -16,9 +16,10 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::worktrees;
 
@@ -123,13 +124,115 @@ pub struct EnvReport {
     pub notes: Vec<String>,
     /// Vacío si todo bien; si no, «El preparado falló: …» para el encargo.
     pub child_note: String,
+    /// Los comandos de `setup` que quedaron sin ejecutar por falta de
+    /// aprobación (vacío si corrieron o si no había ninguno): la tarjeta los
+    /// muestra con su botón de aprobar.
+    pub setup_skipped: Vec<String>,
 }
 
-/// Si el repo es de confianza para correr su `setup`. Hoy siempre sí: es el
-/// gancho para cuando toque distinguir un proyecto descargado de uno propio.
-/// Se llama antes de ejecutar nada.
-pub fn setup_is_trusted(_repo: &Path) -> bool {
-    true
+/// Dónde se guarda qué `setup` aprobó la persona: `worktree-trust.json` en la
+/// carpeta de datos de Atic (la misma de donde cuelga `managed_root`), nunca
+/// en el repo. En pruebas esa carpeta es un temporal.
+pub const TRUST_FILE: &str = "worktree-trust.json";
+
+/// Lo guardado: por ruta canónica del repo, el hash del `setup` aprobado.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TrustFile {
+    #[serde(default)]
+    repos: HashMap<String, u64>,
+}
+
+/// FNV-1a de 64 bits, a mano y sin dependencias nuevas: basta para distinguir
+/// un `setup` de otro en este archivo local.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Hash estable del `setup` normalizado (el texto y el tiempo máximo de cada
+/// comando): si el proyecto lo cambia (p. ej. un `git pull`), la aprobación
+/// vieja deja de valer y se vuelve a pedir.
+pub fn setup_fingerprint(setup: &[SetupCmd]) -> u64 {
+    let mut normalizado = String::new();
+    for cmd in setup {
+        normalizado.push_str(cmd.run.trim());
+        normalizado.push('\0');
+        normalizado.push_str(&cmd.timeout.as_secs().to_string());
+        normalizado.push('\n');
+    }
+    fnv1a64(normalizado.as_bytes())
+}
+
+/// La ruta canónica del repo, para guardar su aprobación (o el texto tal cual
+/// si no se puede canonizar: igual distingue un repo de otro).
+fn canon_repo(repo: &Path) -> String {
+    std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf()).display().to_string()
+}
+
+fn trust_path() -> Option<PathBuf> {
+    crate::paths::atic_data_dir().map(|datos| datos.join(TRUST_FILE))
+}
+
+fn trust_lock() -> &'static Mutex<()> {
+    static CANDADO: OnceLock<Mutex<()>> = OnceLock::new();
+    CANDADO.get_or_init(|| Mutex::new(()))
+}
+
+/// Lo guardado, o vacío si el archivo falta o no se entiende (se trata como
+/// que nada está aprobado, nunca como un error).
+fn load_trust() -> HashMap<String, u64> {
+    let Some(path) = trust_path() else {
+        return HashMap::new();
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if text.trim().is_empty() {
+        return HashMap::new();
+    }
+    serde_json::from_str::<TrustFile>(&text).map(|file| file.repos).unwrap_or_default()
+}
+
+/// Guarda las aprobaciones de forma atómica (archivo temporal y rename).
+fn save_trust(repos: &HashMap<String, u64>) {
+    let Some(path) = trust_path() else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string_pretty(&TrustFile { repos: repos.clone() }) else {
+        return;
+    };
+    if let Some(padre) = path.parent() {
+        if std::fs::create_dir_all(padre).is_err() {
+            return;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_err() {
+        return;
+    }
+    let _ = std::fs::rename(&tmp, &path);
+}
+
+/// ¿La persona ya aprobó este `setup` para este repo? Solo vale la aprobación
+/// desde la tarjeta (ninguna herramienta MCP ni ningún agente llama a
+/// `trust_setup`). Sin aprobación, `prepare` no ejecuta nada: el hijo igual
+/// arranca.
+pub fn setup_is_trusted(repo: &Path, setup: &[SetupCmd]) -> bool {
+    let _candado = trust_lock().lock().ok();
+    load_trust().get(&canon_repo(repo)).is_some_and(|hash| *hash == setup_fingerprint(setup))
+}
+
+/// Aprueba el `setup` actual de un repo. Solo lo llama la tarjeta, con la
+/// persona delante.
+pub fn trust_setup(repo: &Path, setup: &[SetupCmd]) {
+    let _candado = trust_lock().lock().ok();
+    let mut repos = load_trust();
+    repos.insert(canon_repo(repo), setup_fingerprint(setup));
+    save_trust(&repos);
 }
 
 /// Dónde compila Rust el hijo: un directorio compartido por repositorio bajo
@@ -267,12 +370,33 @@ fn check_inside(entry: &str, base: &Path, que: &str) -> Result<PathBuf, String> 
 
 /// `Command::env` se asusta (panic) con `=` o NUL en el nombre o NUL en el
 /// valor: se rechazan con un error claro antes.
+/// Además hay nombres que un `.atic/worktree.json` ajeno no puede fijar:
+/// cambiarlos equivale a ejecutar código (cargan librerías o cambian dónde
+/// buscan los programas). `CARGO_TARGET_DIR` no está en la lista: la
+/// autodetección la suma después y lo explícito manda.
 fn check_env_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("trae una variable sin nombre: quítala o nómbrala".to_string());
     }
     if name.contains('=') || name.contains('\0') {
         return Err(format!("el nombre «{name}» no vale como variable de entorno"));
+    }
+    const PELIGROSAS: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+        "PERL5OPT",
+        "BASH_ENV",
+        "ENV",
+    ];
+    if PELIGROSAS.contains(&name) || name.starts_with("DYLD_") || name.starts_with("ATIC_") {
+        return Err(format!("la variable «{name}» no se permite en `env`: es reservada del sistema (podría cambiar qué ejecuta el hijo)"));
     }
     Ok(())
 }
@@ -354,25 +478,19 @@ pub fn prepare(worktree: &Path, plan: &EnvPlan) -> EnvReport {
         }
     }
     if !plan.setup.is_empty() {
-        if !setup_is_trusted(&plan.repo) {
-            let note = "el repo no es de confianza todavía: no corro su `setup`".to_string();
+        if !setup_is_trusted(&plan.repo, &plan.setup) {
+            let comandos: Vec<String> = plan.setup.iter().map(|cmd| cmd.run.clone()).collect();
+            let lista = comandos.join(", ");
+            let note = format!("el `setup` quedó sin ejecutar (falta tu aprobación en su tarjeta): {lista}");
             report.setup_ok = false;
+            report.setup_skipped = comandos;
             problemas.push(note.clone());
             report.notes.push(note);
         } else {
-            for cmd in &plan.setup {
-                tracing::info!("atic code: setup del worktree «{}»: `{}` en «{}»", worktree.display(), cmd.run, cmd.cwd.display());
-                match run_timeout(&cmd.program, &cmd.args, &cmd.cwd, &plan.extra_env, cmd.timeout) {
-                    Ok(_) => report.notes.push(format!("setup `{}` listo", cmd.run)),
-                    Err(error) => {
-                        let msg = format!("setup `{}`: {}", cmd.run, error);
-                        tracing::warn!("atic code: setup del worktree «{}» falló: {msg}", worktree.display());
-                        report.setup_ok = false;
-                        problemas.push(msg.clone());
-                        report.notes.push(msg);
-                    }
-                }
-            }
+            let (ok, notas, fallos) = run_setup_cmds(&plan.setup, &plan.extra_env, worktree);
+            report.setup_ok = ok;
+            report.notes.extend(notas);
+            problemas.extend(fallos);
         }
     }
     if !problemas.is_empty() {
@@ -383,6 +501,30 @@ pub fn prepare(worktree: &Path, plan: &EnvPlan) -> EnvReport {
         report.child_note = format!("El preparado falló: {resumen}");
     }
     report
+}
+
+/// Corre los comandos de `setup` ya aprobados, cada uno con su tiempo máximo:
+/// lo usa `prepare` y lo usa la tarjeta al aprobar desde la interfaz. Devuelve
+/// si salió todo bien, las notas para el padre y los fallos para el encargo
+/// (los fallos van en ambas listas, como antes).
+pub fn run_setup_cmds(setup: &[SetupCmd], env: &[(String, String)], worktree: &Path) -> (bool, Vec<String>, Vec<String>) {
+    let mut ok = true;
+    let mut notas = Vec::new();
+    let mut fallos = Vec::new();
+    for cmd in setup {
+        tracing::info!("atic code: setup del worktree «{}»: `{}` en «{}»", worktree.display(), cmd.run, cmd.cwd.display());
+        match run_timeout(&cmd.program, &cmd.args, &cmd.cwd, env, cmd.timeout) {
+            Ok(_) => notas.push(format!("setup `{}` listo", cmd.run)),
+            Err(error) => {
+                let msg = format!("setup `{}`: {}", cmd.run, error);
+                tracing::warn!("atic code: setup del worktree «{}» falló: {msg}", worktree.display());
+                ok = false;
+                fallos.push(msg.clone());
+                notas.push(msg);
+            }
+        }
+    }
+    (ok, notas, fallos)
 }
 
 /// Enlaza `from` (repo) en `to` (worktree). Sin symlink si el destino ya
@@ -734,10 +876,12 @@ mod tests {
 
     #[test]
     fn el_setup_que_falla_no_bloquea() {
+        let _turno = turno_confianza();
         let (repo, wt) = base("falla");
         std::fs::create_dir_all(repo.join(".atic")).unwrap();
         std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["este-programa-no-existe-atic --version"]}"#).unwrap();
         let plan = plan_env(&repo, &wt).expect("vale");
+        trust_setup(&repo, &plan.setup);
         let report = prepare(&wt, &plan);
         assert!(!report.setup_ok);
         assert!(report.child_note.contains("preparado falló"), "{}", report.child_note);
@@ -748,10 +892,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn el_setup_que_tarda_se_corta() {
+        let _turno = turno_confianza();
         let (repo, wt) = base("lento");
         std::fs::create_dir_all(repo.join(".atic")).unwrap();
         std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": [{"run": "sleep 30", "timeout_s": 1}]}"#).unwrap();
         let plan = plan_env(&repo, &wt).expect("vale");
+        trust_setup(&repo, &plan.setup);
         assert_eq!(plan.setup[0].timeout, Duration::from_secs(1));
         let report = prepare(&wt, &plan);
         assert!(!report.setup_ok, "{report:?}");
@@ -777,9 +923,136 @@ mod tests {
         assert_eq!(substitute("sin nada", &repo, &wt), "sin nada");
     }
 
+    /// Los tests que tocan el archivo de confianza se turnan: comparten el
+    /// temporal de `atic_data_dir` y `cargo test` los corre en paralelo.
+    static TURNO_CONFIANZA: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn turno_confianza() -> std::sync::MutexGuard<'static, ()> {
+        TURNO_CONFIANZA.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|dueño| dueño.into_inner())
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn hoy_todo_repo_es_de_confianza() {
-        assert!(setup_is_trusted(Path::new("/cualquier/repo")));
+    fn sin_aprobacion_el_setup_no_corre() {
+        let _turno = turno_confianza();
+        let (repo, wt) = base("sin-aprobar");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["touch testigo.txt"]}"#).unwrap();
+        let plan = plan_env(&repo, &wt).expect("vale");
+        assert_eq!(plan.setup.len(), 1);
+        assert!(!setup_is_trusted(&repo, &plan.setup));
+        let report = prepare(&wt, &plan);
+        assert!(!report.setup_ok);
+        assert_eq!(report.setup_skipped, vec!["touch testigo.txt".to_string()]);
+        assert!(!wt.join("testigo.txt").exists(), "sin aprobación no corre nada");
+        assert!(report.child_note.contains("aprobaci"), "{}", report.child_note);
+        assert!(report.child_note.contains("touch testigo.txt"), "{}", report.child_note);
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn con_aprobacion_el_setup_corre() {
+        let _turno = turno_confianza();
+        let (repo, wt) = base("con-aprobar");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["touch testigo.txt"]}"#).unwrap();
+        let plan = plan_env(&repo, &wt).expect("vale");
+        trust_setup(&repo, &plan.setup);
+        assert!(setup_is_trusted(&repo, &plan.setup));
+        let report = prepare(&wt, &plan);
+        assert!(report.setup_ok, "{report:?}");
+        assert!(report.setup_skipped.is_empty());
+        assert!(wt.join("testigo.txt").is_file(), "aprobado sí corre");
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[test]
+    fn cambiar_el_setup_invalida_la_aprobacion() {
+        let _turno = turno_confianza();
+        let (repo, wt) = base("cambia-setup");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["make una-cosa"]}"#).unwrap();
+        let plan = plan_env(&repo, &wt).expect("vale");
+        trust_setup(&repo, &plan.setup);
+        assert!(setup_is_trusted(&repo, &plan.setup));
+        // El proyecto cambió su setup (p. ej. un `git pull`): deja de valer.
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["make otra-cosa"]}"#).unwrap();
+        let nuevo = plan_env(&repo, &wt).expect("vale");
+        assert!(!setup_is_trusted(&repo, &nuevo.setup));
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[test]
+    fn el_archivo_de_confianza_corrupto_no_rompe() {
+        let _turno = turno_confianza();
+        let Some(path) = trust_path() else {
+            return;
+        };
+        let respaldo = std::fs::read_to_string(&path).ok();
+        if let Some(padre) = path.parent() {
+            std::fs::create_dir_all(padre).unwrap();
+        }
+        std::fs::write(&path, "{esto no es json").unwrap();
+        let (repo, _) = base("corrupto");
+        // Corrupto se trata como vacío: nada es de confianza, sin romper.
+        assert!(!setup_is_trusted(&repo, &[]));
+        // Y se puede volver a aprobar encima.
+        trust_setup(&repo, &[]);
+        assert!(setup_is_trusted(&repo, &[]));
+        match respaldo {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[test]
+    fn las_variables_peligrosas_se_rechazan() {
+        let (repo, wt) = base("peligrosas");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        for name in [
+            "PATH",
+            "HOME",
+            "SHELL",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "RUBYOPT",
+            "PERL5OPT",
+            "BASH_ENV",
+            "ENV",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "ATIC_SESSION",
+            "ATIC_HUB_TOKEN",
+        ] {
+            std::fs::write(repo.join(CONFIG_FILE), format!(r#"{{"env": {{"{name}": "x"}}}}"#)).unwrap();
+            let error = plan_env(&repo, &wt).unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        // Una normal pasa, y `CARGO_TARGET_DIR` explícito tampoco se toca.
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"env": {"MI_VAR": "x", "CARGO_TARGET_DIR": "/tmp/mio"}}"#).unwrap();
+        let plan = plan_env(&repo, &wt).expect("las normales valen");
+        assert!(plan.extra_env.contains(&("MI_VAR".to_string(), "x".to_string())));
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[test]
+    fn el_hash_cambia_con_el_contenido() {
+        let (repo, wt) = base("hash");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["make una-cosa"]}"#).unwrap();
+        let uno = plan_env(&repo, &wt).expect("vale");
+        std::fs::write(repo.join(CONFIG_FILE), r#"{"setup": ["make otra-cosa"]}"#).unwrap();
+        let otro = plan_env(&repo, &wt).expect("vale");
+        assert_ne!(setup_fingerprint(&uno.setup), setup_fingerprint(&otro.setup));
+        assert_eq!(setup_fingerprint(&uno.setup), setup_fingerprint(&uno.setup));
+        let _ = std::fs::remove_dir_all(root_de(&repo));
     }
 
     #[test]

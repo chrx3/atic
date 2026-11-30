@@ -264,6 +264,50 @@ pub fn view_changes(view: &mut CodeView, work: &ChildWorktree, cx: &mut Context<
     }
 }
 
+/// «Aprobar y ejecutar setup» desde la tarjeta: la aprobación la da solo una
+/// persona desde la interfaz (`trust_setup` no lo llama ninguna herramienta
+/// MCP ni ningún agente: solo esta función y los tests). Aprueba el `setup`
+/// actual del repo, lo corre en el worktree del hijo en segundo plano
+/// (nunca en el dibujado) con su mismo tiempo máximo y avisa con un toast; al
+/// terminar, la fila desaparece.
+pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
+    let repo = work.repo_root.clone();
+    let path = work.path.clone();
+    let scan = cx.background_executor().spawn(async move {
+        let plan = match super::worktree_env::plan_env(&repo, &path) {
+            Ok(plan) => plan,
+            Err(error) => return Err(error),
+        };
+        if plan.setup.is_empty() {
+            return Err("ya no trae ningún `setup` que aprobar".to_string());
+        }
+        super::worktree_env::trust_setup(&repo, &plan.setup);
+        let (ok, notas, _) = super::worktree_env::run_setup_cmds(&plan.setup, &plan.extra_env, &path);
+        Ok((ok, notas.join("; ")))
+    });
+    cx.spawn(async move |view, cx| {
+        let texto = match scan.await {
+            Err(error) => tf("pill.code.worktree.setupNoPlan", &[("error", &error)]),
+            Ok((true, detalle)) => tf("pill.code.worktree.setupApprovedOk", &[("detail", &detalle)]),
+            Ok((false, detalle)) => tf("pill.code.worktree.setupApprovedFail", &[("detail", &detalle)]),
+        };
+        let _ = view.update(cx, |view: &mut CodeView, cx| {
+            // La fila era por este worktree: sin pendientes, desaparece.
+            for chat in &mut view.chats {
+                if let Some(delegation) = chat.delegation.as_mut() {
+                    if let Some(worktree) = delegation.worktree.as_mut() {
+                        if worktree.path == path {
+                            worktree.setup_skipped.clear();
+                        }
+                    }
+                }
+            }
+            view.show_toast(texto, cx);
+        });
+    })
+    .detach();
+}
+
 /// «Descartar» ya confirmado en la tarjeta: quita el worktree en segundo plano
 /// (de forma conservadora: con trabajo sin fusionar se conserva y se avisa).
 pub fn discard_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
