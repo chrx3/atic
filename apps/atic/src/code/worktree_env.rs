@@ -172,7 +172,7 @@ pub fn setup_fingerprint(setup: &[SetupCmd]) -> u64 {
 /// La ruta canónica del repo, para guardar su aprobación (o el texto tal cual
 /// si no se puede canonizar: igual distingue un repo de otro).
 fn canon_repo(repo: &Path) -> String {
-    std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf()).display().to_string()
+    super::worktrees::canonical(repo).unwrap_or_else(|_| repo.to_path_buf()).display().to_string()
 }
 
 fn trust_path() -> Option<PathBuf> {
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(plan.setup[1].program, "cargo");
         // `timeout_s: 0` vale 1 s, no cero (si no, cortaría al tiro).
         assert_eq!(plan.setup[1].timeout, Duration::from_secs(1));
-        assert_eq!(plan.setup[0].cwd, std::fs::canonicalize(&wt).unwrap());
+        assert_eq!(plan.setup[0].cwd, super::worktrees::canonical(&wt).unwrap());
         assert_eq!(plan.links.len(), 2);
         assert_eq!(plan.links[0].entry, "node_modules");
         assert_eq!(plan.links[0].to.file_name().unwrap(), "node_modules");

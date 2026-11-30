@@ -558,8 +558,8 @@ mod tests {
         if let Ok(lista) = worktrees::list_worktrees(dir) {
             let raiz = worktrees::repo_root(dir).unwrap_or_else(|_| dir.to_path_buf());
             for info in lista {
-                let misma = std::fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone())
-                    == std::fs::canonicalize(&raiz).unwrap_or_else(|_| raiz.clone());
+                let misma = super::worktrees::canonical(&info.path).unwrap_or_else(|_| info.path.clone())
+                    == super::worktrees::canonical(&raiz).unwrap_or_else(|_| raiz.clone());
                 if !misma {
                     let _ = worktrees::remove_worktree(dir, &info.path, true);
                 }
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(informe.conflicts[0].branch, "rama-mala");
         assert!(informe.conflicts[0].files.contains(&PathBuf::from("buena.txt")));
         // La integración trae lo bueno, queda limpia y sin fusión a medias.
-        assert_eq!(std::fs::read_to_string(mezcla.ruta.join("buena.txt")).unwrap(), "buena\n");
+        assert_eq!(std::fs::read_to_string(mezcla.ruta.join("buena.txt")).unwrap().replace("\r\n", "\n"), "buena\n");
         assert!(!worktrees::is_dirty(&mezcla.ruta).unwrap());
         let a_medias = std::process::Command::new("git")
             .arg("-C")

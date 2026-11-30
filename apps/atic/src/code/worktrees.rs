@@ -138,10 +138,34 @@ fn normalizar(ruta: &Path) -> PathBuf {
     if base.as_os_str().is_empty() { PathBuf::from(".") } else { base }
 }
 
+/// `canonicalize` sin el prefijo `\\?\` que Windows le pone: git no acepta esas rutas
+/// («could not create leading directories») y las que se muestran salen feas. En el resto
+/// de sistemas es `canonicalize` tal cual.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(sin_prefijo_verbatim)
+}
+
+/// Quita el prefijo `\\?\` (y `\\?\UNC\`) de una ruta de Windows; `None` si no lo trae.
+fn quitar_verbatim(texto: &str) -> Option<String> {
+    if let Some(resto) = texto.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{resto}"));
+    }
+    texto.strip_prefix(r"\\?\").map(str::to_string)
+}
+
+fn sin_prefijo_verbatim(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(limpia) = quitar_verbatim(&path.to_string_lossy()) {
+            return PathBuf::from(limpia);
+        }
+    }
+    path
+}
+
 /// La ruta de verdad (con `..` y enlaces resueltos) si existe; si no, la
 /// normalizada léxicamente. Es para comparar carpetas, no para mostrar.
 fn enderezar(ruta: &Path) -> PathBuf {
-    std::fs::canonicalize(ruta).unwrap_or_else(|_| normalizar(ruta))
+    canonical(ruta).unwrap_or_else(|_| normalizar(ruta))
 }
 
 /// `-c user.name=… -c user.email=…` si el repo no los tiene, para no fallar en
@@ -895,12 +919,12 @@ pub fn cleanup(repo: &Path, worktree: &Worktree, keep_branch_if_unmerged: bool) 
 /// existen se resuelven por su ancestro real más cercano: un enlace dentro que
 /// apunte fuera se rechaza igual.
 pub fn ensure_inside(base: &Path, path: &Path) -> Result<PathBuf> {
-    let base_real = std::fs::canonicalize(base).map_err(|_| GitError::Fallo(format!("la carpeta base no existe: {}", base.display())))?;
+    let base_real = canonical(base).map_err(|_| GitError::Fallo(format!("la carpeta base no existe: {}", base.display())))?;
     let absoluta = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path) };
     let mut ancestro: &Path = &absoluta;
     let mut cuelga: Vec<std::ffi::OsString> = Vec::new();
     let real = loop {
-        if let Ok(real) = std::fs::canonicalize(ancestro) {
+        if let Ok(real) = canonical(ancestro) {
             break real;
         }
         match (ancestro.parent(), ancestro.file_name()) {
@@ -926,6 +950,14 @@ pub fn ensure_inside(base: &Path, path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_prefijo_verbatim_de_windows_se_quita() {
+        assert_eq!(quitar_verbatim(r"\\?\C:\Users\a\repo").as_deref(), Some(r"C:\Users\a\repo"));
+        assert_eq!(quitar_verbatim(r"\\?\UNC\server\share\repo").as_deref(), Some(r"\\server\share\repo"));
+        assert_eq!(quitar_verbatim(r"C:\Users\a\repo"), None);
+        assert_eq!(quitar_verbatim("/tmp/repo"), None);
+    }
 
     macro_rules! repo_o_salta {
         () => {

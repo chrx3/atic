@@ -420,7 +420,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
 
 /// La carpeta `dir` relativa a la raíz `repo` (vacía si es la raíz o no está dentro).
 pub fn subdir_of(dir: &Path, repo: &Path) -> PathBuf {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = |path: &Path| super::worktrees::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     real(dir).strip_prefix(real(repo)).map(Path::to_path_buf).unwrap_or_default()
 }
 
@@ -677,10 +677,10 @@ mod tests {
     /// Borra el repo del test y los worktrees que colgaban de él (con
     /// `--force`: son todos del test).
     fn limpiar_repo(dir: &Path) {
-        let raiz = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let raiz = super::worktrees::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
         if let Ok(lista) = worktrees::list_worktrees(dir) {
             for info in lista {
-                let ruta = std::fs::canonicalize(&info.path).unwrap_or(info.path.clone());
+                let ruta = super::worktrees::canonical(&info.path).unwrap_or(info.path.clone());
                 if ruta != raiz {
                     let _ = worktrees::remove_worktree(dir, &info.path, true);
                 }
