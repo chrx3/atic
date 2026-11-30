@@ -130,6 +130,9 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   lo suyo), `sucio` (terminó con cambios sin commitear: no entran en la
   fusión), `fusionado`, `en conflicto`, `descartado` o `compartido` (va en tu
   carpeta, sin worktree), más si ya entró en la integración (`integrated`).
+- **Sobrevive al reinicio.** El registro (orden, fusionados, conflictos,
+  descartes) se guarda en `integration-registry.json` en los datos de Atic
+  (como mucho 50 padres recientes); `en_curso` y el resolvedor no se guardan.
 
 ## Entorno de cada worktree
 

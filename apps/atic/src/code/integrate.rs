@@ -9,14 +9,18 @@
 //!
 //! El registro de cada integración (orden de término, qué se fusionó, qué
 //! chocó, qué se descartó, si hay una fusión en curso) vive en memoria en este
-//! módulo: tras reiniciar la pill se reconstruye solo lo que dice git (qué ya
-//! está fusionado); los conflictos y descartes pendientes se vuelven a pedir.
+//! módulo y además se guarda en `integration-registry.json` en los datos de
+//! Atic: tras reiniciar la pill vuelven los conflictos y los descartes (lo
+//! fusionado también se reconstruye mirando git). `en_curso` y `resolutor` no
+//! se guardan: una fusión en curso se perdió con el proceso.
 //!
 //! Sirve para cualquier proyecto git y cualquier lenguaje: solo se corre `git`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+
+use serde::{Deserialize, Serialize};
 
 use super::child_worktree::ChildWorktree;
 use super::worktrees;
@@ -104,15 +108,17 @@ pub fn dir_integracion(repo: &Path, padre: &str) -> Option<PathBuf> {
 
 /// Un conflicto guardado de la última fusión: la sesión, su rama y los
 /// archivos que chocan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflicto {
     pub session: String,
     pub branch: String,
+    #[serde(default)]
     pub files: Vec<String>,
 }
 
 /// Lo que se recuerda de la integración de un padre (en memoria).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Registro {
     pub rama: String,
     pub ruta: PathBuf,
@@ -127,23 +133,113 @@ pub struct Registro {
     /// Sesiones sacadas de la integración pendiente.
     pub descartados: Vec<String>,
     /// Hay una fusión corriendo en segundo plano.
+    #[serde(skip)]
     pub en_curso: bool,
     /// El agente que resuelve los conflictos de la última fusión, mientras trabaja.
+    #[serde(skip)]
     pub resolutor: Option<String>,
+    /// Cuándo se tocó por última vez, en milisegundos desde 1970: para
+    /// quedarse en disco solo con los padres más recientes.
+    pub updated_ms: u64,
 }
 
 static REGISTRO: LazyLock<Mutex<HashMap<String, Registro>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// El archivo del registro en disco.
+const ARCHIVO: &str = "integration-registry.json";
+
+/// En disco caben como mucho estos padres: los más viejos se olvidan.
+const MAX_PADRES: usize = 50;
+
+/// Dónde se guarda el registro: `integration-registry.json` en los datos de
+/// Atic. `None` si no se encuentra esa carpeta.
+fn ruta_registro() -> Option<PathBuf> {
+    crate::paths::atic_data_dir().map(|datos| datos.join(ARCHIVO))
+}
+
+/// Milisegundos desde 1970, para ordenar qué entrada es más reciente.
+fn ahora_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|duracion| duracion.as_millis() as u64).unwrap_or(0)
+}
+
+/// Lee el registro de `ruta`: ausente, vacío o corrupto es registro vacío.
+/// Lo corrupto se renombra a `.bad` para no perderlo; las entradas cuyo `repo`
+/// ya no existe en disco se descartan. La `ruta` de integración que ya no
+/// exista se deja en la entrada: quien la usa la trata como ausente.
+fn cargar(ruta: &Path) -> HashMap<String, Registro> {
+    let texto = match std::fs::read_to_string(ruta) {
+        Ok(texto) => texto,
+        Err(_) => return HashMap::new(),
+    };
+    if texto.trim().is_empty() {
+        return HashMap::new();
+    }
+    match serde_json::from_str::<HashMap<String, Registro>>(&texto) {
+        Ok(mut todo) => {
+            todo.retain(|_, entrada| entrada.repo.as_os_str().is_empty() || entrada.repo.is_dir());
+            todo
+        }
+        Err(_) => {
+            let mala = PathBuf::from(format!("{}.bad", ruta.display()));
+            let _ = std::fs::rename(ruta, &mala);
+            HashMap::new()
+        }
+    }
+}
+
+/// Guarda el registro en `ruta`, de forma atómica: solo los `MAX_PADRES` más
+/// recientes. Un fallo se avisa y no rompe nada.
+fn guardar(ruta: &Path, todo: &HashMap<String, Registro>) {
+    let mut entradas: Vec<(&String, &Registro)> = todo.iter().collect();
+    entradas.sort_by(|a, b| b.1.updated_ms.cmp(&a.1.updated_ms).then_with(|| a.0.cmp(b.0)));
+    entradas.truncate(MAX_PADRES);
+    let recorte: std::collections::BTreeMap<&String, &Registro> = entradas.into_iter().collect();
+    let texto = serde_json::to_string(&recorte).unwrap_or_default();
+    if let Err(error) = atic_core::write_atomic_str(ruta, &texto) {
+        tracing::warn!(%error, "atic code: no se guardó el registro de integración");
+    }
+}
+
+/// La primera vez que se usa el registro, trae lo guardado en disco (si lo
+/// hay): conflictos y descartes sobreviven al reinicio.
+fn asegurar_cargado() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let Some(ruta) = ruta_registro() else { return };
+        let traido = cargar(&ruta);
+        if traido.is_empty() {
+            return;
+        }
+        let mut todo = REGISTRO.lock().unwrap_or_else(|envenenado| envenenado.into_inner());
+        for (padre, entrada) in traido {
+            todo.entry(padre).or_insert(entrada);
+        }
+    });
+}
+
 fn registro() -> std::sync::MutexGuard<'static, HashMap<String, Registro>> {
+    asegurar_cargado();
     REGISTRO.lock().unwrap_or_else(|envenenado| envenenado.into_inner())
+}
+
+/// Guarda una foto del registro en disco, fuera del candado: quien llama ya
+/// clonó lo que cambió. Un fallo se avisa y no rompe nada.
+fn persistir(foto: HashMap<String, Registro>) {
+    let Some(ruta) = ruta_registro() else { return };
+    guardar(&ruta, &foto);
 }
 
 /// Apunta el término de un hijo, para fusionar en orden de término.
 pub fn note_finished(padre: &str, hijo: &str) {
-    let mut todo = registro();
-    let entrada = todo.entry(padre.to_string()).or_default();
-    entrada.orden.retain(|conocido| conocido != hijo);
-    entrada.orden.push(hijo.to_string());
+    let foto = {
+        let mut todo = registro();
+        let entrada = todo.entry(padre.to_string()).or_default();
+        entrada.orden.retain(|conocido| conocido != hijo);
+        entrada.orden.push(hijo.to_string());
+        entrada.updated_ms = ahora_ms();
+        todo.clone()
+    };
+    persistir(foto);
 }
 
 /// En qué orden terminaron los hijos conocidos del padre.
@@ -181,37 +277,47 @@ pub fn remember_run(
     fusionados: &[String],
     conflictos: Vec<Conflicto>,
 ) {
-    let mut todo = registro();
-    let entrada = todo.entry(padre.to_string()).or_default();
-    entrada.rama = rama.to_string();
-    entrada.ruta = ruta.to_path_buf();
-    entrada.repo = repo.to_path_buf();
-    entrada.base = base.to_string();
-    for sesion in fusionados {
-        if !entrada.fusionados.contains(sesion) {
-            entrada.fusionados.push(sesion.clone());
+    let foto = {
+        let mut todo = registro();
+        let entrada = todo.entry(padre.to_string()).or_default();
+        entrada.rama = rama.to_string();
+        entrada.ruta = ruta.to_path_buf();
+        entrada.repo = repo.to_path_buf();
+        entrada.base = base.to_string();
+        for sesion in fusionados {
+            if !entrada.fusionados.contains(sesion) {
+                entrada.fusionados.push(sesion.clone());
+            }
+            entrada.descartados.retain(|descartado| descartado != sesion);
+            entrada.conflictos.retain(|conflicto| conflicto.session != *sesion);
         }
-        entrada.descartados.retain(|descartado| descartado != sesion);
-        entrada.conflictos.retain(|conflicto| conflicto.session != *sesion);
-    }
-    for conflicto in conflictos {
-        entrada.conflictos.retain(|anterior| anterior.session != conflicto.session);
-        entrada.conflictos.push(conflicto);
-    }
-    entrada.en_curso = false;
+        for conflicto in conflictos {
+            entrada.conflictos.retain(|anterior| anterior.session != conflicto.session);
+            entrada.conflictos.push(conflicto);
+        }
+        entrada.en_curso = false;
+        entrada.updated_ms = ahora_ms();
+        todo.clone()
+    };
+    persistir(foto);
 }
 
 /// Saca sesiones de la integración pendiente (y de sus conflictos: lo
 /// descartado no se fusiona). Idempotente.
 pub fn mark_discarded(padre: &str, sesiones: &[String]) {
-    let mut todo = registro();
-    let entrada = todo.entry(padre.to_string()).or_default();
-    for sesion in sesiones {
-        if !entrada.descartados.contains(sesion) {
-            entrada.descartados.push(sesion.clone());
+    let foto = {
+        let mut todo = registro();
+        let entrada = todo.entry(padre.to_string()).or_default();
+        for sesion in sesiones {
+            if !entrada.descartados.contains(sesion) {
+                entrada.descartados.push(sesion.clone());
+            }
+            entrada.conflictos.retain(|conflicto| conflicto.session != *sesion);
         }
-        entrada.conflictos.retain(|conflicto| conflicto.session != *sesion);
-    }
+        entrada.updated_ms = ahora_ms();
+        todo.clone()
+    };
+    persistir(foto);
 }
 
 /// ¿Está la sesión descartada de la integración del padre?
@@ -226,7 +332,14 @@ pub fn conflicto_de(padre: &str, sesion: &str) -> Option<Conflicto> {
 
 /// Apunta quién resuelve los conflictos de la integración del padre.
 pub fn set_resolver(padre: &str, sesion: &str) {
-    registro().entry(padre.to_string()).or_default().resolutor = Some(sesion.to_string());
+    let foto = {
+        let mut todo = registro();
+        let entrada = todo.entry(padre.to_string()).or_default();
+        entrada.resolutor = Some(sesion.to_string());
+        entrada.updated_ms = ahora_ms();
+        todo.clone()
+    };
+    persistir(foto);
 }
 
 /// Terminó `sesion`: si era el resolutor de ese padre, los conflictos cuya rama ya
@@ -245,16 +358,23 @@ pub fn resolver_finished(padre: &str, sesion: &str) -> Vec<String> {
     };
     let resueltas: Vec<Conflicto> =
         conflictos.into_iter().filter(|conflicto| worktrees::is_ancestor(&repo, &conflicto.branch, &rama).unwrap_or(false)).collect();
-    let mut todo = registro();
-    if let Some(entrada) = todo.get_mut(padre) {
-        entrada.resolutor = None;
-        for conflicto in &resueltas {
-            entrada.conflictos.retain(|c| c.session != conflicto.session);
-            if !entrada.fusionados.contains(&conflicto.session) {
-                entrada.fusionados.push(conflicto.session.clone());
+    let foto = {
+        let mut todo = registro();
+        if let Some(entrada) = todo.get_mut(padre) {
+            entrada.resolutor = None;
+            for conflicto in &resueltas {
+                entrada.conflictos.retain(|c| c.session != conflicto.session);
+                if !entrada.fusionados.contains(&conflicto.session) {
+                    entrada.fusionados.push(conflicto.session.clone());
+                }
             }
+            entrada.updated_ms = ahora_ms();
+            todo.clone()
+        } else {
+            return resueltas.into_iter().map(|c| c.session).collect();
         }
-    }
+    };
+    persistir(foto);
     resueltas.into_iter().map(|c| c.session).collect()
 }
 
@@ -697,6 +817,107 @@ mod tests {
         mark_discarded(&padre, &["c2".to_string()]);
         assert!(conflicto_de(&padre, "c2").is_none());
         assert!(!foto.en_curso);
+    }
+
+    #[test]
+    fn guardar_y_recargar_preserva_conflictos_y_descartes() {
+        let dir = hermano("registro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join("integration-registry.json");
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let mut todo = HashMap::new();
+        todo.insert("padre-x".to_string(), Registro {
+            rama: "atic/integration/padre-x".to_string(),
+            // La carpeta de integración puede no existir: se deja igual.
+            ruta: dir.join("integration-padre-x"),
+            repo: repo.clone(),
+            base: "abc123".to_string(),
+            orden: vec!["c1".to_string(), "c2".to_string()],
+            fusionados: vec!["c1".to_string()],
+            conflictos: vec![Conflicto { session: "c2".to_string(), branch: "rama-c2".to_string(), files: vec!["a.txt".to_string()] }],
+            descartados: vec!["c3".to_string()],
+            en_curso: true,
+            resolutor: Some("c9".to_string()),
+            updated_ms: 7,
+        });
+        guardar(&ruta, &todo);
+        assert!(ruta.is_file());
+        let traido = cargar(&ruta);
+        let entrada = traido.get("padre-x").expect("vuelve del disco");
+        assert_eq!(entrada.rama, "atic/integration/padre-x");
+        assert_eq!(entrada.orden, vec!["c1".to_string(), "c2".to_string()]);
+        assert_eq!(entrada.fusionados, vec!["c1".to_string()]);
+        assert_eq!(entrada.descartados, vec!["c3".to_string()]);
+        assert_eq!(entrada.conflictos.len(), 1);
+        assert_eq!(entrada.conflictos[0].files, vec!["a.txt".to_string()]);
+        // Lo transitorio no viaja a disco.
+        assert!(!entrada.en_curso);
+        assert!(entrada.resolutor.is_none());
+        limpiar_repo(&repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lo_ausente_lo_vacio_y_lo_corrupto_es_registro_vacio() {
+        let dir = hermano("registro-malo");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Ausente: vacío, sin crear nada.
+        assert!(cargar(&dir.join("no-existe.json")).is_empty());
+        // Vacío: vacío, sin renombrar nada.
+        let vacia = dir.join("vacia.json");
+        std::fs::write(&vacia, "  \n").unwrap();
+        assert!(cargar(&vacia).is_empty());
+        assert!(vacia.is_file(), "lo vacío no se renombra");
+        // Corrupto: vacío y el original queda como `.bad`.
+        let ruta = dir.join("integration-registry.json");
+        std::fs::write(&ruta, "{esto no es json").unwrap();
+        assert!(cargar(&ruta).is_empty());
+        assert!(!ruta.exists());
+        assert!(PathBuf::from(format!("{}.bad", ruta.display())).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn las_entradas_cuyo_repo_ya_no_existe_se_descartan() {
+        let dir = hermano("registro-repos");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join("integration-registry.json");
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let muerto = dir.join("repo-borrado");
+        std::fs::create_dir_all(&muerto).unwrap();
+        let mut todo = HashMap::new();
+        todo.insert("vive".to_string(), Registro { repo: repo.clone(), updated_ms: 2, ..Registro::default() });
+        todo.insert("muerto".to_string(), Registro { repo: muerto.clone(), updated_ms: 3, ..Registro::default() });
+        guardar(&ruta, &todo);
+        let _ = std::fs::remove_dir_all(&muerto);
+        let traido = cargar(&ruta);
+        assert!(traido.contains_key("vive"));
+        assert!(!traido.contains_key("muerto"), "el repo borrado no vuelve");
+        limpiar_repo(&repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_registro_en_disco_guarda_como_mucho_50_padres() {
+        let dir = hermano("registro-tope");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join("integration-registry.json");
+        let mut todo = HashMap::new();
+        for n in 0..60u64 {
+            todo.insert(format!("padre-{n:02}"), Registro { updated_ms: n, ..Registro::default() });
+        }
+        guardar(&ruta, &todo);
+        let traido = cargar(&ruta);
+        assert_eq!(traido.len(), 50);
+        assert!(!traido.contains_key("padre-00"), "la más vieja se olvidó");
+        assert!(traido.contains_key("padre-59"), "la más nueva queda");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
