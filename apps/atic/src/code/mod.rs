@@ -65,6 +65,7 @@ mod peers;
 mod permissions;
 mod preview;
 mod profile;
+pub(crate) mod provider_error;
 mod rewind;
 mod section;
 mod settings_flat;
@@ -3847,7 +3848,11 @@ impl CodeView {
                     chat.live = false;
                     chat.busy = false;
                     chat.starting = false;
-                    chat.notice(tf("pill.code.mod.sessionFailed", &[("error", &error)]), true);
+                    // Una tarjeta con el paso siguiente, no el texto crudo: el
+                    // turno que la esperaba falla con la misma causa y se fusiona.
+                    let agent = chat.acp;
+                    let retry = chat.last_user_text();
+                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
                     chat.discard_queued();
                 }
             }
@@ -4145,7 +4150,10 @@ impl CodeView {
             if let Err(error) = reply {
                 if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
                     chat.busy = false;
-                    chat.notice(tf("pill.code.mod.sendFailed", &[("error", &error)]), true);
+                    // Si la apertura ya dejó su tarjeta, esta se fusiona con ella.
+                    let agent = chat.acp;
+                    let retry = chat.last_user_text();
+                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
                 }
             }
         });
@@ -4527,6 +4535,26 @@ impl CodeView {
         } else {
             self.dispatch_message(key.to_string(), text, Vec::new(), Vec::new(), cx);
         }
+        cx.notify();
+    }
+
+    /// «Reintentar» en la tarjeta de un fallo del proveedor: vuelve a mandar el
+    /// mismo mensaje. La tarjeta queda como historial del turno que falló.
+    fn retry_provider_failure(&mut self, key: &str, cx: &mut Context<Self>) {
+        let text = self.chats.iter().find(|c| c.key == key).and_then(|chat| {
+            chat.items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    chat::Item::ProviderFailure(card) => card.retry.clone(),
+                    _ => None,
+                })
+                .or_else(|| chat.last_user_text())
+        });
+        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+            return;
+        };
+        self.dispatch_message(key.to_string(), text, Vec::new(), Vec::new(), cx);
         cx.notify();
     }
 
@@ -5326,6 +5354,7 @@ impl CodeView {
             return;
         }
         let cwd = self.terminal_dir().or_else(|| crate::paths::home().map(std::ffi::OsString::from).map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("."));
+        let cwd_string = cwd.display().to_string();
         let reply = self.acp.probe(cli, cwd);
         cx.spawn(async move |this, cx| {
             let reply = reply.await.unwrap_or_else(|_| Err(crate::i18n::t("pill.code.mod.noAnswer").into()));
@@ -5344,8 +5373,10 @@ impl CodeView {
                         save_acp_catalog(&view.acp_raw);
                     }
                     Err(error) => {
-                        let name = acp::agent(cli).map_or(cli, |agent| agent.name);
-                        view.show_toast(tf("pill.code.mod.optionsFailed", &[("name", &name), ("error", &error)]), cx);
+                        // Un sondeo que falla es normal (sin sesión, sin red): no
+                        // es información para el usuario; el selector sigue con
+                        // lo que haya y el aviso útil llega al enviar, como tarjeta.
+                        tracing::warn!(cli, cwd = %cwd_string, %error, "code: no se pudieron leer las opciones del agente");
                     }
                 }
                 cx.notify();

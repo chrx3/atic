@@ -1172,6 +1172,9 @@ function procSpawn({ key, program, args, cwd, meta, tag, path, env }, ctx) {
   return new Promise((resolve, reject) => {
     let child;
     try {
+      // La carpeta puede no existir todavía (perfil nuevo): se crea antes de
+      // lanzar, que un `cwd` ausente falla igual que si faltara el programa.
+      if (cwd) mkdirSync(cwd, { recursive: true });
       child = spawn(program, argv, {
         cwd: cwd || undefined,
         env: { ...process.env, ...extraEnv(env) },

@@ -53,6 +53,7 @@ fn searchable(item: &Item) -> Option<String> {
             Some(text)
         }
         Item::Peer(note) => Some(format!("{} {}", note.name, note.body)),
+        Item::ProviderFailure(card) => Some(format!("{} {}", card.title(), card.body())),
         _ => None,
     }
 }

@@ -3124,6 +3124,109 @@ impl CodeView {
         }
     }
 
+    /// La tarjeta de un fallo del proveedor: qué pasó en lenguaje simple, el
+    /// botón que lleva al paso siguiente y el texto técnico plegado. Un solo
+    /// botón principal; todos los objetivos miden 48 px.
+    fn provider_failure_card(
+        &self,
+        chat: &super::Chat,
+        index: usize,
+        card: &super::provider_error::ProviderFailureCard,
+        fresh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::provider_error::{FailureAction, action_label};
+        let key = chat.key.clone();
+        let cli = card.agent.unwrap_or("claude");
+        let name = card.agent_label();
+        // El botón de una acción: el principal va lleno; el secundario, con contorno.
+        let action_button = |action: FailureAction, tag: &'static str, primary: bool| {
+            let label = action_label(action).to_string();
+            let retry_key = key.clone();
+            let login_cli = cli;
+            let login_name = name;
+            let button = gpui_m3::Button::new((tag, index), label).size(gpui_m3::ButtonSize::Large).full_width(true);
+            let button = if primary { button.filled() } else { button.outlined() };
+            match action {
+                FailureAction::Retry => button.icon("refresh").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.retry_provider_failure(&retry_key, cx);
+                })),
+                FailureAction::Login => button.icon("terminal").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    // El login que ya existe para conectar el proveedor.
+                    if let Some((login, _)) = super::agent_details::auth_commands(login_cli) {
+                        let line = super::agents_tab::with_resolved_cli(login_cli, login);
+                        let title = crate::i18n::tf("pill.code.agentDetails.loginTitle", &[("name", &login_name)]);
+                        view.run_agent_command(&line, &title, window, cx);
+                    }
+                })),
+                FailureAction::Install => button.icon("import").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.start_agent_setup(login_cli, None, window, cx);
+                })),
+                FailureAction::ChooseProvider => button.icon("cpu").on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                    view.toggle_menu(Menu::Model, event.position(), cx);
+                })),
+            }
+        };
+        let primary = card.primary();
+        let mut buttons = div().flex().flex_col().gap(px(8.)).mt(px(4.)).child(action_button(primary, "pf-primary", true));
+        for (n, action) in card.secondaries().into_iter().enumerate() {
+            let tag: &'static str = if n == 0 { "pf-second" } else { "pf-third" };
+            buttons = buttons.child(action_button(action, tag, false));
+        }
+        // «Ver detalles»: el texto técnico plegado, con su etiqueta.
+        let details_id = format!("pf-details-{key}-{index}");
+        let open = self.expanded.contains(&details_id);
+        let toggle = details_id.clone();
+        let details_toggle = div()
+            .id(SharedString::from(format!("pf-details-toggle-{key}-{index}")))
+            .h(px(44.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .text_color(accent())
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                if !view.expanded.remove(&toggle) {
+                    view.expanded.insert(toggle.clone());
+                }
+                cx.notify();
+            }))
+            .child(svg().path(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).size(px(13.)).text_color(accent()))
+            .child(if open { crate::i18n::t("pill.code.providerError.hideDetails") } else { crate::i18n::t("pill.code.providerError.details") });
+        let mut details = div().flex().flex_col().gap(px(4.)).child(details_toggle);
+        if open {
+            details = details
+                .child(div().text_size(px(11.5)).text_color(muted()).child(crate::i18n::t("pill.code.providerError.technical")))
+                .child(gpui_m3::SelectableText::new(SharedString::from(details_id), card.detail.clone()));
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(svg().path("icons/circle-x.svg").size(px(15.)).text_color(red()))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg()).child(card.title())),
+            )
+            .child(div().text_size(px(12.5)).text_color(muted()).child(card.body()))
+            .children(card.help().map(|help| div().text_size(px(12.5)).text_color(accent()).child(help)))
+            .child(buttons)
+            .child(details);
+        if expressive() {
+            // Como los avisos: entra con un retardo de 0,12 s.
+            gpui_m3::Bubble::custom(gpui_m3::BubbleKind::Error)
+                .child(body)
+                .when(fresh, |b| b.entrance(SharedString::from(format!("pf-{key}-{index}")), 0.12))
+                .into_any_element()
+        } else {
+            div().px(px(12.)).py(px(10.)).rounded(px(14.)).border_1().border_color(line()).bg(code_bg()).child(body).into_any_element()
+        }
+    }
+
     fn other_item(&self, chat: &super::Chat, index: usize, item: &Item, fresh: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = chat.key.as_str();
         // El aviso de un mensaje que quedó sin respuesta lleva el botón para reenviarlo.
@@ -3137,6 +3240,7 @@ impl CodeView {
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.resend_unanswered(&target, cx)))
         });
         match item {
+            Item::ProviderFailure(card) => self.provider_failure_card(chat, index, card, fresh, cx),
             // Los avisos entran después de lo que los causó, con un retardo de 0,12 s (como en la referencia).
             Item::Notice { text, error } if expressive() => {
                 let kind = if *error { gpui_m3::BubbleKind::Error } else { gpui_m3::BubbleKind::Notice };
