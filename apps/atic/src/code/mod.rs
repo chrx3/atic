@@ -878,6 +878,9 @@ pub struct CodeView {
     /// El paso de instalación que corre en la terminal, y el último que falló.
     setup_run: Option<agent_setup::Run>,
     setup_failed: Option<agent_setup::Failure>,
+    /// El proveedor elegido en la tarjeta del inicio («Conecta un proveedor»): de él se
+    /// ven los pasos y pasa a ser el agente del chat nuevo.
+    setup_selected: Option<&'static str>,
     /// La ventana está al frente (si no, los avisos van al sistema, `notify.rs`).
     window_active: bool,
     /// Hay un redibujo del streaming esperando su tick (`redraw_on_tick`).
@@ -1698,6 +1701,7 @@ impl CodeView {
             setup_reports: HashMap::new(),
             setup_run: None,
             setup_failed: None,
+            setup_selected: None,
             window_active: true,
             stream_redraw_pending: false,
             close_confirm: false,
