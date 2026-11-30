@@ -2,7 +2,7 @@
   "versions": [
     {
       "version": "0.7.10",
-      "date": "2026-11-29",
+      "date": "2026-11-30",
       "items": [
         {
           "kind": "new",
@@ -26,18 +26,13 @@
         },
         {
           "kind": "new",
-          "es": "Arrastra archivos desde el otro equipo hacia el tuyo mientras controlas su mouse",
-          "en": "Drag files from the other computer to yours while you control its mouse"
+          "es": "Atic Code funciona con cualquier proveedor: elige y conecta Claude Code, Codex, OpenCode, Antigravity, Cursor o Grok desde cero, y la conversación nueva parte con uno que tenga sesión",
+          "en": "Atic Code works with any provider: pick and connect Claude Code, Codex, OpenCode, Antigravity, Cursor or Grok from scratch, and a new chat starts with one that has a session"
         },
         {
-          "kind": "fixed",
-          "es": "Al compartir el mouse, el cursor del Mac se esconde, el de Windows ya no se traba contra el borde de arriba y copiar una imagen grande no congela el mouse",
-          "en": "When sharing the mouse, the Mac cursor hides, the Windows cursor no longer sticks to the top edge, and copying a large image no longer freezes the mouse"
-        },
-        {
-          "kind": "fixed",
-          "es": "Atic Code y Ajustes vuelven al frente aunque estén ocultas o en otro escritorio",
-          "en": "Atic Code and Settings come back to the front even when hidden or on another desktop"
+          "kind": "improved",
+          "es": "Puedes chatear sin proyecto desde el primer momento, y archivar o borrar conversaciones desde la barra lateral",
+          "en": "You can chat without a project from the start, and archive or delete conversations from the sidebar"
         }
       ]
     },
