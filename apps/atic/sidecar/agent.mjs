@@ -37,7 +37,7 @@ import {
   deleteSession,
 } from "@anthropic-ai/claude-agent-sdk";
 import readline from "node:readline";
-import { codexSessionMessages, listCodexSessions } from "./codex-history.mjs";
+import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./codex-history.mjs";
 import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { open as openFile } from "node:fs/promises";
@@ -914,7 +914,7 @@ const methods = {
     const all = [...claude, ...codex].sort((a, b) => b.lastModified - a.lastModified);
     return limit ? all.slice(0, limit) : all;
   },
-  deleteSession: ({ sessionId, dir }) => deleteSession(sessionId, { dir }),
+  deleteSession: ({ sessionId, dir, agent }) => (agent === "codex" ? deleteCodexSession({ sessionId }) : deleteSession(sessionId, { dir })),
   sessionMessages: ({ sessionId, dir, agent }) => (agent === "codex" ? codexSessionMessages({ sessionId }) : getSessionMessages(sessionId, { dir })),
   // Con el título generado (`aiTitle`), que `getSessionInfo` no separa del primer mensaje.
   sessionInfo: async ({ sessionId, dir }) => {

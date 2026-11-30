@@ -2603,7 +2603,8 @@ impl CodeView {
             self.load_history_for(workspace, cx);
             return;
         }
-        self.request("deleteSession", json!({ "sessionId": target.session_id, "dir": dir }), cx, move |view, reply, cx| {
+        let agent = self.session_agent(&target.session_id);
+        self.request("deleteSession", json!({ "sessionId": target.session_id, "dir": dir, "agent": agent }), cx, move |view, reply, cx| {
             match reply {
                 Ok(_) => view.show_toast(crate::i18n::t("pill.code.sidebar.deleted"), cx),
                 Err(error) => view.show_toast(error, cx),

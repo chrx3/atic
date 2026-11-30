@@ -2,7 +2,7 @@
 // (`~/.codex/sessions/AAAA/MM/DD/rollout-…-<id>.jsonl`). Codex las guarda por su cuenta: sin
 // esto, al cerrar el chat desaparecían de la lista, que solo lee las sesiones de Claude.
 import { createReadStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import readline from "node:readline";
@@ -141,4 +141,12 @@ export async function codexSessionMessages({ sessionId, root = sessionsRoot() })
     }
   }
   return out;
+}
+
+/** Borra los rollouts de una conversación de Codex (el archivo es de Codex, pero la lista de Atic lo muestra). Sin archivo, ya estaba borrada. */
+export async function deleteCodexSession({ sessionId, root = sessionsRoot() }) {
+  if (!/^[\w-]+$/.test(String(sessionId ?? ""))) return 0;
+  const files = (await rolloutFiles(root)).filter((file) => file.endsWith(`-${sessionId}.jsonl`));
+  await Promise.all(files.map((file) => rm(file, { force: true })));
+  return files.length;
 }

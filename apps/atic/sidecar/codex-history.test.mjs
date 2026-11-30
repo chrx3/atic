@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexSessionMessages, listCodexSessions } from "./codex-history.mjs";
+import { existsSync } from "node:fs";
+import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./codex-history.mjs";
 
 const msg = (role, type, ...texts) => ({ type: "response_item", payload: { type: "message", role, content: texts.map((text) => ({ type, text })) } });
 
@@ -65,4 +66,15 @@ test("los mensajes salen con la forma de los de Claude, sin lo inyectado", async
   );
   assert.ok(messages.every((m) => m.uuid));
   await assert.rejects(codexSessionMessages({ sessionId: "no-existe", root }));
+});
+
+test("borra solo el rollout de esa conversación y no falla si ya no está", async () => {
+  const root = mkdtempSync(join(tmpdir(), "atic-codex-"));
+  const mine = rollout(root, "del1");
+  const other = rollout(root, "keep1");
+  assert.equal(await deleteCodexSession({ sessionId: "del1", root }), 1);
+  assert.equal(existsSync(mine), false);
+  assert.equal(existsSync(other), true);
+  assert.equal(await deleteCodexSession({ sessionId: "del1", root }), 0);
+  assert.equal(await deleteCodexSession({ sessionId: "../x", root }), 0);
 });
