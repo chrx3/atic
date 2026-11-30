@@ -2545,20 +2545,21 @@ impl CodeView {
         });
     }
 
-    /// «Nueva conversación»: en el proyecto activo y fuera del historial. Sin
-    /// proyecto activo no hay callejón sin salida: se despliega cómo empezar
-    /// (un proyecto, una carpeta nueva o suelta, sin proyecto), lo mismo que
-    /// ofrece el «+» de Chats.
+    /// «Nueva conversación»: en el proyecto activo y fuera del historial. Sin proyecto
+    /// activo parte suelta, sin proyecto, lista para escribir: el panel de elegir queda
+    /// como opción, no como paso obligatorio.
     pub(super) fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history_page = false;
-        if let Some(id) = self.active_workspace() {
+        // Parte con el proyecto activo o, sin él, suelta sin proyecto (ver `initial_workspace`).
+        let initial = Self::initial_workspace(self.active_workspace(), |id| self.workspaces.get(id).is_some());
+        if let Some(id) = initial {
             self.new_pick = false;
             self.new_chat(id, window, cx);
             return;
         }
-        // Sin proyecto activo, el botón no exige uno: ofrece las tres salidas.
-        self.new_pick = !self.new_pick;
-        cx.notify();
+        // Sin proyecto activo no hay callejón sin salida: directo a un chat sin proyecto.
+        self.new_pick = false;
+        self.new_loose_chat(window, cx);
     }
 
     /// Cómo empezar sin proyecto activo: elegir un proyecto, abrir una carpeta

@@ -516,6 +516,13 @@ const CLAUDE_CHECK_EVERY: Duration = Duration::from_secs(60);
 fn claude_stamp() -> Option<std::time::SystemTime> {
     sidecar::claude_path().and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
 }
+/// Motivo por el que el compositor está deshabilitado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ComposerBlocked {
+    /// Ningún proveedor listo (`no_provider_ready`).
+    NoProvider,
+}
+
 pub(crate) const LOOSE_CONTEXT: &str = "El usuario abrió un chat suelto en Atic Code, sin proyecto: es una conversación general. No asumas que hay un repositorio o código de por medio salvo que lo mencione.";
 
 /// La clave que sigue (o la anterior) a `current` en `keys`, dando la vuelta; sin `current`
@@ -2863,12 +2870,20 @@ impl CodeView {
 
     fn select_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.save_tree_state();
+        // Cambiar de proyecto en el inicio no borra lo escrito: se lleva al borrador nuevo.
+        let hero_draft = self.active.is_none().then(|| (self.composer.read(cx).text().to_string(), self.attachments.clone()));
         self.workspaces.select(id);
         self.expand_first_open(id);
         if self.active_chat().is_some_and(|c| c.workspace != id) {
             self.active = None;
         }
         self.sync_draft(cx);
+        if let Some((text, attachments)) = hero_draft {
+            if self.composer.read(cx).text().is_empty() && self.attachments.is_empty() && !text.trim().is_empty() {
+                self.attachments = attachments;
+                self.composer.update(cx, |area, cx| area.set_text(&text, cx));
+            }
+        }
         self.doc = None;
         self.leave_workspace_tabs(cx);
         self.active_file = None;
@@ -3017,6 +3032,24 @@ impl CodeView {
     /// Ningún proveedor listo: el chat nuevo lo avisa con un botón a Agentes.
     pub(super) fn no_provider_ready(&self, cx: &gpui::App) -> bool {
         !self.provider_states(cx).iter().any(|state| state.ready())
+    }
+
+    /// Por qué el compositor no deja escribir (`None`: listo). Pura: la vista la usa para
+    /// atenuar la caja y cambiar su ayuda, sin copiar la lógica.
+    pub(super) fn composer_blocked_reason(no_provider_ready: bool) -> Option<ComposerBlocked> {
+        no_provider_ready.then_some(ComposerBlocked::NoProvider)
+    }
+
+    /// Con qué espacio parte una conversación nueva: el activo si sigue existiendo;
+    /// si no, suelta sin proyecto (`None`). Pura: los recientes no cambian la selección,
+    /// solo el orden del menú.
+    pub(super) fn initial_workspace(active: Option<u64>, exists: impl Fn(u64) -> bool) -> Option<u64> {
+        active.filter(|id| exists(*id))
+    }
+
+    /// Los recientes del menú de proyecto, sin el activo y con tope. Pura.
+    pub(super) fn recent_workspaces(ids: &[u64], active: Option<u64>, limit: usize) -> Vec<u64> {
+        ids.iter().copied().filter(|id| Some(*id) != active).take(limit).collect()
     }
 
     /// El proveedor con que parte un chat nuevo: respeta lo elegido si sirve;
@@ -3916,6 +3949,11 @@ impl CodeView {
     }
 
     fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Sin proveedor listo la caja está deshabilitada: se explica en vez de mandar.
+        if Self::composer_blocked_reason(self.no_provider_ready(cx)).is_some() {
+            self.show_toast(crate::i18n::t("pill.code.view.connectToWrite"), cx);
+            return;
+        }
         let Some((text, images, thumbs)) = self.compose_draft(cx) else {
             // Con la caja vacía, Enter responde la solicitud de permiso pendiente.
             self.permission_keypress(permissions::PermKey::Enter, permissions::PermAt::Composer, None, cx);
@@ -3928,23 +3966,42 @@ impl CodeView {
         let key = match self.active.clone() {
             Some(key) => key,
             None => {
-                let Some(workspace) = self.workspaces.active() else {
-                    return;
-                };
-                let Some(cwd) = workspace.main().cloned() else {
-                    return;
-                };
-                let workspace = workspace.id;
-                let key = self.new_key();
-                let mut chat = Chat::new(key.clone(), workspace, cwd);
-                chat.acp = self.next_agent;
-                if let Some(draft) = self.next_agent.and_then(|cli| self.acp_drafts.get(cli)) {
-                    chat.acp_cfg = draft.clone();
+                // Sin conversación a la vista se crea en el proyecto activo o, sin proyecto,
+                // en un chat suelto: el inicio siempre deja escribir.
+                if let Some(workspace) = self.workspaces.active() {
+                    let Some(cwd) = workspace.main().cloned() else {
+                        return;
+                    };
+                    let workspace = workspace.id;
+                    let key = self.new_key();
+                    let mut chat = Chat::new(key.clone(), workspace, cwd);
+                    chat.acp = self.next_agent;
+                    if let Some(draft) = self.next_agent.and_then(|cli| self.acp_drafts.get(cli)) {
+                        chat.acp_cfg = draft.clone();
+                    }
+                    self.chats.push(chat);
+                    self.active = Some(key.clone());
+                    self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
+                    key
+                } else {
+                    if let Some(chat) = self.chats.iter().find(|c| c.workspace == LOOSE && c.items.is_empty() && c.session_id.is_none()) {
+                        chat.key.clone()
+                    } else {
+                        let Some(dir) = loose_dir() else {
+                            return;
+                        };
+                        let key = self.new_key();
+                        let mut chat = Chat::new(key.clone(), LOOSE, dir);
+                        chat.acp = self.next_agent;
+                        if let Some(draft) = self.next_agent.and_then(|cli| self.acp_drafts.get(cli)) {
+                            chat.acp_cfg = draft.clone();
+                        }
+                        self.chats.push(chat);
+                        self.active = Some(key.clone());
+                        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
+                        key
+                    }
                 }
-                self.chats.push(chat);
-                self.active = Some(key.clone());
-                self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
-                key
             }
         };
         // Con un turno en curso, el mensaje queda en la cola local y sale solo al
@@ -4976,7 +5033,7 @@ impl CodeView {
         }
         let active = self.workspaces.active_id();
         let others: Vec<(u64, String)> =
-            self.workspaces.list().iter().filter(|w| Some(w.id) != active).map(|w| (w.id, w.name.clone())).take(6).collect();
+            self.workspaces.list().iter().filter(|w| Some(w.id) != active).map(|w| (w.id, w.name.clone())).take(5).collect();
         let mut items = Vec::new();
         let mut picks = Vec::new();
         let mut push = |item: Item, pick: Option<Pick>| {
@@ -6433,5 +6490,28 @@ mod tests {
         assert_eq!(model_description_es("Sonnet 5.5 · Efficient for routine tasks"), "Sonnet 5.5 · Eficiente para tareas de rutina");
         // Lo que no se conoce queda como viene.
         assert_eq!(model_description_es("Legacy model"), "Legacy model");
+    }
+
+    #[test]
+    fn la_nueva_conversacion_parte_sin_proyecto_por_defecto() {
+        // Con proyecto activo válido, parte con ese; si ya no existe o no hay, suelta.
+        assert_eq!(CodeView::initial_workspace(Some(7), |id| id == 7), Some(7));
+        assert_eq!(CodeView::initial_workspace(Some(7), |id| id == 9), None);
+        assert_eq!(CodeView::initial_workspace(None, |_| true), None);
+    }
+
+    #[test]
+    fn el_menu_muestra_hasta_cinco_recientes_sin_el_activo() {
+        let ids = vec![1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(CodeView::recent_workspaces(&ids, Some(2), 5), vec![1, 3, 4, 5, 6]);
+        assert_eq!(CodeView::recent_workspaces(&ids, None, 5), vec![1, 2, 3, 4, 5]);
+        let empty: Vec<u64> = Vec::new();
+        assert!(CodeView::recent_workspaces(&empty, None, 5).is_empty());
+    }
+
+    #[test]
+    fn el_compositor_avisa_cuando_no_hay_proveedor() {
+        assert_eq!(CodeView::composer_blocked_reason(true), Some(ComposerBlocked::NoProvider));
+        assert_eq!(CodeView::composer_blocked_reason(false), None);
     }
 }
