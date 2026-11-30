@@ -827,6 +827,7 @@ mod tests {
         assert_eq!(window_label("primary", Some(300)), "5 h");
         assert_eq!(window_label("secondary", Some(10080)), "Semana");
         assert_eq!(window_label("7d:gemini", None), "Gemini sem.");
+        assert_eq!(window_label("7d:claude+GPT", Some(10_080)), "Claude+GPT sem.");
         assert_eq!(window_label("primary", Some(120)), "2 h");
         // OpenCode Go: la ventana móvil es la de 5 horas.
         assert_eq!(window_label("rolling", Some(300)), "5 h");

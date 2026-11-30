@@ -849,6 +849,9 @@ fn card_windows(row: &Row) -> Vec<&quota::QuotaWindow> {
 const TAGS_H_M3: f32 = 24.0;
 const WIN_LINE_M3: f32 = 16.0;
 const WIN_H_M3: f32 = WIN_LINE_M3 + 4.0 + WIN_BAR;
+/// La nota al pie de la tarjeta de Antigravity («sin ventana de 5 h»): una
+/// línea de 13, como el error de tres líneas (`NOTE_LINES_H`).
+const AGY_NOTE_H: f32 = 13.0;
 
 fn card_height_for(windows: usize) -> f32 {
     let m3 = crate::pill_look::content_scheme().is_some();
@@ -858,9 +861,14 @@ fn card_height_for(windows: usize) -> f32 {
 }
 
 /// Crece con las ventanas del agente: OpenCode Go tiene tres, Claude
-/// hasta cuatro o cinco, Cursor dos.
+/// hasta cuatro o cinco, Cursor dos. Más la nota al pie de Antigravity, que
+/// avisa que no informa ventana de 5 h.
 fn card_height(row: &Row) -> f32 {
-    card_height_for(card_windows(row).len())
+    let mut height = card_height_for(card_windows(row).len());
+    if row.family.id == "agy" && !card_windows(row).is_empty() {
+        height += CARD_GAP + AGY_NOTE_H;
+    }
+    height
 }
 
 /// Las tarjetas de una línea van al alto de la más alta.
@@ -1137,7 +1145,8 @@ fn simple_item(row: &Row, focused: bool, progress: f32, palette: &crate::Palette
 }
 
 /// La tarjeta de un agente: anillo, nombre, lo instalado con el plan (o la
-/// edad del dato) y una barra por ventana. La × de la esquina la saca de la
+/// edad del dato) y una barra por ventana. La de Antigravity lleva además su
+/// nota («sin ventana de 5 h»). La × de la esquina la saca de la
 /// vista; mantenerla presionada abre el personalizador.
 fn card(row: &Row, height: f32, progress: f32, palette: &crate::Palette, m3: Option<Scheme>, cx: &mut Context<Pill>) -> AnyElement {
     let id = row.family.id;
@@ -1307,7 +1316,18 @@ fn card(row: &Row, height: f32, progress: f32, palette: &crate::Palette, m3: Opt
                                 .child(SharedString::from(side)),
                         ),
                 )
-                .child(body),
+                .child(body)
+                // Antigravity solo publica cuota semanal: la tarjeta lo dice
+                // en vez de insinuar una ventana de 5 h que no hay.
+                .when(id == "agy" && !windows.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .pill_text(10., type_scale::LABEL_SMALL)
+                            .line_height(px(AGY_NOTE_H))
+                            .text_color(m3.map_or(palette.muted, |s| s.on_surface_variant))
+                            .child(crate::i18n::t("pill.quota.agy.no5h")),
+                    )
+                }),
         )
         .fx_cx(SharedString::from(format!("{group}-fx")), move |el, h, window, cx| {
             let el = match m3 {

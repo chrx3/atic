@@ -485,6 +485,27 @@ mod tests {
         assert!(group_windows(&json!({ "models": {} })).is_empty());
     }
 
+    /// Un modelo sin `quotaInfo` no aporta barra: mostrar 0 % sería inventar
+    /// un dato. Los ids internos tampoco entran, aunque traigan cuota.
+    #[test]
+    fn sin_quota_info_no_hay_barra() {
+        let body = json!({
+            "models": {
+                "gemini-3.7-flash-tiered": {
+                    "quotaInfo": { "remainingFraction": 0.9, "resetTime": "2026-09-08T14:22:38Z" }
+                },
+                "gemini-sin-cuota": {},
+                "tab_flash_lite_preview": {
+                    "quotaInfo": { "remainingFraction": 0.1, "resetTime": "2026-09-08T14:00:00Z" }
+                }
+            }
+        });
+        let windows = group_windows(&body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].group, "gemini");
+        assert!((windows[0].used_percent - 10.0).abs() < 1e-6);
+    }
+
     #[test]
     fn el_blob_tolera_bom_y_valida_vencimiento() {
         let vivo = format!(
