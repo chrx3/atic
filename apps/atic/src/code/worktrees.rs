@@ -218,6 +218,18 @@ pub fn head_commit(dir: &Path) -> Result<String> {
     Ok(hash)
 }
 
+/// ¿Tiene `dir` al menos un commit? Un `git init` recién creado no lo tiene
+/// (HEAD sin nacer): ahí no se puede crear un worktree desde nada.
+pub fn has_commits(dir: &Path) -> bool {
+    git(dir).args(["rev-parse", "--verify", "HEAD"]).output().is_ok_and(|salida| salida.status.success())
+}
+
+/// ¿Es `dir` un repo desnudo (bare, sin carpeta de trabajo)? Ahí no hay
+/// checkout que aislar: el hijo no puede trabajar dentro.
+pub fn is_bare_repo(dir: &Path) -> bool {
+    texto(&salida(dir, &["rev-parse", "--is-bare-repository"]).unwrap_or_default()).trim() == "true"
+}
+
 /// ¿Hay cambios sin commitear en `dir`? Los ignorados no cuentan; los archivos
 /// nuevos sin seguimiento sí.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
@@ -1241,6 +1253,72 @@ mod tests {
                 eprintln!("salta: no se pudo crear el enlace");
             }
         }
+        limpiar(&dir);
+    }
+
+    #[test]
+    fn sin_commits_no_hay_desde_donde_partir() {
+        let dir = repo_o_salta!();
+        // Con commits sí hay desde dónde partir.
+        assert!(has_commits(&dir));
+        assert!(!is_bare_repo(&dir));
+        limpiar(&dir);
+        // Recién `init`, sin commits: HEAD sin nacer.
+        if !git_disponible() {
+            eprintln!("salta: git no está instalado");
+            return;
+        }
+        let n = SIGUIENTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let vacio = std::env::temp_dir().join(format!("atic-wt-vacio-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vacio);
+        std::fs::create_dir_all(&vacio).unwrap();
+        gg(&vacio, &["init"]);
+        assert!(!has_commits(&vacio));
+        assert!(!is_bare_repo(&vacio));
+        // Sin rama nombrable todavía: `current_branch` nombra la que nacerá.
+        let rama = current_branch(&vacio).unwrap();
+        assert!(rama.is_some(), "el init nombra la rama sin nacer");
+        assert!(head_commit(&vacio).is_err(), "sin commits no hay hash");
+        let _ = std::fs::remove_dir_all(&vacio);
+    }
+
+    #[test]
+    fn desde_head_suelto_se_crea_igual() {
+        let dir = repo_o_salta!();
+        let sha = head_commit(&dir).unwrap();
+        gg(&dir, &["checkout", "--detach", "HEAD"]);
+        assert_eq!(current_branch(&dir).unwrap(), None);
+        assert_eq!(head_commit(&dir).unwrap(), sha);
+        // Crear el worktree desde el SHA del HEAD suelto funciona.
+        let destino = hermano("suelto");
+        let wt = create_worktree(&dir, &sha, &destino, "atic/test/suelto-uno").unwrap();
+        assert_eq!(wt.branch.as_deref(), Some("atic/test/suelto-uno"));
+        assert_eq!(wt.base, sha);
+        assert!(destino.join("base.txt").exists());
+        let _ = remove_worktree(&dir, &destino, true);
+        limpiar(&dir);
+    }
+
+    #[test]
+    fn el_bare_se_detecta() {
+        if !git_disponible() {
+            eprintln!("salta: git no está instalado");
+            return;
+        }
+        let dir = repo_o_salta!();
+        let n = SIGUIENTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bare = std::env::temp_dir().join(format!("atic-wt-bare-{pid}-{n}", pid = std::process::id(), n = n));
+        let estado = std::process::Command::new("git")
+            .arg("clone")
+            .arg("--bare")
+            .arg(&dir)
+            .arg(&bare)
+            .output()
+            .expect("git clone --bare para el test");
+        assert!(estado.status.success(), "git clone --bare falló: {}", String::from_utf8_lossy(&estado.stderr));
+        assert!(is_bare_repo(&bare));
+        assert!(has_commits(&bare));
+        let _ = std::fs::remove_dir_all(&bare);
         limpiar(&dir);
     }
 }
