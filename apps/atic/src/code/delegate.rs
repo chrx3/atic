@@ -3144,12 +3144,23 @@ impl CodeView {
         // el padre y el usuario (rama, carpeta, adelante, archivos, auto o no).
         if let Some(work) = isolated {
             let done = child_worktree::finish_child(&work, &title);
-            if !done.summary.is_empty() {
-                reply = if reply.trim().is_empty() { done.summary.clone() } else { format!("{reply}\n\n{}", done.summary) };
+            // Falló sin dejar nada (ni commits ni cambios): su carpeta y su rama no sirven
+            // para nada, así que se quitan en vez de dejarlas de huérfanas.
+            let empty_failure = matches!(ended, Ended::Failed) && done.ahead == 0 && done.files_total == 0 && !done.auto_committed;
+            if empty_failure && matches!(child_worktree::cleanup_child(&work), child_worktree::Cleanup::Removed { .. }) {
+                delegation.worktree = None;
+                let note = "Falló antes de cambiar nada: quité su worktree y su rama vacíos.";
+                reply = if reply.trim().is_empty() { note.to_string() } else { format!("{reply}\n\n{note}") };
                 result["text"] = json!(reply);
+                result["worktree"] = json!({ "removed": true });
+            } else {
+                if !done.summary.is_empty() {
+                    reply = if reply.trim().is_empty() { done.summary.clone() } else { format!("{reply}\n\n{}", done.summary) };
+                    result["text"] = json!(reply);
+                }
+                result["worktree"] =
+                    json!({ "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total, "auto_commit": done.auto_committed });
             }
-            result["worktree"] =
-                json!({ "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total, "auto_commit": done.auto_committed });
         }
         delegation.last = Some(result.clone());
         let mut delivered = false;

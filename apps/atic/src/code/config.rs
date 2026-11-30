@@ -379,9 +379,27 @@ impl ModelPrefs {
         fn trimmed(value: &str) -> String {
             value.trim().to_string()
         }
+        // «claude» y «claude-code» son el mismo agente.
+        fn same_backend(a: &str, b: &str) -> bool {
+            let norm = |s: &str| {
+                let s = s.trim().to_ascii_lowercase();
+                if s == "claude-code" { "claude".to_string() } else { s }
+            };
+            norm(a) == norm(b)
+        }
         fn fill(out: &mut ModelRef, from: &ModelRef) {
             if out.backend.trim().is_empty() {
                 out.backend = trimmed(&from.backend);
+            }
+            // El modelo y el esfuerzo de un predeterminado son de SU agente: si el pedido
+            // eligió otro agente, no se le pasan (un modelo de OpenCode a Claude lo rompe).
+            let backend = out.backend.trim();
+            let of_other_agent = !backend.is_empty()
+                && !backend.eq_ignore_ascii_case("auto")
+                && !from.backend.trim().is_empty()
+                && !same_backend(backend, &from.backend);
+            if of_other_agent {
+                return;
             }
             if out.model.trim().is_empty() {
                 out.model = trimmed(&from.model);
@@ -1023,6 +1041,35 @@ mod tests {
             prefs.resolve(None, None, &request),
             ModelRef { backend: "codex".into(), model: "m-pedido".into(), effort: "high".into() }
         );
+    }
+
+    #[test]
+    fn el_modelo_de_un_predeterminado_no_se_le_pasa_a_otro_agente() {
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "opencode".into(), model: "opencode-go/muse".into(), effort: "high".into() },
+            ..Default::default()
+        };
+        // Pidió Claude a mano: el modelo y el esfuerzo de OpenCode no le sirven.
+        let request = ModelRef { backend: "claude-code".into(), model: "".into(), effort: "".into() };
+        assert_eq!(prefs.resolve(Some("implementation"), None, &request), ModelRef { backend: "claude-code".into(), model: "".into(), effort: "".into() });
+        // Pidió el mismo agente del predeterminado: se rellena como siempre.
+        let request = ModelRef { backend: "opencode".into(), model: "".into(), effort: "".into() };
+        assert_eq!(
+            prefs.resolve(None, None, &request),
+            ModelRef { backend: "opencode".into(), model: "opencode-go/muse".into(), effort: "high".into() }
+        );
+        // «claude» y «claude-code» son el mismo agente.
+        let prefs = ModelPrefs {
+            mode: ModelMode::Single,
+            single: ModelRef { backend: "claude".into(), model: "sonnet".into(), effort: "".into() },
+            ..Default::default()
+        };
+        let request = ModelRef { backend: "claude-code".into(), model: "".into(), effort: "".into() };
+        assert_eq!(prefs.resolve(None, None, &request), ModelRef { backend: "claude-code".into(), model: "sonnet".into(), effort: "".into() });
+        // Sin agente pedido, el predeterminado manda completo.
+        let request = ModelRef::default();
+        assert_eq!(prefs.resolve(None, None, &request), prefs.single);
     }
 
     #[test]
