@@ -2644,7 +2644,7 @@ impl Onboarding {
                     .items_center()
                     .gap(px(14.))
                     .px(px(16.))
-                    .py(px(11.))
+                    .py(px(6.))
                     .child(svg().path(agent.logo).size(px(22.)).flex_none().text_color(hsla(TEXT)))
                     .child(
                         div()
@@ -2652,7 +2652,7 @@ impl Onboarding {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
+                            .gap(px(1.))
                             .child(div().type_style(type_scale::TITLE_MEDIUM).child(agent.name))
                             .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(color)).child(state)),
                     )
