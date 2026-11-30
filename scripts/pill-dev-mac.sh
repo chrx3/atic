@@ -104,7 +104,9 @@ update_pill() {
   cp "$repo/apps/atic/assets/app/icon.icns" "$contents/Resources/AppIcon.icns"
   [[ -x "$apple_bin" ]] && cp "$apple_bin" "$contents/MacOS/atic-apple"
   # El servidor MCP de Atic, si está compilado (cargo build -p atic-mcp --release).
-  for mcp in "$repo/target/release/atic-mcp" "/Applications/Atic.app/Contents/MacOS/atic-mcp"; do
+  # Primero el del target de dev (el que compila `cargo build -p atic-mcp --release` aquí): el
+  # instalado puede ser viejo y no traer las herramientas nuevas.
+  for mcp in "$CARGO_TARGET_DIR/release/atic-mcp" "$repo/target/release/atic-mcp" "/Applications/Atic.app/Contents/MacOS/atic-mcp"; do
     if [[ -x "$mcp" ]]; then
       cp "$mcp" "$contents/MacOS/atic-mcp"
       break
