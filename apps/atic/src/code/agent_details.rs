@@ -180,11 +180,19 @@ impl CodeView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let info = cx.background_spawn(async move { load(cli) }).await;
+            let signed_in = info.account.as_ref().is_some_and(|account| account.signed_in);
             with(|s| {
                 s.loading.remove(cli);
                 s.info.insert(cli, info);
             });
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |view, cx| {
+                // Con sesión confirmada (el cupo de Antigravity también la
+                // confirma), se olvida lo anotado.
+                if signed_in {
+                    view.clear_provider_note(Some(cli));
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -242,18 +250,26 @@ impl CodeView {
 
         // Cuenta.
         body = body.child(section(tr("pill.code.agentDetails.account").into()));
-        let account_text: SharedString = match &info.account {
-            Some(Account { signed_in: true, how: Some(how) }) => tf("pill.code.agentDetails.signedInHow", &[("how", how)]).into(),
-            Some(Account { signed_in: true, how: None }) => tr("pill.code.agentDetails.signedIn").into(),
-            Some(Account { signed_in: false, .. }) => tr("pill.code.agentDetails.signedOut").into(),
-            None => match info.quota.as_ref().and_then(|q| q.plan.clone()) {
-                Some(plan) => tf("pill.code.agentDetails.plan", &[("plan", &plan)]).into(),
-                None => tr("pill.code.agentDetails.unknown").into(),
-            },
+        // Lo observado manda: si el agente pidió entrar, consta sin sesión aunque
+        // su última revisión diga otra cosa (ver `provider_notes`).
+        let observed_no_session =
+            self.provider_note(Some(cli)).is_some_and(|note| note.failure == super::provider_error::ProviderFailure::NeedsLogin);
+        let account_text: SharedString = if observed_no_session {
+            tr("pill.code.agentDetails.signedOut").into()
+        } else {
+            match &info.account {
+                Some(Account { signed_in: true, how: Some(how) }) => tf("pill.code.agentDetails.signedInHow", &[("how", how)]).into(),
+                Some(Account { signed_in: true, how: None }) => tr("pill.code.agentDetails.signedIn").into(),
+                Some(Account { signed_in: false, .. }) => tr("pill.code.agentDetails.signedOut").into(),
+                None => match info.quota.as_ref().and_then(|q| q.plan.clone()) {
+                    Some(plan) => tf("pill.code.agentDetails.plan", &[("plan", &plan)]).into(),
+                    None => tr("pill.code.agentDetails.unknown").into(),
+                },
+            }
         };
         let mut account_row = div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w(px(0.)).child(line(account_text)));
         if let Some((login, logout)) = auth_commands(cli) {
-            let signed_in = info.account.as_ref().is_some_and(|a| a.signed_in);
+            let signed_in = !observed_no_session && info.account.as_ref().is_some_and(|a| a.signed_in);
             if !signed_in || cli == "opencode" {
                 account_row = account_row.child(
                     gpui_m3::Button::new(("agent-login", index), if cli == "opencode" { tr("pill.code.agentDetails.addProvider") } else { tr("pill.code.agentDetails.login") })

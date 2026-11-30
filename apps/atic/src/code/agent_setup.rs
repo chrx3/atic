@@ -607,6 +607,21 @@ impl CodeView {
         self.setup_reports.insert(cli, report);
     }
 
+    /// Iniciar sesión desde un selector (segmentos, submenú de modelos): Antigravity
+    /// no tiene comando de sesión y se abre para entrar con Google ahí; el resto
+    /// corre su paso de sesión en la terminal, a la vista.
+    pub(super) fn start_agent_sign_in(&mut self, cli: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if cli == "agy" {
+            if let Some(line) = connect_command_resolved(cli) {
+                let name = agent_name(cli);
+                self.begin_login_watch(cli);
+                self.run_agent_command(&line, &tf("pill.code.agentDetails.loginTitle", &[("name", &name)]), window, cx);
+            }
+            return;
+        }
+        self.start_agent_setup(cli, None, window, cx);
+    }
+
     /// Corre un paso (`only`) o, sin él, lo que falte en orden («Instalar lo que falta»).
     pub(super) fn start_agent_setup(&mut self, cli: &'static str, only: Option<Step>, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_run.is_some() {
@@ -710,6 +725,12 @@ impl CodeView {
         if run.step == Step::SignIn {
             self.setup_login = None;
             self.setup_fresh_install = None;
+            // Entró: se olvida lo anotado y se vuelve a sondear al agente en
+            // segundo plano, para que el menú muestre sus modelos.
+            self.clear_provider_note(Some(cli));
+            if super::acp::agent(cli).is_some() {
+                self.refresh_agent(cli, cx);
+            }
         }
         if let Some(tab) = run.tab {
             let name = tr("pill.code.setup.terminalTab").to_string();

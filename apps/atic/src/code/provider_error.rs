@@ -30,6 +30,80 @@ pub enum ProviderFailure {
     Other,
 }
 
+/// Lo último que un proveedor dijo de su sesión: la evidencia observada de
+/// que hay que entrar. No alcanza con lo instalado ni con el llavero (en una
+/// máquina nueva el llavero puede decir que hay sesión mientras el agente
+/// responde «Authentication required»): lo que el propio agente dice manda.
+///
+/// Se anota cuando el sondeo de opciones o la apertura de una sesión falla con
+/// `NeedsLogin` y se olvida cuando el proveedor responde, cuando termina bien
+/// su inicio de sesión o al volver a revisar. Pura, para probarla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderNote {
+    pub failure: ProviderFailure,
+    pub at: std::time::Instant,
+}
+
+impl ProviderNote {
+    pub fn new(failure: ProviderFailure) -> Self {
+        Self { failure, at: std::time::Instant::now() }
+    }
+}
+
+/// Cuánto vale lo observado: 30 minutos o hasta nueva evidencia. Una nota
+/// vieja no bloquea para siempre si el usuario entró por fuera.
+pub const PROVIDER_NOTE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// ¿Sigue vigente la nota? Pura.
+pub fn note_active(note: &ProviderNote) -> bool {
+    note.at.elapsed() < PROVIDER_NOTE_TTL
+}
+
+/// Con sesión según lo detectado, salvo que el proveedor haya pedido entrar
+/// (nota vigente de `NeedsLogin`). Pura: `None` sin evidencia.
+pub fn observed_signed_in(note: Option<&ProviderNote>, detected: bool) -> bool {
+    if note.is_some_and(|note| note.failure == ProviderFailure::NeedsLogin && note_active(note)) {
+        return false;
+    }
+    detected
+}
+
+/// ¿Merece guardarse lo que dijo el agente? Solo habla de la sesión o de que
+/// no arrancó (lo que el menú distingue de «sin modelos»): la cuota va por su
+/// lado y la red se dice al reintentar, sin manchar el estado. Pura.
+pub fn should_record_note(failure: ProviderFailure) -> bool {
+    matches!(failure, ProviderFailure::NeedsLogin | ProviderFailure::CantStart)
+}
+
+static NOTES: std::sync::Mutex<std::collections::HashMap<&'static str, ProviderNote>> =
+    std::sync::Mutex::new(std::collections::HashMap::new());
+
+fn store() -> std::sync::MutexGuard<'static, std::collections::HashMap<&'static str, ProviderNote>> {
+    NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Publica una nota para los sitios que no ven la vista (el onboarding lee lo
+/// mismo que Atic Code). La vista llama a esto junto con su propio registro.
+pub fn note_store_record(cli: &'static str, note: ProviderNote) {
+    store().insert(cli, note);
+}
+
+/// Olvida lo publicado de un proveedor.
+pub fn note_store_clear(cli: &'static str) {
+    store().remove(cli);
+}
+
+/// Olvida todo lo publicado (el botón «Volver a revisar»).
+pub fn note_store_clear_all() {
+    store().clear();
+}
+
+/// La nota vigente de un proveedor para otro sitio (`None`: sin evidencia o
+/// caducada). El agente de Claude va con `"claude"`.
+pub fn stored_note(cli: &'static str) -> Option<ProviderNote> {
+    store().get(&cli).filter(|note| note_active(note)).copied()
+}
+
 /// Lo que ofrece la tarjeta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureAction {
@@ -297,6 +371,7 @@ pub fn classify_provider_error(_agent: Option<&'static str>, raw: &str) -> Provi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn kind(raw: &str) -> ProviderFailure {
         classify_provider_error(Some("agy"), raw)
@@ -434,5 +509,52 @@ mod tests {
         assert_eq!(failover_workspace(7, |id| id == 7), 7);
         assert_eq!(failover_workspace(super::super::LOOSE, |_| false), super::super::LOOSE);
         assert_eq!(failover_workspace(7, |_| false), super::super::LOOSE);
+    }
+
+    #[test]
+    fn lo_observado_manda_sobre_lo_detectado() {
+        // El agente pidió entrar: sin sesión aunque el llavero diga que sí.
+        let login = ProviderNote::new(ProviderFailure::NeedsLogin);
+        assert!(!observed_signed_in(Some(&login), true));
+        assert!(!observed_signed_in(Some(&login), false));
+        // Sin nota, vale lo detectado.
+        assert!(observed_signed_in(None, true));
+        assert!(!observed_signed_in(None, false));
+        // Otro fallo (no arrancó) no quita la sesión.
+        let cant = ProviderNote::new(ProviderFailure::CantStart);
+        assert!(observed_signed_in(Some(&cant), true));
+        assert!(!observed_signed_in(Some(&cant), false));
+    }
+
+    #[test]
+    fn la_nota_caduca_a_los_treinta_minutos() {
+        let vieja = ProviderNote { failure: ProviderFailure::NeedsLogin, at: Instant::now() - Duration::from_secs(31 * 60) };
+        assert!(!note_active(&vieja));
+        // Caducada, vuelve a valer lo detectado.
+        assert!(observed_signed_in(Some(&vieja), true));
+        let fresca = ProviderNote { failure: ProviderFailure::NeedsLogin, at: Instant::now() - Duration::from_secs(29 * 60) };
+        assert!(note_active(&fresca));
+        assert!(!observed_signed_in(Some(&fresca), true));
+    }
+
+    #[test]
+    fn solo_se_anota_lo_de_la_sesion_o_el_arranque() {
+        assert!(should_record_note(ProviderFailure::NeedsLogin));
+        assert!(should_record_note(ProviderFailure::CantStart));
+        assert!(!should_record_note(ProviderFailure::NotInstalled));
+        assert!(!should_record_note(ProviderFailure::NoQuota));
+        assert!(!should_record_note(ProviderFailure::Offline));
+        assert!(!should_record_note(ProviderFailure::Other));
+    }
+
+    #[test]
+    fn el_registro_compartido_guarda_y_olvida() {
+        // Clave que ningún otro test toca.
+        note_store_record("grok", ProviderNote::new(ProviderFailure::NeedsLogin));
+        assert!(stored_note("grok").is_some_and(|note| note.failure == ProviderFailure::NeedsLogin));
+        assert!(!observed_signed_in(stored_note("grok").as_ref(), true));
+        note_store_clear("grok");
+        assert!(stored_note("grok").is_none());
+        assert!(observed_signed_in(stored_note("grok").as_ref(), true));
     }
 }

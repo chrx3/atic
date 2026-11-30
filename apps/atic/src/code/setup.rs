@@ -342,6 +342,13 @@ impl CodeView {
                         if signed == Some(true) {
                             view.setup_login = None;
                             view.setup_fresh_install = None;
+                            // Entró: se olvida lo anotado y se vuelve a sondear al
+                            // agente en segundo plano, para que el menú muestre
+                            // sus modelos y la tarjeta pase a «Listo».
+                            view.clear_provider_note(Some(cli));
+                            if acp::agent(cli).is_some() {
+                                view.refresh_agent(cli, cx);
+                            }
                             cx.notify();
                         } else if Instant::now() >= until {
                             view.setup_login = None;
@@ -402,7 +409,9 @@ impl CodeView {
     }
 
     /// Lo que se sabe de un proveedor para la lista: instalado y sesión (`None`: aún
-    /// sin revisar).
+    /// sin revisar). Lo observado manda sobre lo revisado: si el agente pidió
+    /// entrar, consta sin sesión; Antigravity sin evidencia usa el llavero, como
+    /// en `provider_states`, para que la tarjeta no diga «Listo» de más.
     fn setup_row_state(&self, cli: &'static str) -> (bool, Option<bool>) {
         let report = self.setup_reports.get(cli);
         let installed = if cli == "claude" {
@@ -410,10 +419,15 @@ impl CodeView {
         } else {
             self.acp_installed.contains(&cli) || report.is_some_and(|report| report.cli)
         };
-        let signed_in = match cli {
+        let mut signed_in = match cli {
             "claude" => report.and_then(|report| report.signed_in).or_else(|| self.setup.map(|setup| setup.signed_in)),
             _ => report.and_then(|report| report.signed_in),
         };
+        if self.provider_note(Some(cli)).is_some_and(|note| note.failure == super::provider_error::ProviderFailure::NeedsLogin) {
+            signed_in = Some(false);
+        } else if cli == "agy" && signed_in.is_none() {
+            signed_in = Some(super::agy_keyring_session());
+        }
         (installed, signed_in)
     }
 
@@ -577,6 +591,14 @@ impl CodeView {
                                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                                     if view.setup_run.is_none() {
                                         view.setup_failed = None;
+                                    }
+                                    // Volver a revisar olvida lo observado y vuelve a
+                                    // sondear a cada agente en segundo plano (nunca en
+                                    // `render`): si responde, queda listo; si pide
+                                    // entrar, se vuelve a anotar con su botón.
+                                    view.clear_provider_notes();
+                                    for cli in view.visible_acp() {
+                                        view.refresh_agent(cli, cx);
                                     }
                                     view.load_setup(false, cx);
                                     let again = view

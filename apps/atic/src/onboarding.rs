@@ -1280,10 +1280,19 @@ struct AgentStatus {
     report: crate::code::agent_setup::Report,
 }
 
+/// Instalado y sin señales de que falte la sesión, contando lo observado: si el
+/// proveedor pidió entrar, no cuenta como conectado (ver `provider_notes` en
+/// Atic Code, que el onboarding lee con `stored_note`).
+fn status_connected(status: &AgentStatus) -> bool {
+    use crate::code::agent_setup as setup;
+    use crate::code::provider_error as notes;
+    setup::provider_connected(status.report.cli, status.report.signed_in)
+        && !notes::stored_note(status.cli).is_some_and(|note| note.failure == notes::ProviderFailure::NeedsLogin)
+}
+
 /// Basta un proveedor conectado para seguir: no tiene que ser Claude.
 fn any_connected(status: &[AgentStatus]) -> bool {
-    use crate::code::agent_setup as setup;
-    status.iter().any(|s| setup::provider_connected(s.report.cli, s.report.signed_in))
+    status.iter().any(status_connected)
 }
 
 /// La lista detectada no cambió: el sondeo de fondo no tiene nada que avisar.
@@ -1739,8 +1748,18 @@ impl Onboarding {
         let granted: Vec<State> = Permission::ALL.iter().map(|p| permissions::state(*p)).collect();
         #[cfg(not(target_os = "macos"))]
         let granted: Vec<()> = Vec::new();
-        let agents: Vec<(&str, bool, Option<bool>)> =
-            self.agents.iter().map(|s| (s.cli, s.report.cli, s.report.signed_in)).collect();
+        let agents: Vec<(&str, bool, Option<bool>, bool)> = self
+            .agents
+            .iter()
+            .map(|s| {
+                // La evidencia observada también redibuja: si un agente pidió
+                // entrar, la lista pasa a pedir la sesión sin esperar sondeos.
+                let noted = crate::code::provider_error::stored_note(s.cli).is_some_and(|note| {
+                    note.failure == crate::code::provider_error::ProviderFailure::NeedsLogin
+                });
+                (s.cli, s.report.cli, s.report.signed_in, noted)
+            })
+            .collect();
         let theme = (
             crate::theme::styled().is_some(),
             crate::theme::expressive().is_some(),
@@ -2691,12 +2710,21 @@ impl Onboarding {
     fn agents(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::code::agent_setup as setup;
         let loading = self.agents_at.is_none();
-        let connected =
-            self.agents.iter().filter(|s| setup::provider_connected(s.report.cli, s.report.signed_in)).count();
+        let connected = self.agents.iter().filter(|s| status_connected(s)).count();
         let list = crate::agents::AGENTS.iter().enumerate().fold(card(), |list, (index, agent)| {
             let status = self.agents.iter().find(|s| s.cli == agent.cli);
+            // Lo observado manda: si el agente pidió entrar, vale sin sesión para
+            // no volver a decirle «Listo» a un proveedor que no responde.
             let action = status
-                .map(|s| setup::provider_action(agent.cli, s.report.cli, s.report.signed_in))
+                .map(|s| {
+                    let mut signed_in = s.report.signed_in;
+                    if crate::code::provider_error::stored_note(agent.cli).is_some_and(|note| {
+                        note.failure == crate::code::provider_error::ProviderFailure::NeedsLogin
+                    }) {
+                        signed_in = Some(false);
+                    }
+                    setup::provider_action(agent.cli, s.report.cli, signed_in)
+                })
                 .unwrap_or(setup::ProviderAction::Install);
             let (state, color): (SharedString, u32) = if loading {
                 (t("pill.onboarding.agents.checking").into(), MUTED)
@@ -3607,6 +3635,24 @@ mod tests {
             estado("codex", true, Some(false)),
             estado("agy", true, None),
         ]));
+    }
+
+    #[test]
+    fn un_proveedor_que_pidio_entrar_no_cuenta_como_conectado() {
+        use crate::code::agent_setup::Report;
+        use crate::code::provider_error as notes;
+        let estado = |cli: &'static str, installed: bool, signed_in: Option<bool>| AgentStatus {
+            cli,
+            report: Report { cli: installed, signed_in, ..Default::default() },
+        };
+        // Sin nota, instalado con sesión cuenta (clave que ningún otro test toca).
+        assert!(any_connected(&[estado("opencode", true, Some(true))]));
+        // Con evidencia de que pidió entrar, no cuenta aunque el informe diga que sí.
+        notes::note_store_record("opencode", notes::ProviderNote::new(notes::ProviderFailure::NeedsLogin));
+        assert!(!any_connected(&[estado("opencode", true, Some(true))]));
+        assert!(!status_connected(&estado("opencode", true, Some(true))));
+        notes::note_store_clear("opencode");
+        assert!(any_connected(&[estado("opencode", true, Some(true))]));
     }
 
     #[test]
