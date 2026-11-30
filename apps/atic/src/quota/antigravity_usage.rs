@@ -1,12 +1,16 @@
-// Copiado de `src-tauri/src/agents/antigravity_usage.rs` (Atic) sin cambios de
-// lógica: solo las rutas entre módulos. Si Atic lo cambia, copiar de nuevo.
-
 //! Uso / cupos de la cuenta Antigravity (CLI `agy`).
 //!
-//! El CLI solo muestra esto en su vista TUI «Models & Quota». Atic consulta el
-//! mismo endpoint privado que usa el cliente oficial
-//! (`POST cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`), que
-//! devuelve por modelo un `quotaInfo { remainingFraction, resetTime }`.
+//! La fuente real es `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`:
+//! devuelve `groups[].buckets[]` con `bucketId` (p. ej. `gemini-weekly`,
+//! `3p-weekly`, `3p-5h`), `window` (`weekly` o `5h`), `remainingFraction`
+//! (1 = intacto), `resetTime` y `disabled`. El porcentaje que pinta la pill
+//! es USADO = (1 − remainingFraction) × 100.
+//!
+//! `POST cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` (por
+//! modelo, `quotaInfo { remainingFraction, resetTime }`) solo queda como
+//! respaldo: en ese host la nube puede devolver RELLENO (100 % para todo con
+//! reinicio a 7 días exactos) mientras la summary dice otra cosa. Lo que venga
+//! de ahí se marca `approximate` y la tarjeta lo avisa, sin etiqueta de ventana.
 //!
 //! # De dónde sale el token
 //!
@@ -18,11 +22,12 @@
 //! con Google OAuth y se escribe de vuelta: si no, el hover solo vería Agy
 //! cuando el CLI acaba de correr.
 //!
-//! # Agrupación
+//! # Ventanas
 //!
-//! La API comparte una misma fracción semanal por grupo de modelos (igual que
-//! el TUI: «Gemini models» y «Claude and GPT models»). Acá se reducen los
-//! modelos a esos dos grupos; el peor porcentaje del grupo manda.
+//! Cada bucket de la summary ya es una ventana de su grupo (los nombres
+//! oficiales salen del `displayName`: «Gemini Models», «Claude and GPT
+//! models»). Acá se reducen a `gemini` y `claude+GPT`; la ventana viaja tal
+//! cual (`5h`, `weekly` o vacía) y `quota.rs` la mapea a `kind`/minutos.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -32,23 +37,32 @@ use serde::Serialize;
 use serde_json::Value;
 
 const MODELS_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+/// La summary con ventanas reales. En `cloudcode-pa` la nube devuelve relleno
+/// (todo al 100 % con reinicio a 7 días exactos); en `daily` sale lo real.
+const SUMMARY_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Client id público del CLI Gemini / Antigravity. El `id_token` trae el mismo.
 const FALLBACK_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 /// UA con la forma del cliente oficial (`antigravity/<ver> <so>/<arch>`).
 const USER_AGENT: &str = "antigravity/1.1.23 windows/amd64";
+/// Con este UA la summary trae los dos grupos (Gemini y Claude+GPT); con el
+/// de arriba omite el grupo Gemini. Confirmado el 30-nov-2026.
+const SUMMARY_USER_AGENT: &str = "antigravity/cli/1.5.8";
 /// Entrada del Credential Manager donde `agy` guarda su OAuth.
 #[cfg(windows)]
 const CRED_TARGET: &str = "gemini:antigravity";
 /// Skew antes de considerar el access token vencido.
 const EXPIRY_SKEW_MS: i64 = 60_000;
 
-/// Una ventana semanal de un grupo de modelos, cruda.
+/// Una ventana de un grupo de modelos, cruda.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GroupWindow {
     /// `gemini` o `claude+GPT` (así, listo para que la vista lo capitalice).
     pub group: String,
+    /// Ventana real del bucket (`5h`, `weekly`): vacía si la fuente no la trae.
+    pub window: String,
     /// Porcentaje ya consumido, 0..=100.
     pub used_percent: f64,
     /// RFC3339 UTC del reinicio, si la API lo manda.
@@ -59,6 +73,9 @@ pub struct GroupWindow {
 #[derive(Debug, Clone, Serialize)]
 pub struct AntigravityAccountUsage {
     pub windows: Vec<GroupWindow>,
+    /// `true` si viene del respaldo (`fetchAvailableModels`): sin ventana
+    /// real y con posible relleno. La tarjeta lo avisa.
+    pub approximate: bool,
     /// Epoch ms en que se obtuvo este snapshot.
     pub fetched_at: i64,
 }
@@ -85,7 +102,7 @@ pub fn detected() -> bool {
     read_credential_blob().is_some()
 }
 
-/// Consulta el cupo semanal por grupo de modelos.
+/// Consulta el cupo por grupo de modelos y ventana (semanal y de 5 h).
 pub fn fetch_account_usage() -> Result<AntigravityAccountUsage, String> {
     let result = fetch_account_usage_uncached();
     if let Ok(ref value) = result {
@@ -111,14 +128,53 @@ fn fetch_account_usage_uncached() -> Result<AntigravityAccountUsage, String> {
         Err(_) => refresh_google_token(&client, &mut root, &raw)?,
     };
 
-    match call_models(&client, &token) {
-        Ok(usage) => Ok(usage),
-        Err(err) if err.contains("401") || err.contains("403") => {
+    let mut summary = call_summary(&client, &token);
+    if let Err(err) = &summary {
+        if err.contains("401") || err.contains("403") {
             token = refresh_google_token(&client, &mut root, &raw)?;
-            call_models(&client, &token)
+            summary = call_summary(&client, &token);
         }
-        Err(err) => Err(err),
     }
+    match summary {
+        Ok(usage) => Ok(usage),
+        // Respaldo sin ventana real: la tarjeta lo avisa («datos aproximados»).
+        Err(_) => call_models(&client, &token),
+    }
+}
+
+/// La summary con las ventanas reales (`groups[].buckets[]`).
+fn call_summary(
+    client: &reqwest::blocking::Client,
+    token: &str,
+) -> Result<AntigravityAccountUsage, String> {
+    let response = client
+        .post(SUMMARY_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", SUMMARY_USER_AGENT)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .map_err(|e| crate::i18n::tf("pill.quota.agy.queryFailed", &[("e", &e)]))?;
+    let status = response.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(crate::i18n::tf("pill.quota.agy.apiStatus", &[("status", &status)]));
+    }
+    if !status.is_success() {
+        return Err(crate::i18n::tf("pill.quota.agy.apiStatus", &[("status", &status)]));
+    }
+    let body: Value = response
+        .json()
+        .map_err(|e| crate::i18n::tf("pill.quota.agy.unreadable", &[("e", &e)]))?;
+
+    let windows = summary_windows(&body);
+    if windows.is_empty() {
+        return Err(crate::i18n::t("pill.quota.agy.noModelQuotas").into());
+    }
+    Ok(AntigravityAccountUsage {
+        windows,
+        approximate: false,
+        fetched_at: Utc::now().timestamp_millis(),
+    })
 }
 
 fn call_models(
@@ -150,8 +206,86 @@ fn call_models(
     }
     Ok(AntigravityAccountUsage {
         windows,
+        // Del respaldo no hay ventana real (y puede ser relleno).
+        approximate: true,
         fetched_at: Utc::now().timestamp_millis(),
     })
+}
+
+/// Reduce `groups[].buckets[]` de la summary a una ventana por bucket.
+///
+/// Tolera `groups` a nivel raíz o bajo `response`, y buckets con `disabled`,
+/// sin `window` (→ vacía) o sin `resetTime`. Sin `remainingFraction` no hay
+/// porcentaje que pintar y el bucket se descarta; lo mismo si está
+/// deshabilitado. El porcentaje es USADO = (1 − remainingFraction) × 100:
+/// 1 es intacto (0 % usado) y 0 es agotado (100 % usado).
+fn summary_windows(body: &Value) -> Vec<GroupWindow> {
+    let groups = body
+        .get("groups")
+        .or_else(|| body.get("response").and_then(|r| r.get("groups")))
+        .and_then(Value::as_array);
+    let Some(groups) = groups else {
+        return Vec::new();
+    };
+    let mut windows = Vec::new();
+    for group in groups {
+        let display = group
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for bucket in buckets {
+            if bucket
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(remaining) = bucket.get("remainingFraction").and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let bucket_id = bucket
+                .get("bucketId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            windows.push(GroupWindow {
+                group: group_slug(display, bucket_id),
+                window: bucket
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                resets_at: bucket
+                    .get("resetTime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    windows
+}
+
+/// El grupo corto de la vista, por el `displayName` oficial del grupo
+/// («Gemini Models», «Claude and GPT models»); el `bucketId` (`gemini-*`,
+/// `3p-*`) desempata si el nombre viene vacío o cambia.
+fn group_slug(display_name: &str, bucket_id: &str) -> String {
+    let hay = format!("{display_name} {bucket_id}").to_lowercase();
+    if hay.contains("gemini") {
+        "gemini".to_string()
+    } else if hay.contains("claude") || hay.contains("gpt") || hay.contains("3p") {
+        "claude+GPT".to_string()
+    } else if !display_name.is_empty() {
+        display_name.to_string()
+    } else if !bucket_id.is_empty() {
+        bucket_id.to_string()
+    } else {
+        "unknown".to_string()
+    }
 }
 
 fn parse_credential_json(blob: &str) -> Result<Value, String> {
@@ -298,8 +432,10 @@ fn encode_keyring_blob(json: &str, original_raw: &str) -> String {
 
 /// Reduce `models` (mapa id → modelo) a las ventanas por grupo.
 ///
-/// Los ids internos (`tab_*`, `chat_*`, …) no entran: solo los que empiezan
-/// con el nombre de un grupo conocido, que son los que el TUI también agrupa.
+/// Solo el respaldo (`fetchAvailableModels`) la usa: los ids internos
+/// (`tab_*`, `chat_*`, …) no entran, solo los que empiezan con el nombre de
+/// un grupo conocido, que son los que el TUI también agrupa. Va sin ventana
+/// (vacía): `quota.rs` la pinta sin período y la tarjeta la marca aproximada.
 fn group_windows(body: &Value) -> Vec<GroupWindow> {
     let Some(models) = body.get("models").and_then(Value::as_object) else {
         return Vec::new();
@@ -339,6 +475,7 @@ fn group_windows(body: &Value) -> Vec<GroupWindow> {
         .into_iter()
         .map(|(group, used_percent, resets_at)| GroupWindow {
             group: group.to_string(),
+            window: String::new(),
             used_percent,
             resets_at,
         })
@@ -504,6 +641,177 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].group, "gemini");
         assert!((windows[0].used_percent - 10.0).abs() < 1e-6);
+    }
+
+    /// Fixture con la forma real de `retrieveUserQuotaSummary` (cuenta Free,
+    /// 30-nov-2026): misma estructura, valores de ejemplo. Ojo: el grupo
+    /// Gemini de verdad solo trae el bucket semanal; acá se le suma uno de
+    /// 5 h para fijar el mapeo por si aparece.
+    fn summary_de_ejemplo() -> Value {
+        json!({
+            "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash",
+                    "buckets": [
+                        { "bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                          "window": "weekly", "resetTime": "2026-12-03T14:25:08Z",
+                          "remainingFraction": 0.0 },
+                        { "bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining",
+                          "window": "5h", "remainingFraction": 1.0 }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "description": "Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS",
+                    "buckets": [
+                        { "bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining",
+                          "window": "weekly", "resetTime": "2026-12-03T15:00:00Z",
+                          "remainingFraction": 0.82249194 },
+                        { "bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining",
+                          "window": "5h", "remainingFraction": 1.0 }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn la_summary_trae_cada_bucket_con_su_ventana_real() {
+        let windows = summary_windows(&summary_de_ejemplo());
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0].group, "gemini");
+        assert_eq!(windows[0].window, "weekly");
+        assert!((windows[0].used_percent - 100.0).abs() < 1e-6);
+        assert_eq!(
+            windows[0].resets_at.as_deref(),
+            Some("2026-12-03T14:25:08Z")
+        );
+        assert_eq!(windows[1].group, "gemini");
+        assert_eq!(windows[1].window, "5h");
+        assert!((windows[1].used_percent - 0.0).abs() < 1e-6);
+        assert!(windows[1].resets_at.is_none());
+        assert_eq!(windows[2].group, "claude+GPT");
+        assert_eq!(windows[2].window, "weekly");
+        assert!((windows[2].used_percent - 17.750806).abs() < 1e-4);
+        assert_eq!(windows[3].group, "claude+GPT");
+        assert_eq!(windows[3].window, "5h");
+        assert!((windows[3].used_percent - 0.0).abs() < 1e-6);
+    }
+
+    /// El usado es (1 − remainingFraction) × 100: 1 es intacto, 0 es agotado.
+    #[test]
+    fn el_usado_sale_de_remaining_fraction() {
+        let body = json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [
+                    { "bucketId": "gemini-weekly", "window": "weekly",
+                      "remainingFraction": 0.0 },
+                    { "bucketId": "gemini-5h", "window": "5h",
+                      "remainingFraction": 1.0 }
+                ]
+            }]
+        });
+        let windows = summary_windows(&body);
+        assert!((windows[0].used_percent - 100.0).abs() < 1e-6);
+        assert!((windows[1].used_percent - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn los_buckets_deshabilitados_no_pintan() {
+        let body = json!({
+            "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    { "bucketId": "3p-weekly", "window": "weekly",
+                      "remainingFraction": 0.5 },
+                    { "bucketId": "3p-5h", "window": "5h", "disabled": true,
+                      "remainingFraction": 1.0 }
+                ]
+            }]
+        });
+        let windows = summary_windows(&body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window, "weekly");
+    }
+
+    /// Sin `window` no se inventa período: viaja vacía y `quota.rs` la pinta
+    /// como `unknown:<grupo>`, sin minutos.
+    #[test]
+    fn sin_window_viaja_vacia() {
+        let body = json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [{ "bucketId": "gemini-weekly", "remainingFraction": 0.25 }]
+            }]
+        });
+        let windows = summary_windows(&body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window, "");
+        assert!((windows[0].used_percent - 75.0).abs() < 1e-6);
+    }
+
+    /// Sin `remainingFraction` no hay porcentaje que pintar: mejor descartar
+    /// el bucket que mostrar un 0 % inventado.
+    #[test]
+    fn sin_remaining_fraction_no_hay_barra() {
+        let body = json!({
+            "groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [
+                    { "bucketId": "gemini-weekly", "window": "weekly",
+                      "resetTime": "2026-12-03T14:25:08Z" },
+                    { "bucketId": "gemini-5h", "window": "5h",
+                      "remainingAmount": 100 }
+                ]
+            }]
+        });
+        assert!(summary_windows(&body).is_empty());
+    }
+
+    #[test]
+    fn la_summary_vacia_no_da_ventanas() {
+        assert!(summary_windows(&json!({})).is_empty());
+        assert!(summary_windows(&json!({ "groups": [] })).is_empty());
+        assert!(
+            summary_windows(&json!({ "groups": [{ "displayName": "Gemini Models" }] }))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tolera_grupos_bajo_response() {
+        let body = json!({
+            "response": { "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [{ "bucketId": "3p-5h", "window": "5h",
+                              "remainingFraction": 0.4 }]
+            }] }
+        });
+        let windows = summary_windows(&body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].group, "claude+GPT");
+        assert_eq!(windows[0].window, "5h");
+        assert!((windows[0].used_percent - 60.0).abs() < 1e-6);
+    }
+
+    /// El respaldo (`fetchAvailableModels`) llega sin ventana: `quota.rs` lo
+    /// pinta sin período y la tarjeta lo marca aproximado.
+    #[test]
+    fn el_respaldo_llega_sin_ventana() {
+        let body = json!({
+            "models": {
+                "gemini-3-flash": {
+                    "quotaInfo": { "remainingFraction": 0.9, "resetTime": "2026-12-03T14:25:08Z" }
+                }
+            }
+        });
+        let windows = group_windows(&body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].group, "gemini");
+        assert_eq!(windows[0].window, "");
     }
 
     #[test]

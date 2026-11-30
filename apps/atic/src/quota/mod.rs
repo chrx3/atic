@@ -489,27 +489,49 @@ fn antigravity_row(
 }
 
 fn antigravity_from(u: antigravity_usage::AntigravityAccountUsage) -> AgentQuota {
+    let approximate = u.approximate;
     AgentQuota {
         agent: "agy".to_string(),
         plan: None,
         windows: u
             .windows
             .into_iter()
-            .map(|w| QuotaWindow {
-                // La API (`fetchAvailableModels`) solo publica la fracción
-                // semanal por grupo (`remainingFraction` + `resetTime` por
-                // modelo): no hay ventana de 5 h que mostrar y no se inventa
-                // ninguna. La tarjeta lo dice con su nota al pie.
-                kind: format!("7d:{}", w.group),
-                minutes: Some(10_080),
-                used_percent: w.used_percent,
-                resets_at: w.resets_at.as_deref().and_then(rfc3339_ms),
+            .map(|w| {
+                let (kind, minutes) = if approximate {
+                    // Respaldo (`fetchAvailableModels`): sin ventana real y
+                    // con posible relleno. El grupo, sin período inventado;
+                    // la tarjeta lo marca «datos aproximados».
+                    (capitalize(&w.group), None)
+                } else {
+                    match w.window.as_str() {
+                        "5h" => (format!("5h:{}", w.group), Some(300)),
+                        "weekly" => (format!("7d:{}", w.group), Some(10_080)),
+                        // Ventana que (todavía) no conocemos, o ausente: sin
+                        // minutos y sin etiqueta de período.
+                        _ => (format!("unknown:{}", w.group), None),
+                    }
+                };
+                QuotaWindow {
+                    kind,
+                    minutes,
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at.as_deref().and_then(rfc3339_ms),
+                }
             })
             .collect(),
         spend: None,
         fetched_at: Some(u.fetched_at),
         error: None,
     }
+}
+
+/// Mayúscula inicial para pintar un grupo sin ventana («gemini» → «Gemini»).
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
 }
 
 fn grok_quota() -> AgentQuota {
@@ -606,9 +628,11 @@ mod tests {
         let stale = super::antigravity_usage::AntigravityAccountUsage {
             windows: vec![super::antigravity_usage::GroupWindow {
                 group: "gemini".into(),
+                window: "weekly".into(),
                 used_percent: 12.0,
                 resets_at: Some("2026-09-08T14:22:38Z".into()),
             }],
+            approximate: false,
             fetched_at: 1_788_000_000_000,
         };
         let quota = antigravity_row(
@@ -663,34 +687,70 @@ mod tests {
         )
     }
 
-    /// Antigravity publica dos grupos semanales y nada más: la tarjeta muestra
-    /// esas dos barras y ninguna ventana corta inventada.
+    /// La summary trae 5 h y semanal por grupo: cada bucket pinta su ventana
+    /// real, con sus minutos; sin `window`, `unknown:` sin minutos.
     #[test]
-    fn antigravity_muestra_solo_semanales_sin_inventar_5h() {
+    fn antigravity_mapea_cada_ventana_real() {
         let quota = antigravity_from(super::antigravity_usage::AntigravityAccountUsage {
             windows: vec![
                 super::antigravity_usage::GroupWindow {
                     group: "gemini".into(),
-                    used_percent: 7.08,
-                    resets_at: Some("2026-09-08T14:22:38Z".into()),
+                    window: "weekly".into(),
+                    used_percent: 100.0,
+                    resets_at: Some("2026-12-03T14:25:08Z".into()),
+                },
+                super::antigravity_usage::GroupWindow {
+                    group: "gemini".into(),
+                    window: "5h".into(),
+                    used_percent: 0.0,
+                    resets_at: None,
                 },
                 super::antigravity_usage::GroupWindow {
                     group: "claude+GPT".into(),
-                    used_percent: 0.0,
-                    resets_at: Some("2026-09-08T14:31:44Z".into()),
+                    window: "weekly".into(),
+                    used_percent: 17.75,
+                    resets_at: Some("2026-12-03T15:00:00Z".into()),
+                },
+                super::antigravity_usage::GroupWindow {
+                    group: "claude+GPT".into(),
+                    window: String::new(),
+                    used_percent: 3.0,
+                    resets_at: None,
                 },
             ],
+            approximate: false,
             fetched_at: 1_788_000_000_000,
         });
         assert_eq!(quota.agent, "agy");
-        assert_eq!(quota.windows.len(), 2);
-        assert!(quota.windows.iter().all(|w| w.kind.starts_with("7d:")));
-        assert!(quota.windows.iter().all(|w| w.minutes == Some(10_080)));
-        assert!(
-            !quota.windows.iter().any(|w| w.minutes == Some(300)),
-            "la API no publica ventana de 5 h: no se inventa ninguna"
-        );
-        assert_eq!(quota.windows[0].resets_at, Some(1788877358000));
+        assert_eq!(quota.windows.len(), 4);
+        assert_eq!(quota.windows[0].kind, "7d:gemini");
+        assert_eq!(quota.windows[0].minutes, Some(10_080));
+        assert_eq!(quota.windows[1].kind, "5h:gemini");
+        assert_eq!(quota.windows[1].minutes, Some(300));
+        assert_eq!(quota.windows[2].kind, "7d:claude+GPT");
+        assert_eq!(quota.windows[2].minutes, Some(10_080));
+        assert_eq!(quota.windows[3].kind, "unknown:claude+GPT");
+        assert_eq!(quota.windows[3].minutes, None);
         assert!(quota.error.is_none());
+    }
+
+    /// El respaldo (`fetchAvailableModels`) llega sin etiqueta de ventana:
+    /// el grupo a secas, sin minutos ni período inventado.
+    #[test]
+    fn antigravity_aproximada_no_etiqueta_ventana() {
+        let quota = antigravity_from(super::antigravity_usage::AntigravityAccountUsage {
+            windows: vec![super::antigravity_usage::GroupWindow {
+                group: "gemini".into(),
+                window: String::new(),
+                used_percent: 10.0,
+                resets_at: Some("2026-09-08T14:22:38Z".into()),
+            }],
+            approximate: true,
+            fetched_at: 1_788_000_000_000,
+        });
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].kind, "Gemini");
+        assert!(!quota.windows[0].kind.contains(':'));
+        assert_eq!(quota.windows[0].minutes, None);
     }
 }
