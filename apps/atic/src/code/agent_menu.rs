@@ -598,9 +598,10 @@ impl CodeView {
                                 view.show_toast(inner.label(), cx);
                             }
                             // Sin sesión o sin instalar: abre el login (lo que ya
-                            // existe para conectar el agente).
+                            // existe para conectar el agente; Antigravity se abre
+                            // para entrar con Google ahí).
                             Some(_) => {
-                                view.start_agent_setup(cli.unwrap_or("claude"), None, window, cx);
+                                view.start_agent_sign_in(cli.unwrap_or("claude"), window, cx);
                             }
                         }
                     }))
@@ -790,7 +791,8 @@ impl CodeView {
         let Some(cfg) = self.acp_cfg().filter(|cfg| !cfg.options.is_empty()) else {
             let name = self.current_agent().and_then(super::acp::agent).map_or(crate::i18n::t("pill.code.agentMenu.theAgent"), |agent| agent.name);
             // Sin sesión (o sin instalar) el agente no puede decir sus modelos: lo útil es entrar, no
-            // un «no informó modelos». Un texto claro y el botón que abre el inicio de sesión.
+            // un texto técnico. Con la evidencia observada (`provider_notes`) esto se
+            // activa también para Antigravity, que antes contaba como «con sesión».
             let issue = if self.acp_loading() { None } else { self.provider_issue(self.current_agent(), cx) };
             if matches!(issue, Some(config::ProviderIssue::NoSession | config::ProviderIssue::NotInstalled)) {
                 let not_installed = issue == Some(config::ProviderIssue::NotInstalled);
@@ -801,13 +803,36 @@ impl CodeView {
                 line.icon = Some("plug");
                 line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, window, cx| {
                     view.close_menus(cx);
-                    view.start_agent_setup(cli, None, window, cx);
+                    if not_installed {
+                        view.start_agent_setup(cli, None, window, cx);
+                    } else {
+                        view.start_agent_sign_in(cli, window, cx);
+                    }
                 })));
                 out.push(Entry::Line(line));
+                // Debajo del botón, dónde pasa el login: se abre la terminal y se
+                // entra ahí con la cuenta, en todos los proveedores.
+                if !not_installed {
+                    out.push(Entry::Empty(crate::i18n::t("pill.code.agentMenu.needsSessionHelp")));
+                }
                 return;
             }
-            let text = if self.acp_loading() { tf("pill.code.agentMenu.readingModels", &[("name", &name)]) } else { tf("pill.code.agentMenu.noModels", &[("name", &name)]) };
-            out.push(Entry::Empty(interned(&text)));
+            if self.acp_loading() {
+                out.push(Entry::Empty(interned(&tf("pill.code.agentMenu.readingModels", &[("name", &name)]))));
+                return;
+            }
+            // El sondeo falló por otra cosa (red, no arrancó): se dice y se ofrece
+            // reintentar, nunca «no informó modelos» a secas.
+            out.push(Entry::Empty(interned(&tf("pill.code.agentMenu.modelsFailed", &[("name", &name)]))));
+            let cli = self.current_agent().unwrap_or("claude");
+            let mut retry = Line::new(("agent-retry", 0), crate::i18n::t("pill.code.providerError.actionRetry").to_string());
+            retry.icon = Some("refresh");
+            retry.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                // Sin cerrar el menú: el sondeo corre en segundo plano y el menú
+                // se pone al día solo al llegar (modelos o pedir entrar).
+                view.refresh_agent(cli, cx);
+            })));
+            out.push(Entry::Line(retry));
             return;
         };
         if with_effort && !self.effort_levels().is_empty() {
@@ -1359,7 +1384,7 @@ impl CodeView {
                                     view.show_toast(inner.label(), cx);
                                 }
                                 Some(_) => {
-                                    view.start_agent_setup(cli.unwrap_or("claude"), None, window, cx);
+                                    view.start_agent_sign_in(cli.unwrap_or("claude"), window, cx);
                                 }
                             }
                         }));

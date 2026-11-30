@@ -883,6 +883,10 @@ pub struct CodeView {
     setup_poll_until: Option<std::time::Instant>,
     /// Lo que necesita cada agente (Node, npm, su CLI, su sesión), por CLI (`agent_setup.rs`).
     setup_reports: HashMap<&'static str, agent_setup::Report>,
+    /// Lo último que cada proveedor dijo de su sesión, por CLI (`"claude"` es
+    /// Claude): si pidió entrar, cuenta sin sesión hasta que responda, termine
+    /// bien su inicio de sesión o pasen 30 minutos (ver `provider_error`).
+    provider_notes: HashMap<&'static str, provider_error::ProviderNote>,
     /// Los CLI instalados la última vez que se miró (`None`: aún no se miró, como al
     /// arrancar): para avisar una sola vez cuando uno se instala con consolas abiertas.
     seen_agents: Option<HashSet<&'static str>>,
@@ -1718,6 +1722,7 @@ impl CodeView {
             setup_checking: false,
             setup_poll_until: None,
             setup_reports: HashMap::new(),
+            provider_notes: HashMap::new(),
             seen_agents: None,
             announced_agents: HashSet::new(),
             toast_console: None,
@@ -2188,6 +2193,24 @@ impl CodeView {
                     // Si quedaba algo en cola, sale ahora (el aviso no habló de esta),
                     // salvo que el usuario haya detenido el turno.
                     self.flush_queue(&key, interrupted, cx);
+                }
+                // Lo que el agente dijo de su sesión queda como evidencia: si la
+                // tarjeta dice que hay que entrar, los selectores lo muestran
+                // sin sesión hasta que responda; si el turno respondió, se
+                // olvida lo anotado. Nunca en `render`: esto corre por evento.
+                let observed = self.chats.iter().find(|c| c.key == key).and_then(|chat| match chat.items.last() {
+                    Some(chat::Item::ProviderFailure(card)) if card.failure == provider_error::ProviderFailure::NeedsLogin => {
+                        Some((card.agent, card.failure))
+                    }
+                    _ => None,
+                });
+                match observed {
+                    Some((agent, failure)) => self.record_provider_note(agent, failure),
+                    None if event == "result" => {
+                        let agent = self.chats.iter().find(|c| c.key == key).and_then(|chat| chat.acp);
+                        self.clear_provider_note(agent);
+                    }
+                    None => {}
                 }
                 // Progreso de herramientas, hooks…: la vista no los dibuja.
                 if event == "other" {
@@ -3008,10 +3031,36 @@ impl CodeView {
         cx.notify();
     }
 
+    /// La sesión de `agy` según el llavero, con caché corta: leerlo en cada
+    /// cuadro trabaría la ventana (`provider_states` se llama al dibujar).
+    /// El llavero solo dice que alguna vez se entró; si el agente pide entrar,
+    /// la nota (`provider_notes`) manda sobre esto.
+    pub(super) fn agy_keyring_session() -> bool {
+        use std::time::Duration;
+        static CACHE: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+        const KEYRING_TTL: Duration = Duration::from_secs(60);
+        let cached = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < KEYRING_TTL)
+            .map(|(signed_in, _)| *signed_in);
+        if let Some(signed_in) = cached {
+            return signed_in;
+        }
+        let signed_in = crate::quota::antigravity_usage::detected();
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((signed_in, std::time::Instant::now()));
+        }
+        signed_in
+    }
+
     /// El estado de cada proveedor para elegir el predeterminado y para atenuar
     /// el selector: instalado, con sesión y con cuota. Lo instalado y la sesión
     /// salen de `setup` y de lo que revisa `agent_setup`; la cuota, de la
-    /// terminal (ver `migrate_quota_hit`), que otros hilos ponen al día.
+    /// terminal (ver `migrate_quota_hit`), que otros hilos ponen al día. Y por
+    /// encima de todo, lo observado: si el proveedor pidió entrar, cuenta sin
+    /// sesión hasta que responda (ver `provider_notes`).
     pub(super) fn provider_states(&self, cx: &gpui::App) -> Vec<config::ProviderState> {
         config::Provider::ORDER
             .into_iter()
@@ -3022,15 +3071,60 @@ impl CodeView {
                     Some(cli) => self.acp_installed.contains(&cli),
                 };
                 let signed_in = match provider {
-                    config::Provider::Claude => self.setup.is_some_and(|setup| setup.signed_in) || self.setup_reports.get("claude").and_then(|report| report.signed_in).unwrap_or(false),
-                    // Antigravity no pide sesión en el CLI: instalado basta.
-                    config::Provider::Antigravity => installed,
-                    _ => self.setup_reports.get(agent).and_then(|report| report.signed_in).unwrap_or(false),
+                    config::Provider::Claude => {
+                        let detected = self.setup.is_some_and(|setup| setup.signed_in)
+                            || self.setup_reports.get("claude").and_then(|report| report.signed_in).unwrap_or(false);
+                        self.observed_signed_in_for(None, detected)
+                    }
+                    // Antigravity no tiene cómo preguntar su sesión: sin
+                    // evidencia vale el llavero, no lo instalado.
+                    config::Provider::Antigravity => self.observed_signed_in_for(Some("agy"), Self::agy_keyring_session()),
+                    _ => {
+                        let detected = self.setup_reports.get(agent).and_then(|report| report.signed_in).unwrap_or(false);
+                        self.observed_signed_in_for(Some(agent), detected)
+                    }
                 };
                 let quota_ok = !self.migrate_quota_hit(agent, cx).0;
                 config::ProviderState { provider, installed, signed_in, quota_ok }
             })
             .collect()
+    }
+
+    /// La nota vigente de un proveedor (`None`: sin evidencia o caducada).
+    /// El agente de Claude va con `None`.
+    pub(super) fn provider_note(&self, cli: Option<&'static str>) -> Option<&provider_error::ProviderNote> {
+        self.provider_notes.get(cli.unwrap_or("claude")).filter(|note| provider_error::note_active(note))
+    }
+
+    /// Con sesión según lo detectado, salvo que el proveedor haya pedido entrar.
+    fn observed_signed_in_for(&self, cli: Option<&'static str>, detected: bool) -> bool {
+        provider_error::observed_signed_in(self.provider_note(cli), detected)
+    }
+
+    /// Anota lo que el proveedor dijo de su sesión (y lo publica para el
+    /// onboarding); solo habla la sesión o el arranque: el resto no mancha el
+    /// estado (ver `should_record_note`).
+    pub(super) fn record_provider_note(&mut self, cli: Option<&'static str>, failure: provider_error::ProviderFailure) {
+        if !provider_error::should_record_note(failure) {
+            return;
+        }
+        let key = cli.unwrap_or("claude");
+        let note = provider_error::ProviderNote::new(failure);
+        self.provider_notes.insert(key, note);
+        provider_error::note_store_record(key, note);
+    }
+
+    /// Olvida lo anotado de un proveedor: respondió o se revisa de nuevo.
+    pub(super) fn clear_provider_note(&mut self, cli: Option<&'static str>) {
+        let key = cli.unwrap_or("claude");
+        self.provider_notes.remove(key);
+        provider_error::note_store_clear(key);
+    }
+
+    /// Olvida todo lo anotado (el botón «Volver a revisar»).
+    pub(super) fn clear_provider_notes(&mut self) {
+        self.provider_notes.clear();
+        provider_error::note_store_clear_all();
     }
 
     /// Por qué el proveedor no está listo (`None`: listo para empezar).
@@ -3824,6 +3918,7 @@ impl CodeView {
             chat.applied = None;
             chat.guide_pending = guide;
         }
+        let open_agent = self.chats.iter().find(|c| c.key == key).and_then(|chat| chat.acp);
         self.request("start", params, cx, move |view, reply, cx| {
             let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
                 return;
@@ -3847,6 +3942,8 @@ impl CodeView {
                     view.sync_tag(&key);
                     // Un subagente ACP recién tiene sesión: queda anotado bajo su madre.
                     view.note_subagents();
+                    // La sesión abrió: su sesión vale y se olvida lo anotado.
+                    view.clear_provider_note(open_agent);
                 }
                 Err(error) => {
                     chat.live = false;
@@ -3858,6 +3955,8 @@ impl CodeView {
                     let retry = chat.last_user_text();
                     chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
                     chat.discard_queued();
+                    // Si el agente pidió entrar, queda anotado para los selectores.
+                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                 }
             }
         });
@@ -4158,6 +4257,8 @@ impl CodeView {
                     let agent = chat.acp;
                     let retry = chat.last_user_text();
                     chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    // Si el agente pidió entrar, queda anotado para los selectores.
+                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                 }
             }
         });
@@ -5444,6 +5545,8 @@ impl CodeView {
                 view.acp_probing.remove(cli);
                 match reply {
                     Ok(data) => {
+                        // El agente respondió: su sesión vale y se olvida lo anotado.
+                        view.clear_provider_note(Some(cli));
                         let mut draft = chat::AcpConfig::default();
                         draft.read(&data);
                         draft.read_commands(data.get("commands").unwrap_or(&Value::Null));
@@ -5455,9 +5558,11 @@ impl CodeView {
                         save_acp_catalog(&view.acp_raw);
                     }
                     Err(error) => {
-                        // Un sondeo que falla es normal (sin sesión, sin red): no
-                        // es información para el usuario; el selector sigue con
-                        // lo que haya y el aviso útil llega al enviar, como tarjeta.
+                        // Si el agente pidió entrar (o no arrancó), queda anotado:
+                        // los selectores lo muestran sin sesión. Sin red no se
+                        // anota nada; el selector sigue con lo que haya y el
+                        // aviso útil llega al enviar, como tarjeta.
+                        view.record_provider_note(Some(cli), provider_error::classify_provider_error(Some(cli), &error));
                         tracing::warn!(cli, cwd = %cwd_string, %error, "code: no se pudieron leer las opciones del agente");
                     }
                 }
