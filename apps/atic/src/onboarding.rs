@@ -43,8 +43,8 @@ const SIDE_H: f64 = 540.0;
 const TOP_H: f32 = 44.0;
 const GUTTER: f32 = 32.0;
 const GREEN: u32 = crate::theme::GREEN;
-const RING_R: f32 = 165.0;
-const RING_BOX: (f32, f32) = (440.0, 400.0);
+const RING_R: f32 = 155.0;
+const RING_BOX: (f32, f32) = (440.0, 380.0);
 const TICK: Duration = Duration::from_millis(250);
 /// Cada cuánto se vuelve a detectar proveedores mientras el paso Agentes está a
 /// la vista (además de al volver el foco a la ventana).
@@ -1286,6 +1286,13 @@ fn any_connected(status: &[AgentStatus]) -> bool {
     status.iter().any(|s| setup::provider_connected(s.report.cli, s.report.signed_in))
 }
 
+/// La lista detectada no cambió: el sondeo de fondo no tiene nada que avisar.
+/// Compara lo que se muestra (instalado y sesión), no el informe entero.
+fn same_agents(before: &[AgentStatus], after: &[AgentStatus]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| a.cli == b.cli && a.report.cli == b.report.cli && a.report.signed_in == b.report.signed_in)
+}
+
 /// Conecta un proveedor desde el onboarding: deja el comando (o la pestaña) encargado
 /// y abre Atic Code, donde corre a la vista en su terminal integrada.
 fn open_provider_in_code(cli: &'static str, action: crate::code::agent_setup::ProviderAction) {
@@ -1711,17 +1718,20 @@ impl Onboarding {
             }
         }
         self.was_active = active;
-        // Cada aviso rehace la ventana entera: solo si cambió algo de afuera que se
-        // muestra, y por si algo no está en `outside_key`, una vez por segundo.
+        // Cada aviso rehace la ventana entera: solo si cambió algo de afuera que
+        // se muestra. Sin cambios no se avisa: en reposo la ventana no pide
+        // ningún cuadro (el caret del campo de la llave y los hovers los
+        // repinta GPUI solos).
         let key = self.outside_key();
-        if key != self.tick_seen.0 || self.tick_seen.1.elapsed() >= Duration::from_secs(1) {
+        if key != self.tick_seen.0 {
             self.tick_seen = (key, Instant::now());
             cx.notify();
         }
     }
 
     /// Lo que la vista muestra y cambia por fuera de ella: el tour, la guía, la
-    /// felicitación, los permisos y la descarga del modelo local.
+    /// felicitación, el tema (claro u oscuro, con estilo o sin él), los
+    /// permisos y la descarga del modelo local.
     fn outside_key(&self) -> String {
         let guide = GUIDE.lock().ok().and_then(|g| *g).map(|(task, _)| task);
         let cheer = CHEER.lock().ok().and_then(|c| *c).is_some_and(|c| c.elapsed() < CHEER_FOR);
@@ -1731,7 +1741,12 @@ impl Onboarding {
         let granted: Vec<()> = Vec::new();
         let agents: Vec<(&str, bool, Option<bool>)> =
             self.agents.iter().map(|s| (s.cli, s.report.cli, s.report.signed_in)).collect();
-        format!("{:?}", (TOUR.load(Ordering::Relaxed), guide, cheer, granted, crate::local_stt::state(), agents, self.agents_checking))
+        let theme = (
+            crate::theme::styled().is_some(),
+            crate::theme::expressive().is_some(),
+            crate::theme::expressive().map(|t| t.light),
+        );
+        format!("{:?}", (TOUR.load(Ordering::Relaxed), guide, cheer, theme, granted, crate::local_stt::state(), agents, self.agents_checking))
     }
 
     /// Termina: no se vuelve a abrir sola, ni la pantalla de permisos por lo
@@ -2009,19 +2024,22 @@ fn check(color: Hsla) -> impl IntoElement {
     svg().path("icons/check.svg").size(px(14.)).text_color(color)
 }
 
-/// Atrás, una nota y el botón para seguir.
+/// Atrás, una nota y el botón para seguir. El pie nunca se encoge (si el paso
+/// se pasa de alto, primero cede el separador flexible de arriba): antes la
+/// nota del medio se cortaba al apretarse.
 fn footer(
     back: Option<gpui::AnyElement>,
     note: impl Into<SharedString>,
     action: gpui::AnyElement,
 ) -> impl IntoElement {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(12.))
-        .children(back)
-        .child(div().flex_1().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).text_right().child(note.into()))
-        .child(action)
+        .children(back.map(|b| div().flex_none().child(b)))
+        .child(div().flex_1().min_w_0().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).text_right().child(note.into()))
+        .child(div().flex_none().child(action))
 }
 
 impl Onboarding {
@@ -2086,8 +2104,8 @@ impl Onboarding {
                 .gap(px(10.))
                 .type_style(type_scale::BODY_LARGE)
                 .text_color(hsla(TEXT).opacity(0.9))
-                .child(check(hsla(GREEN)))
-                .child(text)
+                .child(div().flex_none().child(check(hsla(GREEN))))
+                .child(div().flex_1().min_w_0().child(text))
         };
         div()
             .flex_1()
@@ -2367,14 +2385,17 @@ impl Onboarding {
                     .when(!ok, |el| el.line_through())
                     .child(format!("{} {}", if ok { "✓" } else { "✕" }, can()[k]))
             });
+            // Sangría colgante: el signo va fijo arriba y el texto envuelve debajo
+            // de sí mismo (con `min_w_0`), no debajo del signo ni sobre la
+            // tarjeta vecina.
             let line = |sign: &'static str, text: &'static str, color: u32| {
                 div()
                     .flex()
                     .gap(px(6.))
                     .type_style(type_scale::BODY_MEDIUM)
                     .text_color(hsla(color))
-                    .child(div().font_weight(FontWeight::BOLD).child(sign))
-                    .child(text)
+                    .child(div().flex_none().w(px(12.)).font_weight(FontWeight::BOLD).child(sign))
+                    .child(div().flex_1().min_w_0().child(text))
             };
             let id = ElementId::from(SharedString::from(format!("onb-engine-{engine:?}")));
             let card = div()
@@ -2467,6 +2488,8 @@ impl Onboarding {
             .child(title(t("pill.onboarding.voice.title")))
             .child(gain(t("pill.onboarding.gain.voice")))
             .child(lead(t("pill.onboarding.voice.lead")))
+            // Las tres tarjetas con el mismo alto: el estirado por defecto de
+            // `flex` las iguala a la más alta.
             .child(div().flex().gap(px(10.)).children(cards))
             .children(detail)
             .when(summary_hint, |el| {
@@ -2490,7 +2513,15 @@ impl Onboarding {
                         )),
                 )
             })
-            .when(wants_groq, |el| el.child(self.groq_box(cx)))
+            .when(wants_groq, |el| {
+                el.child(self.groq_box(groq, cx)).child(
+                    // La privacidad, como nota secundaria fuera de las cajas.
+                    div()
+                        .type_style(type_scale::BODY_SMALL)
+                        .text_color(hsla(MUTED))
+                        .child(t("pill.onboarding.groq.note")),
+                )
+            })
             .child(div().flex_1())
             .child(footer(
                 Some(self.back_button(cx)),
@@ -2500,30 +2531,77 @@ impl Onboarding {
             .into_any_element()
     }
 
-    fn groq_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        card()
-            .child(
+    /// Los pasos de Groq en un solo bloque: un fondo, un radio y el mismo aire
+    /// en los dos pasos (el número lleva la cuenta, así los textos ya no la
+    /// traen). El paso pendiente va en acento y el hecho con marca; la nota de
+    /// privacidad va fuera, como texto secundario.
+    fn groq_box(&self, done: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (soft, on_soft) = crate::theme::expressive()
+            .map_or((hsla(TEXT).opacity(0.08), hsla(TEXT)), |t| (t.accent_soft, t.on_accent_soft));
+        let badge = |n: u8, state: u8| {
+            // `state`: 0 pendiente, 1 el paso que toca, 2 hecho.
+            let (bg, fg): (Hsla, Hsla) = match state {
+                1 => (soft, on_soft),
+                2 => (hsla(GREEN).opacity(0.15), hsla(GREEN)),
+                _ => (hsla(TEXT).opacity(0.08), hsla(MUTED)),
+            };
+            div()
+                .size(px(24.))
+                .flex_none()
+                .rounded_full()
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .type_style(type_scale::LABEL_LARGE)
+                .text_color(fg)
+                .child(if state == 2 { "✓".to_string() } else { format!("{n}") })
+        };
+        let step = |n: u8, state: u8, body: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .child(badge(n, state))
+                .child(div().flex_1().min_w_0().child(body))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(14.))
+            .rounded(gpui_m3::corner::M)
+            .bg(box_bg())
+            .child(step(
+                1,
+                if done { 2 } else { 1 },
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(10.))
+                    .gap(px(10.))
                     .child(div().flex_1().min_w_0().type_style(type_scale::BODY_MEDIUM).text_color(hsla(TEXT).opacity(0.9)).child(t("pill.onboarding.groq.step1")))
                     .child(text_button(
                         "onb-groq-console",
                         t("pill.onboarding.groq.openConsole"),
                         |_, _, cx| cx.open_url("https://console.groq.com/keys"),
-                    )),
-            )
-            .child(key_row(self, t("pill.onboarding.groq.step2"), SecretKind::GroqApiKey, cx))
+                    ))
+                    .into_any_element(),
+            ))
             .child(
+                // El paso 2 es el campo de la llave: su título lleva el texto
+                // del paso y la insignia se alinea arriba con él.
                 div()
-                    .px(px(16.))
-                    .pb(px(10.))
-                    .type_style(type_scale::BODY_SMALL)
-                    .text_color(hsla(MUTED))
-                    .child(t("pill.onboarding.groq.note")),
+                    .flex()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(if crate::theme::expressive().is_some() { 8. } else { 14. }))
+                            .child(badge(2, if done { 2 } else { 0 })),
+                    )
+                    .child(div().flex_1().min_w_0().child(key_row(self, t("pill.onboarding.groq.step2"), SecretKind::GroqApiKey, cx))),
             )
     }
 
@@ -2727,19 +2805,31 @@ impl Onboarding {
 
     /// Vuelve a detectar los proveedores en segundo plano (lanza procesos): la lista
     /// se pone al día sola cuando alguien instala o inicia sesión en otra terminal.
+    /// El sondeo no redibuja si nada cambió: avisa solo la primera vez (para
+    /// mostrar «Revisando…») y cuando la lista detectada es distinta.
     fn refresh_agents(&mut self, cx: &mut Context<Self>) {
         if self.agents_checking {
             return;
         }
         self.agents_checking = true;
-        cx.notify();
+        let first = self.agents_at.is_none();
+        if first {
+            cx.notify();
+        }
         cx.spawn(async move |view, cx| {
             let found = cx.background_spawn(async move { crate::code::agent_setup::inspect_all() }).await;
             let _ = view.update(cx, |view, cx| {
                 view.agents_checking = false;
                 view.agents_at = Some(Instant::now());
-                view.agents = found.into_iter().map(|(cli, report)| AgentStatus { cli, report }).collect();
-                cx.notify();
+                let next: Vec<AgentStatus> = found.into_iter().map(|(cli, report)| AgentStatus { cli, report }).collect();
+                if !same_agents(&view.agents, &next) {
+                    view.agents = next;
+                    cx.notify();
+                } else if first {
+                    // La primera pasada no trajo nada distinto, pero hay que
+                    // sacar el «Revisando…».
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -2849,7 +2939,7 @@ impl Onboarding {
                     .flex_col()
                     .gap(px(8.))
                     .px(px(12.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .rounded(gpui_m3::corner::M)
                     .bg(box_bg())
                     .child(
@@ -2867,7 +2957,7 @@ impl Onboarding {
                                     .child(tab("onb-tab-strip", tf("pill.onboarding.tools.tabStrip", &[("count", &strip.len())]), !self.tab_more, false, window, cx))
                                     .child(tab("onb-tab-more", tf("pill.onboarding.tools.tabMore", &[("count", &more.len())]), self.tab_more, true, window, cx)),
                             )
-                            .child(div().flex_1().type_style(type_scale::BODY_SMALL).text_color(hsla(MUTED)).text_right().child(if self.tab_more {
+                            .child(div().flex_1().min_w_0().type_style(type_scale::BODY_SMALL).text_color(hsla(MUTED)).text_right().child(if self.tab_more {
                                 t("pill.onboarding.tools.moreHint")
                             } else {
                                 t("pill.onboarding.tools.stripHint")
@@ -3130,11 +3220,12 @@ impl Onboarding {
             .child(div().flex_1())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .children((self.only.is_none()).then(|| self.back_button(cx)))
-                    .child(div().flex_1().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).text_right().child(if all {
+                    .child(div().flex_1().min_w_0().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).text_right().child(if all {
                         ""
                     } else {
                         t("pill.onboarding.tour.exitNote")
@@ -3516,6 +3607,25 @@ mod tests {
             estado("codex", true, Some(false)),
             estado("agy", true, None),
         ]));
+    }
+
+    #[test]
+    fn el_sondeo_solo_avisa_si_la_lista_cambio() {
+        use crate::code::agent_setup::Report;
+        let estado = |cli: &'static str, installed: bool, signed_in: Option<bool>| AgentStatus {
+            cli,
+            report: Report { cli: installed, signed_in, ..Default::default() },
+        };
+        let a = [estado("claude", true, Some(true)), estado("codex", true, Some(false))];
+        let igual = [estado("claude", true, Some(true)), estado("codex", true, Some(false))];
+        // Lo mismo no avisa, aunque venga en otro informe.
+        assert!(same_agents(&a, &igual));
+        assert!(same_agents(&[], &[]));
+        // Cambia al instalar, al iniciar sesión o al sumarse uno.
+        assert!(!same_agents(&a, &[estado("claude", true, Some(true)), estado("codex", true, Some(true))]));
+        assert!(!same_agents(&a, &[estado("claude", false, None), estado("codex", true, Some(false))]));
+        assert!(!same_agents(&a, &[estado("claude", true, Some(true))]));
+        assert!(!same_agents(&[], &[estado("claude", true, Some(true))]));
     }
 
     #[test]
