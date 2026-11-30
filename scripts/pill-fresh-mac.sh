@@ -20,8 +20,7 @@ bin="$target/debug/Atic Pill.app/Contents/MacOS/atic-pill"
 fresh="${ATIC_FRESH_HOME:-/tmp/atic-fresh-home}"
 
 if [[ "${1:-}" == "--stop" ]]; then
-  pkill -f "$bin" -P 1 >/dev/null 2>&1 || true
-  # Solo la de HOME de mentira: la pill real sigue.
+  # Solo la pill con el HOME de mentira (se reconoce por su entorno): la tuya NO se toca.
   for pid in $(pgrep -f "Atic Pill.app/Contents/MacOS/atic-pill" || true); do
     if ps eww -p "$pid" 2>/dev/null | grep -q "HOME=$fresh"; then kill "$pid"; echo "cerrada la pill de prueba ($pid)"; fi
   done
