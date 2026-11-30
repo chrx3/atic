@@ -139,6 +139,28 @@ fn hash_corto(texto: &str) -> String {
     format!("{:08x}", suma.finish() & 0xffff_ffff)
 }
 
+/// Acorta `dir` si pasa de `limite` caracteres: cambia su última parte por el
+/// hash corto de esa parte (y si sigue largo, también la del repo). Siempre
+/// bajo la misma carpeta administrada. Pura, para probarla sin disco.
+pub fn fit_path_len(dir: &Path, limite: usize) -> PathBuf {
+    if dir.to_string_lossy().chars().count() <= limite {
+        return dir.to_path_buf();
+    }
+    let Some(padre) = dir.parent() else {
+        return PathBuf::from(hash_corto(&dir.to_string_lossy()));
+    };
+    let ultimo = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| hash_corto(&dir.to_string_lossy()));
+    let corto = padre.join(hash_corto(&ultimo));
+    if corto.to_string_lossy().chars().count() <= limite {
+        return corto;
+    }
+    let Some(abuelo) = padre.parent() else {
+        return corto;
+    };
+    let nombre_repo = padre.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    abuelo.join(format!("r-{}", hash_corto(&nombre_repo))).join(hash_corto(&ultimo))
+}
+
 /// La ruta resuelta, si cuelga de la carpeta administrada; si no, el motivo en
 /// español. Todo lo que se crea o se borra pasa por aquí.
 pub fn ensure_managed(path: &Path) -> Result<PathBuf, String> {
@@ -146,6 +168,37 @@ pub fn ensure_managed(path: &Path) -> Result<PathBuf, String> {
         return Err("no encontré la carpeta de datos de Atic".to_string());
     };
     worktrees::ensure_inside(&base, path).map_err(|error| error.to_string())
+}
+
+/// Los KB libres que dice `df -k` (su columna «Available»: la 4ª de la segunda
+/// línea). Pura, para probarla sin disco.
+pub fn parse_df_disponible_kb(salida: &str) -> Option<u64> {
+    let mut lineas = salida.lines();
+    lineas.next()?;
+    let datos = lineas.next()?;
+    let campos: Vec<&str> = datos.split_whitespace().collect();
+    if campos.len() < 4 {
+        return None;
+    }
+    campos[3].parse().ok()
+}
+
+/// KB libres en `carpeta` (macOS/Linux con `df -k`; en Windows sin comprobar).
+/// Si `df` falla, `None`: nunca bloquea la creación del worktree.
+pub fn espacio_libre_kb(carpeta: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let _ = carpeta;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let salida = std::process::Command::new("df").arg("-k").arg(carpeta).output().ok()?;
+        if !salida.status.success() {
+            return None;
+        }
+        parse_df_disponible_kb(&String::from_utf8_lossy(&salida.stdout))
+    }
 }
 
 /// Sin espacios ni `./` ni barras o globs de sobra, para comparar rutas.
@@ -264,6 +317,24 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
             });
         }
     };
+    // Repo desnudo (bare): no hay checkout que aislar.
+    if worktrees::is_bare_repo(&repo) {
+        if req.explicit_worktree {
+            return Err("tu repo es un repositorio desnudo (bare, sin carpeta de trabajo): no puedo crearle un worktree. Usa `isolation: \"shared\"` o trabaja en un clon con checkout.".to_string());
+        }
+        return Ok(BuildOutcome::SharedFallback {
+            note: "tu repo es un repositorio desnudo (bare, sin carpeta de trabajo): el hijo trabaja compartido en tu carpeta".to_string(),
+        });
+    }
+    // Sin commits (HEAD sin nacer): no hay nada desde donde crear el worktree.
+    if !worktrees::has_commits(&repo) {
+        if req.explicit_worktree {
+            return Err("tu repo todavía no tiene ningún commit: no puedo crear un worktree desde nada. Haz un primer commit y vuelve a intentarlo.".to_string());
+        }
+        return Ok(BuildOutcome::SharedFallback {
+            note: "tu repo todavía no tiene ningún commit: no puedo crear un worktree desde nada; el hijo trabaja compartido en tu carpeta. Haz un primer commit y se aislará".to_string(),
+        });
+    }
     let base_ref = match req.base.clone() {
         Some(base) => base,
         None => worktrees::head_commit(&req.parent_cwd).map_err(|error| format!("no pude leer en qué commit está tu carpeta: {error}"))?,
@@ -283,8 +354,23 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
         return Err("no encontré la carpeta de datos de Atic".to_string());
     };
     std::fs::create_dir_all(&managed).map_err(|error| format!("no pude crear «{}»: {error}", managed.display()))?;
-    let dir = worktree_dir(&repo, &req.child_key).ok_or_else(|| "no encontré la carpeta de datos de Atic".to_string())?;
-    let dir = ensure_managed(&dir)?;
+    // Poco disco: se avisa, pero el worktree se crea igual; si `df` falla no se bloquea.
+    if let Some(libres_kb) = espacio_libre_kb(&managed) {
+        const DOS_GB_KB: u64 = 2 * 1024 * 1024;
+        if libres_kb < DOS_GB_KB {
+            let gb = libres_kb as f64 / 1024.0 / 1024.0;
+            notes.push(format!("queda poco disco: {gb:.1} GB libres; cada worktree duplica los archivos del proyecto"));
+        }
+    }
+    let dir_largo = worktree_dir(&repo, &req.child_key).ok_or_else(|| "no encontré la carpeta de datos de Atic".to_string())?;
+    // Rutas largas en Windows: se acorta con el hash y se avisa. En Unix el
+    // tope no aplica, pero `fit_path_len` sigue siendo pura y probable.
+    let tope = if cfg!(windows) { 200 } else { usize::MAX };
+    let dir_corto = fit_path_len(&dir_largo, tope);
+    if dir_corto != dir_largo {
+        notes.push(format!("la ruta del worktree era muy larga y la acorté para Windows: trabaja en «{}»", dir_corto.display()));
+    }
+    let dir = ensure_managed(&dir_corto)?;
     let creado =
         worktrees::create_worktree(&repo, &base_ref, &dir, &branch).map_err(|error| format!("no pude crear su worktree en «{}»: {error}", dir.display()))?;
     if repo.join(".gitmodules").is_file() {
@@ -383,6 +469,26 @@ pub fn finish_child(work: &ChildWorktree, label: &str) -> WorktreeFinish {
     done
 }
 
+/// Archivos con pinta de basura commiteada (`__pycache__/`, `*.pyc`,
+/// `node_modules/`, `.DS_Store`, `target/`, `dist/`, `.env*`, `*.log`). No se
+/// excluye nada del commit ni se deshace: solo se nombra para avisar al padre.
+pub fn junk_files(archivos: &[PathBuf]) -> Vec<String> {
+    let mut malos = Vec::new();
+    for ruta in archivos {
+        let texto = ruta.to_string_lossy().replace('\\', "/");
+        let partes: Vec<&str> = texto.split('/').collect();
+        let nombre = partes.last().copied().unwrap_or("");
+        let en_medio = partes.iter().any(|p| *p == "__pycache__" || *p == "node_modules" || *p == "target" || *p == "dist");
+        let es_env = nombre == ".env" || nombre.starts_with(".env.") || partes.iter().any(|p| *p == ".env" || p.starts_with(".env."));
+        if en_medio || es_env || nombre == ".DS_Store" || texto.ends_with(".pyc") || texto.ends_with(".log") {
+            malos.push(texto);
+        }
+    }
+    malos.sort();
+    malos.dedup();
+    malos
+}
+
 /// El bloque del mensaje que despierta al padre: rama, carpeta, cuánto lleva y
 /// si hubo commit automático.
 fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
@@ -405,7 +511,7 @@ fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
         None if done.auto_committed => "Hice un commit automático al terminar para no perder nada.".to_string(),
         None => "Dejó su trabajo commiteado en su rama.".to_string(),
     };
-    format!(
+    let base_txt = format!(
         "Su worktree: «{}» (rama {}, base {}). Lleva {} por delante de la base y toca {}: {}. {}",
         work.path.display(),
         work.branch,
@@ -414,7 +520,21 @@ fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
         archivos,
         lista,
         cierre
-    )
+    );
+    let basura = junk_files(&done.files);
+    if basura.is_empty() {
+        return base_txt;
+    }
+    let muestra: Vec<String> = basura.iter().take(5).cloned().collect();
+    let con_env = basura
+        .iter()
+        .any(|r| r.split('/').last().is_some_and(|n| n == ".env" || n.starts_with(".env.")));
+    let consejo = if con_env {
+        "Agrégalas a .gitignore si no deberían estar en git; si es .env*, puede contener secretos: no lo subas."
+    } else {
+        "Agrégalas a .gitignore si no deberían estar en git."
+    };
+    format!("{base_txt} Aviso: entre lo commiteado hay posible basura ({}). {consejo}", muestra.join(", "))
 }
 
 /// Lo que se decidió al cerrar al hijo: quitarlo o conservarlo (con su motivo).
@@ -837,5 +957,227 @@ mod tests {
         let viejo = serde_json::json!({ "repo_root": "/r", "path": "/d", "branch": "b", "base_commit": "c" });
         let back: ChildWorktree = serde_json::from_value(viejo).unwrap();
         assert!(back.owns.is_empty() && !back.keep && back.integrate == Integrate::Manual);
+    }
+
+    #[test]
+    fn sin_commits_cae_a_compartido_con_nota() {
+        if !git_ok() {
+            eprintln!("salta: git no está instalado");
+            return;
+        }
+        let n = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+        let vacio = std::env::temp_dir().join(format!("atic-cw-vacio-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vacio);
+        std::fs::create_dir_all(&vacio).unwrap();
+        gg(&vacio, &["init"]);
+        // Sin explícito: repliegue compartido con nota clara, nunca error opaco.
+        let mut req = request(&vacio, "hijo");
+        req.explicit_worktree = false;
+        match build_blocking(&req) {
+            Ok(BuildOutcome::SharedFallback { note }) => {
+                assert!(note.contains("todavía no tiene ningún commit"), "{note}");
+                assert!(note.contains("Haz un primer commit"), "{note}");
+            }
+            otro => panic!("sin commits y sin explícito cae a compartido: {otro:?}"),
+        }
+        // Con `isolation: "worktree"` explícito: error claro y accionable.
+        let mut req2 = request(&vacio, "hijo");
+        req2.explicit_worktree = true;
+        let error = build_blocking(&req2).expect_err("explícito sin commits es error");
+        assert!(error.contains("todavía no tiene ningún commit"), "{error}");
+        assert!(error.contains("primer commit"), "{error}");
+        let _ = std::fs::remove_dir_all(&vacio);
+    }
+
+    #[test]
+    fn desde_head_suelto_aisla() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        gg(&repo, &["checkout", "--detach", "HEAD"]);
+        assert_eq!(worktrees::current_branch(&repo).unwrap(), None);
+        let sha = worktrees::head_commit(&repo).unwrap();
+        let mut req = request(&repo, "suelto");
+        req.explicit_worktree = false;
+        let built = match build_blocking(&req) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            otro => panic!("el HEAD suelto sí aísla desde su commit: {otro:?}"),
+        };
+        assert_eq!(built.child.base_commit, sha);
+        assert!(built.child.path.join("base.txt").is_file());
+        let _ = worktrees::remove_worktree(&repo, &built.child.path, true);
+        let _ = worktrees::delete_branch(&repo, &built.child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn el_bare_cae_a_compartido() {
+        if !git_ok() {
+            eprintln!("salta: git no está instalado");
+            return;
+        }
+        let Some(repo) = repo_temporal() else {
+            return;
+        };
+        let n = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+        let bare = std::env::temp_dir().join(format!("atic-cw-bare-{}-{n}", std::process::id()));
+        let estado = std::process::Command::new("git")
+            .arg("clone")
+            .arg("--bare")
+            .arg(&repo)
+            .arg(&bare)
+            .output()
+            .expect("git clone --bare para el test");
+        assert!(estado.status.success());
+        let mut req = request(&bare, "hijo");
+        req.explicit_worktree = false;
+        match build_blocking(&req) {
+            Ok(BuildOutcome::SharedFallback { note }) => assert!(note.contains("bare"), "{note}"),
+            otro => panic!("el bare cae a compartido: {otro:?}"),
+        }
+        let mut req2 = request(&bare, "hijo");
+        req2.explicit_worktree = true;
+        assert!(build_blocking(&req2).is_err());
+        let _ = std::fs::remove_dir_all(&bare);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn rama_duplicada_usa_sufijo_en_el_hijo() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let mut req = request(&repo, "dupli");
+        req.explicit_worktree = false;
+        let querido = worktrees::branch_name(&req.parent_key, &req.child_key, &req.label);
+        gg(&repo, &["checkout", "-b", querido.as_str()]);
+        // Vuelve a una rama base para que el worktree parta limpio.
+        let base_nueva = format!("base-dupli-{}", std::process::id());
+        gg(&repo, &["checkout", "-b", base_nueva.as_str()]);
+        let built = match build_blocking(&req) {
+            Ok(BuildOutcome::Worktree(built)) => built,
+            otro => panic!("con rama duplicada igual aísla con sufijo: {otro:?}"),
+        };
+        assert_ne!(built.child.branch, querido);
+        assert!(built.child.branch.starts_with(querido.as_str()) || built.child.branch.ends_with("-2"), "{}", built.child.branch);
+        assert!(worktrees::branch_exists(&repo, &built.child.branch).unwrap());
+        let _ = worktrees::remove_worktree(&repo, &built.child.path, true);
+        let _ = worktrees::delete_branch(&repo, &built.child.branch, true);
+        let _ = worktrees::delete_branch(&repo, &querido, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn carpeta_ocupada_no_se_borra() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let mut req = request(&repo, "ocupada");
+        req.explicit_worktree = false;
+        let dir = worktree_dir(&repo, &req.child_key).expect("dir administrado en tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mio.txt"), "mío\n").unwrap();
+        let error = build_blocking(&req).expect_err("destino ocupado es error");
+        assert!(error.contains("no está vacía") || error.contains("ya existe") || error.contains("worktree"), "{error}");
+        // No se borró nada: el archivo sigue.
+        assert!(dir.join("mio.txt").is_file(), "lo ocupado no se toca");
+        let _ = std::fs::remove_dir_all(&dir);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn fit_path_len_acorta_con_hash() {
+        let largo = PathBuf::from("/datos/worktrees/mi-repo-12345678/un-hijo-con-un-nombre-muy-largo-para-windows");
+        assert_eq!(super::fit_path_len(&largo, 500), largo);
+        let corto = super::fit_path_len(&largo, 40);
+        assert!(corto.to_string_lossy().chars().count() <= 40, "{}", corto.display());
+        // Sigue bajo la misma administrada (mismo inicio).
+        assert!(corto.starts_with("/datos/worktrees"), "{}", corto.display());
+        // Determinista.
+        assert_eq!(super::fit_path_len(&largo, 40), corto);
+    }
+
+    #[test]
+    fn parse_df_lee_la_columna_available() {
+        let mac = "Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n/dev/disk3s1   488245288 120000000  30000000    80% 1000000 2000000   33%   /System/Volumes/Data";
+        assert_eq!(super::parse_df_disponible_kb(mac), Some(30_000_000));
+        let linux = "Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/sda1       10000000 8000000   1500000  85% /";
+        assert_eq!(super::parse_df_disponible_kb(linux), Some(1_500_000));
+        assert_eq!(super::parse_df_disponible_kb("solo cabecera"), None);
+        assert_eq!(super::parse_df_disponible_kb("a b c\nx y"), None);
+    }
+
+    #[test]
+    fn junk_files_detecta_basura() {
+        let archivos = vec![
+            PathBuf::from("src/main.rs"),
+            PathBuf::from("src/__pycache__/cache.pyc"),
+            PathBuf::from("app.pyc"),
+            PathBuf::from("node_modules/dep/index.js"),
+            PathBuf::from(".DS_Store"),
+            PathBuf::from("a/.DS_Store"),
+            PathBuf::from("target/debug/app"),
+            PathBuf::from("dist/bundle.js"),
+            PathBuf::from(".env"),
+            PathBuf::from("sub/.env.local"),
+            PathBuf::from("debug.log"),
+            PathBuf::from("notas.md"),
+        ];
+        let malos = super::junk_files(&archivos);
+        assert!(malos.iter().any(|m| m.contains("__pycache__")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.ends_with(".pyc")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.contains("node_modules")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.contains(".DS_Store")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.contains("target/")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.contains("dist/")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.contains(".env")), "{malos:?}");
+        assert!(malos.iter().any(|m| m.ends_with(".log")), "{malos:?}");
+        assert!(!malos.iter().any(|m| m == "src/main.rs" || m == "notas.md"), "{malos:?}");
+    }
+
+    #[test]
+    fn el_resumen_avisa_con_una_linea_de_basura() {
+        // `finish_summary` es privada: se prueba con un hijo real para no
+        // fijar los campos de `ChildWorktree` en el test (otro subagente la
+        // extiende en paralelo).
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((work, _)) = hijo(&repo, "basura") else {
+            return;
+        };
+        let done = WorktreeFinish {
+            auto_committed: true,
+            auto_hash: Some("def456789012".into()),
+            ahead: 1,
+            files: vec![PathBuf::from("src/main.rs"), PathBuf::from(".env"), PathBuf::from("debug.log")],
+            files_total: 3,
+            summary: String::new(),
+        };
+        let texto = super::finish_summary(&work, &done);
+        assert!(texto.contains("Aviso:"), "{texto}");
+        assert!(texto.contains(".gitignore"), "{texto}");
+        assert!(texto.contains(".env"), "{texto}");
+        assert!(texto.contains("secretos"), "{texto}");
+        // Una sola línea de aviso: sin saltos nuevos.
+        assert!(!texto.contains('\n'), "{texto}");
+        // Sin basura no hay aviso.
+        let limpio = WorktreeFinish {
+            auto_committed: false,
+            auto_hash: None,
+            ahead: 1,
+            files: vec![PathBuf::from("src/main.rs")],
+            files_total: 1,
+            summary: String::new(),
+        };
+        let texto2 = super::finish_summary(&work, &limpio);
+        assert!(!texto2.contains("Aviso:"), "{texto2}");
+        let _ = worktrees::remove_worktree(&repo, &work.path, true);
+        let _ = worktrees::delete_branch(&repo, &work.branch, true);
+        limpiar_repo(&repo);
     }
 }

@@ -256,3 +256,13 @@ hub lo trata como alguien de fuera y los hijos no quedan bajo su padre ni lo des
 ## `cwd` y aislamiento
 
 Un hijo de implementación se aísla aunque el padre pase `cwd`: si es una subcarpeta del proyecto (por ejemplo `apps/web`), el hijo recibe su worktree del repo y arranca en esa misma subcarpeta dentro de él. Una carpeta fuera del proyecto se rechaza antes de tocar ningún repo. Para trabajar directamente en la carpeta, sin worktree, se pide `isolation: "shared"`.
+
+## Casos límite
+
+- **Sin commits (HEAD sin nacer):** no hay nada desde donde crear el worktree. Sin `isolation: "worktree"` explícito, el hijo trabaja compartido en tu carpeta y la nota lo dice («tu repo todavía no tiene ningún commit: no puedo crear un worktree desde nada; el hijo trabaja compartido en tu carpeta. Haz un primer commit y se aislará»). Con explícito, es error claro («haz un primer commit y vuelve a intentarlo»).
+- **HEAD suelto:** se aísla desde ese commit (su SHA es la base); la rama nueva parte de ahí y los nombres se resuelven igual.
+- **Repo desnudo (`bare`) o carpeta que no es repo:** no se inventa nada. Sin explícito cae a compartido con aviso; con `isolation: "worktree"` es error claro.
+- **Ramas y carpetas:** si la rama pedida ya existe, se usa `…-2`, `…-3`… y se avisa. Si la carpeta destino ya existe y no está vacía, es error claro y no se borra nada.
+- **Rutas largas en Windows:** si la ruta pasa de 200 caracteres, se acorta con el hash de la clave (`fit_path_len`) y la nota lo dice. En Unix no aplica, pero la función es pura y probable.
+- **Poco disco:** antes de crear se mira el libre con `df -k` (macOS/Linux; en Windows sin comprobar). Si quedan menos de 2 GB, el worktree se crea igual y la nota lo dice («queda poco disco: N GB libres; cada worktree duplica los archivos del proyecto»). Si `df` falla, no bloquea.
+- **Commit automático sin basura:** al terminar se commitea lo sin commitear para no perder nada, y si entre lo commiteado hay `__pycache__/`, `*.pyc`, `node_modules/`, `.DS_Store`, `target/`, `dist/`, `.env*` o `*.log`, el resumen agrega una línea que los lista (hasta 5) y pide agregarlos a `.gitignore` (y si es `.env*`, avisa que puede contener secretos). No se excluye nada ni se deshace: solo se avisa.
