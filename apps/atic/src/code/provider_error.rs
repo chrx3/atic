@@ -11,6 +11,7 @@
 //! para poder probarla con textos reales de cada agente.
 
 use crate::i18n::{t, tf};
+use super::config::{Provider, ProviderState};
 
 /// Cómo falló el proveedor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,39 @@ pub fn action_label(action: FailureAction) -> &'static str {
         FailureAction::Install => t("pill.code.providerError.actionInstall"),
         FailureAction::ChooseProvider => t("pill.code.providerError.actionChoose"),
     }
+}
+
+/// El nombre del proveedor para el selector y el aviso («Claude», «Codex»…).
+/// Es `&'static str` como `acp::agent().name`, para no allocar en el `render`.
+pub fn provider_label(provider: Provider) -> &'static str {
+    match provider.cli() {
+        None => "Claude",
+        Some(cli) => super::acp::agent(cli).map(|agent| agent.name).unwrap_or(cli),
+    }
+}
+
+/// Los proveedores listos a los que puede pasar el mensaje que falló, sin el
+/// que falló. El último usado con éxito va primero; el resto sigue
+/// `Provider::ORDER`. Pura: la tarjeta la usa para su selector.
+pub fn failover_options(states: &[ProviderState], failed: Provider, last_used: Option<Provider>) -> Vec<Provider> {
+    let ready = |provider: Provider| states.iter().any(|state| state.provider == provider && state.ready());
+    let mut out = Vec::new();
+    if let Some(last) = last_used.filter(|last| *last != failed && ready(*last)) {
+        out.push(last);
+    }
+    for provider in Provider::ORDER.into_iter().filter(|candidate| *candidate != failed && Some(*candidate) != last_used) {
+        if ready(provider) {
+            out.push(provider);
+        }
+    }
+    out
+}
+
+/// El espacio de la conversación nueva tras un fallo: el mismo de la que
+/// falló mientras siga existiendo; si no, los chats sueltos. Pura: la carpeta
+/// la resuelve quien llama (la de origen, o `loose_dir` al caer a sueltos).
+pub fn failover_workspace(origin: u64, workspace_exists: impl Fn(u64) -> bool) -> u64 {
+    if origin == super::LOOSE || workspace_exists(origin) { origin } else { super::LOOSE }
 }
 
 /// El texto crudo del agente (o el nuestro que lo envuelve) → el tipo de fallo.
@@ -346,5 +380,59 @@ mod tests {
         // Sin agente, es Claude.
         let claude = ProviderFailureCard::new(None, "Invalid API key", None);
         assert!(claude.title().contains("Claude"), "{}", claude.title());
+    }
+
+    fn algunos_listos() -> Vec<ProviderState> {
+        // Claude, Codex y OpenCode listos; Antigravity sin sesión; Cursor y Grok sin instalar.
+        [
+            (Provider::Claude, true, true, true),
+            (Provider::Codex, true, true, true),
+            (Provider::OpenCode, true, true, true),
+            (Provider::Antigravity, true, false, true),
+            (Provider::Cursor, false, false, true),
+            (Provider::Grok, false, false, true),
+        ]
+        .into_iter()
+        .map(|(provider, installed, signed_in, quota_ok)| ProviderState { provider, installed, signed_in, quota_ok })
+        .collect()
+    }
+
+    #[test]
+    fn sin_otro_listo_no_hay_a_donde_pasar() {
+        // El único listo es el que falló.
+        let solo = vec![ProviderState { provider: Provider::Claude, installed: true, signed_in: true, quota_ok: true }];
+        assert!(failover_options(&solo, Provider::Claude, None).is_empty());
+        // Sin sesión en ninguno, tampoco aunque se pida el último usado.
+        let all: Vec<ProviderState> = Provider::ORDER
+            .into_iter()
+            .map(|provider| ProviderState { provider, installed: true, signed_in: false, quota_ok: true })
+            .collect();
+        assert!(failover_options(&all, Provider::Claude, Some(Provider::Codex)).is_empty());
+        assert!(failover_options(&[], Provider::Claude, None).is_empty());
+    }
+
+    #[test]
+    fn el_que_fallo_se_excluye_y_solo_salen_listos() {
+        assert_eq!(failover_options(&algunos_listos(), Provider::Claude, None), vec![Provider::Codex, Provider::OpenCode]);
+        assert_eq!(failover_options(&algunos_listos(), Provider::Codex, None), vec![Provider::Claude, Provider::OpenCode]);
+    }
+
+    #[test]
+    fn el_ultimo_usado_listo_va_primero() {
+        assert_eq!(
+            failover_options(&algunos_listos(), Provider::Claude, Some(Provider::OpenCode)),
+            vec![Provider::OpenCode, Provider::Codex]
+        );
+        // El último usado sin sesión no vale: manda el orden.
+        assert_eq!(failover_options(&algunos_listos(), Provider::Claude, Some(Provider::Cursor)), vec![Provider::Codex, Provider::OpenCode]);
+        // Ni el que falló, aunque sea el último usado.
+        assert_eq!(failover_options(&algunos_listos(), Provider::Claude, Some(Provider::Claude)), vec![Provider::Codex, Provider::OpenCode]);
+    }
+
+    #[test]
+    fn la_conversacion_nueva_hereda_el_proyecto_y_si_no_va_a_sueltas() {
+        assert_eq!(failover_workspace(7, |id| id == 7), 7);
+        assert_eq!(failover_workspace(super::super::LOOSE, |_| false), super::super::LOOSE);
+        assert_eq!(failover_workspace(7, |_| false), super::super::LOOSE);
     }
 }
