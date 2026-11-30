@@ -712,7 +712,10 @@ impl CodeView {
                 menu = menu.section(crate::i18n::t("pill.code.project.current"));
                 menu = menu.item(self.project_item(row, &query, false, cx));
             }
-            let rest: Vec<_> = rows.iter().filter(|row| Some(row.0) != active).collect();
+            // Recientes sin el actual, con tope: el menú ofrece hasta 5, luego «Sin proyecto».
+            let order: Vec<u64> = rows.iter().map(|row| row.0).collect();
+            let recent = Self::recent_workspaces(&order, active, 5);
+            let rest: Vec<_> = rows.iter().filter(|row| recent.contains(&row.0)).collect();
             if !rest.is_empty() {
                 menu = menu.section(crate::i18n::t("pill.code.menus.recents"));
                 for row in rest {

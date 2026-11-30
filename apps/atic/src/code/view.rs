@@ -354,11 +354,17 @@ impl Render for CodeView {
         let agent = self.current_agent().and_then(super::acp::agent).map_or("Claude", |agent| agent.name);
         // Lo que el agente sugiere escribir ahora, en gris; Tab lo toma.
         let suggestion = self.active_chat().and_then(|c| c.suggestion.as_deref()).filter(|_| !hero);
-        let placeholder = match (hero, self.mentions_enabled(), suggestion) {
-            (_, _, Some(text)) => tf("pill.code.view.suggestion", &[("text", &text)]),
-            (true, true, _) => crate::i18n::t(HERO_PLACEHOLDER).to_string(),
-            (true, false, _) => crate::i18n::t(HERO_PLACEHOLDER_LOOSE).to_string(),
-            _ => tf("pill.code.view.replyTo", &[("agent", &agent)]),
+        // Sin proveedor listo la caja sigue visible pero explica por qué no manda.
+        let blocked = self.no_provider_ready(cx);
+        let placeholder = if blocked {
+            crate::i18n::t("pill.code.view.connectToWrite").to_string()
+        } else {
+            match (hero, self.mentions_enabled(), suggestion) {
+                (_, _, Some(text)) => tf("pill.code.view.suggestion", &[("text", &text)]),
+                (true, true, _) => crate::i18n::t(HERO_PLACEHOLDER).to_string(),
+                (true, false, _) => crate::i18n::t(HERO_PLACEHOLDER_LOOSE).to_string(),
+                _ => tf("pill.code.view.replyTo", &[("agent", &agent)]),
+            }
         };
         if self.composer.read(cx).placeholder() != placeholder {
             self.composer.update(cx, |area, cx| area.set_placeholder(placeholder, cx));
@@ -2646,16 +2652,19 @@ impl CodeView {
             .font_weight(FontWeight(if m3 { 620. } else { 600. }))
             .child(crate::i18n::t("pill.code.view.buildToday"));
         let loose = self.in_loose_chat();
-        let project = if loose {
-            crate::i18n::t("pill.code.view.noProject").to_string()
-        } else {
-            self.workspaces.active().map(|w| w.name.clone()).unwrap_or_else(|| crate::i18n::t("pill.code.view.pickProject").into())
+        // El chip muestra el estado real: el proyecto o «Sin proyecto» (también sin
+        // proyecto activo: el inicio parte así por defecto).
+        let project = match self.workspaces.active().filter(|_| !loose) {
+            Some(workspace) => workspace.name.clone(),
+            None => crate::i18n::t("pill.code.view.noProject").to_string(),
         };
+        let has_projects = !self.workspaces.list().is_empty();
         // En Expressive, tonal; en Formal y Glass, el `chip ghost` de la referencia.
+        // Mínimo 44 px de alto: es el objetivo principal del inicio junto a la caja.
         let (picker_fg, picker_icon) = if m3 { (scheme.on_primary_container, scheme.on_primary_container) } else { (fg(), muted()) };
         let picker = div()
             .id("hero-project")
-            .h(px(if m3 { 32. } else { 28. }))
+            .h(px(44.))
             .pl(px(8.))
             .pr(px(10.))
             .flex()
@@ -2776,12 +2785,42 @@ impl CodeView {
                     // título no (en la referencia anima su peso y su ancho aparte).
                     .when(m3, |el| el.child(rise("hero-shapes", 0., div().child(shapes), window, cx)))
                     .child(title)
-                    .child(rise("hero-picker", 0.06, div().flex().child(crate::coach::anchor("code.project", picker)), window, cx))
+                    // Sin ningún proyecto se explica qué es uno; si no, el inicio va directo.
+                    .when(!has_projects, |el| {
+                        el.child(rise(
+                            "hero-help",
+                            0.04,
+                            div().w_full().text_center().text_size(px(13.)).text_color(t.muted).child(crate::i18n::t("pill.code.view.noProjectHelp")),
+                            window,
+                            cx,
+                        ))
+                    })
+                    .child(rise(
+                        "hero-picker",
+                        0.06,
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(crate::coach::anchor("code.project", picker))
+                            .child(
+                                gpui_m3::Button::new("hero-add-project", crate::i18n::t("pill.code.view.addProject"))
+                                    .tonal()
+                                    .icon("folder-plus")
+                                    .size(gpui_m3::ButtonSize::Medium)
+                                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.pick_folders(None, cx))),
+                            ),
+                        window,
+                        cx,
+                    ))
                     // Si falta Node, Claude Code o su sesión, primero eso (`setup.rs`).
                     .when_some(setup, |el, setup| el.child(rise("hero-setup", 0.09, div().child(setup), window, cx)))
-                    .when(has_workspace || loose, |el| {
+                    // El compositor siempre: visible y enfocado desde el primer instante.
+                    .child({
                         let composer = self.composer_box(false, true, fit, pane, window, cx);
-                        el.child(crate::coach::anchor("code.composer", rise("hero-composer", 0.12, composer, window, cx)))
+                        crate::coach::anchor("code.composer", rise("hero-composer", 0.12, composer, window, cx))
                     })
                     .when(has_workspace && !loose && !needs_setup, |el| el.child(rise("hero-suggestions", 0.18, suggestions, window, cx))),
             )
@@ -3417,7 +3456,10 @@ impl CodeView {
             // Por archivo, no por etiqueta: mover la selección cambia las líneas, no el chip.
             attachments = attachments.child(chip_in(format!("chip-in-context-{}", ctx.path.display()), chip, window, cx));
         }
-        let ready = !self.attachments.is_empty() || !self.composer.read(cx).text().trim().is_empty();
+        // Sin proveedor listo la caja sigue visible pero no manda: el envío avisa y la
+        // tarjeta de proveedores de arriba es la acción principal.
+        let blocked = self.no_provider_ready(cx);
+        let ready = (!self.attachments.is_empty() || !self.composer.read(cx).text().trim().is_empty()) && !blocked;
         // La caja crece con el texto hasta 240 px, como la de Expressive.
         let input_h = self.composer.read(cx).content_height(3).min(px(240.));
         let has_chips = !self.attachments.is_empty() || self.editor_context(cx).is_some();
