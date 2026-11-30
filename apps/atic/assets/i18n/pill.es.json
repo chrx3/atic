@@ -771,6 +771,8 @@
  "pill.code.agentMenu.noMessagesToRewind": "Todavía no hay mensajes a los que volver",
  "pill.code.agentMenu.noModelMatch": "Ningún modelo coincide",
  "pill.code.agentMenu.noModels": "{name} no informó modelos",
+ "pill.code.agentMenu.needsSession": "{name} necesita que inicies sesión",
+ "pill.code.agentMenu.needsInstall": "{name} no está instalado",
  "pill.code.agentMenu.noModes": "{name} no tiene modos",
  "pill.code.agentMenu.noProviderReady": "Ningún agente está listo para empezar",
  "pill.code.agentMenu.noQuota": "Sin cuota",

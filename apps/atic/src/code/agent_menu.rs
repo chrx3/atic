@@ -789,6 +789,23 @@ impl CodeView {
     fn acp_model_entries(&self, out: &mut Vec<Entry>, with_effort: bool, cx: &mut Context<Self>) {
         let Some(cfg) = self.acp_cfg().filter(|cfg| !cfg.options.is_empty()) else {
             let name = self.current_agent().and_then(super::acp::agent).map_or(crate::i18n::t("pill.code.agentMenu.theAgent"), |agent| agent.name);
+            // Sin sesión (o sin instalar) el agente no puede decir sus modelos: lo útil es entrar, no
+            // un «no informó modelos». Un texto claro y el botón que abre el inicio de sesión.
+            let issue = if self.acp_loading() { None } else { self.provider_issue(self.current_agent(), cx) };
+            if matches!(issue, Some(config::ProviderIssue::NoSession | config::ProviderIssue::NotInstalled)) {
+                let not_installed = issue == Some(config::ProviderIssue::NotInstalled);
+                let text = tf(if not_installed { "pill.code.agentMenu.needsInstall" } else { "pill.code.agentMenu.needsSession" }, &[("name", &name)]);
+                out.push(Entry::Empty(interned(&text)));
+                let cli = self.current_agent().unwrap_or("claude");
+                let mut line = Line::new(("agent-login", 0), crate::i18n::t(if not_installed { "pill.code.setup.install" } else { "pill.code.setup.signIn" }).to_string());
+                line.icon = Some("plug");
+                line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.close_menus(cx);
+                    view.start_agent_setup(cli, None, window, cx);
+                })));
+                out.push(Entry::Line(line));
+                return;
+            }
             let text = if self.acp_loading() { tf("pill.code.agentMenu.readingModels", &[("name", &name)]) } else { tf("pill.code.agentMenu.noModels", &[("name", &name)]) };
             out.push(Entry::Empty(interned(&text)));
             return;
