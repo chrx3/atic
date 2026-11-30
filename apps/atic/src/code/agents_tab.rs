@@ -109,10 +109,12 @@ impl CodeView {
 
     /// Tras revisar, si la pestaña sigue a la vista se programa otra vuelta: lo que se
     /// instale o inicie fuera (otra terminal) aparece sin «Volver a comprobar» ni
-    /// reabrir Atic. Al salir de la pestaña la cadena muere sola.
+    /// reabrir Atic. Al salir de la pestaña la cadena muere sola. Con un inicio de
+    /// sesión en curso se revisa rápido (`setup.rs`) para detectarlo en el acto.
     pub(super) fn schedule_agents_poll(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let fast = self.login_watching();
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(POLL_AGENTS).await;
+            cx.background_executor().timer(if fast { super::setup::LOGIN_POLL } else { POLL_AGENTS }).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.agents_tab_visible() && !view.versions_loading {
                     view.load_agent_versions(cx);

@@ -888,6 +888,10 @@ pub struct CodeView {
     /// El proveedor elegido en la tarjeta del inicio («Conecta un proveedor»): de él se
     /// ven los pasos y pasa a ser el agente del chat nuevo.
     setup_selected: Option<&'static str>,
+    /// El proveedor que quedó instalado y aún no inicia sesión: su tarjeta lo celebra en verde.
+    setup_fresh_install: Option<&'static str>,
+    /// Inicio de sesión en curso (proveedor y hasta cuándo se revisa rápido).
+    setup_login: Option<(&'static str, std::time::Instant)>,
     /// La ventana está al frente (si no, los avisos van al sistema, `notify.rs`).
     window_active: bool,
     /// Hay un redibujo del streaming esperando su tick (`redraw_on_tick`).
@@ -1709,6 +1713,8 @@ impl CodeView {
             setup_run: None,
             setup_failed: None,
             setup_selected: None,
+            setup_fresh_install: None,
+            setup_login: None,
             window_active: true,
             stream_redraw_pending: false,
             close_confirm: false,

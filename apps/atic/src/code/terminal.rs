@@ -1289,6 +1289,28 @@ impl Terminals {
         cx.notify();
     }
 
+    /// El botón «Ver la terminal» de la tarjeta: el panel a la vista, con la pestaña activa.
+    pub(super) fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.active.is_none() {
+            self.active = self.tabs.last().map(|tab| tab.id);
+        }
+        self.shown = true;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// La tarjeta retitula así su pestaña al terminar bien («Preparar: …» → «Terminal»):
+    /// un prompt vacío no dice que ya terminó ni qué sigue.
+    pub(super) fn rename_tab(&mut self, id: u64, name: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.name = clean_name(name);
+        }
+        cx.notify();
+    }
+
     /// La pestaña que se está renombrando y su campo (para la tira del panel derecho).
     pub(super) fn editing(&self) -> Option<(u64, Entity<gpui_m3::TextField>)> {
         self.editing.map(|id| (id, self.rename_field.clone()))
