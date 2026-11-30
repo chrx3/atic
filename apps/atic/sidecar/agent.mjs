@@ -1371,8 +1371,10 @@ async function snapshot(client) {
       if (s.sessionId) {
         try {
           messages = await getSessionMessages(s.sessionId, { dir: s.cwd });
-        } catch {
-          /* todavía sin archivo */
+        } catch (e) {
+          // Sin el motivo y la carpeta, un historial vacío no dice si la sesión es nueva
+          // o se buscó donde no está (un `cwd` suelto deja el chat vacío): queda en el registro.
+          dlog(`foto sin mensajes de ${s.key} (${s.sessionId ?? "sin sesión"}): ${e?.message ?? e} [dir=${s.cwd}]`);
         }
         try {
           const info = await getSessionInfo(s.sessionId, { dir: s.cwd });
