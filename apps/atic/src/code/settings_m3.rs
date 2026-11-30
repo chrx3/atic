@@ -990,7 +990,7 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_config(|c| set(c, on), cx));
             })
         };
-        ListGroup::new()
+        let group = ListGroup::new()
             .title(tf("pill.code.settingsM3.projectDefaultsFor", &[("name", &name)]))
             .custom_row(stacked(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")), models))
             .custom_row(stacked(
@@ -1004,7 +1004,21 @@ impl CodeView {
             .custom_row(gpui_m3::SettingRow::new("default-thinking-row", tr("pill.code.settingsSearch.reasoning")).description(tr("pill.code.settingsSearch.reasoningDesc")).control(toggle("default-thinking", config.thinking, |c, on| c.thinking = on)))
             .custom_row(gpui_m3::SettingRow::new("default-fast-row", tr("pill.code.agentMenu.fastMode")).control(toggle("default-fast", config.fast_mode, |c, on| c.fast_mode = on)))
             .custom_row(gpui_m3::SettingRow::new("default-flag-row", tr("pill.code.agentMenu.switchOnFlag")).control(toggle("default-flag", config.switch_model_on_flag, |c, on| c.switch_model_on_flag = on)))
-            .custom_row(gpui_m3::SettingRow::new("default-remote-row", "Remote Control").description(tr("pill.code.usage.rcOffTip")).control(toggle("default-remote", config.remote_control, |c, on| c.remote_control = on)))
+            .custom_row(gpui_m3::SettingRow::new("default-remote-row", "Remote Control").description(tr("pill.code.usage.rcOffTip")).control(toggle("default-remote", config.remote_control, |c, on| c.remote_control = on)));
+        // Autónomo, sin preguntar: advertencia corta (el predeterminado de fábrica sigue
+        // siendo preguntar; nadie llega aquí sin elegirlo a propósito).
+        if config::AutonomyLevel::of_mode(&config.permission_mode).is_autonomous() {
+            group.custom_row(
+                div()
+                    .px(px(6.))
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(gpui_m3::Theme::of(cx).warning)
+                    .child(tr("pill.code.settingsM3.autonomyWarn")),
+            )
+        } else {
+            group
+        }
     }
 
     /// «Teléfono»: el mismo panel de los Ajustes de la pill (vincular, dispositivos y

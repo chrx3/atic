@@ -257,3 +257,20 @@ mod tests {
         assert!(!token.is_empty());
     }
 }
+
+/// El prompt prehecho «Trabajar sin pedir permisos», en el idioma de la pill: el usuario lo
+/// copia y lo pega en SU agente (Claude, Codex, OpenCode, Antigravity…) para que su cliente
+/// configure su propio modo autónomo y deje de pedirle permisos.
+pub fn autonomy_text() -> String {
+    atic_agents::prompts::autonomy_prompt(if crate::i18n::english() { "en" } else { "es" })
+}
+
+#[cfg(test)]
+mod autonomy_tests {
+    #[test]
+    fn el_prompt_para_copiar_no_viene_vacio() {
+        let text = super::autonomy_text();
+        assert!(text.contains("git"));
+        assert!(text.contains("permissions") || text.contains("permission"));
+    }
+}

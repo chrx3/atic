@@ -455,6 +455,11 @@ impl CodeView {
             .child(div().text_size(px(12.5)).text_color(t.muted).child(tf("pill.code.settingsFlat.projectNote", &[("name", &name)])))
             .child(row(tr("pill.code.settingsM3.model"), models))
             .child(row(tr("pill.code.settingsFlat.permissions"), modes))
+            // Autónomo, sin preguntar: advertencia corta (el predeterminado de fábrica sigue
+            // siendo preguntar; nadie llega aquí sin elegirlo a propósito).
+            .when(config::AutonomyLevel::of_mode(&config.permission_mode).is_autonomous(), |el| {
+                el.child(div().text_size(px(12.5)).text_color(t.warn).child(tr("pill.code.settingsFlat.autonomyWarn")))
+            })
             .child(row(tr("pill.code.settingsFlat.effort"), efforts))
             .child(row(tr("pill.code.settingsFlat.reasoning"), thinking))
             .child(row(tr("pill.code.settingsSearch.compactIdle"), compact_idle))

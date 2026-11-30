@@ -53,15 +53,16 @@ enum Step {
     Permisos,
     Voz,
     Herramientas,
+    Autonomia,
     Tour,
     Listo,
 }
 
 fn steps() -> &'static [Step] {
     if cfg!(target_os = "macos") {
-        &[Step::Hola, Step::Permisos, Step::Voz, Step::Herramientas, Step::Tour, Step::Listo]
+        &[Step::Hola, Step::Permisos, Step::Voz, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
     } else {
-        &[Step::Hola, Step::Voz, Step::Herramientas, Step::Tour, Step::Listo]
+        &[Step::Hola, Step::Voz, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
     }
 }
 
@@ -71,6 +72,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Permisos => t("pill.onboarding.steps.permissions"),
         Step::Voz => t("pill.onboarding.steps.voice"),
         Step::Herramientas => t("pill.onboarding.steps.tools"),
+        Step::Autonomia => t("pill.onboarding.steps.autonomy"),
         Step::Tour => t("pill.onboarding.steps.tour"),
         Step::Listo => t("pill.onboarding.done"),
     }
@@ -2682,6 +2684,54 @@ impl Onboarding {
             .into_any_element()
     }
 
+    // --- Autonomía: trabajar sin pedir permisos (zona propia) ---------------------------
+    // Paso corto: copiar el prompt prehecho y pegarlo en SU agente para que su cliente
+    // deje de pedirle permisos. No toca la zona de otros pasos: otro subagente conecta
+    // proveedores en este archivo.
+    fn autonomy(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(title(t("pill.onboarding.autonomy.title")))
+            .child(gain(t("pill.onboarding.gain.autonomy")))
+            .child(lead(t("pill.onboarding.autonomy.lead")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(gpui_m3::corner::M)
+                    .bg(box_bg())
+                    .child(svg().path("icons/shield.svg").size(px(16.)).text_color(hsla(MUTED)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .type_style(type_scale::BODY_MEDIUM)
+                            .text_color(hsla(MUTED))
+                            .child(t("pill.onboarding.autonomy.risk")),
+                    ),
+            )
+            .child(div().flex().child(primary(
+                "onb-autonomy-copy",
+                t("pill.onboarding.autonomy.copy"),
+                cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(crate::agent_prompts::autonomy_text()));
+                }),
+            )))
+            .child(div().flex_1())
+            .child(footer(
+                (self.only.is_none()).then(|| self.back_button(cx)),
+                t("pill.onboarding.autonomy.skipNote"),
+                self.next_button(t("pill.onboarding.continue"), cx),
+            ))
+            .into_any_element()
+    }
+
     /// El paso del tour. Antes de empezar explica, con dibujos, que va a
     /// aparecer un cursor de ejemplo y que hay que imitarlo con el mouse; ya
     /// empezado, la lista de pasos con el de ahora destacado.
@@ -3153,6 +3203,7 @@ impl Render for Onboarding {
             Step::Permisos => self.hola(cx),
             Step::Voz => self.voz(window, cx),
             Step::Herramientas => self.herramientas(window, cx),
+            Step::Autonomia => self.autonomy(cx),
             Step::Tour => self.tour(cx),
             Step::Listo => self.listo(window, cx),
         };
