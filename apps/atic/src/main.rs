@@ -607,6 +607,7 @@ impl AssetSource for Assets {
             "icons/circle.svg" => include_bytes!("../assets/icons/circle.svg"),
             "icons/eraser.svg" => include_bytes!("../assets/icons/eraser.svg"),
             "icons/trash.svg" => include_bytes!("../assets/icons/trash.svg"),
+            "icons/archive.svg" => include_bytes!("../assets/icons/archive.svg"),
             "icons/undo.svg" => include_bytes!("../assets/icons/undo.svg"),
             "icons/redo.svg" => include_bytes!("../assets/icons/redo.svg"),
             "icons/check.svg" => include_bytes!("../assets/icons/check.svg"),

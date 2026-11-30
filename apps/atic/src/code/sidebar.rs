@@ -1298,7 +1298,7 @@ impl CodeView {
                     view.toggle_bookmark(&pin_id, cx);
                 },
             ));
-            let settle = button("settle", "icons/circle-check.svg", if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { crate::i18n::t("pill.code.sidebar.settle") }, settled).on_click(cx.listener(
+            let settle = button("settle", "icons/archive.svg", if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { crate::i18n::t("pill.code.sidebar.archiveTip") }, settled).on_click(cx.listener(
                 move |view, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     if settled {
@@ -1308,6 +1308,20 @@ impl CodeView {
                     }
                 },
             ));
+            let delete_target = target.clone();
+            let trash = button("trash", "icons/trash.svg", crate::i18n::t("pill.code.sidebar.deleteTip"), false).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                let target = delete_target.clone();
+                let title = target.title.clone();
+                view.confirm_native(
+                    &tf("pill.code.sidebar.deleteTitle", &[("title", &title)]),
+                    crate::i18n::t("pill.code.sidebar.deleteBody"),
+                    crate::i18n::t("pill.code.sidebar.delete"),
+                    Box::new(move |view, _, cx| view.delete_session(target, cx)),
+                    window,
+                    cx,
+                );
+            }));
             let more = button("more", "icons/ellipsis.svg", crate::i18n::t("pill.code.sidebar.moreTip"), false).on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 view.open_session_menu(target.clone(), event.position(), window, cx);
@@ -1316,7 +1330,8 @@ impl CodeView {
                 .absolute()
                 .top(px(5.))
                 .right(px(6.))
-                .invisible()
+                // En la fila elegida siempre se ve (así se descubre); en las demás, al pasar el cursor.
+                .when(!on, |el| el.invisible())
                 .group_hover(group.clone(), |el| el.visible())
                 .flex()
                 .items_center()
@@ -1328,6 +1343,7 @@ impl CodeView {
                 .border_color(tokens.border)
                 .child(pin)
                 .child(settle)
+                .child(trash)
                 .child(more)
         });
         let chip = div()
@@ -1450,7 +1466,7 @@ impl CodeView {
                     .child(chip)
                     .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(11.5)).text_color(second).child(name))
                     // Con la barrita de acciones encima, la hora se esconde (sin mover nada).
-                    .children(time.map(|time| if has_actions { time.group_hover(group.clone(), |el| el.invisible()) } else { time })),
+                    .children(time.map(|time| if has_actions { time.when(on, |el| el.invisible()).group_hover(group.clone(), |el| el.invisible()) } else { time })),
             )
             .child(
                 div()
@@ -1484,18 +1500,19 @@ impl CodeView {
                     })
                     .when_some(close, |el, close| {
                         el.child(
-                            div().invisible().group_hover(group, |el| el.visible()).child(
+                            div().when(!on, |el| el.invisible()).group_hover(group, |el| el.visible()).child(
                                 div()
                                     .id(SharedString::from(format!("{id}-close")))
-                                    .size(px(18.))
+                                    .size(px(22.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(4.))
+                                    .rounded_full()
+                                    .cursor_pointer()
                                     .hover(|el| el.bg(tokens.hover))
-                                    .tooltip(crate::hover::tip(crate::i18n::t("pill.code.view.close")))
+                                    .tooltip(crate::hover::tip(crate::i18n::t("pill.code.sidebar.deleteChatTip")))
                                     .on_click(close)
-                                    .child(gpui::svg().path("icons/x.svg").size(px(11.)).text_color(second)),
+                                    .child(gpui::svg().path("icons/trash.svg").size(px(13.)).text_color(second)),
                             ),
                         )
                     }),
