@@ -165,11 +165,13 @@ impl Console {
             shell: Some(tty::Shell::new(launch.program, launch.args)),
             working_directory: launch.cwd,
             drain_on_exit: true,
-            // Con el PATH fresco (el del registro en Windows, las carpetas de usuario en macOS):
-            // tras instalar Node con Atic abierta, una pestaña nueva ya encuentra `npm`.
+            // Con el PATH fresco, releído al abrir (el del registro en Windows, el del
+            // login shell y las carpetas de usuario en macOS): tras instalar un agente
+            // con Atic abierta, una pestaña nueva ya encuentra su comando. Ya es una
+            // acción del usuario, así que se lee en el momento en vez del caché.
             env: [("TERM".to_string(), "xterm-256color".to_string()), ("COLORTERM".to_string(), "truecolor".to_string())]
                 .into_iter()
-                .chain(atic_agents::exe::cached_path_var().map(|path| ("PATH".to_string(), path.to_string_lossy().into_owned())))
+                .chain(atic_agents::exe::refresh_path().map(|path| ("PATH".to_string(), path.to_string_lossy().into_owned())))
                 .chain(launch.env)
                 .collect(),
             #[cfg(windows)]
