@@ -3165,9 +3165,29 @@ impl CodeView {
         let prefer = Some(config::Provider::from_cli(self.next_agent));
         let last_used = self.configs.last_agent.as_deref().and_then(config::Provider::parse);
         if let Some(provider) = config::default_provider(&states, last_used, prefer) {
-            if provider.cli() != self.next_agent {
+            // El chat vacío a la vista también debe seguirlo: un chat suelto recién
+            // creado nace con Claude aunque `next_agent` ya sea otro.
+            let chat_differs = self.active_chat().is_some_and(|chat| chat.items.is_empty() && !chat.live && chat.session_id.is_none() && chat.acp != provider.cli());
+            if provider.cli() != self.next_agent || chat_differs {
                 self.choose_agent(provider.cli(), cx);
             }
+        }
+    }
+
+    /// Los datos de instalado y de sesión llegan después de abrir el chat (o cambian
+    /// al entrar con otro proveedor): si el agente con que parte el chat nuevo ya no
+    /// sirve, se vuelve a elegir uno que sí. No toca lo que el usuario está
+    /// instalando o configurando en la tarjeta de proveedores.
+    pub(super) fn reconcile_default_provider(&mut self, cx: &mut Context<Self>) {
+        let current = config::Provider::from_cli(self.next_agent);
+        if self.setup_selected == self.next_agent.or(Some("claude")) || self.setup_login.is_some_and(|(cli, _)| Some(cli) == self.next_agent.or(Some("claude"))) {
+            return;
+        }
+        let states = self.provider_states(cx);
+        let current_ready = states.iter().any(|state| state.provider == current && state.ready());
+        let chat_pristine = self.active_chat().is_none_or(|chat| chat.items.is_empty() && !chat.live && chat.session_id.is_none());
+        if !current_ready && chat_pristine {
+            self.apply_default_provider(cx);
         }
     }
 
@@ -3183,6 +3203,8 @@ impl CodeView {
         let current = self.active.clone();
         self.chats.retain(|c| c.workspace != LOOSE || !c.items.is_empty() || c.live || c.session_id.is_some() || Some(&c.key) == current.as_ref());
         if self.active_chat().is_some_and(|c| c.workspace == LOOSE && c.items.is_empty() && c.session_id.is_none()) {
+            self.refresh_provider_presence(cx);
+            self.apply_default_provider(cx);
             self.focus_composer(window, cx);
             return;
         }
@@ -5518,6 +5540,7 @@ impl CodeView {
             self.toast_console = Some(self.toast_gen);
         }
         self.seen_agents = Some(present);
+        self.reconcile_default_provider(cx);
     }
 
     /// Abre una consola nueva (con el PATH fresco): el botón del aviso cuando se

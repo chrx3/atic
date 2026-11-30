@@ -335,6 +335,7 @@ impl CodeView {
                         view.setup = Some(found);
                         cx.notify();
                     }
+                    view.reconcile_default_provider(cx);
                     // Inicio de sesión en curso: detectado (`LoginDetected`, la tarjeta
                     // se actualiza sola) o vencido (`LoginTimeout`, al ritmo normal).
                     if let Some((cli, until)) = view.setup_login {
