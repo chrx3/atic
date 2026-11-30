@@ -1158,7 +1158,7 @@ impl CodeView {
                 let group = SharedString::from(format!("{row_id}-nav"));
                 let tokens = t();
                 let bar = match bar_target {
-                    Some(target) => Some(self.session_actions(&row_id, target, bookmarked, on, &group, cx).top(px(3.))),
+                    Some(target) => Some(self.session_actions(&row_id, target, bookmarked, on, true, &group, cx).top(px(3.))),
                     None => chat.filter(|_| info.is_none()).map(|c| {
                         let key = c.key.clone();
                         div()
@@ -1272,11 +1272,11 @@ impl CodeView {
             .into_any_element()
     }
 
-    /// La barrita flotante de una fila: fijar, archivar, borrar y el menú. En la fila
-    /// elegida siempre se ve (así se descubre); en las demás, al pasar el cursor
-    /// sobre el grupo `group`. Flota sobre la hora y el estado, así que su base es
+    /// La barrita flotante de una fila. Por proyecto (`archive`): fijar, archivar, borrar
+    /// y el menú, siempre a la vista en la elegida (así se descubre). Por tarea: fijar,
+    /// marcar como hecha (el ✓) y el menú, solo al pasar el cursor sobre el grupo `group`. Flota sobre la hora y el estado, así que su base es
     /// `raised` (no `control`, que en vidrio deja ver lo de abajo).
-    fn session_actions(&self, id: &SharedString, target: SessionRef, bookmarked: bool, on: bool, group: &SharedString, cx: &mut Context<Self>) -> Div {
+    fn session_actions(&self, id: &SharedString, target: SessionRef, bookmarked: bool, on: bool, archive: bool, group: &SharedString, cx: &mut Context<Self>) -> Div {
         let tokens = t();
         let settled = self.is_settled(&target.session_id);
         let button = |key: &'static str, icon: &'static str, tip: &'static str, lit: bool| {
@@ -1299,7 +1299,8 @@ impl CodeView {
                 view.toggle_bookmark(&pin_id, cx);
             },
         ));
-        let settle = button("settle", "icons/archive.svg", if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { crate::i18n::t("pill.code.sidebar.archiveTip") }, settled).on_click(cx.listener(
+        let (settle_icon, settle_tip) = if archive { ("icons/archive.svg", crate::i18n::t("pill.code.sidebar.archiveTip")) } else { ("icons/circle-check.svg", crate::i18n::t("pill.code.sidebar.settle")) };
+        let settle = button("settle", settle_icon, if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { settle_tip }, settled).on_click(cx.listener(
             move |view, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if settled {
@@ -1332,7 +1333,7 @@ impl CodeView {
             .top(px(5.))
             .right(px(6.))
             // En la fila elegida siempre se ve (así se descubre); en las demás, al pasar el cursor.
-            .when(!on, |el| el.invisible())
+            .when(!(archive && on), |el| el.invisible())
             .group_hover(group.clone(), |el| el.visible())
             .flex()
             .items_center()
@@ -1344,7 +1345,7 @@ impl CodeView {
             .border_color(tokens.border)
             .child(pin)
             .child(settle)
-            .child(trash)
+            .when(archive, |el| el.child(trash))
             .child(more)
     }
 
@@ -1395,7 +1396,7 @@ impl CodeView {
         // sobre la hora y el estado, así que su base es `raised` (no `control`, que en vidrio
         // deja ver lo de abajo) y sus íconos van en `text`; el activo, en el acento.
         let has_actions = session.is_some();
-        let actions = session.map(|target| self.session_actions(&id, target, bookmarked, on, &group, cx));
+        let actions = session.map(|target| self.session_actions(&id, target, bookmarked, on, false, &group, cx));
         let chip = div()
             .size(px(16.))
             .flex_none()
@@ -1516,7 +1517,7 @@ impl CodeView {
                     .child(chip)
                     .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(11.5)).text_color(second).child(name))
                     // Con la barrita de acciones encima, la hora se esconde (sin mover nada).
-                    .children(time.map(|time| if has_actions { time.when(on, |el| el.invisible()).group_hover(group.clone(), |el| el.invisible()) } else { time })),
+                    .children(time.map(|time| if has_actions { time.group_hover(group.clone(), |el| el.invisible()) } else { time })),
             )
             .child(
                 div()
@@ -1550,19 +1551,18 @@ impl CodeView {
                     })
                     .when_some(close, |el, close| {
                         el.child(
-                            div().when(!on, |el| el.invisible()).group_hover(group, |el| el.visible()).child(
+                            div().invisible().group_hover(group, |el| el.visible()).child(
                                 div()
                                     .id(SharedString::from(format!("{id}-close")))
-                                    .size(px(22.))
+                                    .size(px(18.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_full()
-                                    .cursor_pointer()
+                                    .rounded(px(4.))
                                     .hover(|el| el.bg(tokens.hover))
-                                    .tooltip(crate::hover::tip(crate::i18n::t("pill.code.sidebar.deleteChatTip")))
+                                    .tooltip(crate::hover::tip(crate::i18n::t("pill.code.view.close")))
                                     .on_click(close)
-                                    .child(gpui::svg().path("icons/trash.svg").size(px(13.)).text_color(second)),
+                                    .child(gpui::svg().path("icons/x.svg").size(px(11.)).text_color(second)),
                             ),
                         )
                     }),
