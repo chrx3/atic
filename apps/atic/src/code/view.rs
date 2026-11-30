@@ -2717,7 +2717,7 @@ impl CodeView {
             );
         }
         let suggestions = if m3 { div().mt(px(20.)).w_full().child(self.hero_carousel(window, cx)) } else { suggestions };
-        let setup = self.setup_card(cx);
+        let setup = self.setup_card(window, cx);
         let needs_setup = setup.is_some();
         // Expressive: formas de M3 repartidas por los bordes del fondo, tenues y lentas, para que
         // el inicio no quede vacío sin competir con el título ni la caja de texto.
