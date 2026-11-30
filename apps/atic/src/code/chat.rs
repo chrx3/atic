@@ -2493,7 +2493,8 @@ impl Chat {
             } else {
                 errors.join("\n")
             };
-            if is_expected_end(&message) {
+            // Un tope previsto del turno (máximo de turnos o de presupuesto) no es una falla del proveedor.
+            if is_expected_end(&message) || subtype.starts_with("error_max") {
                 self.notice(message, true);
             } else {
                 let retry = self.last_user_text();

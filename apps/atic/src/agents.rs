@@ -1092,7 +1092,7 @@ fn chat_item_entries(item: &crate::code::chat::Item) -> Vec<atic_sync::AgentEntr
         Item::Tool(tool) => vec![chat_tool_entry(tool)],
         Item::Task(note) => vec![subagent_entry(note)],
         Item::Peer(note) => vec![entry(EntryKind::Assistant, format!("**{}**\n\n{}", note.label(), note.body.trim()))],
-        Item::Thinking(_) | Item::Turn(_) | Item::Model(_) | Item::Notice { .. } | Item::Compact => Vec::new(),
+        Item::Thinking(_) | Item::Turn(_) | Item::Model(_) | Item::Notice { .. } | Item::ProviderFailure(_) | Item::Compact => Vec::new(),
     }
 }
 
