@@ -19,7 +19,7 @@ use rmcp::{Peer, RoleServer};
 use serde::Deserialize;
 
 use crate::budget::wait_budget;
-use crate::hub_client::{self, HubFallo};
+use crate::hub_client::{self, Hub, HubFallo};
 use crate::payload;
 
 /// De dónde viene el pedido: `ATIC_SESSION` si Atic lo arrancó, o un id
@@ -164,16 +164,27 @@ impl AticServer {
         )]))
     }
 
-    fn exito<T: serde::Serialize>(valor: &T) -> Result<CallToolResult, McpError> {
+    fn exito<T: serde::Serialize>(hub: &Hub, valor: &T) -> Result<CallToolResult, McpError> {
         // Nada de texto vacío en silencio: si la respuesta no serializa, el
         // modelo tiene que leer por qué, no un `""`.
-        match serde_json::to_string(valor) {
+        let aviso = hub.aviso();
+        match con_aviso(valor, aviso) {
             Ok(texto) => Ok(CallToolResult::success(vec![ContentBlock::text(texto)])),
             Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Atic no pudo armar la respuesta: {e}. Vuelve a intentarlo."
             ))])),
         }
     }
+}
+
+/// El resultado como texto, con el `warning` si se perdió la conexión con Atic
+/// Code: el único punto por donde salen los resultados que pasaron por el hub.
+fn con_aviso<T: serde::Serialize>(valor: &T, aviso: Option<&str>) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_value(valor)?;
+    if let (Some(aviso), Some(mapa)) = (aviso, json.as_object_mut()) {
+        mapa.insert("warning".to_string(), serde_json::Value::String(aviso.to_string()));
+    }
+    serde_json::to_string(&json)
 }
 
 // --- Parámetros de cada tool (schemas con `additionalProperties: false`) ---
@@ -241,7 +252,7 @@ impl DelegateKind {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub enum BackendId {
-    #[serde(rename = "claude-code")]
+    #[serde(rename = "claude-code", alias = "claude")]
     ClaudeCode,
     #[serde(rename = "codex")]
     Codex,
@@ -272,7 +283,7 @@ impl BackendId {
 pub enum BackendOrAuto {
     #[serde(rename = "auto")]
     Auto,
-    #[serde(rename = "claude-code")]
+    #[serde(rename = "claude-code", alias = "claude")]
     ClaudeCode,
     #[serde(rename = "codex")]
     Codex,
@@ -688,7 +699,7 @@ impl AticServer {
             Err(e) => return Self::error(e),
         };
         match hub.agents().await {
-            Ok(lista) => Self::exito(&lista),
+            Ok(lista) => Self::exito(&hub, &lista),
             Err(e) => Self::error(e),
         }
     }
@@ -706,7 +717,7 @@ impl AticServer {
             Err(e) => return Self::error(e),
         };
         match hub.models(params.0.backend.as_str()).await {
-            Ok(lista) => Self::exito(&lista),
+            Ok(lista) => Self::exito(&hub, &lista),
             Err(e) => Self::error(e),
         }
     }
@@ -727,7 +738,7 @@ impl AticServer {
             .sessions(params.0.backend.as_ref().map(|b| b.as_str()))
             .await
         {
-            Ok(lista) => Self::exito(&lista),
+            Ok(lista) => Self::exito(&hub, &lista),
             Err(e) => Self::error(e),
         }
     }
@@ -766,7 +777,7 @@ impl AticServer {
             host: self.host.clone(),
         };
         match hub.spawn(&pedido).await {
-            Ok(s) => Self::exito(&s),
+            Ok(s) => Self::exito(&hub, &s),
             Err(e) => Self::error(e),
         }
     }
@@ -796,7 +807,7 @@ impl AticServer {
         };
         let Some(espera_s) = espera_s else {
             return match hub.prompt(&pedido, 0).await {
-                Ok(r) => Self::exito(&r),
+                Ok(r) => Self::exito(&hub, &r),
                 Err(e) => Self::error(e),
             };
         };
@@ -805,7 +816,7 @@ impl AticServer {
         let peer = ctx.peer.clone();
         Self::con_progreso(peer, token, etiqueta, async move {
             match hub.prompt(&pedido, espera_s).await {
-                Ok(r) => Self::exito(&r),
+                Ok(r) => Self::exito(&hub, &r),
                 Err(e) => Self::error(e),
             }
         })
@@ -826,7 +837,7 @@ impl AticServer {
             label: params.0.label.clone(),
         };
         match hub.rename(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -888,7 +899,7 @@ impl AticServer {
         };
         let Some(espera_s) = espera_s else {
             return match hub.delegate(&pedido, 0).await {
-                Ok(r) => Self::exito(&r),
+                Ok(r) => Self::exito(&hub, &r),
                 Err(e) => Self::error(e),
             };
         };
@@ -897,7 +908,7 @@ impl AticServer {
         let peer = ctx.peer.clone();
         Self::con_progreso(peer, token, etiqueta, async move {
             match hub.delegate(&pedido, espera_s).await {
-                Ok(r) => Self::exito(&r),
+                Ok(r) => Self::exito(&hub, &r),
                 Err(e) => Self::error(e),
             }
         })
@@ -928,7 +939,7 @@ impl AticServer {
         let peer = ctx.peer.clone();
         Self::con_progreso(peer, token, etiqueta, async move {
             match hub.wait(&pedido, espera_s).await {
-                Ok(r) => Self::exito(&r),
+                Ok(r) => Self::exito(&hub, &r),
                 Err(e) => Self::error(e),
             }
         })
@@ -956,7 +967,7 @@ impl AticServer {
             from: Some(padre(self.host.as_deref())),
         };
         match hub.permission(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -980,7 +991,7 @@ impl AticServer {
             limit: p.limit,
         };
         match hub.read(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1001,7 +1012,7 @@ impl AticServer {
             session: params.0.session,
         };
         match hub.cancel(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1022,7 +1033,7 @@ impl AticServer {
             session: params.0.session,
         };
         match hub.close(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1043,7 +1054,7 @@ impl AticServer {
             sessions: todas_o_algunas(params.0.sessions),
         };
         match hub.worktrees(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1067,7 +1078,7 @@ impl AticServer {
             resolve_conflicts: p.resolve_conflicts,
         };
         match hub.integrate(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1088,7 +1099,7 @@ impl AticServer {
             parent: params.0.parent,
         };
         match hub.integration_status(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1116,7 +1127,7 @@ impl AticServer {
             force: p.force,
         };
         match hub.discard(&pedido).await {
-            Ok(r) => Self::exito(&r),
+            Ok(r) => Self::exito(&hub, &r),
             Err(e) => Self::error(e),
         }
     }
@@ -1307,6 +1318,35 @@ mod tests {
         assert_eq!(descartar["properties"]["remove_worktree"]["type"], "boolean");
         let integrar = esquema_de(ModoServidor::Delegate, "atic_integrate");
         assert_eq!(integrar["properties"]["resolve_conflicts"]["type"], "boolean");
+    }
+
+    #[test]
+    fn claude_es_alias_de_claude_code_y_no_ensucia_el_esquema() {
+        let pedido: ListarModelos = serde_json::from_value(serde_json::json!({ "backend": "claude" })).unwrap();
+        assert_eq!(pedido.backend.as_str(), "claude-code");
+        let pedido: ListarModelos = serde_json::from_value(serde_json::json!({ "backend": "claude-code" })).unwrap();
+        assert_eq!(pedido.backend.as_str(), "claude-code");
+        let delegado: Delegar = serde_json::from_value(serde_json::json!({ "text": "hola", "backend": "claude" })).unwrap();
+        assert_eq!(delegado.backend.map(|b| b.as_str()), Some("claude-code"));
+        // El esquema sigue publicando solo `claude-code`: el alias va solo en la deserialización.
+        let modelos = esquema_de(ModoServidor::Delegate, "atic_list_models");
+        assert_eq!(modelos["properties"]["backend"]["enum"], serde_json::json!(["claude-code", "codex", "cursor", "opencode", "grok", "antigravity"]));
+        let delegado = esquema_de(ModoServidor::Delegate, "atic_delegate");
+        assert_eq!(
+            delegado["properties"]["backend"]["enum"],
+            serde_json::json!(["auto", "claude-code", "codex", "cursor", "opencode", "grok", "antigravity"])
+        );
+    }
+
+    #[test]
+    fn el_aviso_solo_aparece_si_se_perdio_la_conexion() {
+        let valor = serde_json::json!({ "session": "s1", "status": "running" });
+        let con = con_aviso(&valor, Some("se perdió")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&con).unwrap()["warning"], "se perdió");
+        let sin = con_aviso(&valor, None).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&sin).unwrap().get("warning").is_none());
+        // Lo que no es un objeto viaja tal cual, sin `warning`.
+        assert_eq!(con_aviso(&vec!["s1"], Some("se perdió")).unwrap(), r#"["s1"]"#);
     }
 
     #[test]

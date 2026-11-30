@@ -63,8 +63,7 @@ fn hub_con_tokens(validos: &'static [&'static str]) -> (std::path::PathBuf, mpsc
     (ruta, pedidos)
 }
 
-async fn cancelar() -> Result<atic_mcp::payload::Cancelling, atic_mcp::hub_client::HubFallo> {
-    let hub = atic_mcp::hub_client::locate().await.expect("el hub falso respira");
+async fn cancelar(hub: &atic_mcp::hub_client::Hub) -> Result<atic_mcp::payload::Cancelling, atic_mcp::hub_client::HubFallo> {
     hub.cancel(&atic_mcp::payload::CancelRequest { session: "s1".into() }).await
 }
 
@@ -75,20 +74,29 @@ async fn pide_con_el_token_de_la_conversacion_y_cae_al_de_hub_json() {
     let (hub_json, pedidos) = hub_con_tokens(&[COMPARTIDO, "de-sesion"]);
     std::env::set_var("ATIC_HUB_JSON", &hub_json);
     std::env::set_var("ATIC_HUB_TOKEN", "de-sesion");
-    cancelar().await.expect("cancela");
+    let hub = atic_mcp::hub_client::locate().await.expect("el hub falso respira");
+    assert!(!hub.respaldo_usado());
+    cancelar(&hub).await.expect("cancela");
+    assert!(!hub.respaldo_usado(), "sin 401 no hay respaldo");
+    assert!(hub.aviso().is_none());
     assert_eq!(pedidos.try_iter().collect::<Vec<_>>(), [("/v1/cancel".to_string(), "de-sesion".to_string())]);
 
     // Atic se reinició y ya no lo conoce: se repite con el de `hub.json`.
     let (hub_json, pedidos) = hub_con_tokens(&[COMPARTIDO]);
     std::env::set_var("ATIC_HUB_JSON", &hub_json);
     std::env::set_var("ATIC_HUB_TOKEN", "viejo");
-    cancelar().await.expect("cancela con el de respaldo");
+    let hub = atic_mcp::hub_client::locate().await.expect("el hub falso respira");
+    cancelar(&hub).await.expect("cancela con el de respaldo");
+    assert!(hub.respaldo_usado(), "el 401 con respaldo marca la conexión perdida");
+    assert_eq!(hub.aviso(), Some(atic_mcp::hub_client::AVISO_CONEXION));
     let tokens: Vec<String> = pedidos.try_iter().map(|(_, token)| token).collect();
     assert_eq!(tokens, ["viejo", COMPARTIDO]);
 
     // Fuera de Atic Code no hay token de conversación: va el de `hub.json`.
     std::env::remove_var("ATIC_HUB_TOKEN");
-    cancelar().await.expect("cancela desde fuera");
+    let hub = atic_mcp::hub_client::locate().await.expect("el hub falso respira");
+    cancelar(&hub).await.expect("cancela desde fuera");
+    assert!(!hub.respaldo_usado(), "sin token de sesión no hay respaldo que usar");
     let tokens: Vec<String> = pedidos.try_iter().map(|(_, token)| token).collect();
     assert_eq!(tokens, [COMPARTIDO]);
 }
