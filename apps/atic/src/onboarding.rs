@@ -46,12 +46,16 @@ const GREEN: u32 = crate::theme::GREEN;
 const RING_R: f32 = 165.0;
 const RING_BOX: (f32, f32) = (440.0, 400.0);
 const TICK: Duration = Duration::from_millis(250);
+/// Cada cuánto se vuelve a detectar proveedores mientras el paso Agentes está a
+/// la vista (además de al volver el foco a la ventana).
+const AGENTS_TICK: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
     Hola,
     Permisos,
     Voz,
+    Agentes,
     Herramientas,
     Autonomia,
     Tour,
@@ -60,9 +64,9 @@ enum Step {
 
 fn steps() -> &'static [Step] {
     if cfg!(target_os = "macos") {
-        &[Step::Hola, Step::Permisos, Step::Voz, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
+        &[Step::Hola, Step::Permisos, Step::Voz, Step::Agentes, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
     } else {
-        &[Step::Hola, Step::Voz, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
+        &[Step::Hola, Step::Voz, Step::Agentes, Step::Herramientas, Step::Autonomia, Step::Tour, Step::Listo]
     }
 }
 
@@ -71,6 +75,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Hola => t("pill.onboarding.steps.hola"),
         Step::Permisos => t("pill.onboarding.steps.permissions"),
         Step::Voz => t("pill.onboarding.steps.voice"),
+        Step::Agentes => t("pill.onboarding.steps.agents"),
         Step::Herramientas => t("pill.onboarding.steps.tools"),
         Step::Autonomia => t("pill.onboarding.steps.autonomy"),
         Step::Tour => t("pill.onboarding.steps.tour"),
@@ -1246,6 +1251,40 @@ fn open_at(only: Option<Step>, cx: &mut App) {
     }
 }
 
+/// Lo detectado para un proveedor en el paso Agentes.
+#[derive(Clone)]
+struct AgentStatus {
+    cli: &'static str,
+    report: crate::code::agent_setup::Report,
+}
+
+/// Basta un proveedor conectado para seguir: no tiene que ser Claude.
+fn any_connected(status: &[AgentStatus]) -> bool {
+    use crate::code::agent_setup as setup;
+    status.iter().any(|s| setup::provider_connected(s.report.cli, s.report.signed_in))
+}
+
+/// Conecta un proveedor desde el onboarding: deja el comando (o la pestaña) encargado
+/// y abre Atic Code, donde corre a la vista en su terminal integrada.
+fn open_provider_in_code(cli: &'static str, action: crate::code::agent_setup::ProviderAction) {
+    use crate::code::agent_setup as setup;
+    match action {
+        setup::ProviderAction::Install => setup::goto_agents_tab(),
+        setup::ProviderAction::SignIn | setup::ProviderAction::Open => {
+            let name = crate::agents::AGENTS.iter().find(|a| a.cli == cli).map(|a| a.name).unwrap_or(cli);
+            if let Some(line) = setup::connect_command_resolved(cli) {
+                setup::queue_terminal(line, tf("pill.code.agentDetails.loginTitle", &[("name", &name)]));
+            } else {
+                setup::goto_agents_tab();
+            }
+        }
+        setup::ProviderAction::Ready => {}
+    }
+}
+
+/// Un botón por proveedor (el catálogo no cambia en caliente).
+const AGENT_IDS: [&str; 6] = ["onb-agent-0", "onb-agent-1", "onb-agent-2", "onb-agent-3", "onb-agent-4", "onb-agent-5"];
+
 /// El motor de voz e IA que se elige.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Engine {
@@ -1359,6 +1398,12 @@ pub struct Onboarding {
     tools: Vec<usize>,
     /// La pestaña de abajo en Herramientas: «En «Más»» en vez de «En la pill».
     tab_more: bool,
+    /// Lo detectado para cada proveedor (paso Agentes) y cuándo se miró.
+    agents: Vec<AgentStatus>,
+    agents_at: Option<Instant>,
+    agents_checking: bool,
+    /// La ventana estaba activa en el tick anterior (volver el foco re-mira).
+    was_active: bool,
     /// En el paso del tour: ya se tocó «Empezar el tutorial» (antes se explica
     /// cómo funciona, y el ejemplo no aparece sin aviso).
     tour_started: bool,
@@ -1463,6 +1508,10 @@ impl Onboarding {
             // Repitiendo la bienvenida, parte con la tira que ya tienes.
             tools: if pill_tools::configured() { pill_tools::load().ring } else { Vec::new() },
             tab_more: false,
+            agents: Vec::new(),
+            agents_at: None,
+            agents_checking: false,
+            was_active: true,
             tour_started: false,
             ring_at: Rc::default(),
             cursor: None,
@@ -1626,7 +1675,20 @@ impl Onboarding {
         }
         #[cfg(target_os = "macos")]
         self.follow_settings(window);
-        let _ = window;
+        // Paso Agentes: la lista se pone al día sola, cada pocos segundos y al volver el
+        // foco a la ventana, sin cerrar ni reabrir nada. La detección corre en segundo
+        // plano (lanza procesos) y el tick solo anota lo que cambió.
+        let active = window.is_window_active();
+        if self.step == Step::Agentes {
+            if active && !self.was_active {
+                self.agents_at = None;
+            }
+            let stale = self.agents_at.is_none_or(|at| at.elapsed() >= AGENTS_TICK);
+            if active && stale && !self.agents_checking {
+                self.refresh_agents(cx);
+            }
+        }
+        self.was_active = active;
         // Cada aviso rehace la ventana entera: solo si cambió algo de afuera que se
         // muestra, y por si algo no está en `outside_key`, una vez por segundo.
         let key = self.outside_key();
@@ -1645,7 +1707,9 @@ impl Onboarding {
         let granted: Vec<State> = Permission::ALL.iter().map(|p| permissions::state(*p)).collect();
         #[cfg(not(target_os = "macos"))]
         let granted: Vec<()> = Vec::new();
-        format!("{:?}", (TOUR.load(Ordering::Relaxed), guide, cheer, granted, crate::local_stt::state()))
+        let agents: Vec<(&str, bool, Option<bool>)> =
+            self.agents.iter().map(|s| (s.cli, s.report.cli, s.report.signed_in)).collect();
+        format!("{:?}", (TOUR.load(Ordering::Relaxed), guide, cheer, granted, crate::local_stt::state(), agents, self.agents_checking))
     }
 
     /// Termina: no se vuelve a abrir sola, ni la pantalla de permisos por lo
@@ -2522,6 +2586,143 @@ impl Onboarding {
             .into_any_element()
     }
 
+    /// Paso Agentes: todos los proveedores con su estado y su acción principal.
+    /// Con uno solo conectado basta para seguir; no tiene que ser Claude.
+    fn agents(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::code::agent_setup as setup;
+        let loading = self.agents_at.is_none();
+        let connected =
+            self.agents.iter().filter(|s| setup::provider_connected(s.report.cli, s.report.signed_in)).count();
+        let list = crate::agents::AGENTS.iter().enumerate().fold(card(), |list, (index, agent)| {
+            let status = self.agents.iter().find(|s| s.cli == agent.cli);
+            let action = status
+                .map(|s| setup::provider_action(agent.cli, s.report.cli, s.report.signed_in))
+                .unwrap_or(setup::ProviderAction::Install);
+            let (state, color): (SharedString, u32) = if loading {
+                (t("pill.onboarding.agents.checking").into(), MUTED)
+            } else if let Some(short) = status.and_then(|s| setup::missing_status(agent.cli, Some(&s.report))) {
+                (short.into(), AMBER)
+            } else {
+                match action {
+                    setup::ProviderAction::Install => (t("pill.onboarding.agents.statusNotInstalled").into(), MUTED),
+                    setup::ProviderAction::SignIn => (t("pill.onboarding.agents.statusNoSession").into(), AMBER),
+                    setup::ProviderAction::Open => (t("pill.onboarding.agents.statusAgy").into(), AMBER),
+                    setup::ProviderAction::Ready if status.is_some_and(|s| s.report.signed_in == Some(true)) => {
+                        (t("pill.onboarding.agents.statusReady").into(), GREEN)
+                    }
+                    setup::ProviderAction::Ready => (t("pill.onboarding.agents.statusUnknown").into(), MUTED),
+                }
+            };
+            let doing: gpui::AnyElement = match action {
+                setup::ProviderAction::Ready if !loading => div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .type_style(type_scale::BODY_MEDIUM)
+                    .text_color(hsla(GREEN))
+                    .child(check(hsla(GREEN)))
+                    .child(t("pill.onboarding.agents.ready"))
+                    .into_any_element(),
+                _ if loading => div().into_any_element(),
+                _ => {
+                    let label = match action {
+                        setup::ProviderAction::SignIn => t("pill.onboarding.agents.signIn"),
+                        setup::ProviderAction::Open => t("pill.onboarding.agents.open"),
+                        _ => t("pill.onboarding.agents.install"),
+                    };
+                    let cli = agent.cli;
+                    primary(AGENT_IDS[index.min(AGENT_IDS.len() - 1)], label, move |_, _, cx| {
+                        open_provider_in_code(cli, action);
+                        crate::Pill::open_code_from_app(cx);
+                    })
+                }
+            };
+            list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(16.))
+                    .py(px(11.))
+                    .child(svg().path(agent.logo).size(px(22.)).flex_none().text_color(hsla(TEXT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().type_style(type_scale::TITLE_MEDIUM).child(agent.name))
+                            .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(color)).child(state)),
+                    )
+                    .child(doing),
+            )
+        });
+        let note = if loading {
+            t("pill.onboarding.agents.checking").to_string()
+        } else if connected == 0 {
+            t("pill.onboarding.agents.noneHint").to_string()
+        } else {
+            tf("pill.onboarding.agents.connectedNote", &[("count", &connected)])
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(title(t("pill.onboarding.agents.title")))
+            .child(gain(t("pill.onboarding.gain.agents")))
+            .child(lead(t("pill.onboarding.agents.lead")))
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(gpui_m3::corner::M)
+                    .bg(box_bg())
+                    .child(svg().path("icons/code-xml.svg").size(px(16.)).flex_none().text_color(hsla(TEXT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .type_style(type_scale::BODY_MEDIUM)
+                            .text_color(hsla(MUTED))
+                            .child(t("pill.onboarding.agents.terminalHint")),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(footer(
+                Some(self.back_button(cx)),
+                note,
+                self.next_button(if connected > 0 { t("pill.onboarding.continue") } else { t("pill.onboarding.notNow") }, cx),
+            ))
+            .into_any_element()
+    }
+
+    /// Vuelve a detectar los proveedores en segundo plano (lanza procesos): la lista
+    /// se pone al día sola cuando alguien instala o inicia sesión en otra terminal.
+    fn refresh_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agents_checking {
+            return;
+        }
+        self.agents_checking = true;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let found = cx.background_spawn(async move { crate::code::agent_setup::inspect_all() }).await;
+            let _ = view.update(cx, |view, cx| {
+                view.agents_checking = false;
+                view.agents_at = Some(Instant::now());
+                view.agents = found.into_iter().map(|(cli, report)| AgentStatus { cli, report }).collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn herramientas(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let ring_at = self.ring_at.clone();
         let (w, h) = RING_BOX;
@@ -3202,6 +3403,7 @@ impl Render for Onboarding {
             #[cfg(not(target_os = "macos"))]
             Step::Permisos => self.hola(cx),
             Step::Voz => self.voz(window, cx),
+            Step::Agentes => self.agents(cx),
             Step::Herramientas => self.herramientas(window, cx),
             Step::Autonomia => self.autonomy(cx),
             Step::Tour => self.tour(cx),
@@ -3263,6 +3465,35 @@ mod tests {
         assert_eq!(ring, chosen.to_vec());
         // Las que no se eligieron, en orden (Atic Code es la última).
         assert_eq!(more, vec![6, 8, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn agentes_va_entre_voz_y_herramientas() {
+        let all = steps();
+        let pos = |step| all.iter().position(|s| *s == step).unwrap();
+        assert!(pos(Step::Voz) < pos(Step::Agentes));
+        assert!(pos(Step::Agentes) < pos(Step::Herramientas));
+    }
+
+    #[test]
+    fn basta_un_proveedor_conectado_cualquiera() {
+        use crate::code::agent_setup::Report;
+        let estado = |cli: &'static str, installed: bool, signed_in: Option<bool>| AgentStatus {
+            cli,
+            report: Report { cli: installed, signed_in, ..Default::default() },
+        };
+        // Sin nada no se avanza con nota de conectado.
+        assert!(!any_connected(&[]));
+        assert!(!any_connected(&[estado("claude", false, None)]));
+        assert!(!any_connected(&[estado("codex", true, Some(false))]));
+        // Uno solo, el que sea, alcanza: también sin ser Claude.
+        assert!(any_connected(&[estado("codex", true, Some(true))]));
+        assert!(any_connected(&[estado("cursor-agent", true, None)]));
+        assert!(any_connected(&[
+            estado("claude", false, None),
+            estado("codex", true, Some(false)),
+            estado("agy", true, None),
+        ]));
     }
 
     #[test]
