@@ -70,6 +70,28 @@ fn steps() -> &'static [Step] {
     }
 }
 
+/// `PILL_ONBOARDING_STEP=agentes` (o su número, desde 1) abre la bienvenida en ese paso, para
+/// revisarlo con una captura sin recorrer los anteriores. Sin la variable, el primero.
+fn dev_start_step() -> Step {
+    let Ok(wanted) = std::env::var("PILL_ONBOARDING_STEP") else {
+        return Step::Hola;
+    };
+    let wanted = wanted.trim().to_lowercase();
+    if let Ok(number) = wanted.parse::<usize>() {
+        return steps().get(number.saturating_sub(1)).copied().unwrap_or(Step::Hola);
+    }
+    match wanted.as_str() {
+        "permisos" => Step::Permisos,
+        "voz" => Step::Voz,
+        "agentes" => Step::Agentes,
+        "herramientas" => Step::Herramientas,
+        "autonomia" | "autonomía" => Step::Autonomia,
+        "tour" => Step::Tour,
+        "listo" => Step::Listo,
+        _ => Step::Hola,
+    }
+}
+
 fn step_name(step: Step) -> &'static str {
     match step {
         Step::Hola => t("pill.onboarding.steps.hola"),
@@ -1496,7 +1518,7 @@ impl Onboarding {
                 if only == Some(Step::Tour) {
                     TOUR.store(0, Ordering::Relaxed);
                 }
-                only.unwrap_or(Step::Hola)
+                only.unwrap_or_else(dev_start_step)
             },
             only,
             notice: None,
