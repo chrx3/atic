@@ -1121,7 +1121,10 @@ mod tests {
         };
         let mut req = request(&repo, "ocupada");
         req.explicit_worktree = false;
-        let dir = worktree_dir(&repo, &req.child_key).expect("dir administrado en tests");
+        // La carpeta se calcula desde la raíz normalizada del repo, como lo hace `build_blocking`
+        // (en macOS `/var` es `/private/var` y el hash de la carpeta sería otro).
+        let raiz = worktrees::repo_root(&repo).expect("raíz del repo temporal");
+        let dir = worktree_dir(&raiz, &req.child_key).expect("dir administrado en tests");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mio.txt"), "mío\n").unwrap();
         let error = build_blocking(&req).expect_err("destino ocupado es error");

@@ -273,7 +273,9 @@ pub fn view_changes(view: &mut CodeView, work: &ChildWorktree, cx: &mut Context<
 pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
     let repo = work.repo_root.clone();
     let path = work.path.clone();
+    let path_bg = path.clone();
     let scan = cx.background_executor().spawn(async move {
+        let path = path_bg;
         let plan = match super::worktree_env::plan_env(&repo, &path) {
             Ok(plan) => plan,
             Err(error) => return Err(error),
