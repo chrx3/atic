@@ -8,6 +8,8 @@
 //! suyo en `ATIC_HUB_TOKEN`: con ese, el hub sabe qué conversación pide (quién
 //! es el padre, a qué profundidad está) sin fiarse de lo que diga el pedido.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use directories::ProjectDirs;
@@ -19,6 +21,11 @@ use crate::payload::HubError;
 /// Sin Atic Code no hay quién apruebe permisos.
 pub const HUB_MISSING: &str = "Atic Code no está abierto: ábrelo para delegar (sin Atic no hay quién apruebe los permisos del otro agente).";
 
+/// Aviso que lleva el resultado cuando el pedido salió con el token de
+/// `hub.json` porque el hub ya no conocía el de la conversación (Atic se
+/// reinició): se pidió como alguien de fuera.
+pub const AVISO_CONEXION: &str = "Tu conversación perdió la conexión con Atic Code (se reinició): esta llamada se hizo como externa. Un subagente nuevo no cuelga de esta conversación, se abre como conversación suelta en el proyecto activo y su resultado no te despierta. Abre una conversación nueva para delegar normal.";
+
 #[derive(Debug, Clone)]
 pub struct Hub {
     base: String,
@@ -26,6 +33,9 @@ pub struct Hub {
     /// El token de `hub.json`, cuando `token` es el de la conversación: el
     /// respaldo si el hub ya no conoce ese (Atic se reinició).
     compartido: Option<String>,
+    /// Se pone en `true` si un pedido se repitió con el respaldo: desde
+    /// entonces, todo sale como alguien de fuera.
+    respaldo_usado: Arc<AtomicBool>,
     cliente: reqwest::Client,
 }
 
@@ -145,6 +155,7 @@ pub async fn locate() -> Result<Hub, HubFallo> {
         base: format!("http://127.0.0.1:{port}"),
         token,
         compartido,
+        respaldo_usado: Arc::new(AtomicBool::new(false)),
         cliente: cliente().clone(),
     })
 }
@@ -166,12 +177,26 @@ impl Hub {
             .await
             .map_err(|e| HubFallo::Red(e.to_string()))?;
         match &self.compartido {
-            Some(compartido) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => armar(compartido, true)
-                .send()
-                .await
-                .map_err(|e| HubFallo::Red(e.to_string())),
+            Some(compartido) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                self.respaldo_usado.store(true, Ordering::Relaxed);
+                armar(compartido, true)
+                    .send()
+                    .await
+                    .map_err(|e| HubFallo::Red(e.to_string()))
+            }
             _ => Ok(resp),
         }
+    }
+
+    /// ¿Algún pedido ya se repitió con el token de `hub.json`? Desde entonces,
+    /// el hub trata a esta conversación como alguien de fuera.
+    pub fn respaldo_usado(&self) -> bool {
+        self.respaldo_usado.load(Ordering::Relaxed)
+    }
+
+    /// El aviso para el resultado, si se perdió la conexión con Atic Code.
+    pub fn aviso(&self) -> Option<&'static str> {
+        self.respaldo_usado().then_some(AVISO_CONEXION)
     }
 
     async fn get<R: DeserializeOwned>(&self, ruta: &str) -> Result<R, HubFallo> {

@@ -256,6 +256,24 @@ hub lo trata como alguien de fuera y los hijos no quedan bajo su padre ni lo des
 - Probarlo sin PC: `cargo run -p atic-sync --example fake_desktop` publica a Codex como
   subagente de Claude.
 
+## Si tu conversación pierde la conexión
+
+Si la pill se reinicia mientras tu conversación sigue viva en el daemon, tu token
+ante el hub ya no vale: `atic-mcp` repite el pedido con el de `hub.json` y delega
+como alguien de fuera. Eso se nota en dos avisos:
+
+- **En tu resultado**, un campo `warning`: «Tu conversación perdió la conexión con
+  Atic Code (se reinició): esta llamada se hizo como externa…». Mientras lo veas,
+  cada llamada sale como externa.
+- **En la nota del hijo**, si delegaste así: «Se abrió como conversación suelta
+  en «tu proyecto»: no cuelga de ninguna conversación tuya…». Ese hijo aparece
+  como chat suelto en el proyecto activo (que puede ser otro proyecto, con sus
+  worktrees y ramas) y su resultado no te despierta: pídelo con `atic_wait`.
+
+Para delegar normal, abre una conversación nueva (con su token nuevo) y vuelve a
+delegar desde ahí. Además `atic_delegate` acepta `claude` como alias de
+`claude-code`.
+
 ## `cwd` y aislamiento
 
 Un hijo de implementación se aísla aunque el padre pase `cwd`: si es una subcarpeta del proyecto (por ejemplo `apps/web`), el hijo recibe su worktree del repo y arranca en esa misma subcarpeta dentro de él. Una carpeta fuera del proyecto se rechaza antes de tocar ningún repo. Para trabajar directamente en la carpeta, sin worktree, se pide `isolation: "shared"`.

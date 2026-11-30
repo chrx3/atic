@@ -467,6 +467,12 @@ fn acp_mode_as_claude(cli: &str, mode: Option<&str>) -> &'static str {
     }
 }
 
+/// La nota que lleva el resultado cuando el hijo se abrió desde fuera de Atic
+/// Code (o tras perder la conexión): no cuelga de ninguna conversación.
+pub fn nota_externa(nombre: &str) -> String {
+    format!("Se abrió como conversación suelta en «{nombre}»: no cuelga de ninguna conversación tuya (pediste desde fuera de Atic Code, o tu conversación perdió la conexión tras un reinicio).")
+}
+
 /// El techo de lo que se pide desde fuera de Atic Code (con el token de `hub.json`, que lee
 /// cualquier programa del usuario): el modo guardado, pero nunca uno que no pregunta. Así
 /// leer `hub.json` no le sirve a un subagente para saltarse el techo de su padre; si el
@@ -1794,6 +1800,16 @@ impl CodeView {
         notes.extend(overlap_warnings(&self.chats, &self.queued_children, &parent_id, &opts.owns));
         // Con muchos worktrees a la vez, aviso de RAM/disco en el resultado (fase 5).
         notes.extend(super::worktree_env::resource_note(working + waiting));
+        // Pedido desde fuera (o tras perder la conexión): el hijo no cuelga de
+        // ninguna conversación y se abre en el proyecto activo.
+        if external {
+            let nombre = self
+                .workspaces
+                .get(workspace)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| crate::kit::workspaces::short_name(&cwd));
+            notes.push(nota_externa(&nombre));
+        }
         // Lo que vino del predeterminado (no del pedido): si no sirve, se ignora en vez de fallar.
         let wanted_empty = |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or_default().is_empty();
         let model_from_pref = wanted_empty(&request.model) && !eff.model.trim().is_empty();
@@ -3731,6 +3747,13 @@ mod tests {
         assert_eq!(external_id(Some("external:claude-code:123")), "external:claude-code:123");
         assert_eq!(external_id(Some("c2-19a3f")), "external");
         assert_eq!(external_id(Some("  ")), "external");
+    }
+
+    #[test]
+    fn la_nota_externa_dice_donde_quedo_el_hijo() {
+        let note = nota_externa("mi-proyecto");
+        assert!(note.contains("Se abrió como conversación suelta en «mi-proyecto»"), "{note}");
+        assert!(note.contains("no cuelga de ninguna conversación tuya"), "{note}");
     }
 
     #[test]
