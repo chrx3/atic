@@ -2363,7 +2363,7 @@ impl CodeView {
             .iter()
             .filter(|(id, _)| **id != LOOSE)
             .filter(|(_, list)| list.iter().any(|info| info.session_id.as_str() == known))
-            .map(|(id, _)| **id)
+            .map(|(id, _)| *id)
             .collect();
         spaces.sort_unstable();
         spaces.into_iter().find_map(|id| workspaces.get(id).and_then(|w| w.main().cloned()).map(|dir| (id, dir)))
