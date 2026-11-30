@@ -252,3 +252,7 @@ hub lo trata como alguien de fuera y los hijos no quedan bajo su padre ni lo des
   detiene también a los hijos.
 - Probarlo sin PC: `cargo run -p atic-sync --example fake_desktop` publica a Codex como
   subagente de Claude.
+
+## `cwd` y aislamiento
+
+Un hijo de implementación se aísla aunque el padre pase `cwd`: si es una subcarpeta del proyecto (por ejemplo `apps/web`), el hijo recibe su worktree del repo y arranca en esa misma subcarpeta dentro de él. Una carpeta fuera del proyecto se rechaza antes de tocar ningún repo. Para trabajar directamente en la carpeta, sin worktree, se pide `isolation: "shared"`.

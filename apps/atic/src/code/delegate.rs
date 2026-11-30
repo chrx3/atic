@@ -646,6 +646,29 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
 
 /// ¿Puede el hijo trabajar en `dir`? Dentro de una carpeta del proyecto, o en un
 /// worktree del mismo repositorio que una de ellas.
+/// La carpeta que pidió `request.cwd` (relativa a `base`), ya comprobada: existe y, si hay
+/// `roots` (quien delega es una conversación), está dentro del proyecto o es un worktree de
+/// su repo. `None` si no pidió ninguna. Es la misma regla que `create_child_with`, pero
+/// antes de crear el worktree: no se toca el repo de una carpeta que no estaba permitida.
+fn requested_dir(request: &DelegateBody, base: &Path, roots: Option<&[PathBuf]>) -> Result<Option<PathBuf>, HubFault> {
+    let Some(dir) = request.cwd.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map(|dir| base.join(dir)) else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        return Err(bad_request(format!("la carpeta «{}» no existe: créala antes de delegar, o pídelo sin `cwd` para que trabaje en la tuya", dir.display())));
+    }
+    if let Some(roots) = roots {
+        let roots = unique_paths(roots.iter().map(|root| real_path(root)).collect());
+        if !cwd_allowed(&real_path(&dir), &roots) {
+            return Err(bad_request(format!(
+                "la carpeta «{}» está fuera del proyecto de esta conversación: pídelo sin `cwd` para que trabaje en la tuya",
+                dir.display()
+            )));
+        }
+    }
+    Ok(Some(dir))
+}
+
 fn cwd_allowed(dir: &Path, roots: &[PathBuf]) -> bool {
     cwd_within(dir, roots)
         || git_common_dir(dir).is_some_and(|common| roots.iter().any(|root| git_common_dir(root).as_ref() == Some(&common)))
@@ -1274,14 +1297,9 @@ enum IsolatePlan {
     Shared { note: Option<String> },
 }
 
-/// Aislamiento explícito o por defecto según el rol; `cwd` pedido manda
-/// compartido (o error si se pidió worktree a la vez).
-fn plan_isolation(opts: &IsolateOpts, role: Option<&str>, cwd_requested: bool) -> Result<IsolatePlan, HubFault> {
-    if cwd_requested && opts.isolation == Some(Isolation::Worktree) {
-        return Err(bad_request(
-            "pediste `cwd` e `isolation: \"worktree\"` a la vez: el hijo aislado trabaja en su propio worktree; quita `cwd` o pide `isolation: \"shared\"`",
-        ));
-    }
+/// Aislamiento explícito o por defecto según el rol. Un `cwd` dentro del repo no cambia nada:
+/// el hijo aislado arranca en esa misma subcarpeta, pero de su worktree.
+fn plan_isolation(opts: &IsolateOpts, role: Option<&str>) -> Result<IsolatePlan, HubFault> {
     match opts.isolation {
         Some(Isolation::Worktree) => Ok(IsolatePlan::Worktree),
         Some(Isolation::Shared) => {
@@ -1289,7 +1307,7 @@ fn plan_isolation(opts: &IsolateOpts, role: Option<&str>, cwd_requested: bool) -
                 .then(|| "compartes la carpeta con tu padre: coordinen los archivos para no pisarse".to_string());
             Ok(IsolatePlan::Shared { note })
         }
-        None if !cwd_requested && child_worktree::edits_by_default(role) => Ok(IsolatePlan::Worktree),
+        None if child_worktree::edits_by_default(role) => Ok(IsolatePlan::Worktree),
         None => Ok(IsolatePlan::Shared { note: None }),
     }
 }
@@ -1605,7 +1623,8 @@ impl CodeView {
             let Some((_, cwd)) = place else {
                 return Err(bad_request("Atic Code no tiene una carpeta donde abrir la tarea: abre un proyecto"));
             };
-            return Ok((cwd, external_id(request.parent.as_deref())));
+            let dir = requested_dir(request, &cwd, None)?.unwrap_or(cwd);
+            return Ok((dir, external_id(request.parent.as_deref())));
         };
         let depth = chat.delegation.as_ref().map_or(0, |d| d.depth as u64);
         if depth >= MAX_DEPTH {
@@ -1628,7 +1647,12 @@ impl CodeView {
                 ));
             }
         }
-        Ok((chat.cwd.clone(), parent_id))
+        // Un `cwd` pedido (una subcarpeta del proyecto): el hijo se aísla en el repo de esa
+        // carpeta y arranca en la misma subcarpeta de su worktree.
+        let mut roots = vec![chat.cwd.clone()];
+        roots.extend(self.workspaces.get(chat.workspace).into_iter().flat_map(|w| w.folders.iter().cloned()));
+        let dir = requested_dir(request, &chat.cwd, Some(&roots))?.unwrap_or_else(|| chat.cwd.clone());
+        Ok((dir, parent_id))
     }
 
     /// Crea la conversación hija (sin mandarle nada todavía). Va en el espacio y la
@@ -1818,14 +1842,14 @@ impl CodeView {
         // chat; como ya pasó `cwd_allowed`, aquí solo se confirma.
         let mut worktree: Option<ChildWorktree> = None;
         if let Some(built) = prebuilt {
-            if request.cwd.as_deref().map(str::trim).is_some_and(|dir| !dir.is_empty()) {
-                return Err(bad_request(
-                    "pediste `cwd` e `isolation: \"worktree\"` a la vez: el hijo aislado trabaja en su propio worktree; quita `cwd` o pide `isolation: \"shared\"`",
-                ));
-            }
             let path = child_worktree::ensure_managed(&built.child.path)
                 .map_err(|message| HubFault::new("worktree_failed", message))?;
-            cwd = path;
+            // Con `cwd` pedido, arranca en esa misma subcarpeta pero dentro de su worktree.
+            cwd = if built.subdir.as_os_str().is_empty() { path } else { path.join(&built.subdir) };
+            if !cwd.is_dir() {
+                notes.push(format!("«{}» no existe en el commit del que parte su worktree: trabaja en su raíz", built.subdir.display()));
+                cwd = built.child.path.clone();
+            }
             let probe = unique_paths(roots.iter().map(|root| real_path(root)).collect());
             if !cwd_allowed(&real_path(&cwd), &probe) {
                 return Err(HubFault::new("worktree_failed", format!("su worktree «{}» quedó fuera del proyecto: no lo abro a medias", cwd.display())));
@@ -2159,8 +2183,7 @@ impl CodeView {
                 return;
             }
         };
-        let cwd_requested = request.cwd.as_deref().is_some_and(|dir| !dir.trim().is_empty());
-        let plan = match plan_isolation(&opts, request.role.as_deref(), cwd_requested) {
+        let plan = match plan_isolation(&opts, request.role.as_deref()) {
             Ok(plan) => plan,
             Err(fault) => {
                 let _ = reply.send(Err(fault));
@@ -2513,8 +2536,7 @@ impl CodeView {
     fn hub_spawn(&mut self, body: Value, caller: &Caller) -> HubReply {
         let request: DelegateBody = parse(body)?;
         let opts = parse_isolate_opts(&request)?;
-        let cwd_requested = request.cwd.as_deref().is_some_and(|dir| !dir.trim().is_empty());
-        match plan_isolation(&opts, request.role.as_deref(), cwd_requested)? {
+        match plan_isolation(&opts, request.role.as_deref())? {
             IsolatePlan::Shared { .. } => {
                 let (key, _, _) = self.create_child(&request, caller, false)?;
                 Ok(json!({ "session": key }))
@@ -4094,19 +4116,19 @@ mod tests {
 
     #[test]
     fn el_plan_baja_al_worktree_segun_rol_y_pedido() {
-        let por_defecto = |role: Option<&str>| plan_isolation(&cuerpo(DelegateBody::default()), role, false);
+        let por_defecto = |role: Option<&str>| plan_isolation(&cuerpo(DelegateBody::default()), role);
         // Explícito manda, incluso con rol de solo lectura.
         assert!(matches!(
-            plan_isolation(&cuerpo(DelegateBody { isolation: Some("worktree".into()), ..Default::default() }), Some("research"), false),
+            plan_isolation(&cuerpo(DelegateBody { isolation: Some("worktree".into()), ..Default::default() }), Some("research")),
             Ok(IsolatePlan::Worktree)
         ));
         // Compartido explícito con rol que edita: avisa que pisa archivos.
-        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), None, false) {
+        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), None) {
             Ok(IsolatePlan::Shared { note }) => assert!(note.as_ref().is_some_and(|note| note.contains("coordinen")), "{note:?}"),
             otro => panic!("compartido explícito con general avisa: {otro:?}"),
         }
         // Compartido explícito con rol de lectura: sin aviso, es lo suyo.
-        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), Some("review"), false) {
+        match plan_isolation(&cuerpo(DelegateBody { isolation: Some("shared".into()), ..Default::default() }), Some("review")) {
             Ok(IsolatePlan::Shared { note }) => assert!(note.is_none()),
             otro => panic!("compartido explícito con review no avisa: {otro:?}"),
         }
@@ -4114,9 +4136,6 @@ mod tests {
         assert!(matches!(por_defecto(None), Ok(IsolatePlan::Worktree)));
         assert!(matches!(por_defecto(Some("implementation")), Ok(IsolatePlan::Worktree)));
         assert!(matches!(por_defecto(Some("design")), Ok(IsolatePlan::Shared { .. })));
-        // Con `cwd` pedido no se aísla; con worktree explícito a la vez es error.
-        assert!(matches!(plan_isolation(&cuerpo(DelegateBody::default()), None, true), Ok(IsolatePlan::Shared { .. })));
-        assert!(plan_isolation(&cuerpo(DelegateBody { isolation: Some("worktree".into()), ..Default::default() }), None, true).is_err());
     }
 
     #[test]

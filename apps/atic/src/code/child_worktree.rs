@@ -235,6 +235,8 @@ pub struct WorktreeRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeBuilt {
     pub child: ChildWorktree,
+    /// La subcarpeta del repo donde pidió trabajar el padre (`cwd`), vacía si es la raíz.
+    pub subdir: PathBuf,
     /// El padre tenía cambios sin commitear, hay submódulos…: va en el `note`.
     pub notes: Vec<String>,
 }
@@ -309,6 +311,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
         }
     };
     Ok(BuildOutcome::Worktree(WorktreeBuilt {
+        subdir: subdir_of(&req.parent_cwd, &repo),
         child: ChildWorktree {
             repo_root: repo,
             path: creado.path,
@@ -322,6 +325,12 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
         },
         notes,
     }))
+}
+
+/// La carpeta `dir` relativa a la raíz `repo` (vacía si es la raíz o no está dentro).
+pub fn subdir_of(dir: &Path, repo: &Path) -> PathBuf {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    real(dir).strip_prefix(real(repo)).map(Path::to_path_buf).unwrap_or_default()
 }
 
 /// Lo que se cuenta del worktree al terminar el hijo, para su mensaje.
@@ -487,6 +496,18 @@ pub fn prune_orphans(live: &HashSet<String>) -> Vec<(String, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn la_subcarpeta_pedida_se_calcula_respecto_de_la_raiz_del_repo() {
+        let base = std::env::temp_dir().join(format!("atic-subdir-{}", std::process::id()));
+        let web = base.join("apps").join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        assert_eq!(super::subdir_of(&web, &base), std::path::PathBuf::from("apps").join("web"));
+        assert!(super::subdir_of(&base, &base).as_os_str().is_empty());
+        // Fuera del repo: vacía, no inventa una ruta.
+        assert!(super::subdir_of(&std::env::temp_dir(), &web).as_os_str().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
