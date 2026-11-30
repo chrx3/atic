@@ -906,6 +906,9 @@ pub struct CodeView {
     stream_redraw_pending: bool,
     /// El menú abierto y dónde se pidió.
     menu: Option<(Menu, Point<Pixels>)>,
+    /// El selector de «Elegir otro proveedor» de una tarjeta de fallo: qué
+    /// conversación y qué tarjeta lo abrieron (`toggle_failover`).
+    pub(super) failover_open: Option<(String, usize)>,
     /// Lo último que mostraron las capas flotantes, para que salgan animadas.
     menu_last: overlay::Last<(Menu, Point<Pixels>)>,
     session_menu_last: overlay::Last<(sidebar::SessionRef, Point<Pixels>)>,
@@ -1728,6 +1731,7 @@ impl CodeView {
             close_confirm: false,
             closing: false,
             menu: None,
+            failover_open: None,
             menu_last: Default::default(),
             session_menu_last: Default::default(),
             space_menu_last: Default::default(),
@@ -4558,6 +4562,84 @@ impl CodeView {
         cx.notify();
     }
 
+    /// El selector de «Elegir otro proveedor» de una tarjeta de fallo: lo abre
+    /// o lo cierra. Al abrirse se vuelve a mirar en segundo plano (nunca en
+    /// `render`): lo instalado o iniciado fuera aparece sin reiniciar.
+    pub(super) fn toggle_failover(&mut self, key: &str, index: usize, cx: &mut Context<Self>) {
+        if self.failover_open == Some((key.to_string(), index)) {
+            self.failover_open = None;
+        } else {
+            self.failover_open = Some((key.to_string(), index));
+            self.refresh_provider_presence(cx);
+        }
+        cx.notify();
+    }
+
+    /// Seguir con otro proveedor tras un fallo: abre una conversación NUEVA en
+    /// el mismo proyecto (o suelta, como la que falló) con ese agente y le
+    /// manda el mismo mensaje que falló. La anterior queda intacta, con su
+    /// tarjeta de fallo y un aviso de a dónde fue el mensaje.
+    fn failover_to(&mut self, provider: config::Provider, from_key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (workspace, cwd, retry) = match self.chats.iter().find(|c| c.key == from_key) {
+            Some(chat) => (
+                chat.workspace,
+                chat.cwd.clone(),
+                chat.items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        chat::Item::ProviderFailure(card) => card.retry.clone(),
+                        _ => None,
+                    })
+                    .or_else(|| chat.last_user_text()),
+            ),
+            None => return,
+        };
+        // El mismo espacio mientras siga existiendo; si no, suelta.
+        let place = provider_error::failover_workspace(workspace, |id| self.workspaces.get(id).is_some());
+        let (workspace, cwd) = if place == LOOSE && workspace != LOOSE {
+            let Some(dir) = loose_dir() else {
+                self.show_toast(crate::i18n::t("pill.code.mod.noDataFolder"), cx);
+                return;
+            };
+            (LOOSE, dir)
+        } else {
+            if place != LOOSE && self.active_workspace() != Some(place) {
+                self.select_workspace(place, cx);
+            }
+            (place, cwd)
+        };
+        let cli = provider.cli();
+        self.next_agent = cli;
+        self.configs.set_last_agent(cli);
+        if let Some(cli) = cli {
+            self.probe_agent(cli, cx);
+        }
+        let key = self.new_key();
+        let mut fresh = Chat::new(key.clone(), workspace, cwd);
+        fresh.acp = cli;
+        if let Some(draft) = cli.and_then(|cli| self.acp_drafts.get(cli)) {
+            fresh.acp_cfg = draft.clone();
+        }
+        self.chats.push(fresh);
+        self.active = Some(key.clone());
+        self.failover_open = None;
+        self.close_menus(cx);
+        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
+        let name = provider_error::provider_label(provider);
+        // La anterior queda intacta: solo un aviso de a dónde fue el mensaje.
+        if let Some(origin) = self.chats.iter_mut().find(|c| c.key == from_key) {
+            origin.notice(crate::i18n::tf("pill.code.providerError.movedTo", &[("name", &name)]), false);
+        }
+        self.show_toast(crate::i18n::tf("pill.code.providerError.movedTo", &[("name", &name)]), cx);
+        match retry.filter(|text| !text.trim().is_empty()) {
+            Some(text) => self.dispatch_message(key, text, Vec::new(), Vec::new(), cx),
+            None => self.sync_draft(cx),
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     /// Quita de la cola el mensaje `id` (la «×» de su chip).
     fn dequeue(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(key) = self.active.clone() else {
@@ -4912,7 +4994,7 @@ impl CodeView {
             cx.notify();
             return;
         }
-        if self.menu.take().is_some() || self.pop.take().is_some() || self.profile_card.take().is_some() || self.style_menu.take().is_some() || self.perm_split.take().is_some() || self.settings_open {
+        if self.menu.take().is_some() || self.failover_open.take().is_some() || self.pop.take().is_some() || self.profile_card.take().is_some() || self.style_menu.take().is_some() || self.perm_split.take().is_some() || self.settings_open {
             self.settings_open = false;
             self.model_pref_filter.update(cx, |field, cx| field.set_text("", cx));
             self.last_esc = None;

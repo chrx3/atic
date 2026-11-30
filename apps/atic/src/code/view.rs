@@ -3162,9 +3162,12 @@ impl CodeView {
                 FailureAction::Install => button.icon("import").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                     view.start_agent_setup(login_cli, None, window, cx);
                 })),
-                FailureAction::ChooseProvider => button.icon("cpu").on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-                    view.toggle_menu(Menu::Model, event.position(), cx);
-                })),
+                FailureAction::ChooseProvider => {
+                    let failover_key = key.clone();
+                    button.icon("cpu").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        view.toggle_failover(&failover_key, index, cx);
+                    }))
+                }
             }
         };
         let primary = card.primary();
@@ -3172,6 +3175,10 @@ impl CodeView {
         for (n, action) in card.secondaries().into_iter().enumerate() {
             let tag: &'static str = if n == 0 { "pf-second" } else { "pf-third" };
             buttons = buttons.child(action_button(action, tag, false));
+        }
+        // El selector de «Elegir otro proveedor», anclado a la tarjeta.
+        if let Some(menu) = self.failover_menu(&key, index, card, cx) {
+            buttons = buttons.child(menu);
         }
         // «Ver detalles»: el texto técnico plegado, con su etiqueta.
         let details_id = format!("pf-details-{key}-{index}");
@@ -3225,6 +3232,108 @@ impl CodeView {
         } else {
             div().px(px(12.)).py(px(10.)).rounded(px(14.)).border_1().border_color(line()).bg(code_bg()).child(body).into_any_element()
         }
+    }
+
+    /// El selector de «Elegir otro proveedor»: los proveedores listos (sin el
+    /// que falló), anclado a la tarjeta, y «Añadir otro proveedor…» al final,
+    /// que lleva a Ajustes → Agentes. Sin otro listo, solo ese enlace con su
+    /// ayuda. Cada fila mide 48 px, como el botón principal.
+    fn failover_menu(
+        &self,
+        key: &str,
+        index: usize,
+        card: &super::provider_error::ProviderFailureCard,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.failover_open.as_ref().is_some_and(|(open_key, open_index)| open_key == key && *open_index == index) {
+            return None;
+        }
+        let failed = super::config::Provider::from_cli(card.agent);
+        let last_used = self.configs.last_agent.as_deref().and_then(super::config::Provider::parse);
+        let options = super::provider_error::failover_options(&self.provider_states(cx), failed, last_used);
+        let mut list = div().flex().flex_col().gap(px(2.));
+        if options.is_empty() {
+            list = list.child(
+                div().px(px(10.)).pt(px(4.)).text_size(px(12.5)).text_color(muted()).child(crate::i18n::t("pill.code.providerError.failoverEmpty")),
+            );
+        }
+        for (n, provider) in options.iter().enumerate() {
+            let dest = *provider;
+            let label = super::provider_error::provider_label(dest).to_string();
+            let logo = dest
+                .cli()
+                .and_then(super::delegate::agent_logo)
+                .map(|path| svg().path(path).size(px(18.)).flex_none().text_color(fg()).into_any_element());
+            let target_key = key.to_string();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pf-failover-{key}-{index}-{n}")))
+                    .h(px(48.))
+                    .px(px(10.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover_bg()))
+                    .children(logo)
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(fg()).child(label))
+                    .child(svg().path("icons/chevron-right.svg").size(px(14.)).text_color(muted()))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.failover_to(dest, &target_key, window, cx);
+                    })),
+            );
+        }
+        let add_id = SharedString::from(format!("pf-failover-add-{key}-{index}"));
+        list = list.child(
+            div()
+                .id(add_id)
+                .h(px(48.))
+                .px(px(10.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .hover(|style| style.bg(hover_bg()))
+                .child(svg().path("icons/plus.svg").size(px(16.)).text_color(accent()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(accent())
+                        .child(crate::i18n::t("pill.code.providerError.failoverAdd")),
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.failover_open = None;
+                    view.open_settings_at("agents", None, cx);
+                })),
+        );
+        Some(
+            div()
+                .mt(px(4.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(line())
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(6.))
+                        .pb(px(2.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted())
+                        .child(crate::i18n::t("pill.code.providerError.failoverTitle")),
+                )
+                .child(list)
+                .into_any_element(),
+        )
     }
 
     fn other_item(&self, chat: &super::Chat, index: usize, item: &Item, fresh: bool, cx: &mut Context<Self>) -> AnyElement {
