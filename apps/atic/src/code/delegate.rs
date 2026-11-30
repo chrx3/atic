@@ -1444,10 +1444,11 @@ impl CodeView {
             return;
         }
         tracing::info!(count = orphans.len(), "atic code: worktrees huérfanos de subagentes");
-        let names =
-            orphans.iter().take(3).map(|(key, path)| format!("{key} en {}", path.display())).collect::<Vec<_>>().join("; ");
-        let more = if orphans.len() > 3 { format!(" y {} más", orphans.len() - 3) } else { String::new() };
-        self.show_toast(format!("Quedaron {} worktrees de subagentes sin hijo ({names}{more}): consérvalos o bórralos a mano", orphans.len()), cx);
+        // El aviso es corto: la lista con rutas va al log, no a la pantalla.
+        for (key, path) in &orphans {
+            tracing::info!(child = %key, path = %path.display(), "atic code: worktree huérfano");
+        }
+        self.show_toast_for(tf("pill.code.worktree.orphans", &[("n", &orphans.len().to_string())]), 7000, cx);
     }
 
     fn hub_agents(&self) -> Value {

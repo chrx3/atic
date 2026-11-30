@@ -1962,7 +1962,8 @@ impl CodeView {
     pub(super) fn show_toast_for(&mut self, text: impl Into<SharedString>, millis: u64, cx: &mut Context<Self>) {
         self.toast_gen += 1;
         let generation = self.toast_gen;
-        self.toast = Some(text.into());
+        // El aviso es de una línea y no se achica: un texto largo se salía de la ventana.
+        self.toast = Some(clip_toast(&text.into()).into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(millis)).await;
@@ -2030,5 +2031,37 @@ mod tests {
         assert!(export_markdown("Mi chat", "Codex", &items).contains("## Codex\n\nListo."));
         let long = export_markdown("t", "Claude", &[tool("Write", json!({ "content": "x".repeat(500) }))]);
         assert!(long.lines().nth(2).unwrap().chars().count() < 230);
+    }
+}
+
+/// Un aviso cabe en una línea: sin saltos de línea y con un tope de caracteres (con «…» al cortar).
+const TOAST_MAX_CHARS: usize = 120;
+
+fn clip_toast(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= TOAST_MAX_CHARS {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(TOAST_MAX_CHARS - 1).collect();
+    // Corta en el último espacio si queda cerca, para no partir una palabra.
+    let end = cut.rfind(' ').filter(|at| *at > TOAST_MAX_CHARS * 2 / 3).unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+
+    #[test]
+    fn un_aviso_largo_se_corta_en_una_linea() {
+        assert_eq!(clip_toast("Listo"), "Listo");
+        assert_eq!(clip_toast("uno\n dos   tres"), "uno dos tres");
+        let largo = "palabra ".repeat(60);
+        let corto = clip_toast(&largo);
+        assert!(corto.chars().count() <= TOAST_MAX_CHARS, "{}", corto.chars().count());
+        assert!(corto.ends_with('…'));
+        assert!(!corto.contains('\n'));
+        // Sin espacios: corta igual.
+        assert!(clip_toast(&"x".repeat(500)).chars().count() <= TOAST_MAX_CHARS);
     }
 }

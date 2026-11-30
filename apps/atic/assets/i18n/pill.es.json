@@ -1937,6 +1937,7 @@
  "pill.code.worktree.discardKept": "No se borró nada: {reason}",
  "pill.code.worktree.discardYes": "Sí, descartar",
  "pill.code.worktree.discarded": "Su worktree se borró (rama {branch})",
+ "pill.code.worktree.orphans": "Quedaron {n} carpetas de subagentes sin conversación: están en «worktrees», dentro de los datos de Atic.",
  "pill.code.worktree.manyFiles": "{n} archivos",
  "pill.code.worktree.merge": "Fusionar",
  "pill.code.worktree.merging": "Fusionando en la rama de integración…",
