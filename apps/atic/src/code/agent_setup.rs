@@ -32,7 +32,7 @@ use crate::i18n::{t as tr, tf};
 const WATCH: Duration = Duration::from_millis(1500);
 const WATCH_FOR: Duration = Duration::from_secs(30 * 60);
 
-const NODE_DOWNLOAD: &str = "https://nodejs.org/en/download";
+pub(super) const NODE_DOWNLOAD: &str = "https://nodejs.org/en/download";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
@@ -84,6 +84,8 @@ pub(super) struct Run {
     /// El CLI se instaló en esta pasada: se pide la sesión aunque no se sepa si falta.
     installed_cli: bool,
     started: Instant,
+    /// La pestaña donde corre: al terminar bien se retitula a «Terminal».
+    tab: Option<u64>,
 }
 
 /// Un paso que terminó sin quedar listo.
@@ -170,6 +172,50 @@ pub(crate) fn provider_action(cli: &str, installed: bool, signed_in: Option<bool
 /// confirmada como ausente. Vale cualquiera, no tiene que ser Claude.
 pub(crate) fn provider_connected(installed: bool, signed_in: Option<bool>) -> bool {
     installed && signed_in != Some(false)
+}
+
+// --- La ayuda para entrar -----------------------------------------------------------------
+
+/// Cómo entrar con cada proveedor, en palabras llanas: lo que la tarjeta enseña al pedir
+/// la sesión. Las claves viven en `pill.es.json`/`pill.en.json` (español e inglés).
+pub(super) struct LoginHelp {
+    /// Los pasos, en orden (se ven numerados).
+    pub steps: &'static [&'static str],
+    /// Una frase de cierre (la tarjeta se actualiza sola, Atic no ve la clave…).
+    pub note: &'static str,
+}
+
+/// La ayuda de cada proveedor: qué va a pasar al tocar «Iniciar sesión». Pura: los seis
+/// tienen la suya (ver prueba).
+pub(super) fn login_help(cli: &str) -> Option<LoginHelp> {
+    Some(match cli {
+        "claude" => LoginHelp {
+            steps: &["pill.code.setup.help.claude.1", "pill.code.setup.help.claude.2"],
+            note: "pill.code.setup.help.claude.note",
+        },
+        "codex" => LoginHelp {
+            steps: &["pill.code.setup.help.codex.1", "pill.code.setup.help.codex.2"],
+            note: "pill.code.setup.help.codex.note",
+        },
+        "opencode" => LoginHelp {
+            steps: &["pill.code.setup.help.opencode.1", "pill.code.setup.help.opencode.2"],
+            note: "pill.code.setup.help.opencode.note",
+        },
+        // Sin comando de sesión: al abrirlo pide entrar con Google.
+        "agy" => LoginHelp {
+            steps: &["pill.code.setup.help.agy.1", "pill.code.setup.help.agy.2", "pill.code.setup.help.agy.3"],
+            note: "pill.code.setup.help.agy.note",
+        },
+        "cursor-agent" => LoginHelp {
+            steps: &["pill.code.setup.help.cursor-agent.1", "pill.code.setup.help.cursor-agent.2"],
+            note: "pill.code.setup.help.cursor-agent.note",
+        },
+        "grok" => LoginHelp {
+            steps: &["pill.code.setup.help.grok.1", "pill.code.setup.help.grok.2"],
+            note: "pill.code.setup.help.grok.note",
+        },
+        _ => return None,
+    })
 }
 
 /// Los agentes que pasaron de no instalados a instalados desde la última vez que se
@@ -590,7 +636,13 @@ impl CodeView {
         self.settings_open = false;
         let home = crate::paths::home().map(std::ffi::OsString::from).map(PathBuf::from);
         self.run_in_terminal(line, &title, home, window, cx);
-        self.setup_run = Some(Run { agent: cli, step, marker, all, installed_cli, started: Instant::now() });
+        // La pestaña que se abrió: al terminar bien se retitula a «Terminal».
+        let tab = self.terminals.read(cx).active_id();
+        if step == Step::SignIn {
+            // Entrando: el sondeo va rápido un rato para detectarlo en el acto.
+            self.setup_login = Some((cli, Instant::now() + super::setup::LOGIN_WATCH_FOR));
+        }
+        self.setup_run = Some(Run { agent: cli, step, marker, all, installed_cli, started: Instant::now(), tab });
         cx.notify();
         self.watch_setup_run(window, cx);
     }
@@ -620,13 +672,18 @@ impl CodeView {
             return;
         };
         let cli = run.agent;
+        let mut report = report;
+        // El comando terminó bien (código 0): el CLI se marca en el acto, sin esperar
+        // al próximo sondeo (la tarjeta cambia sola; ver `setup.rs`).
+        if code == Some(0) && run.step == Step::Cli {
+            report.cli = true;
+        }
         // Sin forma de ver la sesión, vale lo que dijo el comando.
         let ok = match run.step {
             Step::SignIn if report.signed_in.is_none() => code == Some(0),
             step => report.done(step, cli),
         };
         let installed_cli = run.installed_cli || (run.step == Step::Cli && ok);
-        let mut report = report;
         if run.step == Step::SignIn && ok {
             report.signed_in = Some(true);
         }
@@ -643,6 +700,20 @@ impl CodeView {
             self.setup_failed = Some(failed);
             cx.notify();
             return;
+        }
+        // Terminó bien: si instaló el CLI la tarjeta lo celebra en verde, se acaba la
+        // espera rápida de la sesión y la pestaña deja de ser un prompt vacío que
+        // confunde («Preparar: …» → «Terminal»).
+        if run.step == Step::Cli {
+            self.setup_fresh_install = Some(cli);
+        }
+        if run.step == Step::SignIn {
+            self.setup_login = None;
+            self.setup_fresh_install = None;
+        }
+        if let Some(tab) = run.tab {
+            let name = tr("pill.code.setup.terminalTab").to_string();
+            self.terminals.update(cx, |terminals, cx| terminals.rename_tab(tab, &name, cx));
         }
         if run.all {
             if let Some(step) = next_step(&report, cli, installed_cli) {
@@ -969,6 +1040,21 @@ mod tests {
         assert!(became_available(Some(&prev), &["claude", "codex"], &announced).is_empty());
         // Lo desinstalado no cuenta, y el orden es el del catálogo.
         assert_eq!(became_available(Some(&prev), &["opencode", "codex"], &empty), vec!["opencode", "codex"]);
+    }
+
+    #[test]
+    fn cada_proveedor_tiene_su_ayuda_para_entrar() {
+        for cli in ["claude", "codex", "opencode", "agy", "cursor-agent", "grok"] {
+            let help = login_help(cli).unwrap_or_else(|| panic!("sin ayuda: {cli}"));
+            assert!(!help.steps.is_empty(), "{cli}");
+            assert!((2..=3).contains(&help.steps.len()), "{cli}");
+            // Las claves existen de verdad: si falta una, `tr` devuelve la clave tal cual.
+            for step in help.steps {
+                assert_ne!(tr(step), *step, "{cli}");
+            }
+            assert_ne!(tr(help.note), help.note, "{cli}");
+        }
+        assert!(login_help("gemini").is_none());
     }
 
     #[test]

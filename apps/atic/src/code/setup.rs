@@ -1,10 +1,11 @@
 //! «Conecta un proveedor para chatear»: lo que el chat necesita en la máquina, por
 //! proveedor (Node para correrlos, su CLI y su sesión). Si ningún proveedor está listo,
 //! el inicio muestra la tarjeta con una cuadrícula compacta de los seis para elegir
-//! cuál conectar; debajo, el panel de acción del elegido: sus pasos compactos y un
-//! solo botón principal («Instalar lo que falta», «Iniciar sesión», «Abrir» o
-//! «Usar»). Toda celda es el objetivo del clic y ninguna se deshabilita mientras
-//! corre un paso; lo que corre sigue en su terminal y se ve en su celda.
+//! cuál conectar; debajo, el panel de acción del elegido con UN SOLO BOTÓN PRINCIPAL
+//! por estado, siempre con la acción siguiente (`ProviderFlow`): instalar, entrar con
+//! ayuda paso a paso, o empezar a chatear. Toda celda es el objetivo del clic y
+//! ninguna se deshabilita mientras corre un paso; lo que corre se sigue en su panel
+//! con «Ver la terminal».
 //!
 //! Basta un proveedor conectado: no tiene que ser Claude. La primera revisión elige
 //! con qué agente parte una conversación nueva: el último que se usó o, si Claude no
@@ -23,6 +24,11 @@ use gpui_m3::interaction::keyboard_focus;
 /// Cada cuánto se revisa mientras un paso corre en la terminal, y hasta cuándo.
 const POLL: Duration = Duration::from_secs(3);
 const POLL_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// Cada cuánto se revisa mientras un inicio de sesión está en curso, y hasta cuándo:
+/// rápido un rato para detectarlo en el acto, luego al ritmo normal.
+pub(super) const LOGIN_POLL: Duration = Duration::from_secs(2);
+pub(super) const LOGIN_WATCH_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// Lo que hay en la máquina.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -152,6 +158,101 @@ pub(super) fn setup_panel_for(cli: &'static str, installed: bool, signed_in: Opt
     }
 }
 
+/// El recorrido INSTALAR → INICIAR SESIÓN → LISTO de un proveedor en la tarjeta:
+/// un solo botón principal por estado, siempre con la acción siguiente. Pura.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProviderFlow {
+    /// Sin instalar: «Instalar <nombre>».
+    NotInstalled,
+    /// Instalando: progreso con «Ver la terminal».
+    Installing,
+    /// Terminó con error: qué pasó, «Reintentar» y «Ver la terminal».
+    InstallFailed,
+    /// Instalado sin sesión: ayuda paso a paso e «Iniciar sesión».
+    NeedsLogin,
+    /// Entrando: ayuda contextual con «Ver la terminal».
+    LoggingIn,
+    /// Con sesión: «Listo» y «Empezar a chatear».
+    Ready,
+}
+
+/// Lo que le puede pasar al recorrido. Pura.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProviderEvent {
+    StartInstall,
+    InstallOk,
+    InstallErr,
+    StartLogin,
+    LoginDetected,
+    LoginTimeout,
+    Recheck,
+}
+
+/// El estado siguiente. Lo que no avanza (mirar de nuevo, repetir un aviso) deja igual.
+pub(super) fn next_flow(flow: ProviderFlow, event: ProviderEvent) -> ProviderFlow {
+    use ProviderEvent as E;
+    use ProviderFlow as F;
+    match (flow, event) {
+        (F::NotInstalled, E::StartInstall) | (F::InstallFailed, E::StartInstall) => F::Installing,
+        (F::Installing, E::InstallOk) => F::NeedsLogin,
+        (F::Installing, E::InstallErr) => F::InstallFailed,
+        (F::NeedsLogin, E::StartLogin) | (F::LoggingIn, E::StartLogin) => F::LoggingIn,
+        (F::NeedsLogin, E::LoginDetected) | (F::LoggingIn, E::LoginDetected) => F::Ready,
+        (F::LoggingIn, E::LoginTimeout) => F::NeedsLogin,
+        (F::Ready, E::StartInstall) => F::Installing,
+        (F::Ready, E::StartLogin) => F::LoggingIn,
+        _ => flow,
+    }
+}
+
+/// En qué punto del recorrido va un proveedor, según lo detectado y lo que corre.
+/// La cuota se mira aparte (`SetupPanel::NoQuota`); el inicio de sesión en curso
+/// (`login_watch`: se abrió la terminal para entrar) cuenta como entrando aunque el
+/// paso no corra como tal (Antigravity se abre, no corre un comando).
+pub(super) fn flow_for(
+    cli: &'static str,
+    installed: bool,
+    signed_in: Option<bool>,
+    running: Option<agent_setup::Step>,
+    failed: Option<agent_setup::Step>,
+    login_watch: bool,
+) -> ProviderFlow {
+    use agent_setup::Step as S;
+    use ProviderFlow as F;
+    match running {
+        Some(S::Node) | Some(S::Cli) => return F::Installing,
+        Some(S::SignIn) => return F::LoggingIn,
+        None => {}
+    }
+    if matches!(failed, Some(S::Node) | Some(S::Cli)) {
+        return F::InstallFailed;
+    }
+    if !installed {
+        return F::NotInstalled;
+    }
+    // Entrar falló: se enseña el error, no se finge que sigue entrando.
+    if login_watch && failed.is_none() {
+        return F::LoggingIn;
+    }
+    if signed_in == Some(false) || (cli == "agy" && signed_in != Some(true)) {
+        return F::NeedsLogin;
+    }
+    F::Ready
+}
+
+impl CodeView {
+    /// Empieza a esperar el inicio de sesión: la tarjeta enseña la ayuda y el sondeo
+    /// va rápido un rato para detectarlo en el acto.
+    pub(super) fn begin_login_watch(&mut self, cli: &'static str) {
+        self.setup_login = Some((cli, Instant::now() + LOGIN_WATCH_FOR));
+    }
+
+    /// Si hay un inicio de sesión en curso (para el sondeo rápido).
+    pub(super) fn login_watching(&self) -> bool {
+        self.setup_login.is_some_and(|(_, until)| Instant::now() < until)
+    }
+}
+
 /// De quién es el panel de acción: el elegido manda; sin elegido, un paso que corre
 /// o que falló; sin nada no hay panel. Pura: sin elegido no hay acción.
 pub(super) fn setup_panel_target(
@@ -166,16 +267,6 @@ pub(super) fn setup_panel_target(
 /// no, ninguno (no se asume ninguno). Pura.
 pub(super) fn setup_preselect(ready: &[&'static str]) -> Option<&'static str> {
     if ready.len() == 1 { Some(ready[0]) } else { None }
-}
-
-/// El botón principal se deshabilita solo si ese mismo proveedor ya tiene un paso
-/// corriendo: lo que corre en otro no impide actuar. «Usar» no corre pasos y nunca
-/// se deshabilita por eso. Pura.
-pub(super) fn setup_primary_disabled(panel: SetupPanel, own_run: bool) -> bool {
-    match panel {
-        SetupPanel::Ready | SetupPanel::NoQuota => false,
-        SetupPanel::Install | SetupPanel::SignIn | SetupPanel::Open => own_run,
-    }
 }
 
 /// Los pasos que le faltan al proveedor, en orden. La sesión sin dato cuenta como
@@ -193,7 +284,9 @@ pub(super) fn any_provider_connected(checks: &[(bool, Option<bool>)]) -> bool {
 
 impl CodeView {
     /// Revisa en segundo plano. Con `poll`, sigue revisando mientras falte algo (un
-    /// paso corriendo en la terminal), hasta `POLL_FOR`.
+    /// paso corriendo en la terminal), hasta `POLL_FOR`. Con un inicio de sesión en
+    /// curso (`begin_login_watch`), revisa rápido (`LOGIN_POLL`) hasta
+    /// `LOGIN_WATCH_FOR` para detectarlo en el acto y vuelve al ritmo normal después.
     pub(super) fn load_setup(&mut self, poll: bool, cx: &mut Context<Self>) {
         if poll {
             self.setup_poll_until = Some(Instant::now() + POLL_FOR);
@@ -205,6 +298,8 @@ impl CodeView {
         // Los pasos de Claude y, si se eligió otro, los de ese agente (`agent_setup.rs`).
         let acp = self.current_agent();
         cx.spawn(async move |this, cx| loop {
+            // El inicio de sesión en curso se revisa con su sesión, vaya en el agente que vaya.
+            let watch = this.update(cx, |view, _| view.setup_login).unwrap_or(None);
             let (found, claude, others, reports) = cx
                 .background_spawn(async move {
                     let (found, claude, others) = check();
@@ -212,10 +307,13 @@ impl CodeView {
                     if let Some(cli) = acp {
                         reports.push((cli, agent_setup::inspect(cli, true)));
                     }
+                    if let Some((cli, _)) = watch.filter(|(cli, _)| Some(*cli) != acp && *cli != "claude") {
+                        reports.push((cli, agent_setup::inspect(cli, true)));
+                    }
                     (found, claude, others, reports)
                 })
                 .await;
-            let again = this
+            let (again, fast) = this
                 .update(cx, |view, cx| {
                     view.setup_checking = false;
                     for (cli, mut report) in reports {
@@ -237,20 +335,34 @@ impl CodeView {
                         view.setup = Some(found);
                         cx.notify();
                     }
+                    // Inicio de sesión en curso: detectado (`LoginDetected`, la tarjeta
+                    // se actualiza sola) o vencido (`LoginTimeout`, al ritmo normal).
+                    if let Some((cli, until)) = view.setup_login {
+                        let signed = view.setup_reports.get(cli).and_then(|report| report.signed_in);
+                        if signed == Some(true) {
+                            view.setup_login = None;
+                            view.setup_fresh_install = None;
+                            cx.notify();
+                        } else if Instant::now() >= until {
+                            view.setup_login = None;
+                            cx.notify();
+                        }
+                    }
                     let polling = view.setup_poll_until.is_some_and(|until| Instant::now() < until);
-                    let again = polling && !found.ready();
+                    let watching = view.setup_login.is_some();
+                    let again = (polling && !found.ready()) || watching;
                     if again {
                         view.setup_checking = true;
                     } else {
                         view.setup_poll_until = None;
                     }
-                    again
+                    (again, watching)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false));
             if !again {
                 break;
             }
-            cx.background_executor().timer(POLL).await;
+            cx.background_executor().timer(if fast { LOGIN_POLL } else { POLL }).await;
         })
         .detach();
     }
@@ -280,6 +392,9 @@ impl CodeView {
     fn choose_setup_provider(&mut self, cli: &'static str, cx: &mut Context<Self>) {
         if self.setup_failed.as_ref().is_some_and(|failed| failed.agent != cli) {
             self.setup_failed = None;
+        }
+        if self.setup_fresh_install.is_some_and(|fresh| fresh != cli) {
+            self.setup_fresh_install = None;
         }
         self.setup_selected = Some(cli);
         self.choose_agent(if cli == "claude" { None } else { Some(cli) }, cx);
@@ -496,80 +611,118 @@ impl CodeView {
         Some(card.into_any_element())
     }
 
-    /// El panel de acción del proveedor elegido: título con el botón principal a la
-    /// derecha y, si le falta algo, sus pasos en una lista compacta. Con un paso suyo
-    /// corriendo o fallado, los pasos completos (con su estado, su error y su reintento).
+    /// El botón secundario «Ver la terminal»: el paso corre ahí a la vista.
+    fn setup_view_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
+        gpui_m3::Button::new("setup-terminal", tr("pill.code.setup.viewTerminal"))
+            .text()
+            .size(gpui_m3::ButtonSize::Small)
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                view.terminals.update(cx, |terminals, cx| terminals.show(window, cx));
+            }))
+            .into_any_element()
+    }
+
+    /// El panel de acción del proveedor elegido: UN SOLO BOTÓN PRINCIPAL por estado,
+    /// siempre con la acción siguiente (ver `flow_for`). Sin instalar enseña lo que
+    /// falta; al pedir la sesión, la ayuda paso a paso; al terminar, el éxito en verde.
     fn setup_action_panel(&self, cli: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let t = t();
-        let (installed, signed_in) = self.setup_row_state(cli);
-        let quota_ok = !self.migrate_quota_hit(cli, cx).0;
-        let panel = setup_panel_for(cli, installed, signed_in, quota_ok);
-        let own_run = self.setup_run.as_ref().is_some_and(|run| run.agent == cli);
-        let failed_here = self.setup_failed.as_ref().is_some_and(|failed| failed.agent == cli);
-        if own_run || failed_here {
-            if let Some(steps) = self.agent_setup_steps(cli, cx) {
-                return steps;
-            }
-        }
         let name = agent_setup::agent_name(cli);
-        let disabled = setup_primary_disabled(panel, own_run);
-        let (title, action): (SharedString, Option<AnyElement>) = match panel {
-            SetupPanel::Install => (
+        // Instalado, con sesión y sin cuota: avisar y dejar elegir otro (sin flujo).
+        if self.migrate_quota_hit(cli, cx).0 {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(tf("pill.code.setup.quotaTitle", &[("name", &name)])),
+                )
+                .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.quotaHint")))
+                .into_any_element();
+        }
+        let (installed, signed_in) = self.setup_row_state(cli);
+        let running = self.setup_run.as_ref().filter(|run| run.agent == cli).map(|run| run.step);
+        let failed = self.setup_failed.as_ref().filter(|failed| failed.agent == cli);
+        let watching = self.setup_login.is_some_and(|(watched, _)| watched == cli);
+        let flow = flow_for(cli, installed, signed_in, running, failed.map(|failed| failed.step), watching);
+        // Lo recién instalado se celebra en verde al pedir la sesión.
+        let fresh = self.setup_fresh_install == Some(cli);
+        let (title, action): (SharedString, Option<AnyElement>) = match flow {
+            ProviderFlow::NotInstalled => (
                 tf("pill.code.setup.installTitle", &[("name", &name)]).into(),
                 Some(
-                    gpui_m3::Button::new("setup-primary", tr("pill.code.agentSetup.installAll"))
+                    gpui_m3::Button::new("setup-primary", tf("pill.code.setup.installName", &[("name", &name)]))
                         .filled()
                         .size(gpui_m3::ButtonSize::Small)
                         .icon("import")
-                        .disabled(disabled)
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.start_agent_setup(cli, None, window, cx)))
                         .into_any_element(),
                 ),
             ),
-            SetupPanel::SignIn => (
+            ProviderFlow::Installing => (tr("pill.code.setup.installing").into(), Some(self.setup_view_terminal(cx))),
+            ProviderFlow::InstallFailed => {
+                let step = failed.map(|failed| failed.step).unwrap_or(agent_setup::Step::Cli);
+                (
+                    tf("pill.code.setup.installTitle", &[("name", &name)]).into(),
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                gpui_m3::Button::new("setup-primary", tr("pill.code.agentSetup.retry"))
+                                    .filled()
+                                    .size(gpui_m3::ButtonSize::Small)
+                                    .icon("refresh")
+                                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.start_agent_setup(cli, Some(step), window, cx))),
+                            )
+                            .child(self.setup_view_terminal(cx))
+                            .into_any_element(),
+                    ),
+                )
+            }
+            ProviderFlow::NeedsLogin => (
                 tf("pill.code.agentSetup.signInTitle", &[("name", &name)]).into(),
                 Some(
                     gpui_m3::Button::new("setup-primary", tr("pill.code.setup.signIn"))
                         .filled()
                         .size(gpui_m3::ButtonSize::Small)
-                        .disabled(disabled)
                         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                            view.start_agent_setup(cli, Some(agent_setup::Step::SignIn), window, cx)
+                            if cli == "agy" {
+                                // Sin comando de sesión: se abre y se entra con Google ahí.
+                                if let Some(line) = agent_setup::connect_command_resolved(cli) {
+                                    view.begin_login_watch(cli);
+                                    view.run_agent_command(&line, &tf("pill.code.agentDetails.loginTitle", &[("name", &name)]), window, cx);
+                                }
+                            } else {
+                                view.start_agent_setup(cli, Some(agent_setup::Step::SignIn), window, cx);
+                            }
                         }))
                         .into_any_element(),
                 ),
             ),
-            SetupPanel::Open => {
-                let line = agent_setup::connect_command_resolved(cli);
-                (
-                    tf("pill.code.setup.openTitle", &[("name", &name)]).into(),
-                    Some(
-                        gpui_m3::Button::new("setup-primary", tr("pill.code.setup.open"))
-                            .filled()
-                            .size(gpui_m3::ButtonSize::Small)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                                if let Some(line) = line.as_ref() {
-                                    view.run_agent_command(line, &tf("pill.code.agentDetails.loginTitle", &[("name", &name)]), window, cx);
-                                }
-                            }))
-                            .into_any_element(),
-                    ),
-                )
-            }
-            SetupPanel::Ready => (
-                tf("pill.code.setup.useName", &[("name", &name)]).into(),
+            ProviderFlow::LoggingIn => (tf("pill.code.agentSetup.signInTitle", &[("name", &name)]).into(), Some(self.setup_view_terminal(cx))),
+            ProviderFlow::Ready => (
+                tf("pill.code.setup.readyChat", &[("name", &name)]).into(),
                 Some(
-                    gpui_m3::Button::new("setup-primary", tf("pill.code.setup.useButton", &[("name", &name)]))
+                    gpui_m3::Button::new("setup-primary", tr("pill.code.setup.startChat"))
                         .filled()
                         .size(gpui_m3::ButtonSize::Small)
                         .icon("check")
-                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.choose_setup_provider(cli, cx)))
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.choose_setup_provider(cli, cx);
+                            view.focus_composer(window, cx);
+                        }))
                         .into_any_element(),
                 ),
             ),
-            SetupPanel::NoQuota => (tf("pill.code.setup.quotaTitle", &[("name", &name)]).into(), None),
         };
+        // El éxito final va en verde (con su texto, nunca el color solo).
+        let title_color = if flow == ProviderFlow::Ready { t.ok } else { t.text };
         let mut panel_el = div().flex().flex_col().gap(px(6.)).child(
             div()
                 .flex()
@@ -581,13 +734,13 @@ impl CodeView {
                         .min_w(px(0.))
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text)
+                        .text_color(title_color)
                         .child(title),
                 )
                 .when_some(action, |el, action| el.child(div().flex_none().child(action))),
         );
-        match panel {
-            SetupPanel::Install | SetupPanel::SignIn | SetupPanel::Open => {
+        match flow {
+            ProviderFlow::NotInstalled => {
                 match self.setup_reports.get(cli) {
                     Some(report) => {
                         let pending = setup_pending(cli, report);
@@ -643,13 +796,108 @@ impl CodeView {
                     }
                 }
             }
-            SetupPanel::NoQuota => {
-                panel_el = panel_el.child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.quotaHint")));
+            ProviderFlow::Installing => {
+                panel_el = panel_el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(gpui_m3::LoadingIndicator::new().size(px(16.)))
+                        .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.setup.installingNote"))),
+                );
             }
-            SetupPanel::Ready => {}
+            ProviderFlow::InstallFailed => {
+                if let Some(failure) = failed {
+                    panel_el = panel_el.child(div().text_size(px(12.5)).text_color(t.bad).child(failure.message.clone()));
+                    if failure.node_download {
+                        panel_el = panel_el.child(
+                            div().pt(px(4.)).child(
+                                gpui_m3::Button::new("setup-node-site", tr("pill.code.agentSetup.openNodeSite"))
+                                    .text()
+                                    .size(gpui_m3::ButtonSize::Small)
+                                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                        if let Err(error) = crate::launcher::shell_open(agent_setup::NODE_DOWNLOAD) {
+                                            view.show_toast(error, cx);
+                                        }
+                                    })),
+                            ),
+                        );
+                    }
+                }
+            }
+            ProviderFlow::NeedsLogin | ProviderFlow::LoggingIn => {
+                if fresh {
+                    panel_el = panel_el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(gpui_m3::Icon::new("check").size(px(14.)).color(t.ok))
+                            .child(div().text_size(px(12.5)).text_color(t.ok).child(tf("pill.code.setup.installedOk", &[("name", &name)]))),
+                    );
+                }
+                match agent_setup::login_help(cli) {
+                    Some(help) => {
+                        panel_el = panel_el.child(login_help_steps(&help));
+                    }
+                    None => {
+                        panel_el = panel_el.child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.agentSetup.signInDesc")));
+                    }
+                }
+                if flow == ProviderFlow::LoggingIn {
+                    panel_el = panel_el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(gpui_m3::LoadingIndicator::new().size(px(16.)))
+                            .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.agentSetup.signingIn"))),
+                    );
+                }
+            }
+            ProviderFlow::Ready => {}
         }
         panel_el.into_any_element()
     }
+}
+
+/// La ayuda paso a paso para entrar, en palabras llanas (ver `login_help`): pasos
+/// numerados y una frase de cierre.
+fn login_help_steps(help: &agent_setup::LoginHelp) -> AnyElement {
+    let t = t();
+    let mut list = div().flex().flex_col().gap(px(4.));
+    for (index, step) in help.steps.iter().enumerate() {
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(t.muted.opacity(0.5))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.muted)
+                        .child((index + 1).to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(12.5))
+                        .text_color(t.text)
+                        .child(tr(step)),
+                ),
+        );
+    }
+    list.child(div().pl(px(26.)).text_size(px(12.)).text_color(t.muted).child(tr(help.note))).into_any_element()
 }
 
 #[cfg(test)]
@@ -726,17 +974,61 @@ mod tests {
     }
 
     #[test]
-    fn ocupado_no_impide_elegir_solo_frena_su_propio_boton() {
-        // Nada se deshabilita por lo que corre en otro: el principal solo espera si
-        // el paso en curso es de ese mismo proveedor. «Usar» no corre pasos.
-        assert!(setup_primary_disabled(SetupPanel::Install, true));
-        assert!(setup_primary_disabled(SetupPanel::SignIn, true));
-        assert!(setup_primary_disabled(SetupPanel::Open, true));
-        assert!(!setup_primary_disabled(SetupPanel::Install, false));
-        assert!(!setup_primary_disabled(SetupPanel::SignIn, false));
-        assert!(!setup_primary_disabled(SetupPanel::Open, false));
-        assert!(!setup_primary_disabled(SetupPanel::Ready, true));
-        assert!(!setup_primary_disabled(SetupPanel::Ready, false));
+    fn el_flujo_avanza_instalar_entrar_listo() {
+        use ProviderEvent as E;
+        use ProviderFlow as F;
+        // Instalar: empieza, termina bien (pide la sesión) o mal (reintenta).
+        assert_eq!(next_flow(F::NotInstalled, E::StartInstall), F::Installing);
+        assert_eq!(next_flow(F::Installing, E::InstallOk), F::NeedsLogin);
+        assert_eq!(next_flow(F::Installing, E::InstallErr), F::InstallFailed);
+        assert_eq!(next_flow(F::InstallFailed, E::StartInstall), F::Installing);
+        // Entrar: empieza, se detecta o vence y se vuelve a pedir.
+        assert_eq!(next_flow(F::NeedsLogin, E::StartLogin), F::LoggingIn);
+        assert_eq!(next_flow(F::LoggingIn, E::LoginDetected), F::Ready);
+        assert_eq!(next_flow(F::NeedsLogin, E::LoginDetected), F::Ready);
+        assert_eq!(next_flow(F::LoggingIn, E::LoginTimeout), F::NeedsLogin);
+        // Listo aguanta miradas y reinstalaciones o sesiones nuevas.
+        assert_eq!(next_flow(F::Ready, E::Recheck), F::Ready);
+        assert_eq!(next_flow(F::Ready, E::LoginDetected), F::Ready);
+        assert_eq!(next_flow(F::Ready, E::StartInstall), F::Installing);
+        assert_eq!(next_flow(F::Ready, E::StartLogin), F::LoggingIn);
+        // Lo que no avanza deja igual.
+        assert_eq!(next_flow(F::NotInstalled, E::Recheck), F::NotInstalled);
+        assert_eq!(next_flow(F::NotInstalled, E::LoginDetected), F::NotInstalled);
+        assert_eq!(next_flow(F::Installing, E::Recheck), F::Installing);
+        assert_eq!(next_flow(F::Installing, E::StartLogin), F::Installing);
+        assert_eq!(next_flow(F::InstallFailed, E::Recheck), F::InstallFailed);
+        assert_eq!(next_flow(F::NeedsLogin, E::Recheck), F::NeedsLogin);
+        assert_eq!(next_flow(F::NeedsLogin, E::InstallOk), F::NeedsLogin);
+        assert_eq!(next_flow(F::LoggingIn, E::Recheck), F::LoggingIn);
+        assert_eq!(next_flow(F::LoggingIn, E::InstallOk), F::LoggingIn);
+    }
+
+    #[test]
+    fn cada_estado_tiene_su_flujo() {
+        use agent_setup::Step as S;
+        use ProviderFlow as F;
+        // Lo que corre manda: instalar o entrar.
+        assert_eq!(flow_for("codex", false, None, Some(S::Node), None, false), F::Installing);
+        assert_eq!(flow_for("codex", true, None, Some(S::Cli), None, false), F::Installing);
+        assert_eq!(flow_for("codex", true, Some(false), Some(S::SignIn), None, false), F::LoggingIn);
+        // Falló instalando: reintentar. Falló entrando: se pide de nuevo.
+        assert_eq!(flow_for("codex", true, None, None, Some(S::Cli), false), F::InstallFailed);
+        assert_eq!(flow_for("codex", false, None, None, Some(S::Node), false), F::InstallFailed);
+        assert_eq!(flow_for("codex", true, Some(false), None, Some(S::SignIn), false), F::NeedsLogin);
+        // Sin instalar: instalar. Instalado sin sesión: entrar.
+        assert_eq!(flow_for("codex", false, None, None, None, false), F::NotInstalled);
+        assert_eq!(flow_for("codex", true, Some(false), None, None, false), F::NeedsLogin);
+        // Antigravity instalado sin sesión confirmada: entrar (se abre).
+        assert_eq!(flow_for("agy", true, None, None, None, false), F::NeedsLogin);
+        assert_eq!(flow_for("agy", true, Some(true), None, None, false), F::Ready);
+        // Con sesión: listo. Entrando (aunque corra fuera, como `agy`): entrando.
+        assert_eq!(flow_for("opencode", true, Some(true), None, None, false), F::Ready);
+        assert_eq!(flow_for("cursor-agent", true, None, None, None, false), F::Ready);
+        assert_eq!(flow_for("agy", true, None, None, None, true), F::LoggingIn);
+        assert_eq!(flow_for("codex", true, Some(false), None, None, true), F::LoggingIn);
+        // Pero si entrar falló, se enseña el error aunque siga la espera.
+        assert_eq!(flow_for("codex", true, Some(false), None, Some(S::SignIn), true), F::NeedsLogin);
     }
 
     #[test]
