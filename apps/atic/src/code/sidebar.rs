@@ -1148,10 +1148,53 @@ impl CodeView {
         }
         let drag = super::split::ChatDrag { key: key.clone(), session: session.clone(), workspace, title: title.clone().into() };
         let target = session.map(|s| SessionRef { workspace, session_id: s.session_id, title });
+        let bar_target = target.clone();
         let row: AnyElement = match (listed_row, flat_row) {
             (Some(listed), _) => listed,
             (None, Some(flat)) => flat,
-            (None, None) => row.into_any_element(),
+            // Por proyecto: la misma barrita de fijar, archivar y borrar que en la vista por
+            // tarea; una conversación sin sesión guardada solo trae el borrar.
+            (None, None) => {
+                let group = SharedString::from(format!("{row_id}-nav"));
+                let tokens = t();
+                let bar = match bar_target {
+                    Some(target) => Some(self.session_actions(&row_id, target, bookmarked, on, &group, cx).top(px(3.))),
+                    None => chat.filter(|_| info.is_none()).map(|c| {
+                        let key = c.key.clone();
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .right(px(6.))
+                            .when(!on, |el| el.invisible())
+                            .group_hover(group.clone(), |el| el.visible())
+                            .flex()
+                            .items_center()
+                            .p(px(2.))
+                            .rounded_full()
+                            .bg(tokens.raised)
+                            .border_1()
+                            .border_color(tokens.border)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{row_id}-close")))
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(tokens.hover))
+                                    .tooltip(crate::hover::tip(crate::i18n::t("pill.code.sidebar.deleteChatTip")))
+                                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        view.close_chat(&key, cx);
+                                    }))
+                                    .child(gpui::svg().path("icons/trash.svg").size(px(13.)).text_color(tokens.text)),
+                            )
+                    }),
+                };
+                div().id(SharedString::from(format!("{row_id}-navwrap"))).group(group).relative().w_full().child(row.into_any_element()).children(bar).into_any_element()
+            }
         };
         // Arrastrar una conversación sobre ésta la deja antes o después (según la mitad), y la
         // pasa a su grupo si venía de otro. Una línea del acento marca dónde caerá.
@@ -1229,6 +1272,82 @@ impl CodeView {
             .into_any_element()
     }
 
+    /// La barrita flotante de una fila: fijar, archivar, borrar y el menú. En la fila
+    /// elegida siempre se ve (así se descubre); en las demás, al pasar el cursor
+    /// sobre el grupo `group`. Flota sobre la hora y el estado, así que su base es
+    /// `raised` (no `control`, que en vidrio deja ver lo de abajo).
+    fn session_actions(&self, id: &SharedString, target: SessionRef, bookmarked: bool, on: bool, group: &SharedString, cx: &mut Context<Self>) -> Div {
+        let tokens = t();
+        let settled = self.is_settled(&target.session_id);
+        let button = |key: &'static str, icon: &'static str, tip: &'static str, lit: bool| {
+            div()
+                .id(SharedString::from(format!("{id}-{key}")))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|el| el.bg(tokens.hover))
+                .tooltip(crate::hover::tip(tip))
+                .child(gpui::svg().path(icon).size(px(13.)).text_color(if lit { tokens.accent } else { tokens.text }))
+        };
+        let (pin_id, settle_id) = (target.session_id.clone(), target.session_id.clone());
+        let pin = button("pin", "icons/pin.svg", if bookmarked { crate::i18n::t("pill.code.sidebar.removeBookmarkTip") } else { crate::i18n::t("pill.code.sidebar.addBookmarkTip") }, bookmarked).on_click(cx.listener(
+            move |view, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                view.toggle_bookmark(&pin_id, cx);
+            },
+        ));
+        let settle = button("settle", "icons/archive.svg", if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { crate::i18n::t("pill.code.sidebar.archiveTip") }, settled).on_click(cx.listener(
+            move |view, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if settled {
+                    view.unsettle_session(&settle_id, cx);
+                } else {
+                    view.settle_session(&settle_id, cx);
+                }
+            },
+        ));
+        let delete_target = target.clone();
+        let trash = button("trash", "icons/trash.svg", crate::i18n::t("pill.code.sidebar.deleteTip"), false).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            let target = delete_target.clone();
+            let title = target.title.clone();
+            view.confirm_native(
+                &tf("pill.code.sidebar.deleteTitle", &[("title", &title)]),
+                crate::i18n::t("pill.code.sidebar.deleteBody"),
+                crate::i18n::t("pill.code.sidebar.delete"),
+                Box::new(move |view, _, cx| view.delete_session(target, cx)),
+                window,
+                cx,
+            );
+        }));
+        let more = button("more", "icons/ellipsis.svg", crate::i18n::t("pill.code.sidebar.moreTip"), false).on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            view.open_session_menu(target.clone(), event.position(), window, cx);
+        }));
+        div()
+            .absolute()
+            .top(px(5.))
+            .right(px(6.))
+            // En la fila elegida siempre se ve (así se descubre); en las demás, al pasar el cursor.
+            .when(!on, |el| el.invisible())
+            .group_hover(group.clone(), |el| el.visible())
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .p(px(2.))
+            .rounded_full()
+            .bg(tokens.raised)
+            .border_1()
+            .border_color(tokens.border)
+            .child(pin)
+            .child(settle)
+            .child(trash)
+            .child(more)
+    }
+
     /// La fila de la barra sin carpetas: arriba el proyecto (su inicial, su nombre y el estado o
     /// la hora), debajo el título y, si la hay, la rama. Usa pares de color que ya contrastan:
     /// la elegida en Expressive lleva `accent_soft` con `on_accent_soft`; en Formal y Glass,
@@ -1276,76 +1395,7 @@ impl CodeView {
         // sobre la hora y el estado, así que su base es `raised` (no `control`, que en vidrio
         // deja ver lo de abajo) y sus íconos van en `text`; el activo, en el acento.
         let has_actions = session.is_some();
-        let actions = session.map(|target| {
-            let settled = self.is_settled(&target.session_id);
-            let button = |key: &'static str, icon: &'static str, tip: &'static str, lit: bool| {
-                div()
-                    .id(SharedString::from(format!("{id}-{key}")))
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(tokens.hover))
-                    .tooltip(crate::hover::tip(tip))
-                    .child(gpui::svg().path(icon).size(px(13.)).text_color(if lit { tokens.accent } else { tokens.text }))
-            };
-            let (pin_id, settle_id) = (target.session_id.clone(), target.session_id.clone());
-            let pin = button("pin", "icons/pin.svg", if bookmarked { crate::i18n::t("pill.code.sidebar.removeBookmarkTip") } else { crate::i18n::t("pill.code.sidebar.addBookmarkTip") }, bookmarked).on_click(cx.listener(
-                move |view, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    view.toggle_bookmark(&pin_id, cx);
-                },
-            ));
-            let settle = button("settle", "icons/archive.svg", if settled { crate::i18n::t("pill.code.sidebar.unsettle") } else { crate::i18n::t("pill.code.sidebar.archiveTip") }, settled).on_click(cx.listener(
-                move |view, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if settled {
-                        view.unsettle_session(&settle_id, cx);
-                    } else {
-                        view.settle_session(&settle_id, cx);
-                    }
-                },
-            ));
-            let delete_target = target.clone();
-            let trash = button("trash", "icons/trash.svg", crate::i18n::t("pill.code.sidebar.deleteTip"), false).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                let target = delete_target.clone();
-                let title = target.title.clone();
-                view.confirm_native(
-                    &tf("pill.code.sidebar.deleteTitle", &[("title", &title)]),
-                    crate::i18n::t("pill.code.sidebar.deleteBody"),
-                    crate::i18n::t("pill.code.sidebar.delete"),
-                    Box::new(move |view, _, cx| view.delete_session(target, cx)),
-                    window,
-                    cx,
-                );
-            }));
-            let more = button("more", "icons/ellipsis.svg", crate::i18n::t("pill.code.sidebar.moreTip"), false).on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                view.open_session_menu(target.clone(), event.position(), window, cx);
-            }));
-            div()
-                .absolute()
-                .top(px(5.))
-                .right(px(6.))
-                // En la fila elegida siempre se ve (así se descubre); en las demás, al pasar el cursor.
-                .when(!on, |el| el.invisible())
-                .group_hover(group.clone(), |el| el.visible())
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .p(px(2.))
-                .rounded_full()
-                .bg(tokens.raised)
-                .border_1()
-                .border_color(tokens.border)
-                .child(pin)
-                .child(settle)
-                .child(trash)
-                .child(more)
-        });
+        let actions = session.map(|target| self.session_actions(&id, target, bookmarked, on, &group, cx));
         let chip = div()
             .size(px(16.))
             .flex_none()
