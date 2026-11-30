@@ -216,11 +216,13 @@ fn split_user_value(value: &str) -> Vec<PathBuf> {
 /// `REG_EXPAND_SZ`, para devolverlo igual).
 #[cfg(windows)]
 fn read_user_path_raw() -> Option<(String, u32)> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ};
 
     let subkey: Vec<u16> = "Environment".encode_utf16().chain(std::iter::once(0)).collect();
     let name: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
+    // Sin expandir las variables (`%USERPROFILE%`…) y con su tipo verdadero: se escribe igual.
+    const READ_FLAGS: u32 = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     unsafe {
         let mut size: u32 = 0;
         let mut reg_type: u32 = 0;
@@ -229,7 +231,7 @@ fn read_user_path_raw() -> Option<(String, u32)> {
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
+            READ_FLAGS,
             &mut reg_type,
             std::ptr::null_mut(),
             &mut size,
@@ -246,7 +248,7 @@ fn read_user_path_raw() -> Option<(String, u32)> {
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
+            READ_FLAGS,
             std::ptr::null_mut(),
             buf.as_mut_ptr().cast(),
             &mut size,
@@ -272,7 +274,7 @@ fn write_user_path_raw(value: &str, reg_type: u32) -> Result<(), String> {
     let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let kind = if reg_type == REG_SZ { REG_SZ } else { REG_EXPAND_SZ };
     unsafe {
-        let mut key: HKEY = 0;
+        let mut key: HKEY = std::ptr::null_mut();
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
@@ -284,7 +286,7 @@ fn write_user_path_raw(value: &str, reg_type: u32) -> Result<(), String> {
             &mut key,
             std::ptr::null_mut(),
         ) != 0
-            || key == 0
+            || key.is_null()
         {
             return Err("no se pudo abrir HKCU\\Environment".to_string());
         }
