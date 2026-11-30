@@ -1311,18 +1311,26 @@ impl CodeView {
             },
         ));
         let delete_target = target.clone();
-        let trash = button("trash", "icons/trash.svg", crate::i18n::t("pill.code.sidebar.deleteTip"), false).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+        let trash = button("trash", "icons/trash.svg", crate::i18n::t("pill.code.sidebar.deleteTip"), false).on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
             cx.stop_propagation();
             let target = delete_target.clone();
-            let title = target.title.clone();
-            view.confirm_native(
-                &tf("pill.code.sidebar.deleteTitle", &[("title", &title)]),
-                crate::i18n::t("pill.code.sidebar.deleteBody"),
-                crate::i18n::t("pill.code.sidebar.delete"),
-                Box::new(move |view, _, cx| view.delete_session(target, cx)),
-                window,
-                cx,
-            );
+            // macOS confirma con su aviso nativo; en Windows el menú de la conversación
+            // trae «Eliminar» con su confirmación en dos clics.
+            #[cfg(target_os = "macos")]
+            {
+                let _ = event;
+                let title = target.title.clone();
+                view.confirm_native(
+                    &tf("pill.code.sidebar.deleteTitle", &[("title", &title)]),
+                    crate::i18n::t("pill.code.sidebar.deleteBody"),
+                    crate::i18n::t("pill.code.sidebar.delete"),
+                    Box::new(move |view, _, cx| view.delete_session(target, cx)),
+                    window,
+                    cx,
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            view.open_session_menu(target, event.position(), window, cx);
         }));
         let more = button("more", "icons/ellipsis.svg", crate::i18n::t("pill.code.sidebar.moreTip"), false).on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
             cx.stop_propagation();
