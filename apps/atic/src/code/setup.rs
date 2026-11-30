@@ -366,6 +366,9 @@ impl CodeView {
                 div().size(px(8.)).flex_none().rounded_full().bg(dot).into_any_element()
             };
             let ring = div()
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
                 .size(px(18.))
                 .flex_none()
                 .flex()
@@ -380,14 +383,18 @@ impl CodeView {
             grid = grid.child(keyboard_focus(
                 div()
                     .id(cell_id.clone())
+                    .relative()
                     .flex_1()
-                    .min_w(px(160.))
+                    .min_w(px(190.))
                     .min_h(px(72.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .px(px(12.))
+                    .pl(px(12.))
+                    // Con el anillo arriba a la derecha, el texto deja ese hueco para no pisarlo.
+                    .pr(px(32.))
                     .py(px(10.))
+                    .overflow_hidden()
                     .rounded(px(12.))
                     .cursor_pointer()
                     .when(chosen, |el| el.border_2().border_color(t.accent).bg(t.accent_soft))
@@ -400,17 +407,18 @@ impl CodeView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+                            .overflow_hidden()
                             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text).truncate().child(name))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
+                                    .min_w(px(0.))
                                     .text_size(px(12.))
                                     .text_color(t.muted)
-                                    .truncate()
                                     .child(state_mark)
-                                    .child(status),
+                                    .child(div().flex_1().min_w(px(0.)).truncate().child(status)),
                             ),
                     )
                     .child(ring)

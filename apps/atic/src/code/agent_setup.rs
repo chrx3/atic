@@ -689,6 +689,9 @@ impl CodeView {
         let id_base = super::agents_tab::rows().iter().position(|row| row.cli == cli).unwrap_or(0) * 10;
         let mut list = div().flex().flex_col().gap(px(6.));
         let mut missing = false;
+        // Cuántos pasos faltan: con uno solo, su propio botón ya es la acción y «Instalar lo que
+        // falta» sería un segundo botón para lo mismo (con el texto equivocado si solo falta la sesión).
+        let mut pending = 0usize;
         for (index, step) in steps(cli).into_iter().enumerate() {
             let done = report.done(step, cli);
             let is_running = running == Some(step);
@@ -702,6 +705,7 @@ impl CodeView {
             };
             if !done && !unknown {
                 missing = true;
+                pending += 1;
             }
             let mark = if is_running {
                 div().size(px(22.)).flex_none().flex().items_center().justify_center().child(gpui_m3::LoadingIndicator::new().size(px(22.))).into_any_element()
@@ -793,7 +797,7 @@ impl CodeView {
             }
             list = list.child(row);
         }
-        if missing {
+        if missing && pending > 1 {
             list = list.child(
                 div().pt(px(4.)).flex().justify_end().child(
                     gpui_m3::Button::new(("agent-setup-all", id_base), tr("pill.code.agentSetup.installAll"))
