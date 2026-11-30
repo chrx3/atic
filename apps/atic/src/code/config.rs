@@ -600,7 +600,7 @@ pub fn default_provider(states: &[ProviderState], last_used: Option<Provider>, p
     if last_used.is_some_and(ready) {
         return last_used;
     }
-    Provider::ORDER.into_iter().find(ready)
+    Provider::ORDER.into_iter().find(|provider| ready(*provider))
 }
 
 #[derive(Default, Serialize, Deserialize)]
