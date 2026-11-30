@@ -182,6 +182,8 @@ una vez con las tres plataformas, sin fusionar entre dos máquinas.
 | `MACOS_SIGNING_P12` | repo | El certificado «Atic Dev» exportado como `.p12`, en base64 | macos |
 | `MACOS_SIGNING_P12_PASSWORD` | repo | La contraseña de ese `.p12` | macos |
 | `MACOS_SIGNING_IDENTITY` | repo | Opcional: el nombre del certificado si no es «Atic Dev» | macos |
+| `WEB_DEPLOY_URL` | repo | Opcional: URL de deploy de chrsx3.com en Coolify, con `uuid` y `force=true` (sin caché de Docker, o el build reusa la versión vieja) | web |
+| `WEB_DEPLOY_TOKEN` | repo | Opcional: token de la API de Coolify para esa URL | web |
 
 | Variable (Settings → Variables) | Qué hace |
 | --- | --- |
@@ -192,6 +194,10 @@ La clave del updater solo entra al job `publicar` de un tag, con la
 aprobación del revisor; el certificado de Mac, solo al job `macos-universal`
 (los `macos-bin` compilan sin él). Cómo
 exportar el `.p12`: [`MACOS.md` §4](MACOS.md#4-release-desde-github-actions).
+
+Tras publicar un tag, el job `web` pide a Coolify que reconstruya chrsx3.com,
+cuyos botones de descarga se fijan al compilar. No bloquea el release: si
+falla o faltan los secrets, solo avisa.
 
 ### Configurar en GitHub (una vez)
 

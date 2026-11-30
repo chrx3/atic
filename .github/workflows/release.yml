@@ -49,6 +49,7 @@ name: Release
 #   ATIC_UPDATER_KEY, ATIC_UPDATER_PASSWORD        environment «release»: la clave del updater (~/.tauri/atic-updater.*)
 #   MACOS_SIGNING_P12, MACOS_SIGNING_P12_PASSWORD  repo: el certificado «Atic Dev» en .p12, en base64
 #   MACOS_SIGNING_IDENTITY                         repo, opcional (por omisión «Atic Dev»)
+#   WEB_DEPLOY_URL, WEB_DEPLOY_TOKEN               repo, opcionales: redesplegar chrsx3.com tras publicar (job «web»)
 # Variables (opcionales):
 #   SELFTEST_OMITE_WINDOWS lo que no hace la autoprueba en el runner de Windows
 #                          («ventana»: ahí la ventana de GPUI no abre)
@@ -800,3 +801,29 @@ jobs:
       - name: Limpiar la clave
         if: always()
         run: rm -f "$RUNNER_TEMP/atic-updater.key" "$RUNNER_TEMP/atic-updater.password" "$RUNNER_TEMP/atic-updater.key.pub"
+
+  # La web (chrsx3.com) es estática y resuelve la versión de Atic al compilar,
+  # así que hay que reconstruirla cuando sale un release. Es un aviso: si falla
+  # o no hay secrets, el release ya está publicado y no se toca.
+  web:
+    name: Redesplegar chrsx3.com
+    needs: [resolver, publicar]
+    if: ${{ needs.resolver.outputs.publish == 'true' && needs.publicar.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    env:
+      WEB_DEPLOY_URL: ${{ secrets.WEB_DEPLOY_URL }}
+      WEB_DEPLOY_TOKEN: ${{ secrets.WEB_DEPLOY_TOKEN }}
+    steps:
+      - name: Llamar al deploy de Coolify
+        run: |
+          if [[ -z "$WEB_DEPLOY_URL" || -z "$WEB_DEPLOY_TOKEN" ]]; then
+            echo "::notice::Sin WEB_DEPLOY_URL / WEB_DEPLOY_TOKEN: la web no se redespliega sola."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 60 -X POST \
+            -H "Authorization: Bearer $WEB_DEPLOY_TOKEN" \
+            "$WEB_DEPLOY_URL" > /dev/null
+          echo "chrsx3.com: deploy pedido." >> "$GITHUB_STEP_SUMMARY"
