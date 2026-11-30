@@ -875,6 +875,13 @@ pub struct CodeView {
     setup_poll_until: Option<std::time::Instant>,
     /// Lo que necesita cada agente (Node, npm, su CLI, su sesión), por CLI (`agent_setup.rs`).
     setup_reports: HashMap<&'static str, agent_setup::Report>,
+    /// Los CLI instalados la última vez que se miró (`None`: aún no se miró, como al
+    /// arrancar): para avisar una sola vez cuando uno se instala con consolas abiertas.
+    seen_agents: Option<HashSet<&'static str>>,
+    /// Los recién instalados que ya se avisaron (una vez por instalación).
+    announced_agents: HashSet<&'static str>,
+    /// El aviso con el botón «Nueva consola» sigue a la vista (su generación).
+    toast_console: Option<u64>,
     /// El paso de instalación que corre en la terminal, y el último que falló.
     setup_run: Option<agent_setup::Run>,
     setup_failed: Option<agent_setup::Failure>,
@@ -1435,17 +1442,14 @@ impl CodeView {
         cx.subscribe(&sub_filter, |_, _, _: &gpui_m3::TextFieldEvent, cx| cx.notify()).detach();
         // Qué agentes ACP hay: buscar en el PATH toca el disco, fuera del hilo de la interfaz.
         cx.spawn(async move |this, cx| {
-            let installed = cx
+            let (installed, claude) = cx
                 .background_spawn(async move {
-                    acp::AGENTS.iter().filter(|agent| crate::agents::on_path(agent.cli)).map(|agent| agent.cli).collect::<Vec<_>>()
+                    let installed = acp::AGENTS.iter().filter(|agent| crate::agents::on_path(agent.cli)).map(|agent| agent.cli).collect::<Vec<_>>();
+                    (installed, sidecar::claude_path())
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.acp_installed = installed;
-                // Sus opciones se ponen al día (una sesión de prueba por agente visible).
-                for cli in view.visible_acp() {
-                    view.refresh_agent(cli, cx);
-                }
+                view.apply_installed(installed, claude, cx);
                 cx.notify();
             });
         })
@@ -1696,6 +1700,9 @@ impl CodeView {
             setup_checking: false,
             setup_poll_until: None,
             setup_reports: HashMap::new(),
+            seen_agents: None,
+            announced_agents: HashSet::new(),
+            toast_console: None,
             setup_run: None,
             setup_failed: None,
             window_active: true,
@@ -2892,6 +2899,9 @@ impl CodeView {
         }
         self.active = None;
         self.new_pick = false;
+        // Lo instalado o iniciado fuera con Atic abierta (sin reiniciar): en segundo plano.
+        self.refresh_provider_presence(cx);
+        self.load_setup(false, cx);
         // El chat nuevo parte con un proveedor que tenga sesión y cuota, no
         // siempre con Claude (ver `config::default_provider`).
         self.apply_default_provider(cx);
@@ -2970,6 +2980,9 @@ impl CodeView {
         self.chats.push(Chat::new(key.clone(), LOOSE, dir));
         self.active = Some(key);
         self.new_pick = false;
+        // Como en `new_chat`: lo instalado o iniciado fuera, en segundo plano.
+        self.refresh_provider_presence(cx);
+        self.load_setup(false, cx);
         self.apply_default_provider(cx);
         self.sync_draft(cx);
         self.focus_composer(window, cx);
@@ -3669,6 +3682,17 @@ impl CodeView {
         let worktree_env = delegate::worktree_session_env(chat.delegation.as_ref());
         if worktree_env.as_object().is_some_and(|vars| !vars.is_empty()) {
             params["env"] = worktree_env;
+        }
+        // Claude va en el proceso del agente, que sobrevive a la pill: pudo arrancar antes
+        // de que se instalaran Node o Claude Code. Lo resuelto al abrir el chat vale ahora
+        // (el sidecar lo aplica con `setPath` en `start`).
+        if chat.acp.is_none() {
+            if let Some(path) = atic_agents::exe::refresh_path().map(|p| p.to_string_lossy().into_owned()) {
+                params["path"] = json!(path);
+            }
+            if let Some(claude) = sidecar::claude_path().map(|p| p.to_string_lossy().into_owned()) {
+                params["claude"] = json!(claude);
+            }
         }
         let text = |field: &str| params.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
         let started = Applied { model: text("model"), effort: text("effort") };
@@ -5083,6 +5107,76 @@ impl CodeView {
     /// Los agentes ACP instalados que el usuario no ocultó.
     pub(super) fn visible_acp(&self) -> Vec<&'static str> {
         self.acp_installed.iter().copied().filter(|cli| !self.configs.agent_hidden(cli)).collect()
+    }
+
+    /// Vuelve a mirar qué agentes están instalados, en segundo plano (nunca en `render`):
+    /// lo que se instaló con Atic abierta aparece en el selector sin reiniciar. Al abrir
+    /// un chat nuevo y al abrir el selector de proveedor.
+    pub(super) fn refresh_provider_presence(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (acp, claude) = cx
+                .background_spawn(async move {
+                    let acp = acp::AGENTS.iter().filter(|agent| crate::agents::on_path(agent.cli)).map(|agent| agent.cli).collect::<Vec<_>>();
+                    (acp, sidecar::claude_path())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.apply_installed(acp, claude, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Aplica lo detectado: la lista del chat, la ruta de Claude y las marcas de
+    /// «instalado» de cada reporte; sondea lo recién visible (sus modelos en el
+    /// selector) y le pasa el PATH fresco al proceso del agente. Si algo se instaló
+    /// con consolas abiertas, un aviso con «Nueva consola» (una vez por agente).
+    fn apply_installed(&mut self, acp: Vec<&'static str>, claude: Option<PathBuf>, cx: &mut Context<Self>) {
+        let prev = self.seen_agents.clone();
+        self.acp_installed = acp;
+        self.claude_path = claude;
+        let mut present: HashSet<&'static str> = self.acp_installed.iter().copied().collect();
+        if self.claude_path.is_some() {
+            present.insert("claude");
+        }
+        // Las marcas de «instalado» siguen a lo detectado, sin tocar la sesión sabida.
+        for cli in crate::agents::AGENTS.iter().map(|agent| agent.cli) {
+            self.setup_reports.entry(cli).or_default().cli = present.contains(cli);
+        }
+        let ordered: Vec<&'static str> =
+            crate::agents::AGENTS.iter().map(|agent| agent.cli).filter(|cli| present.contains(cli)).collect();
+        if prev.as_ref() != Some(&present) {
+            // Sus modelos en el selector y el PATH fresco en el proceso del agente.
+            for cli in self.acp_installed.clone() {
+                if prev.as_ref().is_none_or(|seen| !seen.contains(cli)) {
+                    self.refresh_agent(cli, cx);
+                }
+            }
+            self.sidecar.refresh_path();
+        }
+        let fresh = agent_setup::became_available(prev.as_ref(), &ordered, &self.announced_agents);
+        if !fresh.is_empty() && self.terminals.read(cx).count() > 0 {
+            self.announced_agents.extend(fresh.iter().copied());
+            let text = if fresh.len() == 1 {
+                tf("pill.code.setup.installedToast", &[("name", &agent_setup::agent_name(fresh[0]))])
+            } else {
+                tf("pill.code.setup.installedToastMany", &[("n", &fresh.len())])
+            };
+            self.show_toast_for(text, 8000, cx);
+            self.toast_console = Some(self.toast_gen);
+        }
+        self.seen_agents = Some(present);
+    }
+
+    /// Abre una consola nueva (con el PATH fresco): el botón del aviso cuando se
+    /// instala un agente con consolas abiertas.
+    fn open_fresh_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast_console = None;
+        if let Err(error) = self.terminals.update(cx, |terminals, cx| terminals.open(None, None, window, cx)) {
+            self.show_toast(error, cx);
+        }
+        cx.notify();
     }
 
     /// Vuelve a leer las opciones del agente (aunque ya haya unas guardadas), conservando

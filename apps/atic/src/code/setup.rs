@@ -141,16 +141,13 @@ impl CodeView {
                         view.store_setup_report(cli, report);
                     }
                     if view.setup.is_none() {
-                        view.pick_start_agent(found, others, cx);
+                        view.pick_start_agent(found, others, claude, cx);
                     }
                     // Claude Code recién instalado: el agente que haya quedado vivo sin él
                     // (si se intentó chatear antes) se cierra y la próxima petición lo
                     // levanta con la ruta nueva.
                     if found.claude && view.setup.is_some_and(|setup| !setup.claude) {
                         view.sidecar.shutdown();
-                    }
-                    if claude.is_some() {
-                        view.claude_path = claude;
                     }
                     if view.setup != Some(found) {
                         view.setup = Some(found);
@@ -176,19 +173,15 @@ impl CodeView {
 
     /// La primera vez: lo último elegido en cada agente ACP vuelve a sus borradores, y la
     /// conversación nueva parte con el agente que toca (`start_agent`).
-    fn pick_start_agent(&mut self, found: Setup, others: Vec<&'static str>, cx: &mut Context<Self>) {
+    fn pick_start_agent(&mut self, found: Setup, others: Vec<&'static str>, claude: Option<PathBuf>, cx: &mut Context<Self>) {
         for (cli, draft) in self.acp_drafts.iter_mut() {
             if let Some(wanted) = self.configs.acp_choices.get(*cli) {
                 draft.apply_wanted(wanted);
             }
         }
         // La lista de instalados la llena también `CodeView::new`; lo que se vio aquí sirve
-        // si esta revisión termina antes.
-        for cli in others {
-            if !self.acp_installed.contains(&cli) {
-                self.acp_installed.push(cli);
-            }
-        }
+        // si esta revisión termina antes (con su aviso si hay consolas abiertas).
+        self.apply_installed(others, claude, cx);
         if self.next_agent.is_some() {
             return;
         }

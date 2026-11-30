@@ -172,6 +172,25 @@ pub(crate) fn provider_connected(installed: bool, signed_in: Option<bool>) -> bo
     installed && signed_in != Some(false)
 }
 
+/// Los agentes que pasaron de no instalados a instalados desde la última vez que se
+/// miró: para avisar una vez («Instalaste <Agente>: abre una consola nueva») cuando
+/// hay consolas abiertas con el entorno viejo.
+///
+/// `prev` es lo que había (`None`: todavía no se miró nunca, como en el primer
+/// arranque, cuando todo «pasa» de desconocido a instalado: no se avisa de nada).
+/// `announced` son los que ya se avisaron: cada agente se avisa una sola vez por
+/// instalación. Lo que se desinstaló no cuenta. Pura, para probarla.
+pub(crate) fn became_available<'a>(
+    prev: Option<&std::collections::HashSet<&'a str>>,
+    now: &[&'a str],
+    announced: &std::collections::HashSet<&'a str>,
+) -> Vec<&'a str> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    now.iter().copied().filter(|cli| !prev.contains(cli) && !announced.contains(cli)).collect()
+}
+
 /// El nombre del CLI, para no confundirlo con la app de escritorio.
 fn cli_name(cli: &str) -> &'static str {
     match cli {
@@ -928,6 +947,23 @@ mod tests {
         assert_eq!(provider_action("agy", true, None), Open);
         assert_eq!(provider_action("agy", true, Some(false)), SignIn);
         assert_eq!(provider_action("agy", true, Some(true)), Ready);
+    }
+
+    #[test]
+    fn lo_recien_instalado_se_avisa_una_vez() {
+        use std::collections::HashSet;
+        let none: Option<HashSet<&str>> = None;
+        let empty: HashSet<&str> = HashSet::new();
+        // En el primer arranque todo «pasa» de desconocido a instalado: no se avisa.
+        assert!(became_available(none.as_ref(), &["claude", "codex"], &empty).is_empty());
+        // Lo que ya estaba o ya se avisó no vuelve a salir.
+        let prev: HashSet<&str> = ["claude"].into_iter().collect();
+        assert!(became_available(Some(&prev), &["claude"], &empty).is_empty());
+        assert_eq!(became_available(Some(&prev), &["claude", "codex"], &empty), vec!["codex"]);
+        let announced: HashSet<&str> = ["codex"].into_iter().collect();
+        assert!(became_available(Some(&prev), &["claude", "codex"], &announced).is_empty());
+        // Lo desinstalado no cuenta, y el orden es el del catálogo.
+        assert_eq!(became_available(Some(&prev), &["opencode", "codex"], &empty), vec!["opencode", "codex"]);
     }
 
     #[test]

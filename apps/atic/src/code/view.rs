@@ -531,6 +531,13 @@ impl Render for CodeView {
                 if self.undo.as_ref().is_some_and(|(generation, _)| *generation == self.toast_gen) {
                     toast = toast.action(crate::i18n::t("pill.code.sidebar.undo"), cx.listener(|view, _: &ClickEvent, _, cx| view.undo_marks(cx)));
                 }
+                // «Nueva consola» solo mientras el aviso es el de un agente recién instalado.
+                if self.toast_console.is_some_and(|generation| generation == self.toast_gen) {
+                    toast = toast.action(
+                        crate::i18n::t("pill.code.setup.newConsole"),
+                        cx.listener(|view, _: &ClickEvent, window, cx| view.open_fresh_console(window, cx)),
+                    );
+                }
                 el.child(div().absolute().bottom(px(24.)).left_0().right_0().flex().justify_center().child(shown.wrap(gpui_m3::Exit::Sink, toast)))
             })
             // El círculo del cambio de tema (`theme_reveal`); no dibuja nada si no hay uno en curso.

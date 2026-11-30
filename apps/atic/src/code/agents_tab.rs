@@ -133,7 +133,7 @@ impl CodeView {
         super::agent_details::forget();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let found = cx
+            let (found, claude) = cx
                 .background_spawn(async move {
                     // También lo que le falta a cada uno (Node, npm, la app de escritorio en vez
                     // del CLI), sin preguntar la sesión: eso lo ve su detalle. El PATH del
@@ -154,7 +154,8 @@ impl CodeView {
                             })
                         })
                         .collect();
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+                    let found = handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>();
+                    (found, super::sidecar::claude_path())
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -170,9 +171,10 @@ impl CodeView {
                 }
                 view.agent_versions = versions;
                 view.agent_path_offers = offers;
-                // Lo recién instalado aparece en el chat sin reabrir la ventana.
-                view.acp_installed =
-                    acp::AGENTS.iter().filter(|agent| view.agent_versions.get(agent.cli).is_some_and(Option::is_some)).map(|agent| agent.cli).collect();
+                // Lo recién instalado aparece en el chat sin reabrir la ventana (con su
+                // aviso si hay consolas abiertas).
+                let installed = acp::AGENTS.iter().filter(|agent| view.agent_versions.get(agent.cli).is_some_and(Option::is_some)).map(|agent| agent.cli).collect();
+                view.apply_installed(installed, claude, cx);
                 cx.notify();
             });
         })

@@ -263,7 +263,7 @@ pub fn refresh_process_path() {
 /// en segundo plano. Las consolas nuevas no lo necesitan (usan
 /// [`refresh_path`]), pero quien re-detecta agentes sin abrir nada sí.
 pub fn invalidate_path_cache() {
-    path_cache().value = None;
+    path_cache().invalidate();
 }
 
 /// Cuánto vale el PATH guardado antes de volver a leerlo en segundo plano.
@@ -296,6 +296,11 @@ impl PathCache {
             self.refreshing = true;
         }
         (self.value.as_ref().and_then(|(_, path)| path.clone()), refresh)
+    }
+
+    /// Olvida lo guardado: la próxima lectura vuelve a leer el sistema.
+    fn invalidate(&mut self) {
+        self.value = None;
     }
 
     /// Guarda un cálculo que empezó en `started`. Uno que empezó antes que el
@@ -959,6 +964,36 @@ mod tests {
 
         let t2 = t0 + PATH_CACHE_TTL;
         assert_eq!(cache.take(t2), (Some(OsString::from("/a")), true));
+    }
+
+    /// Invalidar olvida lo guardado: la próxima lectura vuelve al sistema.
+    #[test]
+    fn invalidar_el_cache_vuelve_al_sistema() {
+        let t0 = Instant::now();
+        let mut cache = PathCache::new();
+        cache.store(t0, Some(OsString::from("/a")), false);
+        cache.invalidate();
+        assert_eq!(cache.take(t0), (None, true));
+    }
+
+    /// Un CLI que se instala con Atic abierta: la primera búsqueda no lo ve y,
+    /// sin tocar ningún caché global, la siguiente sí (el resolve relee el
+    /// disco en cada llamada).
+    #[cfg(unix)]
+    #[test]
+    fn un_ejecutable_recien_instalado_se_ve_sin_reiniciar() {
+        let root = std::env::temp_dir().join(format!("atic-exe-instala-{}", std::process::id()));
+        let dir = root.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        assert!(resolve_all_with("micli", &dirs, &[], true, |p| p.is_file()).is_empty());
+        // Lo instala el instalador (o `npm -g`) con Atic abierta.
+        std::fs::write(dir.join("micli"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_all_with("micli", &dirs, &[], true, |p| p.is_file()),
+            vec![dir.join("micli")]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Un recálculo en segundo plano que empezó antes que el refresco de una
