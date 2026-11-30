@@ -711,6 +711,8 @@
  "pill.code.agentMenu.accountTab": "cuenta",
  "pill.code.agentMenu.accountUsage": "Cuenta y uso…",
  "pill.code.agentMenu.agent": "Agente",
+ "pill.code.agentMenu.addProvider": "Añadir",
+ "pill.code.agentMenu.addProviderTip": "Añadir otro proveedor",
  "pill.code.agentMenu.attachFile": "Adjuntar archivo…",
  "pill.code.agentMenu.bmAdd": "Fijar",
  "pill.code.agentMenu.bmRemove": "Desfijar",

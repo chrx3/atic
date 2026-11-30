@@ -607,6 +607,30 @@ impl CodeView {
             };
             group = group.child(segment);
         }
+        // «Añadir»: lleva a conectar otro proveedor (Ajustes → Agentes). Está siempre, también con la
+        // conversación empezada: agregar uno no cambia el agente de este chat, deja uno listo para otro.
+        {
+            let color = theme.on_surface_variant;
+            let hover = theme.surface_container_highest;
+            group = group.child(
+                div()
+                    .id("agent-segment-add")
+                    .h(px(40.))
+                    .px(px(11.))
+                    .rounded(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .tooltip(Tooltip::text(crate::i18n::t("pill.code.agentMenu.addProviderTip")))
+                    .child(Icon::new("plus").size(px(16.)).color(color))
+                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(crate::i18n::t("pill.code.agentMenu.addProvider")))
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings_at("agents", None, cx))),
+            );
+        }
         if fixed {
             let muted = theme.on_surface_variant;
             return div()
