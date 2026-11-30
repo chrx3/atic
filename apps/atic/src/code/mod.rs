@@ -992,6 +992,10 @@ pub struct CodeView {
     /// historial, el menú contextual y el renombrar en el sitio.
     sidebar_open: bool,
     history_page: bool,
+    /// «Nueva conversación» sin proyecto activo: el panel con las tres salidas
+    /// (elegir proyecto, abrir carpeta, sin proyecto), en vez de un callejón
+    /// que exige proyecto sin decir cómo salir.
+    pub(super) new_pick: bool,
     /// Los chats sueltos de la barra: todos o los últimos cinco.
     loose_all: bool,
     /// Los espacios con la repisa «Hechas» abierta en la barra.
@@ -1742,6 +1746,7 @@ impl CodeView {
             commands_done_open: false,
             sidebar_open: true,
             history_page: false,
+            new_pick: false,
             loose_all: false,
             settled_open: HashSet::new(),
             snoozed_open: HashSet::new(),
@@ -2868,9 +2873,64 @@ impl CodeView {
             self.select_workspace(workspace, cx);
         }
         self.active = None;
+        self.new_pick = false;
+        // El chat nuevo parte con un proveedor que tenga sesión y cuota, no
+        // siempre con Claude (ver `config::default_provider`).
+        self.apply_default_provider(cx);
         self.sync_draft(cx);
         self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    /// El estado de cada proveedor para elegir el predeterminado y para atenuar
+    /// el selector: instalado, con sesión y con cuota. Lo instalado y la sesión
+    /// salen de `setup` y de lo que revisa `agent_setup`; la cuota, de la
+    /// terminal (ver `migrate_quota_hit`), que otros hilos ponen al día.
+    pub(super) fn provider_states(&self, cx: &gpui::App) -> Vec<config::ProviderState> {
+        config::Provider::ORDER
+            .into_iter()
+            .map(|provider| {
+                let agent = provider.agent_id();
+                let installed = match provider.cli() {
+                    None => self.setup.is_some_and(|setup| setup.claude) || self.claude_path.is_some() || self.setup_reports.get("claude").is_some_and(|report| report.cli),
+                    Some(cli) => self.acp_installed.contains(&cli),
+                };
+                let signed_in = match provider {
+                    config::Provider::Claude => self.setup.is_some_and(|setup| setup.signed_in) || self.setup_reports.get("claude").and_then(|report| report.signed_in).unwrap_or(false),
+                    // Antigravity no pide sesión en el CLI: instalado basta.
+                    config::Provider::Antigravity => installed,
+                    _ => self.setup_reports.get(agent).and_then(|report| report.signed_in).unwrap_or(false),
+                };
+                let quota_ok = !self.migrate_quota_hit(agent, cx).0;
+                config::ProviderState { provider, installed, signed_in, quota_ok }
+            })
+            .collect()
+    }
+
+    /// Por qué el proveedor no está listo (`None`: listo para empezar).
+    pub(super) fn provider_issue(&self, cli: Option<&'static str>, cx: &gpui::App) -> Option<config::ProviderIssue> {
+        let provider = config::Provider::from_cli(cli);
+        let state = self.provider_states(cx).into_iter().find(|state| state.provider == provider)?;
+        config::ProviderIssue::of(state)
+    }
+
+    /// Ningún proveedor listo: el chat nuevo lo avisa con un botón a Agentes.
+    pub(super) fn no_provider_ready(&self, cx: &gpui::App) -> bool {
+        !self.provider_states(cx).iter().any(|state| state.ready())
+    }
+
+    /// El proveedor con que parte un chat nuevo: respeta lo elegido si sirve;
+    /// si no, el primero con sesión y cuota. Nunca deja a Claude por defecto
+    /// sin sesión o sin cuota.
+    fn apply_default_provider(&mut self, cx: &mut Context<Self>) {
+        let states = self.provider_states(cx);
+        let prefer = Some(config::Provider::from_cli(self.next_agent));
+        let last_used = self.configs.last_agent.as_deref().and_then(config::Provider::parse);
+        if let Some(provider) = config::default_provider(&states, last_used, prefer) {
+            if provider.cli() != self.next_agent {
+                self.choose_agent(provider.cli(), cx);
+            }
+        }
     }
 
     /// Un chat suelto nuevo, sin proyecto (`newLooseChat` de la referencia). La sesión
@@ -2891,6 +2951,8 @@ impl CodeView {
         let key = self.new_key();
         self.chats.push(Chat::new(key.clone(), LOOSE, dir));
         self.active = Some(key);
+        self.new_pick = false;
+        self.apply_default_provider(cx);
         self.sync_draft(cx);
         self.focus_composer(window, cx);
         cx.notify();

@@ -490,10 +490,13 @@ impl CodeView {
     }
 
     /// Lo fijo del submenú «Modelo»: el agente y el esfuerzo. Solo la lista de modelos se
-    /// desplaza debajo.
+    /// desplaza debajo. Sin ningún proveedor listo, avisa con un botón a Agentes.
     fn model_header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = *Theme::of(cx);
         let mut header = div().flex().flex_col().px(px(8.)).pb(px(4.));
+        if !self.agent_fixed() && self.no_provider_ready(cx) {
+            header = header.child(self.no_provider_warning(cx));
+        }
         let visible = self.visible_acp();
         if !visible.is_empty() || self.current_agent().is_some() {
             header = header
@@ -503,8 +506,41 @@ impl CodeView {
         header.children(self.effort_block(cx))
     }
 
+    /// Sin ningún proveedor listo: el aviso con el botón que lleva a conectarlos.
+    fn no_provider_warning(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = *Theme::of(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .mx(px(4.))
+            .my(px(4.))
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(theme.surface_container_high)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Icon::new("alert").size(px(16.)).color(theme.error))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).text_color(theme.on_surface).child(crate::i18n::t("pill.code.agentMenu.noProviderReady"))),
+            )
+            .child(
+                gpui_m3::Button::new("no-provider-connect-menu", crate::i18n::t("pill.code.agentMenu.connectAgent"))
+                    .tonal()
+                    .size(gpui_m3::ButtonSize::Small)
+                    .icon("plug")
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.open_settings_at("agents", None, cx);
+                    })),
+            )
+    }
+
     /// Los agentes en una sola fila: el logo de cada uno y, en el elegido, su nombre. Con la
-    /// conversación empezada el agente queda fijo: los demás se apagan.
+    /// conversación empezada el agente queda fijo: los demás se apagan. Los que no tienen
+    /// sesión o cuota van atenuados con la razón y, al elegirlos, ofrecen iniciar sesión
+    /// en vez de fallar en silencio.
     fn agent_segments(&self, visible: &[&'static str], cx: &mut Context<Self>) -> gpui::Div {
         let theme = *Theme::of(cx);
         let current = self.current_agent();
@@ -514,6 +550,8 @@ impl CodeView {
         for (index, (cli, name)) in options.enumerate() {
             let selected = cli == current;
             let locked = fixed && !selected;
+            // Al elegir (conversación sin empezar), el estado de cada proveedor.
+            let issue = (!locked && !selected).then(|| self.provider_issue(cli, cx)).flatten();
             let color = if selected { theme.on_primary_container } else { theme.on_surface_variant };
             let logo = match super::delegate::agent_logo(cli.unwrap_or("claude")) {
                 Some(path) => svg().path(path).size(px(18.)).flex_none().text_color(color).into_any_element(),
@@ -531,22 +569,40 @@ impl CodeView {
                 .gap(px(8.))
                 .text_color(color)
                 .when(selected, |el| el.bg(theme.primary_container))
-                .when(locked, |el| el.opacity(0.45))
+                .when(locked || issue.is_some(), |el| el.opacity(0.45))
                 .child(logo)
                 .when(selected, |el| el.child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(name)));
             let segment = if locked {
                 segment.tooltip(Tooltip::text(crate::i18n::t("pill.code.agentMenu.fixedInChat")))
             } else if selected {
-                segment
+                match issue {
+                    None => segment,
+                    Some(issue) => segment.tooltip(Tooltip::text(issue.label())),
+                }
             } else {
                 let hover = theme.surface_container_highest;
+                let tip: SharedString = issue.map(|issue| issue.label().into()).unwrap_or_else(|| name.into());
                 segment
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .tooltip(Tooltip::text(name))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        view.choose_agent(cli, cx);
-                        view.configs.set_last_agent(cli);
+                    .tooltip(Tooltip::text(tip))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        match issue {
+                            // Elegido y listo: como siempre.
+                            None => {
+                                view.choose_agent(cli, cx);
+                                view.configs.set_last_agent(cli);
+                            }
+                            // Sin cuota: se dice, no se falla en silencio.
+                            Some(inner) if inner == config::ProviderIssue::NoQuota => {
+                                view.show_toast(inner.label(), cx);
+                            }
+                            // Sin sesión o sin instalar: abre el login (lo que ya
+                            // existe para conectar el agente).
+                            Some(_) => {
+                                view.start_agent_setup(cli.unwrap_or("claude"), None, window, cx);
+                            }
+                        }
                     }))
             };
             group = group.child(segment);
@@ -1245,11 +1301,28 @@ impl CodeView {
                             }
                             continue;
                         }
-                        let click = boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                            view.choose_agent(cli, cx);
-                            view.configs.set_last_agent(cli);
+                        // Al elegir, el estado de cada proveedor: los que no tienen
+                        // sesión o cuota ofrecen iniciar sesión en vez de fallar.
+                        let issue = self.provider_issue(cli, cx);
+                        let label: &'static str = match issue {
+                            None => name,
+                            Some(issue) => interned(&format!("{name} · {}", issue.label())),
+                        };
+                        let click = boxed(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            match issue {
+                                None => {
+                                    view.choose_agent(cli, cx);
+                                    view.configs.set_last_agent(cli);
+                                }
+                                Some(inner) if inner == config::ProviderIssue::NoQuota => {
+                                    view.show_toast(inner.label(), cx);
+                                }
+                                Some(_) => {
+                                    view.start_agent_setup(cli.unwrap_or("claude"), None, window, cx);
+                                }
+                            }
                         }));
-                        choices.push((Pick { id: ("agent", index), label: name, click }, cli == current));
+                        choices.push((Pick { id: ("agent", index), label, click }, cli == current));
                     }
                     if !choices.is_empty() {
                         out.push(Entry::Choice(choices));
