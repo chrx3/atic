@@ -807,6 +807,8 @@ pub struct CodeView {
     sub_filter: Entity<gpui_m3::TextField>,
     /// La versión de cada CLI de agente (`None`: no está), para la pestaña «Agentes».
     agent_versions: HashMap<&'static str, Option<String>>,
+    /// Agentes instalados cuya carpeta no está en el PATH persistido del usuario (solo Windows): ofrecen «Agregar al PATH».
+    agent_path_offers: HashMap<&'static str, PathBuf>,
     versions_loading: bool,
     chats: Vec<Chat>,
     /// La clave de la conversación a la vista; ninguna es una nueva por empezar.
@@ -1656,6 +1658,7 @@ impl CodeView {
             model_filter,
             sub_filter,
             agent_versions: HashMap::new(),
+            agent_path_offers: HashMap::new(),
             versions_loading: false,
             chats: Vec::new(),
             active: None,

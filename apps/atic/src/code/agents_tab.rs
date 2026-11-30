@@ -141,7 +141,18 @@ impl CodeView {
                     atic_agents::exe::refresh_process_path();
                     let handles: Vec<_> = rows()
                         .into_iter()
-                        .map(|row| std::thread::spawn(move || (row.cli, version_of(row.cli), super::agent_setup::inspect_fresh(row.cli, false))))
+                        .map(|row| {
+                            std::thread::spawn(move || {
+                                let version = version_of(row.cli);
+                                // Solo Windows: el instalador de algunos agentes deja el .exe en una carpeta que
+                                // no está en el PATH del usuario (la terminal no ve el comando).
+                                let offer = (cfg!(windows) && version.is_some())
+                                    .then(|| atic_agents::user_path::agent_exe_dir(row.cli))
+                                    .flatten()
+                                    .filter(|dir| !atic_agents::user_path::user_path_has(dir));
+                                (row.cli, version, super::agent_setup::inspect_fresh(row.cli, false), offer)
+                            })
+                        })
                         .collect();
                     handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
                 })
@@ -149,15 +160,88 @@ impl CodeView {
             let _ = this.update(cx, |view, cx| {
                 view.versions_loading = false;
                 let mut versions = HashMap::new();
-                for (cli, version, report) in found {
+                let mut offers = HashMap::new();
+                for (cli, version, report, offer) in found {
                     versions.insert(cli, version);
                     view.store_setup_report(cli, report);
+                    if let Some(dir) = offer {
+                        offers.insert(cli, dir);
+                    }
                 }
                 view.agent_versions = versions;
+                view.agent_path_offers = offers;
                 // Lo recién instalado aparece en el chat sin reabrir la ventana.
                 view.acp_installed =
                     acp::AGENTS.iter().filter(|agent| view.agent_versions.get(agent.cli).is_some_and(Option::is_some)).map(|agent| agent.cli).collect();
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// La confirmación de «Agregar al PATH»: muestra la carpeta exacta y dónde se escribe antes de tocar nada.
+    fn agent_path_confirm(&self, cli: &'static str, dir: &std::path::Path, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = t();
+        let confirm_id = format!("agent-path-confirm-{cli}");
+        let text = tf(
+            "pill.code.agentsTab.addToPathConfirm",
+            &[("dir", &dir.display().to_string()), ("target", &atic_agents::user_path::user_path_target_desc())],
+        );
+        let yes_id = confirm_id.clone();
+        let yes = cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.expanded.remove(&yes_id);
+            view.add_agent_to_path(cli, cx);
+        });
+        let no = cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.expanded.remove(&confirm_id);
+            cx.notify();
+        });
+        div()
+            .mx(px(14.))
+            .mb(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded(px(t.r_btn.min(13.)))
+            .bg(t.bg)
+            .text_size(px(12.5))
+            .text_color(t.muted)
+            .child(text)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        gpui_m3::Button::new(("agent-path-yes", index), tr("pill.code.agentsTab.addToPath"))
+                            .tonal()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .on_click(yes),
+                    )
+                    .child(
+                        gpui_m3::Button::new(("agent-path-no", index), tr("pill.code.worktree.discardCancel"))
+                            .text()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .on_click(no),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Agrega la carpeta del agente al PATH del usuario (ya confirmado), en segundo plano, y avisa.
+    fn add_agent_to_path(&mut self, cli: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { atic_agents::user_path::persist_agent_dir(cli) }).await;
+            let _ = this.update(cx, |view, cx| {
+                let text = match result {
+                    Ok(atic_agents::user_path::PersistOutcome::Added) => tr("pill.code.agentsTab.addToPathDone").to_string(),
+                    Ok(atic_agents::user_path::PersistOutcome::AlreadyThere) => tr("pill.code.agentsTab.addToPathAlready").to_string(),
+                    Err(error) => tf("pill.code.agentsTab.addToPathError", &[("error", &error)]),
+                };
+                view.show_toast(text, cx);
+                view.load_agent_versions(cx);
             });
         })
         .detach();
@@ -256,6 +340,21 @@ impl CodeView {
                             view.run_agent_command(&command, &tf("pill.code.agentsTab.updateTitle", &[("name", &name)]), window, cx)
                         })),
                 );
+                // Su carpeta no está en el PATH del usuario: botón con confirmación en la misma fila.
+                if self.agent_path_offers.contains_key(row.cli) {
+                    let confirm_id = format!("agent-path-confirm-{}", row.cli);
+                    let id = confirm_id.clone();
+                    actions = actions.child(
+                        gpui_m3::Button::new(("agent-add-path", index), tr("pill.code.agentsTab.addToPath"))
+                            .text()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .tooltip(tr("pill.code.agentsTab.consoleSeesIt"))
+                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                view.expanded.insert(id.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
                 // Claude es el de siempre: no se oculta.
                 if row.cli != "claude" {
                     let cli = row.cli;
@@ -287,6 +386,11 @@ impl CodeView {
                 );
             }
             let details = open.then(|| self.agent_details(row.cli, row.name, index, cx));
+            let path_confirm = self
+                .agent_path_offers
+                .get(row.cli)
+                .filter(|_| self.expanded.contains(&format!("agent-path-confirm-{}", row.cli)))
+                .map(|dir| self.agent_path_confirm(row.cli, dir, index, cx));
             // Sin instalar y con un paso corriendo o que falló: sus pasos, para ver en qué va.
             let setting_up = !installed
                 && (self.setup_run.as_ref().is_some_and(|run| run.agent == row.cli) || self.setup_failed.as_ref().is_some_and(|failed| failed.agent == row.cli));
@@ -317,6 +421,7 @@ impl CodeView {
                             .child(div().text_size(px(12.)).text_color(t.muted).truncate().child(status)),
                     )
                     .child(actions))
+                    .children(path_confirm)
                     .children(details)
                     .children(steps),
             );
