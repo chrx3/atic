@@ -555,9 +555,9 @@ impl Session {
             "args": args,
             "cwd": cwd,
             "meta": { "cli": self.agent.cli, "cwd": cwd },
-            // El PATH fresco: un CLI de npm (`codex.cmd`) busca `node` ahí, y el proceso del
-            // agente pudo arrancar antes de que se instalara Node.
-            "path": atic_agents::exe::cached_path_var().map(|p| p.to_string_lossy().into_owned()),
+            // El PATH fresco, releído al lanzar: un CLI de npm (`codex.cmd`) busca `node` ahí,
+            // y el proceso del agente pudo arrancar antes de que se instalara Node.
+            "path": atic_agents::exe::refresh_path().map(|p| p.to_string_lossy().into_owned()),
             "env": self.extra_env.lock_or_recover().iter().cloned().collect::<std::collections::HashMap<String, String>>(),
         });
         let spawned = futures::executor::block_on(sidecar.call("procSpawn", params)).unwrap_or_else(|_| Err(tr("pill.code.acp.stopped").into()))?;

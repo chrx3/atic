@@ -14,3 +14,4 @@ pub mod mcp_install;
 pub mod opencode;
 pub mod prompts;
 pub mod seen;
+pub mod user_path;

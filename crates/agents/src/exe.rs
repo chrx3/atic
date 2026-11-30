@@ -100,7 +100,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        merge_path_dirs(dirs_from_env(), macos_user_dirs())
+        merge_path_dirs(merge_path_dirs(dirs_from_env(), login_shell_dirs()), macos_user_dirs())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -195,6 +195,8 @@ fn windows_known_dirs() -> Vec<PathBuf> {
     }
     if let Some(dir) = var("LOCALAPPDATA") {
         out.push(dir.join("Programs").join("atic-node"));
+        // El instalador nativo de Codex deja el CLI en su propia `bin`.
+        out.push(dir.join("Programs").join("OpenAI").join("Codex").join("bin"));
     }
     if let Some(dir) = var("APPDATA") {
         out.push(dir.join("npm"));
@@ -202,6 +204,8 @@ fn windows_known_dirs() -> Vec<PathBuf> {
     if let Some(dir) = var("USERPROFILE") {
         out.push(dir.join(".local").join("bin"));
         out.push(dir.join(".grok").join("bin"));
+        // El instalador standalone de OpenCode v2: no siempre queda en el PATH.
+        out.push(dir.join(".opencode").join("bin"));
     }
     // nvm-windows deja cada versión en su propia carpeta (`vX.Y.Z`, con el
     // `node.exe` adentro): se recorren todas como en macOS.
@@ -220,18 +224,21 @@ fn windows_known_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// Pone al día el PATH de este proceso con el del registro (Windows), sin
-/// reiniciar Atic: lo que se instaló con Atic abierta (Node, `npm`, un CLI)
-/// queda a la vista de todo lo que se lance después, también de lo que no pasa
-/// por [`apply_fresh_path`].
+/// Vuelve a leer el PATH fresco del sistema y deja al día el caché y (en
+/// Windows) el entorno del proceso, sin reiniciar Atic.
 ///
-/// En macOS no toca el entorno: cambiarlo con hilos andando no es seguro
-/// ahí, y lo que se lanza lleva el PATH fresco con [`apply_fresh_path`].
+/// Es lo que hay que llamar cada vez que se abre una consola nueva y cada vez
+/// que se re-detectan agentes: lo instalado con Atic abierta aparece sin
+/// cerrar nada. Devuelve el PATH calculado, para quien lo necesite directo
+/// (una consola nueva). En macOS no toca el entorno: cambiarlo con hilos
+/// andando no es seguro ahí, y lo que se lanza lleva el PATH con
+/// [`apply_fresh_path`].
 ///
 /// También deja al día el caché de [`cached_path_var`]: la próxima consola o
 /// agente que se abra después de instalar algo ya lleva el PATH nuevo. Lee el
-/// registro y el disco: va fuera del hilo de la interfaz.
-pub fn refresh_process_path() {
+/// registro y el disco: va fuera del hilo de la interfaz, salvo al abrir una
+/// consola (que lo necesita fresco sí o sí y ya es una acción del usuario).
+pub fn refresh_path() -> Option<OsString> {
     let started = Instant::now();
     let path = merged_path_var();
     #[cfg(windows)]
@@ -240,7 +247,23 @@ pub fn refresh_process_path() {
         // guarda el entorno con su propio candado.
         std::env::set_var("PATH", path);
     }
-    path_cache().store(started, path, false);
+    path_cache().store(started, path.clone(), false);
+    path
+}
+
+/// Pone al día el PATH de este proceso con el del registro (Windows), sin
+/// reiniciar Atic: lo que se instaló con Atic abierta (Node, `npm`, un CLI)
+/// queda a la vista de todo lo que se lance después, también de lo que no pasa
+/// por [`apply_fresh_path`]. Equivale a [`refresh_path`] sin devolver nada.
+pub fn refresh_process_path() {
+    refresh_path();
+}
+
+/// Olvida el PATH guardado: la próxima [`cached_path_var`] lo vuelve a leer
+/// en segundo plano. Las consolas nuevas no lo necesitan (usan
+/// [`refresh_path`]), pero quien re-detecta agentes sin abrir nada sí.
+pub fn invalidate_path_cache() {
+    path_cache().value = None;
 }
 
 /// Cuánto vale el PATH guardado antes de volver a leerlo en segundo plano.
@@ -402,7 +425,88 @@ fn first_stderr_line(stderr: &[u8]) -> String {
 /// El PATH del proceso más las carpetas de usuario de macOS.
 #[cfg(target_os = "macos")]
 fn joined_user_path() -> Option<std::ffi::OsString> {
-    join_no_vacio(merge_path_dirs(dirs_from_env(), macos_user_dirs()))
+    join_no_vacio(merge_path_dirs(merge_path_dirs(dirs_from_env(), login_shell_dirs()), macos_user_dirs()))
+}
+
+/// Hace cuánto vale lo último que dijo el shell de inicio de sesión.
+#[cfg(target_os = "macos")]
+const LOGIN_SHELL_TTL: Duration = Duration::from_secs(60);
+
+/// Cuánto se espera al shell de inicio de sesión al preguntarle su PATH.
+#[cfg(target_os = "macos")]
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// Lo último que dijo el shell de inicio de sesión y cuándo.
+#[cfg(target_os = "macos")]
+static LOGIN_SHELL_CACHE: Mutex<(Option<Instant>, Vec<PathBuf>)> = Mutex::new((None, Vec::new()));
+
+/// Las carpetas del PATH del shell de inicio de sesión del usuario.
+///
+/// Una app abierta desde el Finder hereda el PATH mínimo del sistema, y el de
+/// la terminal del usuario (Homebrew, nvm, fnm…) solo lo sabe su shell. Se
+/// pregunta con `$SHELL -l -c 'echo $PATH'` y lo último vale 60 s: si el shell
+/// se demora (un `nvm` lento, p. ej.), se devuelven las carpetas ya sabidas y
+/// se reintenta en segundo plano, sin frenar la consola que se está abriendo.
+#[cfg(target_os = "macos")]
+fn login_shell_dirs() -> Vec<PathBuf> {
+    let stale = LOGIN_SHELL_CACHE
+        .lock()
+        .map(|cache| cache.0.is_none_or(|at| at.elapsed() >= LOGIN_SHELL_TTL))
+        .unwrap_or(true);
+    if stale {
+        let _ = std::thread::Builder::new().name("atic-login-shell".into()).spawn(refresh_login_shell_cache);
+    }
+    LOGIN_SHELL_CACHE.lock().map(|cache| cache.1.clone()).unwrap_or_default()
+}
+
+/// Pregunta al shell y guarda lo que dijo (o la hora del intento, si no dijo
+/// nada: no se reintenta en bucle una shell rota).
+#[cfg(target_os = "macos")]
+fn refresh_login_shell_cache() {
+    let dirs = read_login_shell_path(LOGIN_SHELL_TIMEOUT);
+    if let Ok(mut cache) = LOGIN_SHELL_CACHE.lock() {
+        cache.0 = Some(Instant::now());
+        if !dirs.is_empty() {
+            cache.1 = dirs;
+        }
+    }
+}
+
+/// El PATH que dice `$SHELL -l`, con un tiempo máximo corto: pasado el plazo
+/// se mata el hijo y se devuelve vacío.
+#[cfg(target_os = "macos")]
+fn read_login_shell_path(timeout: Duration) -> Vec<PathBuf> {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".to_string());
+    let mut child = match std::process::Command::new(&shell)
+        .args(["-l", "-c", "echo $PATH"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").to_string();
+    split_path_line(&line, ':', false)
 }
 
 /// El PATH fusionado como valor de variable, para el env de las consolas PTY.
@@ -632,24 +736,79 @@ fn dirs_from_env() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Fusión sin duplicados, con el proceso primero: su orden ya resolvía bien y
-/// solo se le suman al final las carpetas nuevas. La clave va en minúsculas
-/// porque Windows no distingue mayúsculas (y macOS, por defecto, tampoco).
-#[cfg(any(windows, target_os = "macos"))]
-fn merge_path_dirs(process: Vec<PathBuf>, fresh: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen: Vec<String> = process
-        .iter()
-        .map(|d| d.to_string_lossy().to_lowercase())
-        .collect();
-    let mut out = process;
+/// Une `fresh` al final de `base`, sin duplicar ni reordenar: el orden del
+/// proceso ya resolvía bien y solo se le suma lo nuevo.
+///
+/// `case_insensitive` es `true` en Windows (y en macOS, que por defecto tampoco
+/// distingue): `C:\DOS` no se agrega si ya está `C:\dos`. Sin plataforma a la
+/// vista (tests, lógica pura): se pasa explícito.
+pub fn merge_unique(base: Vec<PathBuf>, fresh: Vec<PathBuf>, case_insensitive: bool) -> Vec<PathBuf> {
+    let key = |dir: &PathBuf| {
+        let text = dir.to_string_lossy().into_owned();
+        if case_insensitive {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let mut seen: Vec<String> = base.iter().map(&key).collect();
+    let mut out = base;
     for dir in fresh {
-        let key = dir.to_string_lossy().to_lowercase();
+        let key = key(&dir);
         if !key.is_empty() && !seen.contains(&key) {
             seen.push(key);
             out.push(dir);
         }
     }
     out
+}
+
+/// Si `dir` ya está entre `dirs`, con el mismo criterio que [`merge_unique`].
+pub fn dir_in_path(dirs: &[PathBuf], dir: &Path, case_insensitive: bool) -> bool {
+    let wanted = if case_insensitive {
+        dir.to_string_lossy().to_lowercase()
+    } else {
+        dir.to_string_lossy().into_owned()
+    };
+    dirs.iter().any(|d| {
+        if case_insensitive {
+            d.to_string_lossy().to_lowercase() == wanted
+        } else {
+            d.as_os_str() == dir.as_os_str()
+        }
+    })
+}
+
+/// Junta carpetas en un valor de PATH, sin duplicar (criterio de
+/// [`merge_unique`]) y con el separador de la plataforma (`;` en Windows, `:`
+/// en el resto). `None` si no queda nada: poner el PATH vacío es peor que no
+/// tocarlo.
+pub fn join_unique(dirs: &[PathBuf], case_insensitive: bool) -> Option<OsString> {
+    let merged = merge_unique(Vec::new(), dirs.to_vec(), case_insensitive);
+    if merged.is_empty() {
+        return None;
+    }
+    std::env::join_paths(merged).ok().filter(|v| !v.is_empty())
+}
+
+/// Parte un valor de PATH (`dir:dir…` o `dir;dir…`) en carpetas, sin vacías ni
+/// duplicadas. Lógica pura para probar los dos separadores sin depender de la
+/// plataforma (en la app solo la usa macOS; en pruebas, todas).
+#[cfg(any(test, target_os = "macos"))]
+fn split_path_line(text: &str, sep: char, case_insensitive: bool) -> Vec<PathBuf> {
+    merge_unique(
+        Vec::new(),
+        text.split(sep).map(|part| PathBuf::from(part.trim())).filter(|p| !p.as_os_str().is_empty()).collect(),
+        case_insensitive,
+    )
+}
+
+/// Fusión sin duplicados, con el proceso primero: su orden ya resolvía bien y
+/// solo se le suman al final las carpetas nuevas. La clave va en minúsculas
+/// porque Windows no distingue mayúsculas (y macOS, por defecto, tampoco).
+#[cfg(any(windows, target_os = "macos"))]
+fn merge_path_dirs(process: Vec<PathBuf>, fresh: Vec<PathBuf>) -> Vec<PathBuf> {
+    merge_unique(process, fresh, true)
 }
 
 /// El PATH vigente en el registro (usuario + sistema). `RegGetValueW` con
@@ -1036,6 +1195,84 @@ mod tests {
                 PathBuf::from(r"C:\tres"),
             ]
         );
+    }
+
+    /// La fusión pura: el orden se conserva, lo nuevo va al final y no se
+    /// repite. Sin distinguir mayúsculas (Windows) o distinguiendo (Unix).
+    #[test]
+    fn fusionar_conserva_el_orden_y_no_duplica() {
+        let base = vec![PathBuf::from("/b"), PathBuf::from("/a")];
+        let fresh = vec![PathBuf::from("/A"), PathBuf::from("/c"), PathBuf::from("")];
+        assert_eq!(merge_unique(base.clone(), fresh.clone(), true), vec![PathBuf::from("/b"), PathBuf::from("/a"), PathBuf::from("/c")]);
+        assert_eq!(
+            merge_unique(base, fresh, false),
+            vec![PathBuf::from("/b"), PathBuf::from("/a"), PathBuf::from("/A"), PathBuf::from("/c")]
+        );
+    }
+
+    /// Una carpeta que ya está no se vuelve a agregar (en Windows, sin
+    /// distinguir mayúsculas).
+    #[test]
+    fn lo_que_ya_esta_no_se_agrega() {
+        let dirs = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        assert!(dir_in_path(&dirs, Path::new("/a"), true));
+        assert!(dir_in_path(&dirs, Path::new("/A"), true), "en Windows da igual la caja");
+        assert!(!dir_in_path(&dirs, Path::new("/A"), false), "en Unix sí importa");
+        assert!(!dir_in_path(&dirs, Path::new("/c"), true));
+    }
+
+    /// Juntar respeta el separador de cada lado y no deja el PATH vacío.
+    #[test]
+    fn juntar_no_duplica_y_no_deja_vacio() {
+        let dirs = vec![PathBuf::from("/a"), PathBuf::from("/A"), PathBuf::from("/b")];
+        let joined = join_unique(&dirs, true).expect("hay carpetas");
+        let texto = joined.to_string_lossy().into_owned();
+        assert_eq!(texto.matches("/a").count() + texto.matches("/A").count(), 1, "{texto}");
+        assert!(texto.contains("/b"), "{texto}");
+        assert!(join_unique(&[], true).is_none(), "vacío no toca el PATH");
+    }
+
+    /// Partir un valor de PATH con `;` (Windows) o `:` (Unix), sin vacías.
+    #[test]
+    fn partir_respeta_el_separador() {
+        assert_eq!(
+            split_path_line(r"C:\a;;C:\b;", ';', true),
+            vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+        );
+        assert_eq!(
+            split_path_line("/a::/b:", ':', false),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+    }
+
+    /// Encontrar un ejecutable en una lista de carpetas temporales (Unix).
+    #[cfg(unix)]
+    #[test]
+    fn encuentra_un_ejecutable_en_carpetas_temporales() {
+        let root = std::env::temp_dir().join(format!("atic-path-test-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("miherr"), "#!/bin/sh\n").unwrap();
+        let found = resolve_all_with("miherr", &[a.clone(), b.clone()], &[], true, |p| p.is_file());
+        assert_eq!(found, vec![b.join("miherr")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Lo mismo en Windows, con el `.cmd` del instalador.
+    #[cfg(windows)]
+    #[test]
+    fn encuentra_un_cmd_en_carpetas_temporales() {
+        let root = std::env::temp_dir().join(format!("atic-path-test-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("miherr.cmd"), "@echo off\n").unwrap();
+        let found = resolve_all_with("miherr", &[a.clone(), b.clone()], &[".cmd".to_string()], false, |p| p.is_file());
+        assert_eq!(found, vec![b.join("miherr.cmd")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
