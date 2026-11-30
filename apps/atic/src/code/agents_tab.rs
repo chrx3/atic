@@ -12,6 +12,11 @@ use super::style::t;
 use crate::i18n::{t as tr, tf};
 use super::{acp, CodeView};
 
+/// Cada cuánto se vuelve a mirar mientras la pestaña Agentes está a la vista,
+/// y al volver el foco a la ventana (ver el arranque en `settings_flat.rs` y en
+/// el `observe_window_activation` de `mod.rs`).
+const POLL_AGENTS: Duration = Duration::from_secs(5);
+
 /// Un agente de la lista: su CLI, nombre, logo, cómo se instala y si va también en el
 /// chat (ACP) o solo en la terminal.
 #[derive(Clone, Copy)]
@@ -85,7 +90,7 @@ fn old_opencode(cli: &str, version: Option<&str>) -> bool {
 /// El comando con la ruta del CLI que usa Atic en vez del nombre pelado: con dos instalados
 /// (OpenCode 1 por npm o Homebrew y el 2 en `~/.opencode/bin`) la terminal podría encontrar
 /// el otro, y la sesión o la actualización quedarían en uno que Atic no usa.
-pub(super) fn with_resolved_cli(cli: &str, line: &str) -> String {
+pub(crate) fn with_resolved_cli(cli: &str, line: &str) -> String {
     let Some(rest) = line.strip_prefix(cli).filter(|rest| rest.is_empty() || rest.starts_with(' ')) else {
         return line.to_string();
     };
@@ -97,6 +102,27 @@ pub(super) fn with_resolved_cli(cli: &str, line: &str) -> String {
 }
 
 impl CodeView {
+    /// La pestaña Agentes a la vista: sus versiones se ponen al día solas.
+    pub(super) fn agents_tab_visible(&self) -> bool {
+        self.settings_open && self.settings_tab == super::settings_search::AGENTS_TAB
+    }
+
+    /// Tras revisar, si la pestaña sigue a la vista se programa otra vuelta: lo que se
+    /// instale o inicie fuera (otra terminal) aparece sin «Volver a comprobar» ni
+    /// reabrir Atic. Al salir de la pestaña la cadena muere sola.
+    pub(super) fn schedule_agents_poll(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(POLL_AGENTS).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.agents_tab_visible() && !view.versions_loading {
+                    view.load_agent_versions(cx);
+                    view.schedule_agents_poll(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Mira qué agentes hay y su versión, en segundo plano (al abrir la pestaña y con
     /// «Volver a comprobar»).
     pub(super) fn load_agent_versions(&mut self, cx: &mut Context<Self>) {
@@ -165,7 +191,10 @@ impl CodeView {
                     .size(gpui_m3::ButtonSize::Small)
                     .icon("refresh")
                     .disabled(self.versions_loading)
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.load_agent_versions(cx))),
+                    .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                        view.load_agent_versions(cx);
+                        view.schedule_agents_poll(window, cx);
+                    })),
             ));
         let mut list = div().flex().flex_col().gap(px(6.));
         for (index, row) in rows().into_iter().enumerate() {

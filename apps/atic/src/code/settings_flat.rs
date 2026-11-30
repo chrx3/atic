@@ -122,11 +122,12 @@ impl CodeView {
                     .text_color(if on { t.on_accent_soft } else { t.text })
                     .when(!on, |el| el.hover(|el| el.bg(t.hover)))
                     .child(crate::glide::mark(glide.clone(), index as u64))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                         view.settings_tab = index;
                         view.clear_settings_search(cx);
                         if index == super::settings_search::AGENTS_TAB {
                             view.load_agent_versions(cx);
+                            view.schedule_agents_poll(window, cx);
                         }
                         cx.notify();
                     }))

@@ -20,7 +20,7 @@ pub(crate) mod acp;
 mod acp_sessions;
 mod agent_details;
 mod agent_menu;
-mod agent_setup;
+pub(crate) mod agent_setup;
 mod agents_tab;
 mod backdrop;
 pub(crate) mod chat;
@@ -1475,6 +1475,21 @@ impl CodeView {
                 // Lo que falte para chatear pudo hacerse fuera de Atic (`setup.rs`).
                 if view.setup.is_some_and(|setup| !setup.ready()) {
                     view.load_setup(false, cx);
+                }
+                // Lo encargado desde el onboarding: corre en la terminal integrada, a la vista.
+                for (command, title) in agent_setup::take_queued_terminal() {
+                    view.run_in_terminal(command, &title, None, window, cx);
+                }
+                // Instalar desde el onboarding: la pestaña Agentes, con su flujo completo.
+                if agent_setup::take_goto_agents() {
+                    view.settings_open = true;
+                    view.settings_tab = settings_search::AGENTS_TAB;
+                }
+                // La pestaña Agentes a la vista se pone al día sola (lo instalado o iniciado
+                // fuera, sin «Volver a comprobar»).
+                if view.agents_tab_visible() {
+                    view.load_agent_versions(cx);
+                    view.schedule_agents_poll(window, cx);
                 }
             } else {
                 // Sin foco se cierran los menús y las tarjetas que cuelgan de la ventana.

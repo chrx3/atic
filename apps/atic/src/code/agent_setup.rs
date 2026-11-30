@@ -16,6 +16,10 @@
 //! desde nodejs.org: sin permisos de administrador y con `npm -g` que escribe ahí mismo.
 
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, SharedString, Window};
@@ -42,7 +46,7 @@ pub(super) enum Step {
 
 /// Lo que se encontró para un agente.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Report {
+pub(crate) struct Report {
     pub node: Option<PathBuf>,
     pub npm: Option<PathBuf>,
     /// Hay Node, pero ninguno arranca: se ofrece repararlo igual que si faltara.
@@ -114,6 +118,58 @@ fn needs_npm(cli: &str) -> bool {
 /// Cómo se inicia sesión. Antigravity no tiene comando: pide entrar al abrirlo.
 fn login_line(cli: &str) -> Option<&'static str> {
     agent_details::auth_commands(cli).map(|(login, _)| login).filter(|_| cli != "agy")
+}
+
+/// Cómo conectar desde fuera (el onboarding): abrir la consola de Atic con esta
+/// línea. Incluye abrir `agy`, que pide entrar con Google al abrirse.
+pub(crate) fn connect_command(cli: &str) -> Option<&'static str> {
+    agent_details::auth_commands(cli).map(|(login, _)| login)
+}
+
+/// La línea con la ruta del CLI que usa Atic (no el nombre pelado): con dos
+/// instalados la terminal podría encontrar el otro.
+pub(crate) fn connect_command_resolved(cli: &str) -> Option<String> {
+    connect_command(cli).map(|line| super::agents_tab::with_resolved_cli(cli, line))
+}
+
+/// Cómo se instala el CLI, para abrirlo en la consola de Atic.
+pub(crate) fn install_command(cli: &str) -> Option<&'static str> {
+    install_line(cli)
+}
+
+/// Lo que toca hacer con un proveedor: instalarlo, entrar, abrirlo o nada.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProviderAction {
+    /// No está: hay que instalarlo (en Atic Code, con su flujo completo).
+    Install,
+    /// Está, pero sin sesión confirmada: entra con su comando.
+    SignIn,
+    /// Antigravity sin sesión confirmada: se abre y se entra con Google.
+    Open,
+    /// Conectado: instalado y sin señales de que falte la sesión.
+    Ready,
+}
+
+/// La acción principal según lo detectado. Sin dato de sesión (`None`: el CLI no
+/// tiene cómo preguntarlo, como Cursor o Grok) cuenta como listo si está instalado:
+/// bloquearlo pediría entrar siempre, incluso con sesión abierta.
+pub(crate) fn provider_action(cli: &str, installed: bool, signed_in: Option<bool>) -> ProviderAction {
+    if !installed {
+        return ProviderAction::Install;
+    }
+    if signed_in == Some(false) {
+        return ProviderAction::SignIn;
+    }
+    if cli == "agy" && signed_in != Some(true) {
+        return ProviderAction::Open;
+    }
+    ProviderAction::Ready
+}
+
+/// Si el proveedor cuenta como conectado para avanzar: instalado y sin sesión
+/// confirmada como ausente. Vale cualquiera, no tiene que ser Claude.
+pub(crate) fn provider_connected(installed: bool, signed_in: Option<bool>) -> bool {
+    installed && signed_in != Some(false)
 }
 
 /// El nombre del CLI, para no confundirlo con la app de escritorio.
@@ -244,6 +300,52 @@ fn signed_in(cli: &str) -> Option<bool> {
         "opencode" => Some(!subscriptions::opencode().is_empty()),
         _ => None,
     }
+}
+
+/// Revisa todos los agentes a la vez, en hilos (cada uno lanza procesos): para el
+/// onboarding, que muestra la lista entera. El PATH se refresca una vez, no una por
+/// agente. Va en segundo plano, nunca en el hilo de la interfaz.
+pub(crate) fn inspect_all() -> Vec<(&'static str, Report)> {
+    atic_agents::exe::refresh_process_path();
+    let handles: Vec<_> = crate::agents::AGENTS
+        .iter()
+        .map(|agent| {
+            let cli = agent.cli;
+            std::thread::Builder::new()
+                .name(format!("atic-agents-{cli}"))
+                .spawn(move || (cli, inspect_fresh(cli, true)))
+        })
+        .collect();
+    handles.into_iter().filter_map(|handle| handle.ok()?.join().ok()).collect()
+}
+
+/// Comandos que el onboarding dejó para correr en la consola de Atic Code: al abrirla
+/// (o al activarla) se corren en su terminal integrada, a la vista.
+static PENDING_TERMINAL: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Abrir la pestaña Agentes al mostrar Atic Code (para instalar con su flujo).
+static GOTO_AGENTS: AtomicBool = AtomicBool::new(false);
+
+/// Deja un comando (línea y título) para la consola de Atic Code.
+pub(crate) fn queue_terminal(command: String, title: String) {
+    if let Ok(mut pending) = PENDING_TERMINAL.lock() {
+        pending.push((command, title));
+    }
+}
+
+/// Lo encargado con `queue_terminal`, para correrlo con una ventana a mano.
+pub(crate) fn take_queued_terminal() -> Vec<(String, String)> {
+    PENDING_TERMINAL.lock().map(|mut pending| std::mem::take(&mut *pending)).unwrap_or_default()
+}
+
+/// Pide mostrar la pestaña Agentes al abrir Atic Code.
+pub(crate) fn goto_agents_tab() {
+    GOTO_AGENTS.store(true, Ordering::Relaxed);
+}
+
+/// Si hay que mostrar la pestaña Agentes (se consume al leerlo).
+pub(crate) fn take_goto_agents() -> bool {
+    GOTO_AGENTS.swap(false, Ordering::Relaxed)
 }
 
 // --- Los scripts ----------------------------------------------------------------------
@@ -713,7 +815,7 @@ fn step_desc(step: Step, cli: &str, report: &Report) -> String {
 
 /// La línea de estado de un agente sin instalar en la pestaña Agentes: dice si lo que hay
 /// es la app de escritorio.
-pub(super) fn missing_status(cli: &str, report: Option<&Report>) -> Option<String> {
+pub(crate) fn missing_status(cli: &str, report: Option<&Report>) -> Option<String> {
     report.filter(|report| !report.cli && report.desktop)?;
     Some(tf("pill.code.agentSetup.desktopShort", &[("app", &app_name(cli).unwrap_or_default())]))
 }
@@ -804,5 +906,49 @@ mod tests {
         let script = body(Step::Node, "claude", &broken).unwrap();
         assert!(script.contains(if cfg!(windows) { "Install-AticNode" } else { ".local/node" }), "{script}");
         assert_eq!(failure(Step::Node, "claude", &broken, Some(1)).message, tr("pill.code.agentSetup.failNodeBroken"));
+    }
+
+    #[test]
+    fn cada_estado_tiene_su_accion() {
+        use ProviderAction::*;
+        // Sin instalar: instalar, haya o no sesión.
+        assert_eq!(provider_action("claude", false, None), Install);
+        assert_eq!(provider_action("codex", false, Some(false)), Install);
+        // Sesión confirmada como ausente: entrar.
+        assert_eq!(provider_action("claude", true, Some(false)), SignIn);
+        assert_eq!(provider_action("codex", true, Some(false)), SignIn);
+        assert_eq!(provider_action("opencode", true, Some(false)), SignIn);
+        // Con sesión: listo.
+        assert_eq!(provider_action("claude", true, Some(true)), Ready);
+        assert_eq!(provider_action("opencode", true, Some(true)), Ready);
+        // Sin forma de saber la sesión (Cursor, Grok): instalado alcanza.
+        assert_eq!(provider_action("cursor-agent", true, None), Ready);
+        assert_eq!(provider_action("grok", true, None), Ready);
+        // Antigravity: sin sesión confirmada se abre (entra con Google ahí).
+        assert_eq!(provider_action("agy", true, None), Open);
+        assert_eq!(provider_action("agy", true, Some(false)), SignIn);
+        assert_eq!(provider_action("agy", true, Some(true)), Ready);
+    }
+
+    #[test]
+    fn un_proveedor_conectado_cualquiera_alcanza() {
+        // Instalado y sin señales de que falte la sesión: conectado.
+        assert!(provider_connected(true, Some(true)));
+        assert!(provider_connected(true, None));
+        // Sin instalar o con sesión ausente: no.
+        assert!(!provider_connected(false, None));
+        assert!(!provider_connected(false, Some(true)));
+        assert!(!provider_connected(true, Some(false)));
+    }
+
+    #[test]
+    fn conectar_sabe_el_login_de_cada_uno() {
+        // Incluye abrir Antigravity (el flujo por pasos lo excluye).
+        for cli in ["claude", "codex", "opencode", "cursor-agent", "grok", "agy"] {
+            assert!(connect_command(cli).is_some(), "{cli}");
+        }
+        assert_eq!(connect_command("agy"), Some("agy"));
+        assert!(connect_command("gemini").is_none());
+        assert!(install_command("codex").is_some());
     }
 }
