@@ -2335,6 +2335,40 @@ impl CodeView {
             .map_or(LOOSE, |w| w.id)
     }
 
+    /// Dónde retomar la sesión `session_id` que trae `cwd` (del saludo del proceso del
+    /// agente o al abrirla del historial): `None` si el de `cwd` vale. Si `cwd` es la carpeta
+    /// de los chats sueltos pero la sesión pertenece a un proyecto conocido (ya abierta en
+    /// otro lugar o en el historial), devuelve el espacio y la carpeta del proyecto. Sin
+    /// esto, una sesión retomada una vez con la carpeta suelta quedaba «sin proyecto» y con
+    /// el historial vacío en cada arranque: su archivo no está en esa carpeta y el proceso
+    /// guarda ese `cwd`.
+    fn fixed_session_place(
+        workspaces: &Workspaces,
+        history: &HashMap<u64, Vec<SessionInfo>>,
+        chats: &[Chat],
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> Option<(u64, PathBuf)> {
+        let known = session_id.filter(|id| !id.is_empty())?;
+        let loose = loose_dir()?;
+        if !crate::kit::workspaces::same(&loose, cwd) {
+            return None;
+        }
+        // La abierta manda: su lugar es el vigente (y el saludo la reemplaza en su sitio).
+        if let Some(chat) = chats.iter().find(|c| c.listed_session() == Some(known)).filter(|c| c.workspace != LOOSE) {
+            return Some((chat.workspace, chat.cwd.clone()));
+        }
+        // Si no, el primer proyecto que la lista en su historial.
+        let mut spaces: Vec<u64> = history
+            .iter()
+            .filter(|(id, _)| **id != LOOSE)
+            .filter(|(_, list)| list.iter().any(|info| info.session_id.as_str() == known))
+            .map(|(id, _)| **id)
+            .collect();
+        spaces.sort_unstable();
+        spaces.into_iter().find_map(|id| workspaces.get(id).and_then(|w| w.main().cloned()).map(|dir| (id, dir)))
+    }
+
     /// Rearma las conversaciones que el proceso del agente siguió atendiendo mientras la
     /// ventana estuvo cerrada (o Atic se reinició): su historial, si trabaja, si terminó sin
     /// que se viera, sus permisos pendientes y lo que va del mensaje en curso. Las que ya
@@ -2387,7 +2421,13 @@ impl CodeView {
                     Twin::Both => tracing::warn!(key, twin = twin_key, "atic code: sesión con dos procesos trabajando; quedan los dos"),
                 }
             }
-            let mut chat = Chat::new(key.clone(), self.workspace_for_cwd(&cwd), cwd);
+            // El saludo puede traer la carpeta de los chats sueltos para una sesión de
+            // proyecto (se retomó una vez con ese `cwd` y el proceso lo guardó así): se
+            // retoma con la del proyecto, o el chat quedaba «sin proyecto» y vacío.
+            let (workspace, dir) = Self::fixed_session_place(&self.workspaces, &self.history, &self.chats, &cwd, session_id.as_deref())
+                .unwrap_or_else(|| (self.workspace_for_cwd(&cwd), cwd.clone()));
+            let fixed = dir != cwd;
+            let mut chat = Chat::new(key.clone(), workspace, dir);
             chat.session_id = session_id;
             if let Some(title) = session.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                 chat.title = title.to_string();
@@ -2403,6 +2443,29 @@ impl CodeView {
             if let Some(session_id) = chat.session_id.clone() {
                 let cwd = chat.cwd.clone();
                 self.adopt_custom_title(&key, &session_id, &cwd, cx);
+            }
+            // Con la carpeta corregida y sin mensajes, el archivo de la sesión se buscó en la
+            // carpeta suelta y no se leyó: se vuelve a pedir con la buena. El archivo de la
+            // sesión no se toca.
+            if fixed && messages.is_empty() {
+                if let Some(session_id) = chat.session_id.clone() {
+                    let dir = chat.cwd.clone();
+                    let retry_key = key.clone();
+                    self.request("sessionMessages", json!({ "sessionId": session_id.clone(), "dir": dir }), cx, move |view, reply, cx| {
+                        let list = reply.ok().filter(|messages| messages.as_array().is_some_and(|list| !list.is_empty()));
+                        let Some(messages) = list.as_ref().and_then(|messages| messages.as_array()) else {
+                            return;
+                        };
+                        let Some(chat) = view.chats.iter_mut().find(|c| c.key == retry_key) else {
+                            return;
+                        };
+                        chat.load_history(&view.models, messages, None);
+                        let cwd = chat.cwd.clone();
+                        view.adopt_custom_title(&retry_key, &session_id, &cwd, cx);
+                        view.note_saved_subagents(&retry_key);
+                        cx.notify();
+                    });
+                }
             }
             match replaced.as_deref().and_then(|old| self.chats.iter().position(|c| c.key == old)) {
                 Some(at) => self.chats[at] = chat,
@@ -2474,7 +2537,12 @@ impl CodeView {
             };
             if !exists {
                 let cwd = cwd.unwrap_or_default();
-                let mut chat = Chat::new(key.clone(), self.workspace_for_cwd(&cwd), cwd);
+                // Como en `adopt_sessions`: una sesión de proyecto retomada una vez con la
+                // carpeta suelta vuelve con ese `cwd`; se corrige con el del proyecto.
+                let session = adopted.session_id.clone().or_else(|| tag.get("acpSession").and_then(Value::as_str).map(str::to_string));
+                let (workspace, dir) = Self::fixed_session_place(&self.workspaces, &self.history, &self.chats, &cwd, session.as_deref())
+                    .unwrap_or_else(|| (self.workspace_for_cwd(&cwd), cwd.clone()));
+                let mut chat = Chat::new(key.clone(), workspace, dir);
                 chat.acp = Some(cli);
                 if let Some(title) = tag.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     chat.title = title.to_string();
@@ -3287,6 +3355,11 @@ impl CodeView {
             return Some(key);
         }
         let cwd = self.workspace_dir(workspace)?;
+        // Desde el Historial con el espacio de los sueltos, una sesión de proyecto se
+        // retomaba con esa carpeta: el proceso quedaba con el `cwd` equivocado y su
+        // historial vacío. Si es de un proyecto conocido, manda el proyecto.
+        let (workspace, cwd) = Self::fixed_session_place(&self.workspaces, &self.history, &self.chats, &cwd, Some(info.session_id.as_str()))
+            .unwrap_or_else(|| (workspace, cwd));
         let key = self.new_key();
         let mut chat = Chat::new(key.clone(), workspace, cwd.clone());
         // Quien la abre puede no saber de qué agente es (el menú de la fila, el notch): la lista sí.
@@ -5891,6 +5964,85 @@ mod tests {
         assert_eq!(live_twin(&chats, "c2"), None);
         chats[0].live = false;
         assert_eq!(live_twin(&chats, "c1-nueva"), None);
+    }
+
+    fn espacios_de_prueba() -> (Workspaces, u64, PathBuf, PathBuf) {
+        // En tests, guardar espacios escribe en una carpeta temporal, no en los datos reales.
+        let mut spaces = Workspaces::default();
+        let proyecto = PathBuf::from("/trabajo/dashboard-hvar");
+        let id = spaces.create(vec![proyecto.clone()]);
+        let suelta = loose_dir().expect("carpeta suelta en tests");
+        (spaces, id, proyecto, suelta)
+    }
+
+    fn guardada(id: &str, agent: Option<&'static str>) -> SessionInfo {
+        SessionInfo { session_id: id.into(), title: "Rama actual y estado".into(), modified: None, branch: None, agent }
+    }
+
+    #[test]
+    fn una_sesion_de_proyecto_no_se_retoma_como_suelta() {
+        // El incidente: el saludo traía la carpeta de los chats sueltos para una sesión de
+        // proyecto. Se corrige con el espacio y la carpeta del proyecto.
+        let (spaces, proyecto, dir, suelta) = espacios_de_prueba();
+        let mut history = HashMap::new();
+        history.insert(proyecto, vec![guardada("s1", None)]);
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, Some("s1")), Some((proyecto, dir)));
+    }
+
+    #[test]
+    fn con_la_carpeta_buena_no_hay_que_corregir() {
+        let (spaces, proyecto, dir, _) = espacios_de_prueba();
+        let mut history = HashMap::new();
+        history.insert(proyecto, vec![guardada("s1", None)]);
+        // La carpeta del proyecto vale tal cual, aunque la sesión sea conocida.
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &dir, Some("s1")), None);
+        // Y una sesión suelta sigue suelta con su carpeta.
+        let mut history = HashMap::new();
+        history.insert(LOOSE, vec![guardada("suelta-1", None)]);
+        let suelta = loose_dir().expect("carpeta suelta en tests");
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, Some("suelta-1")), None);
+    }
+
+    #[test]
+    fn una_sesion_desconocida_con_carpeta_suelta_no_se_mueve() {
+        let (spaces, proyecto, _, suelta) = espacios_de_prueba();
+        let mut history = HashMap::new();
+        history.insert(proyecto, vec![guardada("s1", None)]);
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, Some("otra")), None);
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, None), None);
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, Some("")), None);
+    }
+
+    #[test]
+    fn la_abierta_manda_sobre_el_historial() {
+        // El gemelo ya abierto en su proyecto gana, aunque el saludo traiga la suelta.
+        let (mut spaces, proyecto, dir, suelta) = espacios_de_prueba();
+        let otro_dir = PathBuf::from("/trabajo/otro");
+        let otro = spaces.create(vec![otro_dir]);
+        let mut history = HashMap::new();
+        history.insert(otro, vec![guardada("s1", None)]);
+        let mut abierto = Chat::new("c1".into(), proyecto, dir.clone());
+        abierto.session_id = Some("s1".into());
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, std::slice::from_ref(&abierto), &suelta, Some("s1")), Some((proyecto, dir)));
+    }
+
+    #[test]
+    fn un_gemelo_suelto_no_tapa_al_proyecto() {
+        // El gemelo abierto también vino con la carpeta suelta: manda el historial.
+        let (spaces, proyecto, dir, suelta) = espacios_de_prueba();
+        let mut history = HashMap::new();
+        history.insert(proyecto, vec![guardada("s1", None)]);
+        let mut gemelo = Chat::new("c-vieja".into(), LOOSE, suelta.clone());
+        gemelo.session_id = Some("s1".into());
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, std::slice::from_ref(&gemelo), &suelta, Some("s1")), Some((proyecto, dir)));
+    }
+
+    #[test]
+    fn una_sesion_acp_de_proyecto_tambien_se_corrige() {
+        let (spaces, proyecto, dir, suelta) = espacios_de_prueba();
+        let mut history = HashMap::new();
+        history.insert(proyecto, vec![guardada("sc", Some("codex"))]);
+        assert_eq!(CodeView::fixed_session_place(&spaces, &history, &[], &suelta, Some("sc")), Some((proyecto, dir)));
     }
 
     #[test]
