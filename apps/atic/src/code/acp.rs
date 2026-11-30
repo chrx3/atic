@@ -241,6 +241,11 @@ impl Hub {
                         let mcp = params.get("mcpServers").filter(|m| m.is_array()).cloned().unwrap_or_else(|| json!([]));
                         std::thread::spawn(move || {
                             let result = hub.launch(&session, &cwd).and_then(|()| session.open(&cwd, resume.as_deref(), want.as_ref(), &mcp));
+                            if let Err(error) = &result {
+                                // Se guarda antes de marcar el fallo: quien esperaba
+                                // la sesión lo lee para fallar con la causa real.
+                                *session.open_error.lock_or_recover() = Some(error.clone());
+                            }
                             if result.is_err() {
                                 hub.sessions.lock_or_recover().remove(&session.key);
                                 session.failed.store(true, Ordering::Relaxed);
@@ -321,6 +326,10 @@ impl Hub {
             let result = (|| {
                 let agent = agent(&cli).ok_or_else(|| tf("pill.code.acp.unknownAgent", &[("cli", &cli)]))?;
                 let session = Session::new(agent, "acp-probe", events, true);
+                // La carpeta puede no existir todavía (un perfil nuevo): se crea
+                // antes de lanzar, que un `cwd` ausente falla igual que si faltara
+                // el programa.
+                let _ = std::fs::create_dir_all(&cwd);
                 session.launch_local(&cwd)?;
                 let opened = session.open(&cwd, None, None, &json!([]));
                 // Codex no avisa comandos: no hay que esperarlos.
@@ -352,6 +361,8 @@ impl Hub {
             let result = (|| {
                 let agent = agent(&cli).ok_or_else(|| tf("pill.code.acp.unknownAgent", &[("cli", &cli)]))?;
                 let session = Session::new(agent, "acp-history", events, true);
+                // Como en `probe`: la carpeta puede no existir todavía.
+                let _ = std::fs::create_dir_all(&cwd);
                 session.launch_local(&cwd)?;
                 let loaded = session.load_transcript(&cwd, &session_id);
                 session.kill();
@@ -483,6 +494,9 @@ struct Session {
     session_id: Mutex<Option<String>>,
     /// No se pudo abrir la sesión: lo que esperaba que abriera deja de esperar.
     failed: std::sync::atomic::AtomicBool,
+    /// Por qué no abrió: lo que dijo el arranque, para que el mensaje que la
+    /// esperaba falle con la causa real y no con un aviso genérico.
+    open_error: Mutex<Option<String>>,
     /// La sesión de prueba (`probe`): no avisa nada al chat.
     quiet: bool,
     asked: Arc<Mutex<HashMap<String, Asked>>>,
@@ -520,6 +534,7 @@ impl Session {
             pending: Arc::default(),
             session_id: Mutex::new(None),
             failed: std::sync::atomic::AtomicBool::new(false),
+            open_error: Mutex::new(None),
             quiet,
             asked: Arc::default(),
             translate: Arc::new(Mutex::new(Translator::new(key, agent.name))),
@@ -589,7 +604,11 @@ impl Session {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|e| tf("pill.code.acp.startFailed", &[("name", &agent.name), ("error", &e)]))?;
+        let mut child = command.spawn().map_err(|e| {
+            // Un `cwd` ausente dice ENOENT igual que un programa ausente: la
+            // carpeta va en el aviso para no confundirlos.
+            format!("{} (cwd: {})", tf("pill.code.acp.startFailed", &[("name", &agent.name), ("error", &e)]), cwd.display())
+        })?;
         #[cfg(windows)]
         let tree = Tree::new(&child);
         let stdin = child.stdin.take().ok_or_else(|| tr("pill.code.acp.noStdin").to_string())?;
@@ -933,6 +952,15 @@ impl Session {
         Ok(())
     }
 
+    /// Por qué no abrió la sesión: lo que dijo el arranque, o el aviso
+    /// genérico si se quedó esperando (se agotó la espera sin fallar).
+    fn open_error_text(&self) -> String {
+        self.open_error
+            .lock_or_recover()
+            .clone()
+            .unwrap_or_else(|| tf("pill.code.acp.openFailed", &[("name", &self.agent.name)]))
+    }
+
     /// La sesión del agente, esperando a que abra si todavía está arrancando.
     fn wait_open(&self) -> Option<String> {
         let deadline = Instant::now() + START_TIMEOUT;
@@ -980,7 +1008,7 @@ impl Session {
                         Err(error) => Err(json!({ "message": error })),
                     }
                 }
-                None => Err(json!({ "message": tf("pill.code.acp.openFailed", &[("name", &session.agent.name)]) })),
+                None => Err(json!({ "message": session.open_error_text() })),
             };
             // El texto del error se arma antes de tomar el traductor: `failure_text` puede
             // esperar un momento las últimas líneas del proceso.

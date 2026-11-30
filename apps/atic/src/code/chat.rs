@@ -22,6 +22,7 @@ use base64::Engine;
 use serde_json::Value;
 
 use super::config::{model_name, same_model, ClaudeConfig};
+use super::provider_error::{ProviderFailure, ProviderFailureCard};
 
 /// Lo que se guarda del resultado de una herramienta. la referencia no recorta; aquí
 /// el resultado es un solo texto en memoria que se dibuja entero al abrirlo
@@ -154,6 +155,9 @@ pub enum Item {
     /// La marca de cambio de modelo («Cambiado a Opus 4.5»).
     Model(String),
     Notice { text: String, error: bool },
+    /// Un proveedor de IA falló: la tarjeta con el paso siguiente, en vez del
+    /// texto crudo. Una por turno (los avisos repetidos se fusionan).
+    ProviderFailure(ProviderFailureCard),
     /// Claude Code compactó el contexto (`compact_boundary`).
     Compact,
     /// Terminó un subagente o una tarea en segundo plano: Claude Code lo avisa
@@ -1275,7 +1279,7 @@ fn is_no_response_filler(data: &Value) -> bool {
 /// respuesta (texto, razonamiento, herramientas, tareas, avisos); `None` si la tuvo o no hay.
 fn unanswered_prompt(items: &[Item]) -> Option<&str> {
     let at = items.iter().rposition(|i| matches!(i, Item::User { .. }))?;
-    let replied = items[at + 1..].iter().any(|i| matches!(i, Item::Text(_) | Item::Thinking(_) | Item::Tool(_) | Item::Task(_) | Item::Peer(_) | Item::Notice { .. }));
+    let replied = items[at + 1..].iter().any(|i| matches!(i, Item::Text(_) | Item::Thinking(_) | Item::Tool(_) | Item::Task(_) | Item::Peer(_) | Item::ProviderFailure(_) | Item::Notice { .. }));
     match &items[at] {
         Item::User { text, .. } if !replied => Some(text.as_str()),
         _ => None,
@@ -1531,6 +1535,7 @@ impl Chat {
         // Lo último que pasó en el turno, sin contar la fila de su duración ni otras marcas.
         let last = self.items.iter().rev().find(|item| !matches!(item, Item::Turn(_) | Item::Model(_) | Item::Compact | Item::Thinking(_) | Item::Task(_) | Item::Peer(_)));
         match last {
+            Some(Item::ProviderFailure(_)) => RowState::NeedsYou,
             Some(Item::Notice { .. }) => RowState::Stopped,
             Some(Item::Text(text)) if ends_with_question(text) => RowState::Asking,
             Some(Item::Text(_)) => RowState::Done,
@@ -1949,6 +1954,30 @@ impl Chat {
         self.items.push(Item::Notice { text: text.into(), error });
     }
 
+    /// El último mensaje del usuario: lo que reintenta la tarjeta de fallo.
+    pub fn last_user_text(&self) -> Option<String> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// Muestra la tarjeta de un fallo del proveedor, una sola por turno: si la
+    /// última ya es del mismo agente, no se repite; si la que hay es genérica
+    /// y la nueva dice más (tras guardar la causa real del arranque), la reemplaza.
+    pub fn push_provider_failure(&mut self, card: ProviderFailureCard) {
+        if let Some(Item::ProviderFailure(existing)) = self.items.last() {
+            if existing.agent == card.agent {
+                if existing.failure == ProviderFailure::Other && card.failure != ProviderFailure::Other {
+                    self.items.pop();
+                } else {
+                    return;
+                }
+            }
+        }
+        self.items.push(Item::ProviderFailure(card));
+    }
+
     /// Un evento del sidecar para esta conversación.
     pub fn apply(&mut self, event: &str, data: &Value) {
         match event {
@@ -2039,7 +2068,12 @@ impl Chat {
             }
             "error" => {
                 let message = data.get("message").and_then(Value::as_str).unwrap_or(t("pill.code.chat.agentError"));
-                self.notice(message, true);
+                if is_expected_end(message) {
+                    self.notice(message, true);
+                } else {
+                    let retry = self.last_user_text();
+                    self.push_provider_failure(ProviderFailureCard::new(self.acp, message, retry));
+                }
             }
             // Un aviso del agente ACP que no es un error (la sesión anterior no cargó, las
             // imágenes no se mandaron…).
@@ -2449,6 +2483,8 @@ impl Chat {
                 }
             }
         }
+        // Una respuesta que falló no deja fila de turno: no queda como «Lista».
+        let mut failed = false;
         if stopped || (subtype == "error_during_execution" && errors.is_empty()) {
             self.notice(t("pill.code.chat.stopped"), false);
         } else if is_error {
@@ -2457,10 +2493,31 @@ impl Chat {
             } else {
                 errors.join("\n")
             };
-            self.notice(message, true);
+            if is_expected_end(&message) {
+                self.notice(message, true);
+            } else {
+                let retry = self.last_user_text();
+                self.push_provider_failure(ProviderFailureCard::new(self.acp, &message, retry));
+                failed = true;
+            }
         }
-        self.items.push(Item::Turn(turn_summary(data)));
+        if !failed {
+            self.items.push(Item::Turn(turn_summary(data)));
+        }
     }
+}
+
+/// Un final de turno previsto (corte por largo, negativa del modelo…): se
+/// sigue mostrando como aviso, no como tarjeta de fallo del proveedor.
+fn is_expected_end(message: &str) -> bool {
+    [
+        t("pill.code.acp.maxTokens"),
+        t("pill.code.acp.maxTurns"),
+        t("pill.code.acp.refusal"),
+        t("pill.code.acp.unexpectedEnd"),
+    ]
+    .iter()
+    .any(|known| *known == message)
 }
 
 /// La fila del turno: cuánto tardó y a qué velocidad escribió Claude. Con `speed` (lo mide
@@ -3257,6 +3314,36 @@ mod tests {
         later.load_history(&[], &[ask("u1", "uno"), synthetic("a1"), ask("u2", "dos")], None);
         assert!(matches!(later.items.get(1), Some(Item::Notice { .. })));
         assert_eq!(later.resend_row(), None);
+    }
+
+    #[test]
+    fn un_fallo_del_proveedor_deja_una_sola_tarjeta_y_no_marca_lista() {
+        let mut chat = chat();
+        chat.acp = Some("agy");
+        chat.push_user("hola", Vec::new());
+        // Lo que llega por la apertura que falló y por el turno que la
+        // esperaba es el mismo fallo: una sola tarjeta.
+        chat.push_provider_failure(ProviderFailureCard::new(Some("agy"), "La sesión no está abierta", Some("hola".into())));
+        chat.apply(
+            "result",
+            &json!({ "subtype": "error", "isError": true, "errors": ["No se pudo abrir la sesión: Authentication required. Inicia sesión con `agy` en la terminal."], "durationMs": 400 }),
+        );
+        let cards: Vec<_> = chat.items.iter().filter(|i| matches!(i, Item::ProviderFailure(_))).collect();
+        assert_eq!(cards.len(), 1, "una sola tarjeta por fallo");
+        // La segunda dice más (la causa real): reemplaza a la genérica.
+        assert!(matches!(cards[0], Item::ProviderFailure(card) if card.failure == ProviderFailure::NeedsLogin));
+        assert!(matches!(&chat.items[1], Item::ProviderFailure(card) if card.retry.as_deref() == Some("hola")));
+        // Sin fila de turno: la respuesta que falló no queda como «Lista».
+        assert!(!chat.items.iter().any(|i| matches!(i, Item::Turn(_))));
+        assert_eq!(chat.row_state(), RowState::NeedsYou);
+    }
+
+    #[test]
+    fn un_corte_previsto_sigue_siendo_un_aviso() {
+        let mut chat = chat();
+        let text = t("pill.code.acp.maxTokens").to_string();
+        chat.apply("result", &json!({ "subtype": "error", "isError": true, "errors": [text] }));
+        assert!(matches!(chat.items.as_slice(), [Item::Notice { error: true, .. }, Item::Turn(_)]));
     }
 
     #[test]
