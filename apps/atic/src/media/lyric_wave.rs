@@ -20,11 +20,13 @@ use std::ops::Range;
 
 use crate::media::lyrics;
 
-/// A cuántas letras por segundo se canta: el pop en español anda entre 12 y
-/// 16; 14 deja el barrido a la altura de la voz en la mitad de los versos.
-/// Es solo la ventana en que cabe el barrido (ver [`sing_window`]), no una
-/// promesa: revisa con canciones rápidas y lentas a mano.
-pub const SING_CPS: f32 = 14.;
+/// A cuántas sílabas por segundo se canta cuando la letra no dice: el pop
+/// en español e inglés anda entre 4 y 5. Cada canción mide la suya (ver
+/// [`SingRate::of`]).
+pub const SYLLABLES_PER_SEC: f32 = 4.5;
+/// Lo más lento y lo más rápido que se le mide a una voz, en sílabas por
+/// segundo: pasado esto la medida sale de pausas y hablados, no del canto.
+const RATE_RANGE: (f32, f32) = (2.5, 6.5);
 /// Lo menos que dura el barrido de un verso: un grito corto igual barre en
 /// vez de prender de golpe.
 pub const SING_MIN: f32 = 1.2;
@@ -33,18 +35,117 @@ pub const SING_MIN: f32 = 1.2;
 pub const SING_MAX: f32 = 9.;
 /// Después del último ataque con tiempo real, cuánto se deja para cantarlo.
 pub const WORD_TAIL: f32 = 0.6;
+/// Mientras la línea siguiente llega dentro de estas veces la estimación, la
+/// voz se toma como que llena el tiempo hasta ella (a un respiro de ella):
+/// una estimación solo por largo termina antes para un verso lento y la ola
+/// correría delante de la voz.
+const FILL_UNTIL: f32 = 1.5;
+/// Desde estas veces la estimación, el hueco es una pausa y la línea termina
+/// por la estimación. Entremedio la ventana se mueve suave de una a otra.
+const FREE_FROM: f32 = 2.5;
 
-/// Cuándo termina de cantarse la línea que empieza en `start`: lo estimado
-/// por su largo (o por su última palabra con tiempo, lo que sea más largo),
-/// nunca pasado `limit` (la marca de pausa o la línea siguiente). Con
-/// espacio de sobra la línea termina antes y respira; cuando la siguiente
-/// llega pronto, el barrido termina justo donde ella empieza.
-pub fn sing_window(start: f32, text: &str, last_word: Option<f32>, limit: f32) -> f32 {
-    let mut want = (text.chars().count() as f32 / SING_CPS).clamp(SING_MIN, SING_MAX);
-    if let Some(last) = last_word {
-        want = want.max((last - start).max(0.) + WORD_TAIL);
+/// A cuántas sílabas por segundo canta una canción.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SingRate(f32);
+
+impl Default for SingRate {
+    fn default() -> Self {
+        Self(SYLLABLES_PER_SEC)
     }
+}
+
+impl SingRate {
+    /// Cuántas muestras necesita una canción antes de fiarse de su tasa.
+    const MIN_LINES: usize = 5;
+
+    /// Mide la canción de sus propios versos: las sílabas de cada verso sobre
+    /// el tiempo hasta el siguiente, para los versos que se siguen sin marca
+    /// de pausa ni silencio largo. Un respiro dentro de ese tiempo deja cada
+    /// muestra un poco lenta, así que se toma un percentil alto (los versos
+    /// con menos pausa son los más cercanos a la voz). Con pocos versos: la
+    /// tasa por defecto.
+    pub fn of(lines: &[lyrics::Line]) -> Self {
+        let sung: Vec<usize> = (0..lines.len())
+            .filter(|&index| !lines[index].text.trim().is_empty())
+            .collect();
+        let mut rates: Vec<f32> = sung
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0] + 1)
+            .filter_map(|pair| {
+                let line = &lines[pair[0]];
+                let gap = lines[pair[1]].at.max(line.at) - line.at;
+                (0.4..=4.5).contains(&gap).then(|| syllables(&line.text) / gap)
+            })
+            .collect();
+        if rates.len() < Self::MIN_LINES {
+            return Self::default();
+        }
+        rates.sort_by(|a, b| a.total_cmp(b));
+        let at = ((rates.len() - 1) as f32 * 0.65).round() as usize;
+        Self(rates[at].clamp(RATE_RANGE.0, RATE_RANGE.1))
+    }
+}
+
+/// Cuántas sílabas trae un texto, contadas como grupos de vocales de cada
+/// palabra (un diptongo es un golpe, como se canta): «viaje» son dos,
+/// «retreating» tres. Cada palabra con letras cuenta al menos una; el
+/// resultado es al menos uno.
+pub fn syllables(text: &str) -> f32 {
+    text.split_whitespace().map(word_syllables).sum::<f32>().max(1.)
+}
+
+/// Las sílabas de una palabra (0 cuando no trae letras: un guion, un
+/// paréntesis).
+fn word_syllables(word: &str) -> f32 {
+    let mut groups = 0;
+    let mut in_vowels = false;
+    let mut letters = false;
+    for ch in word.chars() {
+        let vowel = is_vowel(ch);
+        if ch.is_alphabetic() {
+            letters = true;
+        }
+        if vowel && !in_vowels {
+            groups += 1;
+        }
+        in_vowels = vowel;
+    }
+    if !letters {
+        return 0.;
+    }
+    groups.max(1) as f32
+}
+
+fn is_vowel(ch: char) -> bool {
+    matches!(
+        ch.to_lowercase().next().unwrap_or(ch),
+        'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü' | 'à' | 'è' | 'ì' | 'ò'
+            | 'ù' | 'â' | 'ê' | 'î' | 'ô' | 'û' | 'ä' | 'ë' | 'ï' | 'ö'
+    )
+}
+
+/// Cuándo termina de cantarse la línea que parte en `start`. Solo por su
+/// largo tarda unas `syllables / rate`; pero cuando la línea siguiente
+/// (`limit`) viene pronto, la voz se toma como que llena el tiempo hasta
+/// ella, a un respiro de ella, para que un verso lento no se encienda antes
+/// de cantarse; con una pausa larga vale la estimación. Con tiempos reales
+/// por palabra (`last_word`) el último ataque estira la ventana pasado lo
+/// adivinado y nada se estima. Nunca pasado `limit` (la marca de pausa o la
+/// línea siguiente); sin espacio la línea prende al tiro.
+pub fn sing_window(start: f32, text: &str, last_word: Option<f32>, limit: f32, rate: SingRate) -> f32 {
+    let mut estimate = (syllables(text) / rate.0).clamp(SING_MIN, SING_MAX);
     let room = (limit - start).max(0.);
+    if let Some(last) = last_word {
+        estimate = estimate.max((last - start).max(0.) + WORD_TAIL);
+        return start + estimate.min(room);
+    }
+    if !room.is_finite() {
+        return start + estimate;
+    }
+    let breath = (room * 0.1).clamp(0.08, 0.35);
+    let fill = (room - breath).max(0.);
+    let free = ((room / estimate - FILL_UNTIL) / (FREE_FROM - FILL_UNTIL)).clamp(0., 1.);
+    let want = fill * (1. - free) + estimate * free;
     start + want.min(room)
 }
 
@@ -388,32 +489,118 @@ mod tests {
         assert_eq!(letter_level(0.3, 0.), 0.3);
     }
 
+    fn verso(at: f32, texto: &str) -> lyrics::Line {
+        lyrics::Line { at, text: texto.into(), words: Vec::new() }
+    }
+
+    #[test]
+    fn las_silabas_se_cuentan_como_grupos_de_vocales() {
+        assert_eq!(syllables("viaje"), 2.);
+        assert_eq!(syllables("retreating"), 3.);
+        assert_eq!(syllables("Y si el viaje es largo"), 8.);
+        // Tildes y diptongos: un golpe cada uno.
+        assert_eq!(syllables("canción"), 2.);
+        // Nada cantado igual cuenta uno, para que la línea no quede vacía.
+        assert_eq!(syllables("..."), 1.);
+        assert_eq!(syllables("oh"), 1.);
+    }
+
+    #[test]
+    fn la_cancion_mide_su_tasa_y_sin_datos_cae_a_la_por_defecto() {
+        // Diez versos de 10 sílabas cada dos segundos: cinco por segundo.
+        let texto = "la la la la la la la la la la";
+        let versos: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 2., texto)).collect();
+        let tasa = SingRate::of(&versos);
+        assert!((tasa.0 - syllables(texto) / 2.).abs() < 0.3, "{tasa:?}");
+        // Con pocos versos no se fía: la por defecto.
+        assert_eq!(SingRate::of(&versos[..3]), SingRate::default());
+        // Un silencio largo entre versos no es canto.
+        let separadas: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 30., texto)).collect();
+        assert_eq!(SingRate::of(&separadas), SingRate::default());
+        // Una marca de pausa entre cada verso deja sin muestras seguidas.
+        let mut cortadas = Vec::new();
+        for i in 0..10 {
+            cortadas.push(verso(i as f32 * 2., texto));
+            cortadas.push(verso(i as f32 * 2. + 1., ""));
+        }
+        assert_eq!(SingRate::of(&cortadas), SingRate::default());
+        // La medida queda dentro de lo que da una voz.
+        let rapidos: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 0.5, texto)).collect();
+        assert!(SingRate::of(&rapidos).0 <= RATE_RANGE.1 + 1e-6);
+        let lentos: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 4.5, texto)).collect();
+        assert!(SingRate::of(&lentos).0 >= RATE_RANGE.0 - 1e-6);
+    }
+
+    #[test]
+    fn una_cancion_rapida_barre_antes_que_una_lenta() {
+        // El mismo largo de texto: en la rápida los versos se siguen cada dos
+        // segundos, en la lenta cada cuatro.
+        let texto = "la la la la la la la la la la";
+        let rapida: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 2., texto)).collect();
+        let lenta: Vec<lyrics::Line> = (0..10).map(|i| verso(i as f32 * 4., texto)).collect();
+        let fin_rapida = sing_window(0., texto, None, f32::INFINITY, SingRate::of(&rapida));
+        let fin_lenta = sing_window(0., texto, None, f32::INFINITY, SingRate::of(&lenta));
+        assert!(fin_rapida < fin_lenta, "{fin_rapida} vs {fin_lenta}");
+        assert!((fin_rapida - 10. / 5.).abs() < 0.3, "{fin_rapida}");
+        assert!((fin_lenta - 10. / 2.5).abs() < 0.3, "{fin_lenta}");
+    }
+
     #[test]
     fn la_ventana_de_canto_viene_del_largo_de_la_linea() {
-        // 28 letras a 14 por segundo: dos segundos, terminando con espacio
+        let rate = SingRate::default();
+        // 9 sílabas a 4,5 por segundo: dos segundos, terminando con espacio
         // antes de la línea siguiente.
-        let fin = sing_window(10., &"a".repeat(28), None, 20.);
-        assert!((fin - 12.).abs() < 1e-6);
-        // Una línea muy corta igual barre en vez de prender de golpe.
-        assert_eq!(sing_window(10., "oh", None, 20.), 10. + SING_MIN);
-        // Una muy larga se acota: los silencios largos son de los puntos.
-        assert_eq!(sing_window(10., &"a".repeat(300), None, 60.), 10. + SING_MAX);
-        // Cuando la siguiente llega pronto, el barrido termina justo donde
-        // ella empieza.
-        assert_eq!(sing_window(10., &"a".repeat(28), None, 11.), 11.);
-        // Sin espacio (dos líneas al mismo tiempo), la línea prende al tiro
-        // y nunca para atrás.
-        assert_eq!(sing_window(10., "oh", None, 10.), 10.);
+        let nueve = "la la la la la la la la la";
+        let fin = sing_window(10., nueve, None, 20., rate);
+        assert!((fin - 12.).abs() < 1e-3, "{fin}");
+        // Un verso muy corto igual barre en vez de prender de golpe.
+        assert_eq!(sing_window(10., "oh", None, 20., rate), 10. + SING_MIN);
+        // Uno muy largo se acota: los silencios largos son de los puntos.
+        let largo = "la ".repeat(100);
+        assert_eq!(sing_window(10., &largo, None, 100., rate), 10. + SING_MAX);
+        // Cuando la siguiente llega pronto, el barrido termina un respiro
+        // antes de ella, no pasado.
+        let pronto = sing_window(10., nueve, None, 12.5, rate);
+        assert!(pronto > 12. && pronto < 12.5, "{pronto}");
+        // Sin espacio la línea prende al tiro, nunca para atrás.
+        assert_eq!(sing_window(10., "oh", None, 10., rate), 10.);
+        // El último verso no tiene límite.
+        assert!((sing_window(10., nueve, None, f32::INFINITY, rate) - 12.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn la_ventana_no_pasa_del_verso_siguiente_y_vuelve_suave() {
+        let rate = SingRate::default();
+        let texto = "voy volviendo toda la noche ya";
+        let estimate = (syllables(texto) / rate.0).clamp(SING_MIN, SING_MAX);
+        let mut antes = 10.;
+        for decima in 1..=400 {
+            let limite = 10. + decima as f32 / 10.;
+            let fin = sing_window(10., texto, None, limite, rate);
+            assert!(fin <= limite + 1e-6, "pasa el límite en {limite}: {fin}");
+            // Llena el tiempo mientras la siguiente viene cerca y vuelve a
+            // la estimación en la pausa, sin saltos entremedio.
+            assert!((fin - antes).abs() <= 0.2, "salta {} en {limite}", fin - antes);
+            antes = fin;
+        }
+        // Desde una pausa, justo la estimación.
+        let lejos = sing_window(10., texto, None, 10. + estimate * FREE_FROM + 5., rate);
+        assert!((lejos - (10. + estimate)).abs() < 1e-4);
     }
 
     #[test]
     fn los_tiempos_por_palabra_estiran_la_ventana() {
-        // 14 letras adivinan menos de un segundo, pero la voz tarda tres.
-        let fin = sing_window(10., &"a".repeat(14), Some(13.), 20.);
+        let rate = SingRate::default();
+        // Cuatro sílabas adivinan poco más de un segundo, pero la voz tarda tres.
+        let fin = sing_window(10., "ve a casa", Some(13.), 20., rate);
         assert!(fin > 11., "{fin}");
         assert!((fin - (13. + WORD_TAIL)).abs() < 1e-6);
         // ...salvo que la línea siguiente ya esté ahí.
-        assert_eq!(sing_window(10., &"a".repeat(14), Some(13.), 12.), 12.);
+        assert_eq!(sing_window(10., "ve a casa", Some(13.), 12., rate), 12.);
+        // Con tiempos reales no se adivina: una línea cercana no la estira
+        // para llenarla.
+        let medida = sing_window(10., "ve a casa", Some(10.5), 14., rate);
+        assert!(medida < 12.5, "{medida}");
     }
 
     #[test]

@@ -153,6 +153,10 @@ fn carousel(id: &str, verses: &Verses, look: VerseLook, wave: Option<AnyElement>
         .w_full()
         .h(px(look.now_h + look.next_h))
         .overflow_hidden()
+        // Como la letra de Atic Play: Inter (la trae gpui-m3, estática,
+        // anda en Windows y Mac). El carrusel lo usan la letra que cuelga,
+        // el vistazo y el panel, así acá cubre los tres.
+        .font_family(gpui_m3::theme::FONT_FAMILY)
         .child(
             div()
                 .relative()
@@ -169,12 +173,37 @@ fn carousel(id: &str, verses: &Verses, look: VerseLook, wave: Option<AnyElement>
 
 impl Pill {
     pub(crate) fn hang_verse(&self) -> Option<Verses> {
+        let (lines, position) = self.hang_lines()?;
+        Some(verses(&lines, position))
+    }
+
+    /// La letra de lo que suena y su posición (segundos), si se muestra la letra.
+    fn hang_lines(&self) -> Option<(lyrics::Lines, f32)> {
         if std::env::var("PILL_LYRICS").is_ok_and(|v| v == "0") || !self.media.show_lyrics() {
             return None;
         }
         let lines = self.media.lyrics()?;
         let (position, _) = self.media.track()?.position_now()?;
-        Some(verses(&lines, position))
+        Some((lines, position))
+    }
+
+    /// La ola del verso que suena en la letra que cuelga y en el vistazo está barriendo (o a
+    /// punto de partir): la pill pide un cuadro por vuelta para que avance letra por letra.
+    pub(crate) fn lyric_sweep_due(&self, now: Instant) -> bool {
+        if !self.music_playing || crate::anim::reduced_motion() {
+            return false;
+        }
+        if self.hang_amount(now) <= 0.05 && self.tool_peek_media_amount(now) <= 0.05 {
+            return false;
+        }
+        let Some((lines, position)) = self.hang_lines() else {
+            return false;
+        };
+        let upcoming = crate::media::lyric_wave::until_next_row(&lines, position).is_some_and(|wait| wait < 0.1);
+        let sweeping = lyrics::index(&lines, position)
+            .and_then(|index| crate::media::wave_window(&lines, index))
+            .is_some_and(|(start, end)| crate::media::lyric_wave::sing_progress(start, end, position) < 1.0);
+        sweeping || upcoming
     }
 
     /// Cuelga la letra si el tab está en reposo con música que la trae.
@@ -273,7 +302,8 @@ impl Pill {
     /// en él, así al cruzarse las dos letras coinciden.
     pub(crate) fn verse_lines(&self, side: bool, id: &'static str, grow: f32) -> Option<AnyElement> {
         let lerp = |a: f32, b: f32| a + (b - a) * grow.clamp(0.0, 1.0);
-        let verses = self.hang_verse()?;
+        let (lines, position) = self.hang_lines()?;
+        let verses = verses(&lines, position);
         // El vistazo de Ahora suena va sobre la carátula: ahí, texto claro en
         // cualquier tema; la letra que cuelga, el de la pill.
         let on_cover = id == "peek" && self.media.track().is_some_and(|t| t.backdrop.is_some());
@@ -295,6 +325,19 @@ impl Pill {
             next_color: text.opacity(lerp(0.34, 0.32)),
             clamp: if side { 3 } else { 2 },
         };
-        Some(verse_carousel(id, &verses, look))
+        // El verso que suena se pinta letra por letra, como en el panel de Ahora suena.
+        let key = std::sync::Arc::as_ptr(&lines) as usize;
+        if self.lyric_wave_source.get() != Some(key) {
+            self.lyric_wave_source.set(Some(key));
+            self.lyric_fill.set(crate::media::lyric_wave::Fill::default());
+        }
+        let position = crate::media::lyric_wave::quantize_time(position, crate::media::lyric_wave::PAINT_HZ);
+        let mut fill = self.lyric_fill.get();
+        let wave = crate::media::wave_text(&mut fill, &lines, lyrics::index(&lines, position), position, &look);
+        self.lyric_fill.set(fill);
+        Some(match wave {
+            Some(now) => verse_carousel_wave(id, &verses, look, now),
+            None => verse_carousel(id, &verses, look),
+        })
     }
 }

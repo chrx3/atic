@@ -994,6 +994,10 @@ struct Pill {
     clock: Anim,
     /// La letra que cuelga del tab con lo que suena (`hang.rs`).
     hang: Anim,
+    /// El relleno de la ola de la letra que cuelga y del vistazo (`media::wave_text`) y de qué
+    /// letra es.
+    lyric_fill: std::cell::Cell<media::lyric_wave::Fill>,
+    lyric_wave_source: std::cell::Cell<Option<usize>>,
     /// El dictado (`dictation.rs`): el motor, su franja en el notch, el
     /// atajo de Atic y si estaba apretado en el cuadro anterior.
     dictation: dictation::Dictation,
@@ -1680,6 +1684,8 @@ impl Pill {
                 SpringTrack::new(0.0, SpringKind::SpatialFast).leaving(SpringKind::EffectsFast),
             ),
             hang: Anim::of(Tween::new(0.0, Duration::from_millis(DRAWER_MS), ease_island), SpringKind::Spatial),
+            lyric_fill: Default::default(),
+            lyric_wave_source: Default::default(),
             dictation: dictation::Dictation::new(),
             gear: Tween::new(0.0, Duration::from_millis(260), ease_island),
             // ~620 ms con `SLOW`; los tramos y sus curvas van al pintar.
@@ -5526,6 +5532,7 @@ impl Pill {
             || self.ticks.is_multiple_of(refresh_every)
             || (live_on && (self.wave_only || self.ticks.is_multiple_of(2)))
             || self.pulse_frame_due(now)
+            || self.lyric_sweep_due(now)
             || (onboarding::wants_ticks() && self.ticks.is_multiple_of(2))
         {
             cx.notify();

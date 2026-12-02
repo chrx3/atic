@@ -2580,9 +2580,75 @@ fn white(alpha: f32) -> Hsla {
     crate::pill_look::ink(0xffffff).opacity(alpha)
 }
 
-/// Mezcla dos colores por `t` (0 es `a`, 1 es `b`), canal por canal.
-fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    Hsla { h: a.h + (b.h - a.h) * t, s: a.s + (b.s - a.s) * t, l: a.l + (b.l - a.l) * t, a: a.a + (b.a - a.a) * t }
+/// La ventana de canto del verso `index` (dónde parte y dónde termina su
+/// barrido), `None` si está vacío. La tasa la mide la canción de sus propios
+/// versos; la línea siguiente recorta la ventana y sin ella vale lo estimado
+/// (o los tiempos por palabra).
+pub(crate) fn wave_window(lines: &[lyrics::Line], index: usize) -> Option<(f32, f32)> {
+    let line = lines.get(index)?;
+    if line.text.trim().is_empty() {
+        return None;
+    }
+    let limit = lines.iter().map(|line| line.at).find(|&at| at > line.at).unwrap_or(f32::INFINITY);
+    let last_word = line.words.last().map(|word| word.start);
+    let rate = lyric_wave::SingRate::of(lines);
+    Some((line.at, lyric_wave::sing_window(line.at, &line.text, last_word, limit, rate)))
+}
+
+/// El verso que suena pintado letra por letra (`StyledText` con un
+/// resaltado por letra): lo cantado en el blanco del panel, lo que
+/// falta en su tenue, con el frente fundido. `None` con «reducir
+/// movimiento» (línea activa en blanco, sin ola) o si el verso está
+/// vacío (el «♪» lo pone el carrusel). Lo pintan el panel Ahora suena, su
+/// vistazo y la letra que cuelga del notch: cada uno lleva su propio `fill`.
+pub(crate) fn wave_text(
+    fill: &mut lyric_wave::Fill,
+    lines: &[lyrics::Line],
+    active: Option<usize>,
+    position: f32,
+    look: &crate::hang::VerseLook,
+) -> Option<AnyElement> {
+    if crate::anim::reduced_motion() {
+        return None;
+    }
+    let index = active?;
+    let line = lines.get(index)?;
+    let (start, end) = wave_window(lines, index)?;
+    // El barrido crudo, monótono mientras canta: en pausa se congela y
+    // un salto lo ajusta de golpe. Parte en la primera letra aunque el
+    // primer cuadro llegue tarde, y alcanza a la voz acelerando.
+    let target = lyric_wave::sing_progress(start, end, position);
+    let fill = fill.update(active, position, target, position - start, end - start);
+    let edge = lyric_wave::wave_edge(&line.text);
+    let starts: Vec<f32> = line.words.iter().map(|word| word.start).collect();
+    let words = lyric_wave::line_words(&line.text, &starts, start, end);
+    // El color base de la línea es el blanco del panel, fijo: gpui mezcla un
+    // resalte semitransparente con el color base y se queda con el alfa de
+    // la base, y la base de la fila la anima el carrusel de tenue a blanco,
+    // así que las letras que faltan subían a blanco con ella y el frente no
+    // se veía. Con `fade_out` cada letra baja solo su alfa, del tenue al
+    // blanco, y el borde se funde de verdad.
+    let next_alpha = look.next_color.a;
+    let highlights = lyric_wave::split_chars(&line.text, &words)
+        .iter()
+        .map(|letter| {
+            let bright = lyric_wave::char_fill(letter.at, fill, edge);
+            // Lo cantado va siempre del todo encendido: no espera el
+            // fundido de entrada de la línea, o la ola correría invisible
+            // bajo la animación y aparecería ya a medio camino.
+            let level = lyric_wave::letter_level(1.0, bright);
+            // `letter_level` mezcla el tenue (0,45) con el blanco; acá
+            // los extremos son los colores del panel.
+            let t = ((level - lyric_wave::NEXT_OPACITY) / (1.0 - lyric_wave::NEXT_OPACITY)).clamp(0.0, 1.0);
+            let alpha = next_alpha + (look.now_color.a - next_alpha) * t;
+            (
+                letter.bytes.clone(),
+                HighlightStyle { fade_out: Some(1.0 - alpha / look.now_color.a.max(f32::EPSILON)), ..Default::default() },
+            )
+        })
+        .collect::<Vec<_>>();
+    let text = StyledText::new(SharedString::from(line.text.clone())).with_highlights(highlights);
+    Some(div().w_full().text_color(look.now_color).child(text).into_any_element())
 }
 
 impl MediaPanel {
@@ -3051,13 +3117,13 @@ impl MediaPanel {
             next_color: white(0.32),
             clamp: 2,
         };
-        let wave = self.wave_now(&lines, active, position, &look);
+        let wave = wave_text(&mut self.wave_fill, &lines, active, position, &look);
         if playing && !reduced {
             // Mientras el verso barre, un paso de 1/60 s; ya todo encendido,
             // justo cuando parte la fila siguiente para que el barrido
             // arranque desde la primera letra y no a medio camino.
             let busy = active
-                .and_then(|index| Self::wave_window(&lines, index))
+                .and_then(|index| wave_window(&lines, index))
                 .is_some_and(|(start, end)| lyric_wave::sing_progress(start, end, position) < 1.);
             let wait = if busy {
                 Some(lyric_wave::until_next_step(position, lyric_wave::PAINT_HZ))
@@ -3072,66 +3138,9 @@ impl MediaPanel {
             Some(now) => crate::hang::verse_carousel_wave("media", &verses, look, now),
             None => crate::hang::verse_carousel("media", &verses, look),
         };
-        Some(div().h(px(LYRICS_H)).px(px(SIDE + 8.)).py(px(6.)).child(carousel))
-    }
-
-    /// La ventana de canto del verso `index` (dónde parte y dónde termina su
-    /// barrido), `None` si está vacío. La siguiente línea recorta la ventana;
-    /// sin ella, la estimación por largo (o por los tiempos por palabra).
-    fn wave_window(lines: &[lyrics::Line], index: usize) -> Option<(f32, f32)> {
-        let line = lines.get(index)?;
-        if line.text.trim().is_empty() {
-            return None;
-        }
-        let limit = lines.iter().map(|line| line.at).find(|&at| at > line.at).unwrap_or(f32::INFINITY);
-        let last_word = line.words.last().map(|word| word.start);
-        Some((line.at, lyric_wave::sing_window(line.at, &line.text, last_word, limit)))
-    }
-
-    /// El verso que suena pintado letra por letra (`StyledText` con un
-    /// resaltado por letra): lo cantado en el blanco del panel, lo que
-    /// falta en su tenue, con el frente fundido. `None` con «reducir
-    /// movimiento» (línea activa en blanco, sin ola) o si el verso está
-    /// vacío (el «♪» lo pone el carrusel).
-    fn wave_now(
-        &mut self,
-        lines: &[lyrics::Line],
-        active: Option<usize>,
-        position: f32,
-        look: &crate::hang::VerseLook,
-    ) -> Option<AnyElement> {
-        if crate::anim::reduced_motion() {
-            return None;
-        }
-        let index = active?;
-        let line = lines.get(index)?;
-        let (start, end) = Self::wave_window(lines, index)?;
-        // El barrido crudo, monótono mientras canta: en pausa se congela y
-        // un salto lo ajusta de golpe. Parte en la primera letra aunque el
-        // primer cuadro llegue tarde, y alcanza a la voz acelerando.
-        let target = lyric_wave::sing_progress(start, end, position);
-        let fill = self.wave_fill.update(active, position, target, position - start, end - start);
-        let edge = lyric_wave::wave_edge(&line.text);
-        let starts: Vec<f32> = line.words.iter().map(|word| word.start).collect();
-        let words = lyric_wave::line_words(&line.text, &starts, start, end);
-        let highlights = lyric_wave::split_chars(&line.text, &words)
-            .iter()
-            .map(|letter| {
-                let bright = lyric_wave::char_fill(letter.at, fill, edge);
-                // Lo cantado va siempre del todo encendido: no espera el
-                // fundido de entrada de la línea, o la ola correría invisible
-                // bajo la animación y aparecería ya a medio camino.
-                let level = lyric_wave::letter_level(1.0, bright);
-                // `letter_level` mezcla el tenue (0,45) con el blanco; acá
-                // los extremos son los colores del panel.
-                let t = ((level - lyric_wave::NEXT_OPACITY) / (1.0 - lyric_wave::NEXT_OPACITY)).clamp(0.0, 1.0);
-                (
-                    letter.bytes.clone(),
-                    HighlightStyle { color: Some(mix_hsla(look.next_color, look.now_color, t)), ..Default::default() },
-                )
-            })
-            .collect::<Vec<_>>();
-        Some(StyledText::new(SharedString::from(line.text.clone())).with_highlights(highlights).into_any_element())
+        // Como la letra de Atic Play: Inter (el carrusel ya la trae;
+        // acá queda explícito para el bloque del panel).
+        Some(div().h(px(LYRICS_H)).px(px(SIDE + 8.)).py(px(6.)).font_family(gpui_m3::theme::FONT_FAMILY).child(carousel))
     }
 
     /// Vuelve a pintar la ola en `wait` segundos (un temporizador a la vez).
