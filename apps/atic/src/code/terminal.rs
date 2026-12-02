@@ -27,7 +27,7 @@ use std::time::Duration;
 use alacritty_terminal::term::TermMode;
 use futures::StreamExt;
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, AnimationExt, App, Bounds, ClipboardEntry, Context, DispatchPhase, Entity, EntityInputHandler,
+    canvas, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardEntry, Context, DispatchPhase, Entity, EntityInputHandler,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, HitboxBehavior, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, UTF16Selection, WeakEntity,
     Window,
@@ -38,7 +38,6 @@ use crate::kit::console::{self, Console, GridSize, Launch, Palette, SelPoint, Te
 use crate::kit::{self, Cell, GridLook};
 
 use super::devices_view::{DevicesEvent, DevicesView};
-use super::preview::{self, Preview};
 use super::style::{self, t, Style};
 use super::{term_find, term_links};
 
@@ -267,26 +266,8 @@ pub struct Terminals {
     link_hover: Option<LinkHover>,
     /// Cada cambio de las marcas (búsqueda, enlace, IME) rehace la grilla.
     marks_rev: u64,
-    /// La vista previa web: una pestaña más (`preview::TAB_ID`), si se abrió.
-    preview: Option<Preview>,
-    /// De qué conversación es la vista previa y las apartadas de las demás.
-    preview_owners: preview::Owners,
-    /// Dónde va la página en el último cuadro.
-    preview_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// La barra de dirección de la vista previa.
-    address: Entity<gpui_m3::TextField>,
-    /// Algo de GPUI encima del panel (un menú, un diálogo): la página se cambia por su foto.
-    covered: bool,
     /// La grilla del último dibujo y con qué se armó (`active_grid`).
     grid_cache: Option<(GridKey, Rc<kit::Grid>)>,
-    /// Las direcciones que ya se abrieron solas: un servidor que reimprime su dirección
-    /// no vuelve a abrir la vista previa si el usuario la cerró.
-    auto_opened: std::collections::HashSet<String>,
-    release_pending: bool,
-    /// Cmd+L en la página: la barra toma el foco en el próximo cuadro (hace falta la ventana).
-    focus_address: bool,
-    /// Un clic en la página: la barra suelta el foco (el teclado ya es de la página).
-    blur_address: bool,
     /// La pestaña Dispositivos (emuladores), si se abrió.
     devices: Option<Entity<DevicesView>>,
     /// Un comando que pidió Dispositivos (instalar lo que falta): se abre en una pestaña
@@ -538,20 +519,6 @@ impl Terminals {
             gpui_m3::TextFieldEvent::Cancelled => this.close_term_find(cx),
         })
         .detach();
-        let address = cx.new(|cx| {
-            gpui_m3::TextField::new(cx).compact().select_all_on_focus(true).placeholder(crate::i18n::t("pill.code.preview.address"))
-        });
-        cx.subscribe(&address, |this: &mut Self, _, event: &gpui_m3::TextFieldEvent, cx| {
-            if let gpui_m3::TextFieldEvent::Submitted(text) = event {
-                let text = text.to_string();
-                if let Some(preview) = this.preview.as_mut() {
-                    preview.navigate(&text);
-                    this.wait_for_server(cx);
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
         Self::watch_quota(cx);
         // Buscar los CLI en el PATH toca el disco: fuera del hilo de la interfaz.
         cx.spawn(async move |this, cx| {
@@ -607,269 +574,10 @@ impl Terminals {
             find_refocus: false,
             link_hover: None,
             marks_rev: 0,
-            preview: None,
-            preview_owners: preview::Owners::default(),
-            preview_bounds: Rc::new(std::cell::Cell::new(None)),
-            address,
-            covered: false,
-            auto_opened: Default::default(),
-            release_pending: false,
-            focus_address: false,
-            blur_address: false,
             devices: None,
             pending_run: None,
             grid_cache: None,
         }
-    }
-
-    /// Abre `url` en la vista previa (una dirección, un servidor local o un HTML del
-    /// disco) y la deja a la vista.
-    pub fn open_preview(&mut self, url: String, cx: &mut Context<Self>) {
-        match self.preview.as_mut() {
-            Some(preview) => preview.navigate(&url),
-            None => {
-                let (events, mut messages) = futures::channel::mpsc::unbounded();
-                cx.spawn(async move |this, cx| {
-                    while let Some(msg) = messages.next().await {
-                        let alive = this.update(cx, |this, cx| this.on_preview_msg(msg, cx));
-                        if alive.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                self.preview = Some(Preview::new(url, events));
-                // Las herramientas de desarrollo, en su ventana apenas se abren
-                // (`keep_inspector_detached`), y la página, viva (`health_check`).
-                cx.spawn(async move |this, cx| loop {
-                    cx.background_executor().timer(Duration::from_millis(400)).await;
-                    let alive = this.update(cx, |this, cx| match this.preview.as_mut() {
-                        Some(preview) => {
-                            preview.keep_inspector_detached();
-                            if preview.health_check() {
-                                cx.notify();
-                            }
-                            true
-                        }
-                        None => false,
-                    });
-                    if !alive.unwrap_or(false) {
-                        break;
-                    }
-                })
-                .detach();
-            }
-        }
-        let shown = self.preview.as_ref().map(|p| p.url.clone()).unwrap_or_default();
-        self.address.update(cx, |field, cx| field.set_text(shown, cx));
-        self.active = Some(preview::TAB_ID);
-        self.shown = true;
-        self.wait_for_server(cx);
-        cx.notify();
-    }
-
-    /// Un servidor local que todavía no contesta (un agente imprimió su dirección antes
-    /// de que arrancara): se pregunta cada medio segundo, hasta dos minutos, y se carga
-    /// apenas contesta. Al cabo, se carga igual (la página dirá qué pasa).
-    fn wait_for_server(&mut self, cx: &mut Context<Self>) {
-        let Some((generation, host, port)) = self.preview.as_ref().and_then(Preview::waiting_target) else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            for _ in 0..240 {
-                let (h, p) = (host.clone(), port);
-                if cx.background_spawn(async move { preview::server_up(&h, p) }).await {
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_millis(500)).await;
-                let current = this.read_with(cx, |this, _| this.preview.as_ref().map(|p| p.nav_gen));
-                if current.ok().flatten() != Some(generation) {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |this, cx| {
-                if let Some(preview) = this.preview.as_mut() {
-                    preview.ready(generation);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Un agente editó archivos: un HTML del disco a la vista se recarga si son de su carpeta.
-    pub fn preview_files_changed(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if let (Some(preview), false) = (self.preview.as_mut(), paths.is_empty()) {
-            preview.files_changed(paths);
-            cx.notify();
-        }
-    }
-
-    /// Una herramienta de la conversación `chat` dejó algo para ver (un servidor local, un
-    /// HTML): se abre solo la primera vez. Si esa conversación no es la que se ve, queda
-    /// apartada y se abre al volver a ella.
-    pub fn offer_preview(&mut self, url: String, chat: &str, cx: &mut Context<Self>) {
-        if !self.auto_opened.insert(url.clone()) {
-            return;
-        }
-        if self.preview_owners.is_current(Some(chat)) {
-            self.open_preview(url, cx);
-        } else {
-            self.preview_owners.park(chat, url);
-        }
-    }
-
-    /// ¿La vista previa ya es de `chat` (la conversación a la vista)?
-    pub fn preview_owned_by(&self, chat: Option<&str>) -> bool {
-        self.preview_owners.is_current(chat)
-    }
-
-    pub fn rename_preview_owner(&mut self, old: &str, new: &str) {
-        self.preview_owners.rename(old, new);
-    }
-
-    /// Se empezó la conversación `chat` desde el inicio: se queda con su vista previa.
-    pub fn adopt_preview(&mut self, chat: &str) {
-        self.preview_owners.adopt(chat);
-    }
-
-    /// Cambió la conversación a la vista: la vista previa de la anterior queda apartada y
-    /// aparece la de esta (como estaba: a la vista o en su pestaña), o se cierra si no tiene.
-    pub fn set_preview_owner(&mut self, chat: Option<String>, cx: &mut Context<Self>) {
-        let now = self.preview.as_ref().filter(|p| !p.url.is_empty()).map(|p| preview::Parked { url: p.url.clone(), shown: self.preview_shown() });
-        match self.preview_owners.switch(chat, now) {
-            Some(parked) => {
-                let (active, shown) = (self.active, self.shown);
-                self.open_preview(parked.url, cx);
-                if !parked.shown {
-                    self.active = active;
-                    self.shown = shown;
-                    self.leave_preview_tab(cx);
-                }
-            }
-            None if self.preview.is_some() => {
-                self.preview = None;
-                self.preview_bounds.set(None);
-                self.leave_preview_tab(cx);
-            }
-            None => {}
-        }
-        cx.notify();
-    }
-
-    /// La pestaña de la vista previa deja de estar a la vista (pasó a otra conversación):
-    /// queda otra pestaña o, sin ninguna, el panel se oculta.
-    fn leave_preview_tab(&mut self, cx: &mut Context<Self>) {
-        if self.active.is_none() || self.active == Some(preview::TAB_ID) {
-            self.active = self.tabs.last().map(|tab| tab.id).or(self.devices.as_ref().map(|_| DEVICES_ID));
-        }
-        if self.active.is_none() && self.shown {
-            self.hide(cx);
-        }
-    }
-
-    /// Algo de GPUI tapa el panel (lo dice la vista de Atic Code en cada cuadro).
-    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
-        if self.covered != covered {
-            self.covered = covered;
-            if self.preview.is_some() {
-                cx.notify();
-            }
-        }
-    }
-
-    fn on_preview_msg(&mut self, msg: preview::Msg, cx: &mut Context<Self>) {
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        if let preview::Msg::External(url) = &msg {
-            cx.open_url(url);
-            return;
-        }
-        if matches!(&msg, preview::Msg::Key(key) if key == "address") {
-            self.focus_address = true;
-            cx.notify();
-            return;
-        }
-        if matches!(&msg, preview::Msg::Key(key) if key == "focused") {
-            self.blur_address = true;
-            cx.notify();
-            return;
-        }
-        let loaded = matches!(msg, preview::Msg::Loaded(_));
-        let paste = matches!(&msg, preview::Msg::Key(key) if key == "paste");
-        let clipboard = paste.then(|| cx.read_from_clipboard().and_then(|item| item.text())).flatten();
-        preview.on_msg(msg, clipboard);
-        // La barra sigue a la página (enlaces, redirecciones), salvo mientras se escribe en ella.
-        if loaded {
-            let url = preview.url.clone();
-            self.address.update(cx, |field, cx| field.set_text(url, cx));
-        }
-        cx.notify();
-    }
-
-    /// La vista previa en cada cuadro: a la vista, tapada o escondida; oculta un buen
-    /// rato, se suelta.
-    fn sync_preview(&mut self, on_screen: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let covered = self.covered || self.agent_menu.is_some() || self.term_menu.is_some();
-        let bounds = self.preview_bounds.get();
-        if self.preview.is_none() {
-            return;
-        }
-        if std::mem::take(&mut self.blur_address) && self.address.read(cx).is_focused(window) {
-            // Solo el foco de GPUI: el teclado ya lo tiene la página.
-            self.focus.focus(window);
-        }
-        if std::mem::take(&mut self.focus_address) {
-            // La página suelta el teclado y la barra lo toma, con todo seleccionado.
-            self.address.read(cx).focus(window);
-        }
-        let bg = self.bg();
-        let Some(preview) = self.preview.as_mut() else {
-            return;
-        };
-        preview.sync(on_screen, covered, bounds, bg, window);
-        if let Some(new_web) = preview.take_new_web() {
-            // Desde una tarea, sin la app tomada (ver `preview::NewWeb`).
-            cx.spawn(async move |this, cx| {
-                let web = new_web.build();
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(preview) = this.preview.as_mut() {
-                        preview.attach(web);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        if preview.hidden_since.is_some() && !self.release_pending {
-            self.release_pending = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(preview::RELEASE_AFTER + Duration::from_secs(1)).await;
-                let _ = this.update(cx, |this, _| {
-                    this.release_pending = false;
-                    if let Some(preview) = this.preview.as_mut() {
-                        preview.release_if_idle();
-                    }
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// Cierra la vista previa (su vista web se suelta).
-    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview = None;
-        self.preview_bounds.set(None);
-        if self.active == Some(preview::TAB_ID) {
-            self.active = self.tabs.last().map(|tab| tab.id).or(self.devices.as_ref().map(|_| DEVICES_ID));
-        }
-        if self.tabs.is_empty() && self.devices.is_none() {
-            self.hide(cx);
-        } else {
-            self.focus.focus(window);
-        }
-        cx.notify();
     }
 
     /// Se ve una consola (el botón Terminal está encendido).
@@ -919,39 +627,14 @@ impl Terminals {
         // Soltar la vista apaga el teléfono que encendió Atic (`DevicesView::drop`).
         self.devices = None;
         if self.active == Some(DEVICES_ID) {
-            self.active = self.tabs.last().map(|tab| tab.id).or(self.preview.as_ref().map(|_| preview::TAB_ID));
+            self.active = self.tabs.last().map(|tab| tab.id);
         }
-        if self.tabs.is_empty() && self.preview.is_none() {
+        if self.tabs.is_empty() {
             self.hide(cx);
         } else {
             self.focus.focus(window);
         }
         cx.notify();
-    }
-
-    /// Se ve la vista previa (su botón está encendido).
-    pub fn preview_shown(&self) -> bool {
-        self.shown() && self.preview_active()
-    }
-
-    /// El botón Vista previa: la oculta si se ve; si no, la muestra (vacía, con el foco
-    /// en la barra de dirección, si todavía no se abrió nada).
-    pub fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview_shown() {
-            self.hide(cx);
-            return;
-        }
-        let url = self.preview.as_ref().map(|p| p.url.clone()).unwrap_or_default();
-        let empty = url.is_empty();
-        self.open_preview(url, cx);
-        if empty {
-            self.address.read(cx).focus(window);
-        }
-    }
-
-    /// La pestaña a la vista es la vista previa.
-    fn preview_active(&self) -> bool {
-        self.preview.is_some() && self.active == Some(preview::TAB_ID)
     }
 
     /// La última cuota leída del agente (`None` si no se pidió o no está a la
@@ -999,7 +682,7 @@ impl Terminals {
     }
 
     pub fn shown(&self) -> bool {
-        self.shown && (!self.tabs.is_empty() || self.preview.is_some() || self.devices.is_some())
+        self.shown && (!self.tabs.is_empty() || self.devices.is_some())
     }
 
     pub fn dock(&self) -> Dock {
@@ -1222,7 +905,6 @@ impl Terminals {
     /// Dispositivos.
     pub(super) fn tab_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
-        ids.extend(self.preview.as_ref().map(|_| preview::TAB_ID));
         ids.extend(self.devices.as_ref().map(|_| DEVICES_ID));
         ids
     }
@@ -1234,10 +916,6 @@ impl Terminals {
 
     /// Cierra la pestaña y mata su proceso; con la última se oculta el panel.
     pub(super) fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if id == preview::TAB_ID {
-            self.close_preview(window, cx);
-            return;
-        }
         if id == DEVICES_ID {
             self.close_devices(window, cx);
             return;
@@ -1261,14 +939,11 @@ impl Terminals {
         }
         if self.active == Some(id) {
             self.active = self.tabs.get(index.min(self.tabs.len().saturating_sub(1))).map(|tab| tab.id);
-            if self.active.is_none() && self.preview.is_some() {
-                self.active = Some(preview::TAB_ID);
-            }
             if self.active.is_none() && self.devices.is_some() {
                 self.active = Some(DEVICES_ID);
             }
         }
-        if self.tabs.is_empty() && self.preview.is_none() && self.devices.is_none() {
+        if self.tabs.is_empty() && self.devices.is_none() {
             self.hide(cx);
         } else if self.shown {
             self.focus.focus(window);
@@ -2069,9 +1744,6 @@ impl Terminals {
                     .tooltip(if tab.console.exited() { crate::i18n::t("pill.code.terminal.tabExitedTip") } else { crate::i18n::t("pill.code.terminal.tabTip") })
             })
             .collect::<Vec<_>>();
-        if let Some(preview) = &self.preview {
-            tabs.push(gpui_m3::Tab::new(format!("{prefix}{}", preview::TAB_ID), preview.label()).icon("monitor").tooltip(preview.url.clone()));
-        }
         if let Some(devices) = &self.devices {
             tabs.push(gpui_m3::Tab::new(format!("{prefix}{DEVICES_ID}"), devices.read(cx).label()).icon("cpu"));
         }
@@ -2175,16 +1847,7 @@ impl Terminals {
     pub(super) fn agent_menu_layer(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let at = self.agent_menu?;
         let t = t();
-        let mut menu = gpui_m3::Menu::new("term-agent-menu").width(220.).stagger(false).item(
-            gpui_m3::MenuItem::new("term-preview", crate::i18n::t("pill.code.preview.open")).icon("monitor").on_click(cx.listener(
-                |this, _: &gpui::ClickEvent, window, cx| {
-                    this.agent_menu = None;
-                    let url = this.preview.as_ref().map(|p| p.url.clone()).unwrap_or_default();
-                    this.open_preview(url, cx);
-                    this.address.read(cx).focus(window);
-                },
-            )),
-        );
+        let mut menu = gpui_m3::Menu::new("term-agent-menu").width(220.).stagger(false);
         if super::devices_view::enabled() {
             menu = menu.item(gpui_m3::MenuItem::new("term-devices", crate::i18n::t("pill.code.devices.title")).icon("cpu").on_click(cx.listener(
                 |this, _: &gpui::ClickEvent, window, cx| {
@@ -2453,8 +2116,6 @@ impl Render for Terminals {
         if std::mem::take(&mut self.find_refocus) {
             self.focus.focus(window);
         }
-        let preview_on = self.shown() && self.preview_active();
-        self.sync_preview(preview_on, window, cx);
         // Lo que pidió Dispositivos (instalar algo): en una pestaña, a la vista.
         if let Some((command, title)) = self.pending_run.take() {
             if let Err(error) = self.open(Some(command), Some(title), window, cx) {
@@ -2552,9 +2213,7 @@ impl Render for Terminals {
                     .child(self.head(cx))
                     .children(self.agent_menu_layer(cx))
             })
-            .child(if self.preview_active() {
-                self.preview_body(cx)
-            } else if let Some(devices) = self.devices.clone().filter(|_| self.devices_active()) {
+            .child(if let Some(devices) = self.devices.clone().filter(|_| self.devices_active()) {
                 div().flex_1().min_h(px(0.)).child(devices).into_any_element()
             } else {
                 div()
@@ -2747,126 +2406,6 @@ impl Render for Terminals {
 }
 
 impl Terminals {
-    /// La vista previa: atrás, recargar, la dirección y «abrir en el navegador»; abajo,
-    /// la página. Su rectángulo lo toma la vista web en cada cuadro (`sync_preview`), con
-    /// margen para que no asome por las esquinas redondeadas del panel.
-    fn preview_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = t();
-        let Some(preview) = &self.preview else {
-            return div().into_any_element();
-        };
-        let bounds = self.preview_bounds.clone();
-        let url = preview.url.clone();
-        let button = |id: &'static str, icon: &'static str, tip: &'static str| gpui_m3::IconButton::new(id, icon).size(px(32.)).tooltip(crate::i18n::t(tip));
-        div()
-            .id("term-body")
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(36.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(button("preview-back", "arrow-left", "pill.code.preview.back").on_click(cx.listener(|this, _: &gpui::ClickEvent, _, _| {
-                        if let Some(preview) = &this.preview {
-                            preview.back();
-                        }
-                    })))
-                    .child(button("preview-reload", "refresh", "pill.code.preview.reload").on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        if let Some(preview) = this.preview.as_mut() {
-                            preview.reload();
-                            cx.notify();
-                        }
-                    })))
-                    .child(div().flex_1().min_w(px(0.)).px(px(4.)).child(self.address.clone()))
-                    .child(button("preview-inspect", "layers", "pill.code.preview.inspect").on_click(cx.listener(|this, _: &gpui::ClickEvent, _, _| {
-                        if let Some(preview) = this.preview.as_mut() {
-                            preview.inspect();
-                        }
-                    })))
-                    .child(button("preview-open", "export", "pill.code.preview.openBrowser").on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| cx.open_url(&url)))),
-            )
-            // Mientras carga, un tramo del acento que recorre la línea bajo la barra.
-            .child(div().flex_none().h(px(2.)).mx(px(12.)).relative().overflow_hidden().rounded(px(1.)).when(preview.loading, |el| {
-                el.child(
-                    div().absolute().top_0().h_full().w(gpui::relative(0.3)).rounded(px(1.)).bg(t.accent).with_animation(
-                        "preview-loading",
-                        gpui::Animation::new(Duration::from_millis(1200)).repeat().with_easing(gpui::ease_in_out),
-                        |bar, delta| bar.left(gpui::relative(-0.3 + 1.3 * delta)),
-                    ),
-                )
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .relative()
-                    .mx(px(8.))
-                    .mt(px(4.))
-                    .mb(px(8.))
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    .bg(t.hover)
-                    .child(
-                        canvas(
-                            move |rect, window, _| {
-                                if bounds.get() != Some(rect) {
-                                    bounds.set(Some(rect));
-                                    gpui_m3::motion::request_animation_frame(window);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    )
-                    // Esperando a que el servidor local conteste.
-                    .when_some(preview.waiting.clone(), |el, host| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(10.))
-                                .px(px(24.))
-                                .text_center()
-                                .child(gpui_m3::LoadingIndicator::new().size(px(28.)))
-                                .child(div().text_size(px(13.)).text_color(t.text).child(tf("pill.code.preview.waiting", &[("host", &host)])))
-                                .child(div().text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.preview.waitingHint"))),
-                        )
-                    })
-                    // Sin dirección todavía: qué se puede abrir aquí.
-                    .when(preview.url.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(8.))
-                                .px(px(24.))
-                                .text_center()
-                                .child(gpui::svg().path("icons/monitor.svg").size(px(28.)).text_color(t.faint))
-                                .child(div().text_size(px(13.)).text_color(t.muted).child(crate::i18n::t("pill.code.preview.empty"))),
-                        )
-                    })
-                    // Con algo de GPUI encima, la foto fija de la página ocupa su lugar.
-                    .when_some(preview.snapshot.clone(), |el, image| {
-                        el.child(gpui::img(image).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Fill))
-                    }),
-            )
-            .into_any_element()
-    }
 }
 
 /// La barra de desplazamiento de la consola: un pulgar delgado a la derecha que muestra

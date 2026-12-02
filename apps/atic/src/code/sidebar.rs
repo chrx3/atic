@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_m3::interaction::{focus_ring, focusable, keyboard_focus, use_focus};
 use gpui_m3::{
-    apply_reorder, Avatar, Badge, Button, Chip, Dialog, EmptyState, Fab, FavStar, IconButton, MenuItem, NavItem, RailItem, ReorderEvent, ReorderList,
+    apply_reorder, Avatar, Badge, Button, Chip, Dialog, EmptyState, Fab, FavStar, GrabHandle, IconButton, MenuItem, NavItem, RailItem, ReorderEvent, ReorderList,
     KeyCombo, KeyNames, Tone,
 };
 use serde_json::{json, Value};
@@ -44,6 +44,15 @@ const LOOSE_SHOWN: usize = 5;
 const LIST_SHOWN: usize = 20;
 /// La repisa «Hechas» de la barra sin carpetas (no es un proyecto: solo una clave).
 const ALL_KEY: u64 = u64::MAX - 1;
+/// Las zonas donde se suelta un proyecto arrastrado: cada carpeta (por su id), los proyectos
+/// sueltos y el título «Proyectos». Los dos últimos significan «sacar de su carpeta».
+const LOOSE_ZONE: u64 = 0;
+const HEADER_ZONE: u64 = u64::MAX;
+/// Toda la lista de la barra: soltar un proyecto en ella, fuera de otra carpeta, lo deja suelto.
+const SIDEBAR_ZONE: u64 = u64::MAX - 2;
+/// Las repisas «Hechas» y «Pospuestas» de los chats de una carpeta llevan su id sumado a esto, para
+/// no chocar con las de un proyecto.
+const GROUP_SHELF: u64 = 1 << 40;
 
 /// Teclas de una fila de la barra con el foco: Enter o Espacio la activan con la misma acción
 /// del clic, y las flechas pasan a la fila de arriba o de abajo (el orden de Tab).
@@ -119,6 +128,12 @@ pub(super) fn ago(time: f64) -> String {
     } else {
         format!("{} d", (elapsed / 86400.) as u64)
     }
+}
+
+/// El aro del destino de soltar: una pista que no depende solo del color de fondo. Es una sombra
+/// sin desenfoque, así que no mueve nada al aparecer.
+fn drop_ring() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow { color: t().accent, offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.5) }]
 }
 
 fn section(label: &'static str, action: impl IntoElement) -> Div {
@@ -300,12 +315,26 @@ impl CodeView {
             .size(px(32.))
             .tooltip(crate::i18n::t("pill.code.sidebar.newSpace"))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.open_new_space(window, cx)));
+        let new_group = IconButton::new("group-create", "icons/folders.svg")
+            .size(px(32.))
+            .tooltip(crate::i18n::t("pill.code.sidebar.newGroup"))
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_group(None, window, cx)));
         let actions = div().flex().items_center().child(layout).child(new_space);
         // Las cabeceras pegadas de las repisas se eligen antes de armar las listas.
         let floats = &self.side_floats;
         floats.list.begin();
         floats.dock.begin();
-        let scroll = div().id("side-scroll").track_scroll(floats.list.scroll()).flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(12.));
+        let scroll = div()
+            .id("side-scroll")
+            .track_scroll(floats.list.scroll())
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px(px(8.))
+            .pb(px(12.))
+            .on_hover(cx.listener(|view, on: &bool, _, cx| view.hover_zone_set(SIDEBAR_ZONE, *on, cx)))
+            // Un chat soltado en la barra, fuera de una carpeta, vuelve a «Chats».
+            .on_drop::<super::split::ChatDrag>(cx.listener(|view, drag: &super::split::ChatDrag, _, cx| view.drop_chat_in_group(None, drag, cx)));
         let scroll = match self.split_groups_m3(window, cx) {
             Some(groups) => scroll.child(groups),
             None => scroll,
@@ -317,33 +346,57 @@ impl CodeView {
             bottom = shelves;
             scroll.child(section(crate::i18n::t("pill.code.sidebar.conversations"), actions)).child(list)
         } else {
-            // Arrastrar reordena dentro del grupo: los favoritos (0) se quedan con los favoritos.
-            // Solo el encabezado del proyecto lo mueve: sus conversaciones se arrastran al chat.
-            let mut projects = ReorderList::new("projects").gap(px(0.)).grab_height(px(44.));
-            for id in self.sidebar_ids() {
-                if let Some(workspace) = self.workspaces.get(id) {
-                    let group = usize::from(!self.configs.favorites.contains(&id));
-                    projects = projects.row(format!("project-{id}"), group, self.project_m3(workspace.id, workspace.name.clone(), workspace.collapsed, window, cx));
+            // Las carpetas van primero (se reordenan arrastrándolas) y debajo los proyectos
+            // sueltos. Un proyecto se arrastra dentro de su lista o encima de otra carpeta
+            // (o de «Proyectos» para sacarlo); también se mueve desde su menú.
+            let actions = div().flex().items_center().child(new_group).child(actions);
+            let layout = self.configs.layout(&self.sidebar_ids());
+            let mut folders = ReorderList::new("folders").gap(px(2.));
+            for (id, members) in &layout.groups {
+                if let Some(group) = self.configs.groups.iter().find(|g| g.id == *id) {
+                    folders = folders.row_with(format!("group-{id}"), 0, |grab| self.group_m3(group, members, grab, window, cx).into_any_element());
                 }
             }
+            let (view, view_pos) = (cx.entity().downgrade(), cx.entity().downgrade());
+            let group_names: Vec<SharedString> = layout.groups.iter().filter_map(|(id, _)| self.configs.groups.iter().find(|g| g.id == *id)).map(|g| g.name.clone().into()).collect();
+            let folders = folders
+                .on_reorder(move |event, _, cx| {
+                    view.update(cx, |view, cx| view.reorder_groups(event, cx)).ok();
+                })
+                .on_drag_pos(move |pos, _, cx| {
+                    let ghost = pos.and_then(|(row, at)| group_names.get(row).map(|name| (name.clone(), at)));
+                    view_pos.update(cx, |view, cx| view.set_drag_ghost(ghost, cx)).ok();
+                });
+            let mut loose = self.project_list(0, None, &layout.loose, window, cx);
             if self.workspaces.list().is_empty() {
-                projects = projects.item(hint(crate::i18n::t("pill.code.sidebar.addFolderHint")));
+                loose = loose.item(hint(crate::i18n::t("pill.code.sidebar.addFolderHint")));
             }
-            let view = cx.entity().downgrade();
-            let projects = projects.on_reorder(move |event, _, cx| {
-                view.update(cx, |view, cx| view.reorder_spaces(event, cx)).ok();
-            });
-            scroll
-                .child(section(crate::i18n::t("pill.code.sidebar.projects"), actions))
-                .child(projects)
-                .child(section(
-                    crate::i18n::t("pill.code.sidebar.chats"),
-                    IconButton::new("loose-new", "plus")
-                        .size(px(32.))
-                        .tooltip(crate::i18n::t("pill.code.sidebar.newLooseChat"))
-                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_loose_chat(window, cx))),
-                ))
-                .child(self.loose_chats(window, cx))
+            let loose_target = self.project_drop == Some(LOOSE_ZONE);
+            let loose = div()
+                .id("loose-zone")
+                .rounded(px(12.))
+                .when(loose_target, |el| el.bg(t().accent_soft.opacity(0.4)).shadow(drop_ring()))
+                .on_hover(cx.listener(|view, on: &bool, _, cx| view.hover_zone_set(LOOSE_ZONE, *on, cx)))
+                .child(loose);
+            let head = section(crate::i18n::t("pill.code.sidebar.projects"), actions)
+                .id("projects-head")
+                .rounded(px(12.))
+                .when(loose_target, |el| el.bg(t().accent_soft.opacity(0.4)).shadow(drop_ring()))
+                .on_hover(cx.listener(|view, on: &bool, _, cx| view.hover_zone_set(HEADER_ZONE, *on, cx)));
+            // Soltar un chat de una carpeta sobre «Chats» lo devuelve a la lista de chats.
+            let chats_head = section(
+                crate::i18n::t("pill.code.sidebar.chats"),
+                IconButton::new("loose-new", "plus")
+                    .size(px(32.))
+                    .tooltip(crate::i18n::t("pill.code.sidebar.newLooseChat"))
+                    .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_loose_chat(window, cx))),
+            )
+            .drag_over::<super::split::ChatDrag>(|el, drag, _, _| if drag.workspace == LOOSE { el.bg(t().accent_soft.opacity(0.4)).shadow(drop_ring()) } else { el })
+            .on_drop::<super::split::ChatDrag>(cx.listener(|view, drag: &super::split::ChatDrag, _, cx| view.drop_chat_in_group(None, drag, cx)));
+            let chats = div()
+                .on_drop::<super::split::ChatDrag>(cx.listener(|view, drag: &super::split::ChatDrag, _, cx| view.drop_chat_in_group(None, drag, cx)))
+                .child(self.loose_chats(window, cx));
+            scroll.child(head).child(folders).child(loose).child(chats_head).child(chats)
         };
         let (width, resize) = self.side_width(cx);
         // La barra entra deslizándose desde la izquierda con resorte (`m3-side`, `motion.css:444`).
@@ -462,11 +515,321 @@ impl CodeView {
         super::config::sidebar_order(&ids, &self.configs.favorites, &self.configs.order)
     }
 
-    /// Un espacio se soltó en otro lugar de la barra: se guarda el orden en `code-claude.json`.
-    pub(super) fn reorder_spaces(&mut self, event: ReorderEvent, cx: &mut Context<Self>) {
+    /// Los proyectos `ids` como una lista que se reordena arrastrando: los favoritos (grupo 0)
+    /// se quedan con los favoritos. Solo el encabezado del proyecto lo mueve: sus
+    /// conversaciones se arrastran al chat. `slot` es 0 para los sueltos y el id de la carpeta
+    /// para los de una carpeta (cada lista lleva su propio id de elemento).
+    fn project_list(&self, slot: u64, group: Option<u64>, ids: &[u64], window: &mut Window, cx: &mut Context<Self>) -> ReorderList {
+        let mut projects = ReorderList::new(("projects", slot as usize)).gap(px(0.));
+        let mut rows = Vec::new();
+        let mut names: Vec<SharedString> = Vec::new();
+        for id in ids {
+            if let Some(workspace) = self.workspaces.get(*id) {
+                names.push(workspace.name.clone().into());
+                let favorite_group = usize::from(!self.configs.favorites.contains(id));
+                projects = projects.row_with(format!("project-{id}"), favorite_group, |grab| self.project_m3(workspace.id, workspace.name.clone(), workspace.collapsed, grab, window, cx).into_any_element());
+                rows.push(*id);
+            }
+        }
+        let (view, view_pos, view_out, view_when) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
+        let (rows_pos, rows_out) = (rows.clone(), rows);
+        projects
+            .on_reorder(move |event, _, cx| {
+                view.update(cx, |view, cx| view.reorder_spaces(group, event, cx)).ok();
+            })
+            .on_drag_pos(move |pos, _, cx| {
+                let dragged = pos.and_then(|(row, _)| rows_pos.get(row).copied());
+                let ghost = pos.and_then(|(row, at)| names.get(row).map(|name| (name.clone(), at)));
+                view_pos.update(cx, |view, cx| view.project_drag_over(dragged, ghost, cx)).ok();
+            })
+            // Soltar sobre otra zona (carpeta, sueltos, «Proyectos») gana sobre reordenar.
+            .outside_when(move |cx| view_when.read_with(cx, |view, _| view.project_drop.is_some()).unwrap_or(false))
+            .on_drop_outside(move |row, _, _, cx| {
+                if let Some(id) = rows_out.get(row) {
+                    view_out.update(cx, |view, cx| view.drop_project(*id, cx)).ok();
+                }
+            })
+    }
+
+    /// El cursor entró o salió de una zona donde se suelta un proyecto: una carpeta, los
+    /// proyectos sueltos o el título «Proyectos» (estos dos sacan el proyecto de su carpeta).
+    pub(super) fn hover_zone_set(&mut self, zone: u64, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.hover_zones.insert(zone);
+        } else {
+            self.hover_zones.remove(&zone);
+        }
+        self.refresh_project_drop(cx);
+    }
+
+    /// La zona donde caería el proyecto que se arrastra: la carpeta que tiene el cursor encima
+    /// o, si no hay ninguna pero el cursor sigue en la barra, los sueltos. Es `None` si cae donde ya está.
+    fn project_drop_target(&self) -> Option<u64> {
+        let dragged = self.dragging_project?;
+        let folder = self.configs.groups.iter().map(|g| g.id).find(|id| self.hover_zones.contains(id));
+        let zone = match folder {
+            Some(id) => id,
+            None if self.hover_zones.is_empty() => return None,
+            None => LOOSE_ZONE,
+        };
+        (zone != self.configs.group_of(dragged).unwrap_or(LOOSE_ZONE)).then_some(zone)
+    }
+
+    fn refresh_project_drop(&mut self, cx: &mut Context<Self>) {
+        let target = self.project_drop_target();
+        if self.project_drop != target {
+            self.project_drop = target;
+            cx.notify();
+        }
+    }
+
+    /// Se arrastra un proyecto (`Some`) o se terminó de arrastrar (`None`): resalta la zona de
+    /// abajo si no es la suya y, al terminar, recuerda dónde caía para `drop_project`.
+    pub(super) fn project_drag_over(&mut self, dragged: Option<u64>, ghost: Option<(SharedString, Point<Pixels>)>, cx: &mut Context<Self>) {
+        self.dragging_project = dragged;
+        self.drag_ghost = ghost;
+        cx.notify();
+        if dragged.is_none() {
+            self.last_project_drop = self.project_drop.take();
+            cx.notify();
+        } else {
+            self.refresh_project_drop(cx);
+        }
+    }
+
+    /// Se soltó un proyecto sobre otra zona: pasa a esa carpeta, o sale de la suya si cayó sobre
+    /// los sueltos o «Proyectos».
+    pub(super) fn drop_project(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(zone) = self.last_project_drop.take() {
+            self.configs.move_to_group(id, (zone != LOOSE_ZONE).then_some(zone));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_drag_ghost(&mut self, ghost: Option<(SharedString, Point<Pixels>)>, cx: &mut Context<Self>) {
+        self.drag_ghost = ghost;
+        cx.notify();
+    }
+
+    /// La tarjeta con el nombre de lo que se arrastra (un proyecto o una carpeta), pegada al
+    /// cursor. No lleva zona de clic: no debe tapar lo que hay debajo.
+    pub(super) fn drag_ghost_layer(&self) -> Option<AnyElement> {
+        let (name, at) = self.drag_ghost.clone()?;
+        let tokens = t();
+        let chip = div()
+            .max_w(px(240.))
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(px(16.))
+            .bg(tokens.accent_soft)
+            .text_color(tokens.on_accent_soft)
+            .text_size(px(13.))
+            .font_family(tokens.font)
+            .shadow(super::view::float_shadow())
+            .truncate()
+            .child(name);
+        Some(deferred(anchored().position(point(at.x + px(14.), at.y + px(10.))).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(chip)).with_priority(3).into_any_element())
+    }
+
+    /// Una carpeta se soltó en otro lugar de la lista de carpetas: se guarda el orden.
+    pub(super) fn reorder_groups(&mut self, event: ReorderEvent, cx: &mut Context<Self>) {
+        let mut groups = self.configs.groups.clone();
+        apply_reorder(&mut groups, event);
+        self.configs.set_groups(groups);
+        cx.notify();
+    }
+
+    /// Un proyecto se soltó en otro lugar de su lista (los sueltos o los de una carpeta): se
+    /// guarda el orden en `code-claude.json` sin mover a los de las otras listas.
+    pub(super) fn reorder_spaces(&mut self, group: Option<u64>, event: ReorderEvent, cx: &mut Context<Self>) {
+        let all = self.sidebar_ids();
+        let layout = self.configs.layout(&all);
+        let old = match group {
+            Some(id) => layout.groups.into_iter().find(|(g, _)| *g == id).map(|(_, members)| members).unwrap_or_default(),
+            None => layout.loose,
+        };
+        let mut members = old.clone();
+        apply_reorder(&mut members, event);
+        self.configs.set_order(super::config::replace_in_slots(&all, &old, members));
+        cx.notify();
+    }
+
+    /// Lo mismo para la barra plana de otros estilos, que muestra todos los proyectos en una
+    /// sola lista sin carpetas.
+    pub(super) fn reorder_all_spaces(&mut self, event: ReorderEvent, cx: &mut Context<Self>) {
         let mut order = self.sidebar_ids();
         apply_reorder(&mut order, event);
         self.configs.set_order(order);
+        cx.notify();
+    }
+
+    /// El encabezado plegable de una carpeta con sus proyectos debajo. Plegada, avisa con un
+    /// punto o el giro de la barra si algo adentro trabaja o te espera.
+    fn group_m3(&self, group: &super::config::SpaceGroup, members: &[u64], grab: &GrabHandle, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let id = group.id;
+        if self.renaming_group == Some(id) {
+            return div().id(("group-rename", id as usize)).mt(px(2.)).child(self.space_rename_field.clone());
+        }
+        let tokens = t();
+        let open = !group.collapsed;
+        // Plegada, avisa si algo adentro (un proyecto o un chat suelto suyo) trabaja o te espera.
+        let activity = if open {
+            None
+        } else {
+            self.activity_mark(|chat| members.contains(&chat.workspace) || (chat.workspace == LOOSE && self.chat_folder(chat.listed_session()) == Some(id)))
+        };
+        let leading = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(gpui_m3::Icon::new(if open { "chevron-down" } else { "chevron-right" }).size(px(12.)).color(tokens.muted))
+            .child(gpui_m3::Icon::new(if open { "folder-open" } else { "folder" }).size(px(15.)).color(tokens.muted));
+        let count = div().flex_none().text_size(px(11.)).text_color(tokens.muted).child((members.len() + self.folder_chat_count(id)).to_string());
+        // «⋯» al pasar el cursor: las mismas opciones del clic derecho, a la vista.
+        let hover_group = SharedString::from(format!("group-head-{id}"));
+        let more = IconButton::new(("group-more", id as usize), "more").size(px(22.)).tooltip(crate::i18n::t("pill.code.sidebar.moreTip")).on_click(cx.listener(
+            move |view, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                view.open_group_menu(id, event.position(), window, cx);
+            },
+        ));
+        let row = NavItem::new(("group", id as usize), group.name.clone())
+            .group(hover_group.clone())
+            .leading(leading)
+            .trailing(div().flex().items_center().gap(px(4.)).children(activity).child(div().invisible().group_hover(hover_group, |el| el.visible()).child(more)).child(count))
+            .focusable(false)
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.toggle_group(id, cx)));
+        // Con Tab llega el foco a la fila y Enter o Espacio la pliegan, como en los proyectos.
+        let focus_id = ElementId::from(("group-focus", id as usize));
+        let (focus, handle, ring_visible) = use_focus(&focus_id, window, cx);
+        let ring = focus_ring(&focus_id, ring_visible, Corners::all(px(17.)), window, cx);
+        let head = focusable(div().id(focus_id).relative(), &focus, &handle)
+            .on_key_down(row_keys(cx.listener(move |view, _: &ClickEvent, _, cx| view.toggle_group(id, cx))))
+            .children(ring)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| view.open_group_menu(id, event.position, window, cx)))
+            .child(row);
+        // Soltar aquí un proyecto (arrastrado desde la lista) o un chat suelto lo mete en la carpeta.
+        let target = self.project_drop == Some(id);
+        let mut block = div()
+            .id(("group-zone", id as usize))
+            .mt(px(2.))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .when(target, |el| el.bg(tokens.accent_soft.opacity(0.4)).shadow(drop_ring()))
+            .drag_over::<super::split::ChatDrag>(move |el, drag, _, _| if drag.workspace == LOOSE { el.bg(t().accent_soft.opacity(0.4)).shadow(drop_ring()) } else { el })
+            .on_drop::<super::split::ChatDrag>(cx.listener(move |view, drag: &super::split::ChatDrag, _, cx| view.drop_chat_in_group(Some(id), drag, cx)))
+            .on_hover(cx.listener(move |view, on: &bool, _, cx| view.hover_zone_set(id, *on, cx)))
+            .child(grab.wrap(head));
+        if open {
+            let chats = self.folder_chats(id, window, cx);
+            let mut body = div().flex().flex_col();
+            if members.is_empty() && chats.is_none() {
+                body = body.child(hint(crate::i18n::t("pill.code.sidebar.groupEmpty")));
+            }
+            if !members.is_empty() {
+                body = body.child(self.project_list(id, Some(id), members, window, cx));
+            }
+            body = body.children(chats);
+            block = block.child(body.ml(px(13.)).pl(px(8.)).border_l_1().border_color(tokens.border));
+        }
+        block
+    }
+
+    /// El aviso de un encabezado plegado: el giro de «trabajando» como en las filas de chat, o
+    /// un punto si algo adentro te espera (un permiso o una pregunta). `inside` dice qué chats
+    /// cuentan.
+    fn activity_mark(&self, inside: impl Fn(&super::Chat) -> bool) -> Option<AnyElement> {
+        let (mut working, mut calls_you) = (false, false);
+        for chat in self.chats.iter().filter(|chat| inside(chat)) {
+            working |= self.still_working(chat);
+            calls_you |= matches!(chat.row_state(), RowState::NeedsYou | RowState::Asking);
+        }
+        if calls_you {
+            Some(div().flex_none().size(px(8.)).rounded_full().bg(t().attention).into_any_element())
+        } else if working {
+            Some(div().flex_none().child(super::spinners::slot(16.)).into_any_element())
+        } else {
+            None
+        }
+    }
+
+    /// En qué carpeta de la barra está el chat suelto con esa sesión, si está en una.
+    fn chat_folder(&self, session: Option<&str>) -> Option<u64> {
+        session.and_then(|session| self.configs.group_of_session(session))
+    }
+
+    /// Los chats sueltos (abiertos y guardados) de una carpeta (`Some`) o los que no están en
+    /// ninguna (`None`).
+    fn folder_convs(&self, folder: Option<u64>) -> (Vec<&super::Chat>, Vec<(u64, &SessionInfo)>) {
+        let live = self.chats.iter().filter(|c| c.workspace == LOOSE && self.unlisted(c) && self.chat_folder(c.listed_session()) == folder).collect();
+        let sessions = self.visible_sessions(LOOSE).into_iter().filter(|info| self.chat_folder(Some(&info.session_id)) == folder).map(|info| (LOOSE, info)).collect();
+        (live, sessions)
+    }
+
+    /// Los chats de una carpeta, para su contador.
+    fn folder_chat_count(&self, id: u64) -> usize {
+        self.history.get(&LOOSE).into_iter().flatten().filter(|info| self.chat_folder(Some(&info.session_id)) == Some(id)).count()
+    }
+
+    /// Los chats sueltos de una carpeta, con las mismas secciones que «Chats» (Fijadas,
+    /// Trabajando, Activas, Hechas y Pospuestas) y sin tope.
+    fn folder_chats(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let (live, sessions) = self.folder_convs(Some(id));
+        let snoozed = self.snoozed_chats(Some(id));
+        if live.is_empty() && sessions.is_empty() && snoozed.is_empty() {
+            return None;
+        }
+        let list = div().flex().flex_col().gap(px(1.));
+        let (list, _, settled) = self.grouped_convs(list, live, sessions, usize::MAX, false, window, cx);
+        let list = self.shelf(list, GROUP_SHELF + id, settled, false, false, window, cx);
+        Some(self.shelf(list, GROUP_SHELF + id, snoozed, true, false, window, cx))
+    }
+
+    /// Las pospuestas entre los chats sueltos de una carpeta (o de ninguna), para su repisa.
+    fn snoozed_chats(&self, folder: Option<u64>) -> Vec<Conv<'_>> {
+        self.snoozed_convs(Some(LOOSE)).into_iter().filter(|(_, info, _)| self.chat_folder(info.map(|i| i.session_id.as_str())) == folder).collect()
+    }
+
+    /// Se soltó un chat sobre una carpeta (`Some`) o sobre «Chats» (`None`). Solo los chats
+    /// sueltos se mueven: los de un proyecto pertenecen a él.
+    pub(super) fn drop_chat_in_group(&mut self, group: Option<u64>, drag: &super::split::ChatDrag, cx: &mut Context<Self>) {
+        self.dragging_chat = false;
+        self.side_drop = None;
+        let session = drag
+            .session
+            .as_ref()
+            .map(|info| info.session_id.clone())
+            .or_else(|| drag.key.as_ref().and_then(|key| self.chats.iter().find(|c| &c.key == key)).and_then(|c| c.listed_session().map(str::to_string)));
+        if let Some(session) = session.filter(|_| drag.workspace == LOOSE) {
+            self.configs.move_session_to_group(&session, group);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_group(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.configs.toggle_group(id);
+        cx.notify();
+    }
+
+    /// Crea una carpeta (con `with` adentro, si se pide) y deja su nombre listo para escribir.
+    pub(super) fn new_group(&mut self, with: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.configs.create_group(crate::i18n::t("pill.code.sidebar.newGroupName"));
+        if let Some(workspace) = with {
+            self.configs.move_to_group(workspace, Some(id));
+        }
+        self.start_group_rename(id, window, cx);
+    }
+
+    fn start_group_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.configs.groups.iter().find(|g| g.id == id).map(|g| g.name.clone()) else {
+            return;
+        };
+        self.renaming_space = None;
+        self.renaming_group = Some(id);
+        self.space_rename_had_focus = false;
+        self.space_rename_field.update(cx, |field, cx| field.set_text(name, cx));
+        self.space_rename_field.read(cx).focus(window);
         cx.notify();
     }
 
@@ -479,7 +842,7 @@ impl CodeView {
         cx.notify();
     }
 
-    fn project_m3(&self, id: u64, name: String, collapsed: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn project_m3(&self, id: u64, name: String, collapsed: bool, grab: &GrabHandle, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let active = self.workspaces.active_id() == Some(id);
         let in_list = self.active_chat().is_some_and(|c| c.workspace == id);
         let group = SharedString::from(format!("project-{id}"));
@@ -490,10 +853,10 @@ impl CodeView {
                 view.new_chat(id, window, cx);
             },
         ));
-        let edit_here = IconButton::new(("project-edit", id as usize), "folder-open").size(px(22.)).tooltip(crate::i18n::t("pill.code.sidebar.editSpaceEllipsis")).on_click(cx.listener(
-            move |view, _: &ClickEvent, window, cx| {
+        let more_here = IconButton::new(("project-more", id as usize), "more").size(px(22.)).tooltip(crate::i18n::t("pill.code.sidebar.moreTip")).on_click(cx.listener(
+            move |view, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                view.open_edit_space(id, window, cx);
+                view.open_space_menu(id, event.position(), window, cx);
             },
         ));
         if self.renaming_space == Some(id) {
@@ -510,6 +873,8 @@ impl CodeView {
         // El avatar gira 40° con el cursor sobre toda la fila, no solo sobre él (`motion.css:770`).
         let row_hover = window.use_keyed_state(ElementId::from(("project-hover", id as usize)), cx, |_, _| false);
         let hovered = *row_hover.read(cx);
+        // Plegado, avisa si un chat suyo trabaja o te espera (abierto se ve en sus filas).
+        let activity = if collapsed { self.activity_mark(|chat| chat.workspace == id) } else { None };
         let row = NavItem::new(("project", id as usize), name.clone())
             .group(group.clone())
             .leading(Avatar::new(name).size(px(22.)).hover_spin(("project-spin", id as usize)).hovered(hovered))
@@ -519,8 +884,9 @@ impl CodeView {
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .children(activity)
                     .child(star)
-                    .child(div().invisible().group_hover(group, |el| el.visible()).flex().items_center().gap(px(2.)).child(edit_here).child(new_here)),
+                    .child(div().invisible().group_hover(group, |el| el.visible()).flex().items_center().gap(px(2.)).child(new_here).child(more_here)),
             )
             .focusable(false)
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.toggle_project(id, cx)));
@@ -545,7 +911,8 @@ impl CodeView {
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| view.open_space_menu(id, event.position, window, cx)),
             )
             .child(row);
-        let mut block = div().mt(px(2.)).flex().flex_col().child(row);
+        // Solo el encabezado levanta el proyecto al arrastrar: sus conversaciones se arrastran al chat.
+        let mut block = div().mt(px(2.)).flex().flex_col().child(grab.wrap(row));
         if !collapsed {
             block = block.child(self.project_convs(id, window, cx));
         }
@@ -556,8 +923,7 @@ impl CodeView {
     /// últimos y «Ver todos (n)», como en la referencia.
     pub(super) fn loose_chats(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let list = div().flex().flex_col().gap(px(1.)).pb(px(4.));
-        let live: Vec<&super::Chat> = self.chats.iter().filter(|c| c.workspace == LOOSE && self.unlisted(c)).collect();
-        let sessions: Vec<(u64, &SessionInfo)> = self.visible_sessions(LOOSE).into_iter().map(|info| (LOOSE, info)).collect();
+        let (live, sessions) = self.folder_convs(None);
         let total = live.len() + sessions.len();
         if total == 0 {
             return list.child(hint(crate::i18n::t("pill.code.sidebar.looseHint")));
@@ -580,7 +946,7 @@ impl CodeView {
             });
         }
         let list = self.shelf(list, LOOSE, settled, false, false, window, cx);
-        self.shelf(list, LOOSE, self.snoozed_convs(Some(LOOSE)), true, false, window, cx)
+        self.shelf(list, LOOSE, self.snoozed_chats(None), true, false, window, cx)
     }
 
     /// La barra sin carpetas: las conversaciones de todos los proyectos (y los chats sueltos)
@@ -729,6 +1095,13 @@ impl CodeView {
             cx.notify();
             return;
         };
+        // Un chat suelto soltado sobre la fila de otro queda en la carpeta de esa fila (o fuera de toda carpeta).
+        if drag.workspace == LOOSE && target_workspace == LOOSE {
+            let folder = self.chat_folder(Some(target));
+            if self.chat_folder(Some(&dragged)) != folder {
+                self.configs.move_session_to_group(&dragged, folder);
+            }
+        }
         let scope = if self.configs.sidebar_list { None } else { Some(target_workspace) };
         if dragged == target || scope.is_some_and(|workspace| workspace != drag.workspace) {
             cx.notify();
@@ -1950,6 +2323,26 @@ impl CodeView {
             extra.push((Item::Entry(Entry { symbol: Some("doc.on.doc"), ..Entry::new(crate::i18n::t("pill.code.sidebar.copyId")) }), Some(copy_action)));
             let beside_action: super::NativeAction = Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| view.open_beside(&beside, window, cx));
             extra.push((Item::Entry(Entry { symbol: Some("rectangle.split.2x1"), ..Entry::new(crate::i18n::t("pill.code.sidebar.openBeside")) }), Some(beside_action)));
+            // Los chats sueltos se pueden meter en una carpeta de la barra o sacar de ella.
+            if move_workspace == LOOSE {
+                let current = self.configs.group_of_session(&move_id);
+                for group in self.configs.groups.iter().filter(|g| Some(g.id) != current) {
+                    let (group_id, session) = (group.id, move_id.clone());
+                    let action: super::NativeAction = Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        view.configs.move_session_to_group(&session, Some(group_id));
+                        cx.notify();
+                    });
+                    extra.push((Item::Entry(Entry { symbol: Some("folder"), ..Entry::new(tf("pill.code.sidebar.moveToGroup", &[("name", &group.name)])) }), Some(action)));
+                }
+                if current.is_some() {
+                    let session = move_id.clone();
+                    let action: super::NativeAction = Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        view.configs.move_session_to_group(&session, None);
+                        cx.notify();
+                    });
+                    extra.push((Item::Entry(Entry { symbol: Some("folder.badge.minus"), ..Entry::new(crate::i18n::t("pill.code.sidebar.removeFromGroup")) }), Some(action)));
+                }
+            }
             if move_workspace != LOOSE && self.workspaces.get(move_workspace).is_some() {
                 let edit_action: super::NativeAction = Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| view.open_edit_space(move_workspace, window, cx));
                 extra.push((Item::Entry(Entry { symbol: Some("folder.badge.gearshape"), ..Entry::new(crate::i18n::t("pill.code.sidebar.editSpaceEllipsis")) }), Some(edit_action)));
@@ -1973,7 +2366,7 @@ impl CodeView {
             use crate::platform::popup_menu::{Entry, Item};
             let favorite = self.configs.favorites.contains(&id);
             let name = self.workspaces.get(id).map(|w| w.name.clone()).unwrap_or_default();
-            let entries: Vec<(Item, Option<super::NativeAction>)> = vec![
+            let mut entries: Vec<(Item, Option<super::NativeAction>)> = vec![
                 (Item::Entry(Entry { symbol: Some("pencil"), ..Entry::new(crate::i18n::t("pill.code.sidebar.rename")) }), Some(Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     view.start_space_rename(id, window, cx);
                 }))),
@@ -2002,12 +2395,70 @@ impl CodeView {
                     );
                 }))),
             ];
+            // Las carpetas de la barra: pasar el proyecto a otra, sacarlo o crear una con él.
+            let current = self.configs.group_of(id);
+            let mut by_group: Vec<(Item, Option<super::NativeAction>)> = vec![(Item::Separator, None)];
+            for group in self.configs.groups.iter().filter(|g| Some(g.id) != current) {
+                let group_id = group.id;
+                by_group.push((
+                    Item::Entry(Entry { symbol: Some("folder"), ..Entry::new(tf("pill.code.sidebar.moveToGroup", &[("name", &group.name)])) }),
+                    Some(Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        view.configs.move_to_group(id, Some(group_id));
+                        cx.notify();
+                    })),
+                ));
+            }
+            if current.is_some() {
+                by_group.push((
+                    Item::Entry(Entry { symbol: Some("folder.badge.minus"), ..Entry::new(crate::i18n::t("pill.code.sidebar.removeFromGroup")) }),
+                    Some(Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        view.configs.move_to_group(id, None);
+                        cx.notify();
+                    })),
+                ));
+            }
+            by_group.push((
+                Item::Entry(Entry { symbol: Some("folder.badge.plus"), ..Entry::new(crate::i18n::t("pill.code.sidebar.newGroupWithSpace")) }),
+                Some(Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| view.new_group(Some(id), window, cx))),
+            ));
+            let tail = entries.split_off(4);
+            entries.extend(by_group);
+            entries.extend(tail);
             self.pop_native_menu(at, entries, window, cx);
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = window;
             self.space_menu = Some((id, at));
+            cx.notify();
+        }
+    }
+
+    /// El clic derecho sobre una carpeta de la barra: el menú nativo en macOS; si no, el dibujado
+    /// (`group_menu_layer`).
+    pub(super) fn open_group_menu(&mut self, id: u64, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::platform::popup_menu::{Entry, Item};
+            let entries: Vec<(Item, Option<super::NativeAction>)> = vec![
+                (Item::Entry(Entry { symbol: Some("pencil"), ..Entry::new(crate::i18n::t("pill.code.sidebar.rename")) }), Some(Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    view.start_group_rename(id, window, cx);
+                }))),
+                (Item::Entry(Entry { symbol: Some("folder.badge.plus"), ..Entry::new(crate::i18n::t("pill.code.sidebar.newGroup")) }), Some(Box::new(move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    view.new_group(None, window, cx);
+                }))),
+                (Item::Separator, None),
+                (Item::Entry(Entry { symbol: Some("trash"), ..Entry::new(crate::i18n::t("pill.code.sidebar.deleteGroup")) }), Some(Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    view.configs.delete_group(id);
+                    cx.notify();
+                }))),
+            ];
+            self.pop_native_menu(at, entries, window, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            self.group_menu = Some((id, at));
             cx.notify();
         }
     }
@@ -2051,6 +2502,29 @@ impl CodeView {
                 .map(|(id, label, secs)| snooze_item(cx, id, crate::i18n::t(label), Some(secs), &mark.session_id))
                 .collect()
         };
+        // Los chats sueltos se pueden meter en una carpeta de la barra o sacar de ella.
+        let mut group_items: Vec<MenuItem> = Vec::new();
+        if mark.workspace == LOOSE {
+            let current = self.configs.group_of_session(&mark.session_id);
+            for group in self.configs.groups.iter().filter(|g| Some(g.id) != current) {
+                let (group_id, session) = (group.id, mark.session_id.clone());
+                group_items.push(MenuItem::new(("session-move-group", group_id as usize), tf("pill.code.sidebar.moveToGroup", &[("name", &group.name)])).icon("folder").on_click(cx.listener(
+                    move |view, _: &ClickEvent, _, cx| {
+                        view.session_menu = None;
+                        view.configs.move_session_to_group(&session, Some(group_id));
+                        cx.notify();
+                    },
+                )));
+            }
+            if current.is_some() {
+                let session = mark.session_id.clone();
+                group_items.push(MenuItem::new("session-unmove-group", crate::i18n::t("pill.code.sidebar.removeFromGroup")).icon("folder-open").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.session_menu = None;
+                    view.configs.move_session_to_group(&session, None);
+                    cx.notify();
+                })));
+            }
+        }
         let menu = gpui_m3::Menu::new("session-menu")
             .origin(Corner::TopLeft)
             .width(230.)
@@ -2079,7 +2553,7 @@ impl CodeView {
                 view.open_edit_space(workspace, window, cx);
             }))
         });
-        let menu = moves.into_iter().chain(std::iter::once(settle)).chain(snooze_items).chain([copy_id, beside]).chain(edit_project).fold(menu, |menu, item| menu.item(item));
+        let menu = moves.into_iter().chain(std::iter::once(settle)).chain(snooze_items).chain([copy_id, beside]).chain(group_items).chain(edit_project).fold(menu, |menu, item| menu.item(item));
         let menu = menu
             .item(MenuItem::new("session-delete", crate::i18n::t("pill.code.sidebar.delete")).icon("trash").danger(true).confirm(crate::i18n::t("pill.code.sidebar.confirmDelete")).on_click(cx.listener(
                 move |view, _: &ClickEvent, _, cx| {
@@ -2121,7 +2595,7 @@ impl CodeView {
         let (id, at) = shown.value;
         let leaving = shown.leaving;
         let favorite = self.configs.favorites.contains(&id);
-        let menu = gpui_m3::Menu::new("space-menu")
+        let mut menu = gpui_m3::Menu::new("space-menu")
             .origin(Corner::TopLeft)
             .width(220.)
             .item(MenuItem::new("space-rename", crate::i18n::t("pill.code.sidebar.rename")).icon("pen").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
@@ -2145,6 +2619,32 @@ impl CodeView {
                 view.space_menu = None;
                 view.pick_folders(Some(id), cx);
             })))
+            .separator();
+        // Las carpetas de la barra: pasar el proyecto a otra, sacarlo o crear una con él.
+        let current = self.configs.group_of(id);
+        for group in self.configs.groups.iter().filter(|g| Some(g.id) != current) {
+            let group_id = group.id;
+            menu = menu.item(
+                MenuItem::new(("space-move", group_id as usize), tf("pill.code.sidebar.moveToGroup", &[("name", &group.name)])).icon("folder").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.space_menu = None;
+                    view.configs.move_to_group(id, Some(group_id));
+                    cx.notify();
+                })),
+            );
+        }
+        if current.is_some() {
+            menu = menu.item(MenuItem::new("space-unmove", crate::i18n::t("pill.code.sidebar.removeFromGroup")).icon("folder-open").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.space_menu = None;
+                view.configs.move_to_group(id, None);
+                cx.notify();
+            })));
+        }
+        menu = menu
+            .item(MenuItem::new("space-new-group", crate::i18n::t("pill.code.sidebar.newGroupWithSpace")).icon("folder-plus").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.space_menu = None;
+                view.new_group(Some(id), window, cx);
+            })))
+            .separator()
             .item(
                 MenuItem::new("space-remove", crate::i18n::t("pill.code.sidebar.removeFromList")).icon("x").danger(true).confirm(crate::i18n::t("pill.code.sidebar.confirmRemove")).on_click(cx.listener(
                     move |view, _: &ClickEvent, _, cx| {
@@ -2181,10 +2681,61 @@ impl CodeView {
         )
     }
 
+    /// El menú del clic derecho sobre una carpeta de la barra: renombrar, crear otra, borrarla.
+    pub(super) fn group_menu_layer(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = self.group_menu_last.show("group-menu-presence", self.group_menu, window, cx)?;
+        let (id, at) = shown.value;
+        let leaving = shown.leaving;
+        let menu = gpui_m3::Menu::new("group-menu")
+            .origin(Corner::TopLeft)
+            .width(220.)
+            .item(MenuItem::new("group-rename", crate::i18n::t("pill.code.sidebar.rename")).icon("pen").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.group_menu = None;
+                view.start_group_rename(id, window, cx);
+            })))
+            .item(MenuItem::new("group-new", crate::i18n::t("pill.code.sidebar.newGroup")).icon("folder-plus").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                view.group_menu = None;
+                view.new_group(None, window, cx);
+            })))
+            .separator()
+            .item(MenuItem::new("group-delete", crate::i18n::t("pill.code.sidebar.deleteGroup")).icon("trash").danger(true).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.group_menu = None;
+                view.configs.delete_group(id);
+                cx.notify();
+            })));
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .occlude().inset_0()
+                    .when(!leaving, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, cx| {
+                                view.group_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .child(
+                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                            div()
+                                .id("group-menu-card")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(shown.shrink(Corner::TopLeft, menu)),
+                        ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
     fn start_space_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.workspaces.get(id).map(|w| w.name.clone()) else {
             return;
         };
+        self.renaming_group = None;
         self.renaming_space = Some(id);
         self.space_rename_had_focus = false;
         self.space_rename_field.update(cx, |field, cx| field.set_text(name, cx));
@@ -2192,12 +2743,18 @@ impl CodeView {
         cx.notify();
     }
 
-    /// Guarda el nombre del espacio (vacío vuelve al que sale de las carpetas).
+    /// Guarda el nombre del espacio o de la carpeta que se está renombrando (en un espacio,
+    /// vacío vuelve al que sale de las carpetas; una carpeta no queda sin nombre).
     pub(super) fn commit_space_rename(&mut self, cx: &mut Context<Self>) {
+        let name = self.space_rename_field.read(cx).text().to_string();
+        if let Some(group) = self.renaming_group.take() {
+            self.configs.rename_group(group, &name);
+            cx.notify();
+            return;
+        }
         let Some(id) = self.renaming_space.take() else {
             return;
         };
-        let name = self.space_rename_field.read(cx).text().to_string();
         if self.workspaces.get(id).is_some_and(|w| w.name != name.trim()) {
             self.workspaces.rename(id, &name);
         }
@@ -2206,6 +2763,7 @@ impl CodeView {
 
     pub(super) fn cancel_space_rename(&mut self, cx: &mut Context<Self>) {
         self.renaming_space = None;
+        self.renaming_group = None;
         cx.notify();
     }
 
@@ -2218,7 +2776,7 @@ impl CodeView {
                 self.commit_rename(cx);
             }
         }
-        if self.renaming_space.is_some() {
+        if self.renaming_space.is_some() || self.renaming_group.is_some() {
             if self.space_rename_field.read(cx).is_focused(window) {
                 self.space_rename_had_focus = true;
             } else if self.space_rename_had_focus {

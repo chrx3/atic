@@ -612,7 +612,6 @@ impl CodeView {
     /// Pone en la caja el borrador de la conversación activa (o la deja vacía).
     pub(super) fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_draft(cx);
-        self.sync_preview_owner(cx);
         self.focus_composer(window, cx);
     }
 

@@ -18,7 +18,31 @@ use crate::text_input::{
     SelectRight, Changed,
 };
 
-actions!(text_area, [Newline, Up, Down, SelectUp, SelectDown, UndoText, RedoText]);
+actions!(
+    text_area,
+    [
+        Newline,
+        Up,
+        Down,
+        SelectUp,
+        SelectDown,
+        UndoText,
+        RedoText,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordLeft,
+        DeleteWordRight,
+        DeleteToLineStart,
+        SelectHome,
+        SelectEnd,
+        DocStart,
+        DocEnd,
+        SelectDocStart,
+        SelectDocEnd,
+    ]
+);
 
 /// Lo escrito seguido, sin pausas más largas que esto, se deshace de una vez.
 const UNDO_PAUSE: std::time::Duration = std::time::Duration::from_millis(800);
@@ -33,6 +57,55 @@ fn is_typing(new_text: &str) -> bool {
 /// escritas y sin una pausa larga entre medio.
 fn joins_previous(last: Option<(std::time::Instant, bool)>, typing: bool, now: std::time::Instant) -> bool {
     last.is_some_and(|(at, was_typing)| was_typing && typing && now.duration_since(at) < UNDO_PAUSE)
+}
+
+/// ¿El trozo es una palabra (o número)? Los espacios, saltos de línea y signos no lo son.
+fn is_word(segment: &str) -> bool {
+    segment.chars().any(char::is_alphanumeric)
+}
+
+/// El rango de la palabra que toca `offset` (doble clic): si hay una palabra a la derecha del
+/// cursor, esa; si no, la de la izquierda (clic en el borde de la última letra); y si no hay
+/// ninguna, el tramo de espacios o signos que lo rodea. Nunca cruza un salto de línea.
+fn word_range(text: &str, offset: usize) -> Range<usize> {
+    let offset = offset.min(text.len());
+    let mut before = None;
+    let mut after = None;
+    for (start, segment) in text.split_word_bound_indices() {
+        let end = start + segment.len();
+        if end == offset && !segment.is_empty() {
+            before = Some(start..end);
+        }
+        if start <= offset && offset < end {
+            after = Some(start..end);
+        }
+    }
+    let text_of = |range: &Range<usize>| &text[range.clone()];
+    match (before, after) {
+        (_, Some(after)) if is_word(text_of(&after)) => after,
+        (Some(before), _) if is_word(text_of(&before)) => before,
+        (_, Some(after)) => after,
+        (Some(before), None) => before,
+        (None, None) => offset..offset,
+    }
+}
+
+/// Dónde empieza la palabra anterior a `offset` (Alt/Ctrl+←): salta los espacios y signos de en medio.
+fn previous_word_start(text: &str, offset: usize) -> usize {
+    text.split_word_bound_indices()
+        .rev()
+        .filter(|(start, segment)| start + segment.len() <= offset)
+        .find(|(_, segment)| is_word(segment))
+        .map_or(0, |(start, _)| start)
+}
+
+/// Dónde termina la palabra siguiente a `offset` (Alt/Ctrl+→): salta los espacios y signos de en medio.
+fn next_word_end(text: &str, offset: usize) -> usize {
+    text.split_word_bound_indices()
+        .filter(|(start, segment)| start + segment.len() > offset && is_word(segment))
+        .map(|(start, segment)| start + segment.len())
+        .next()
+        .unwrap_or(text.len())
 }
 
 pub const KEY_CONTEXT: &str = "TextArea";
@@ -63,7 +136,44 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(&crate::keymap::primary("ctrl-x"), Cut, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
+        KeyBinding::new("shift-home", SelectHome, context),
+        KeyBinding::new("shift-end", SelectEnd, context),
     ]);
+    // Las mismas teclas que en cualquier campo de texto del sistema: por palabra (Opción en
+    // macOS, Ctrl en Windows), por línea (⌘ en macOS, Inicio y Fin en Windows) y hasta el
+    // principio o el final del texto.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("alt-left", WordLeft, context),
+            KeyBinding::new("alt-right", WordRight, context),
+            KeyBinding::new("shift-alt-left", SelectWordLeft, context),
+            KeyBinding::new("shift-alt-right", SelectWordRight, context),
+            KeyBinding::new("alt-backspace", DeleteWordLeft, context),
+            KeyBinding::new("alt-delete", DeleteWordRight, context),
+            KeyBinding::new("cmd-left", Home, context),
+            KeyBinding::new("cmd-right", End, context),
+            KeyBinding::new("shift-cmd-left", SelectHome, context),
+            KeyBinding::new("shift-cmd-right", SelectEnd, context),
+            KeyBinding::new("cmd-backspace", DeleteToLineStart, context),
+            KeyBinding::new("cmd-up", DocStart, context),
+            KeyBinding::new("cmd-down", DocEnd, context),
+            KeyBinding::new("shift-cmd-up", SelectDocStart, context),
+            KeyBinding::new("shift-cmd-down", SelectDocEnd, context),
+        ]);
+    } else {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-left", WordLeft, context),
+            KeyBinding::new("ctrl-right", WordRight, context),
+            KeyBinding::new("shift-ctrl-left", SelectWordLeft, context),
+            KeyBinding::new("shift-ctrl-right", SelectWordRight, context),
+            KeyBinding::new("ctrl-backspace", DeleteWordLeft, context),
+            KeyBinding::new("ctrl-delete", DeleteWordRight, context),
+            KeyBinding::new("ctrl-home", DocStart, context),
+            KeyBinding::new("ctrl-end", DocEnd, context),
+            KeyBinding::new("shift-ctrl-home", SelectDocStart, context),
+            KeyBinding::new("shift-ctrl-end", SelectDocEnd, context),
+        ]);
+    }
 }
 
 pub struct TextArea {
@@ -432,6 +542,74 @@ impl TextArea {
         self.move_to(end, cx);
     }
 
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        let start = self.line_bounds(self.cursor_offset()).start;
+        self.select_to(start, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.line_bounds(self.cursor_offset()).end;
+        self.select_to(end, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() { previous_word_start(&self.content, self.cursor_offset()) } else { self.selected_range.start };
+        self.move_to(target, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() { next_word_end(&self.content, self.cursor_offset()) } else { self.selected_range.end };
+        self.move_to(target, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(previous_word_start(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(next_word_end(&self.content, self.cursor_offset()), cx);
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.select_to(previous_word_start(&self.content, self.cursor_offset()), cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.select_to(next_word_end(&self.content, self.cursor_offset()), cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// ⌘+Retroceso: borra hasta el principio de la línea (si ya está ahí, el salto de línea anterior).
+    fn delete_to_line_start(&mut self, _: &DeleteToLineStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor_offset();
+            let start = self.line_bounds(cursor).start;
+            self.select_to(if start == cursor { self.previous_boundary(cursor) } else { start }, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.content.len(), cx);
+    }
+
+    fn select_doc_start(&mut self, _: &SelectDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_doc_end(&mut self, _: &SelectDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_text_in_range(None, "\n", window, cx)
     }
@@ -455,9 +633,22 @@ impl TextArea {
         let offset = self.offset_for(self.local(event.position));
         if event.modifiers.shift {
             self.select_to(offset, cx);
+        } else if event.click_count == 2 {
+            // Doble clic: la palabra; triple clic: la línea entera.
+            self.select_range(word_range(&self.content, offset), cx);
+        } else if event.click_count >= 3 {
+            self.select_range(self.line_bounds(offset), cx);
         } else {
             self.move_to(offset, cx)
         }
+    }
+
+    fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        self.selection_reversed = false;
+        self.goal_x = None;
+        self.reveal_cursor = true;
+        cx.notify()
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -963,6 +1154,19 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
+            .on_action(cx.listener(Self::select_doc_start))
+            .on_action(cx.listener(Self::select_doc_end))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::undo_text))
             .on_action(cx.listener(Self::redo_text))
@@ -1003,5 +1207,37 @@ mod tests {
         assert!(is_typing("ñ"));
         assert!(!joins_previous(Some((t0, false)), true, t0));
         assert!(!joins_previous(None, true, t0));
+    }
+
+    #[test]
+    fn el_doble_clic_toma_la_palabra_entera() {
+        let text = "hola mundo";
+        // Dentro de la palabra, en su borde izquierdo y en su borde derecho.
+        assert_eq!(word_range(text, 2), 0..4);
+        assert_eq!(word_range(text, 0), 0..4);
+        assert_eq!(word_range(text, 4), 0..4);
+        assert_eq!(word_range(text, 5), 5..10);
+        assert_eq!(word_range(text, 10), 5..10);
+        // Con tildes, la ñ y los números cuenta como parte de la palabra.
+        assert_eq!(word_range("¿qué año 2026?", 4), 2..6);
+        assert_eq!(word_range("¿qué año 2026?", 11), 7..11);
+        assert_eq!(word_range("¿qué año 2026?", 14), 12..16);
+        // Sobre espacios toma el tramo de espacios, y no cruza un salto de línea.
+        assert_eq!(word_range("a   b", 2), 1..4);
+        assert_eq!(word_range("hola\nmundo", 4), 0..4);
+        assert_eq!(word_range("", 0), 0..0);
+    }
+
+    #[test]
+    fn alt_flechas_saltan_de_palabra_en_palabra() {
+        let text = "hola, mundo cruel";
+        assert_eq!(next_word_end(text, 0), 4);
+        assert_eq!(next_word_end(text, 4), 11);
+        assert_eq!(next_word_end(text, 17), 17);
+        assert_eq!(previous_word_start(text, 17), 12);
+        assert_eq!(previous_word_start(text, 12), 6);
+        // Salta la coma y el espacio que hay entre medio.
+        assert_eq!(previous_word_start(text, 6), 0);
+        assert_eq!(previous_word_start(text, 0), 0);
     }
 }

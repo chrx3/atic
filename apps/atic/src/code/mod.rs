@@ -63,7 +63,6 @@ mod panel;
 mod path_menu;
 mod peers;
 mod permissions;
-mod preview;
 mod profile;
 pub(crate) mod provider_error;
 mod rewind;
@@ -917,6 +916,7 @@ pub struct CodeView {
     menu_last: overlay::Last<(Menu, Point<Pixels>)>,
     session_menu_last: overlay::Last<(sidebar::SessionRef, Point<Pixels>)>,
     space_menu_last: overlay::Last<(u64, Point<Pixels>)>,
+    group_menu_last: overlay::Last<(u64, Point<Pixels>)>,
     pop_last: overlay::Last<usage::Pop>,
     new_space_last: overlay::Last<Vec<PathBuf>>,
     toast_last: overlay::Last<gpui::SharedString>,
@@ -1062,6 +1062,19 @@ pub struct CodeView {
     rename_had_focus: bool,
     /// Un espacio: su menú contextual y el renombrar en el sitio.
     space_menu: Option<(u64, Point<Pixels>)>,
+    /// Una carpeta de la barra: su menú contextual y el renombrar en el sitio (comparte
+    /// el campo de `space_rename_field`).
+    group_menu: Option<(u64, Point<Pixels>)>,
+    renaming_group: Option<u64>,
+    /// Qué zona de la barra (una carpeta, los proyectos sueltos o su título) tiene el cursor
+    /// encima, el proyecto que se está arrastrando y la zona donde caería (la que se resalta).
+    hover_zones: HashSet<u64>,
+    /// La tarjeta que sigue al cursor mientras se arrastra un proyecto o una carpeta: su nombre y
+    /// dónde está el cursor.
+    drag_ghost: Option<(gpui::SharedString, Point<Pixels>)>,
+    dragging_project: Option<u64>,
+    project_drop: Option<u64>,
+    last_project_drop: Option<u64>,
     renaming_space: Option<u64>,
     space_rename_field: Entity<gpui_m3::TextField>,
     space_rename_had_focus: bool,
@@ -1531,6 +1544,7 @@ impl CodeView {
                 view.style_menu = None;
                 view.session_menu = None;
                 view.space_menu = None;
+                view.group_menu = None;
                 view.file_menu = None;
                 cx.notify();
             }
@@ -1740,6 +1754,7 @@ impl CodeView {
             menu_last: Default::default(),
             session_menu_last: Default::default(),
             space_menu_last: Default::default(),
+            group_menu_last: Default::default(),
             pop_last: Default::default(),
             new_space_last: Default::default(),
             toast_last: Default::default(),
@@ -1818,6 +1833,13 @@ impl CodeView {
             rename_in_header: false,
             rename_had_focus: false,
             space_menu: None,
+            group_menu: None,
+            renaming_group: None,
+            hover_zones: HashSet::new(),
+            drag_ghost: None,
+            dragging_project: None,
+            project_drop: None,
+            last_project_drop: None,
             renaming_space: None,
             space_rename_field,
             space_rename_had_focus: false,
@@ -2014,24 +2036,6 @@ impl CodeView {
         });
     }
 
-    /// Una herramienta de la conversación `key` dejó algo para ver: la vista previa lo abre
-    /// (solo la primera vez). La vista previa es de esa conversación: si no es la que se ve,
-    /// aparece al volver a ella.
-    fn offer_preview(&mut self, url: String, key: &str, cx: &mut Context<Self>) {
-        self.sync_preview_owner(cx);
-        let key = key.to_string();
-        self.terminals.update(cx, |terminals, cx| terminals.offer_preview(url, &key, cx));
-        cx.notify();
-    }
-
-    /// La vista previa sigue a la conversación a la vista (cada una tiene la suya).
-    pub(super) fn sync_preview_owner(&mut self, cx: &mut Context<Self>) {
-        let active = self.active.clone();
-        if !self.terminals.read(cx).preview_owned_by(active.as_deref()) {
-            self.terminals.update(cx, |terminals, cx| terminals.set_preview_owner(active, cx));
-        }
-    }
-
     fn incoming(&mut self, message: Incoming, cx: &mut Context<Self>) {
         match message {
             Incoming::Exit => {
@@ -2122,8 +2126,6 @@ impl CodeView {
                     }
                 }
                 chat.apply(&event, &data);
-                // Un subagente trabaja en segundo plano: lo que levante no abre la vista previa.
-                let preview = chat.preview.take().filter(|_| chat.delegation.is_none());
                 let workspace = chat.workspace;
                 let edited = std::mem::take(&mut chat.edited);
                 if let Some(doc) = self.doc.as_mut().filter(|doc| edited.iter().any(|path| same_path(path, &doc.path))) {
@@ -2138,10 +2140,6 @@ impl CodeView {
                 }
                 // Claude editó archivos abiertos en el editor: se recargan o se avisa.
                 self.files_edited(&edited, cx);
-                self.terminals.update(cx, |terminals, cx| terminals.preview_files_changed(&edited, cx));
-                if let Some(url) = preview {
-                    self.offer_preview(url, &key, cx);
-                }
                 if event == "external" {
                     self.resync(&key, cx);
                 }
@@ -2514,7 +2512,7 @@ impl CodeView {
             }
             if let Some(old) = replaced {
                 tracing::info!(key, old, "atic code: el chat de la sesión toma el proceso retomado");
-                self.hand_over(&old, &key, cx);
+                self.hand_over(&old, &key);
             }
             // `meta`, `init`, `remote`, los permisos y el mensaje en curso, como si llegaran ahora.
             for replay in session.get("events").and_then(Value::as_array).into_iter().flatten() {
@@ -2658,7 +2656,7 @@ impl CodeView {
 
     /// El chat `new` reemplazó en la lista al `old` de la misma sesión: se queda con su lugar
     /// a la vista, su borrador y sus hijas.
-    fn hand_over(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+    fn hand_over(&mut self, old: &str, new: &str) {
         self.drop_list(old);
         if self.active.as_deref() == Some(old) {
             self.active = Some(new.to_string());
@@ -2673,8 +2671,6 @@ impl CodeView {
                 self.draft_slot = new.to_string();
             }
         }
-        let (old_key, new_key) = (old.to_string(), new.to_string());
-        self.terminals.update(cx, |terminals, _| terminals.rename_preview_owner(&old_key, &new_key));
         for child in hand_over_children(&mut self.chats, old, new) {
             self.sync_tag(&child);
         }
@@ -3320,12 +3316,6 @@ impl CodeView {
         cx.notify();
     }
 
-    /// El botón Vista previa de la barra superior.
-    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminals.update(cx, |terminals, cx| terminals.toggle_preview(window, cx));
-        cx.notify();
-    }
-
     fn toggle_terminal_action(&mut self, _: &terminal::ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_terminal(window, cx);
     }
@@ -3466,9 +3456,8 @@ impl CodeView {
             self.workspaces.select(id);
         }
         self.active = Some(key.clone());
-        // Su borrador y su vista previa vuelven a la caja y al panel.
+        // Su borrador vuelve a la caja.
         self.sync_draft(cx);
-        self.sync_preview_owner(cx);
         // La rama y los cambios pasan enseguida a los de esta conversación (o a nada, sin proyecto).
         self.refresh_changes(cx);
         let focused = self.panes.focused;
@@ -4107,7 +4096,6 @@ impl CodeView {
                     }
                     self.chats.push(chat);
                     self.active = Some(key.clone());
-                    self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
                     key
                 } else {
                     if let Some(chat) = self.chats.iter().find(|c| c.workspace == LOOSE && c.items.is_empty() && c.session_id.is_none()) {
@@ -4124,7 +4112,6 @@ impl CodeView {
                         }
                         self.chats.push(chat);
                         self.active = Some(key.clone());
-                        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
                         key
                     }
                 }
@@ -4439,7 +4426,6 @@ impl CodeView {
         let new_key = fresh.key.clone();
         self.chats.push(fresh);
         self.active = Some(new_key.clone());
-        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&new_key));
         // `dispatch_message` abre la sesión sin `resume` (la nueva no trae
         // `session_id`/`acp_session`), pone la burbuja y antepone la guía de
         // delegación si toca (`guide_pending`): un solo mensaje. En la demo se
@@ -4738,7 +4724,6 @@ impl CodeView {
         self.active = Some(key.clone());
         self.failover_open = None;
         self.close_menus(cx);
-        self.terminals.update(cx, |terminals, _| terminals.adopt_preview(&key));
         let name = provider_error::provider_label(provider);
         // La anterior queda intacta: solo un aviso de a dónde fue el mensaje.
         if let Some(origin) = self.chats.iter_mut().find(|c| c.key == from_key) {

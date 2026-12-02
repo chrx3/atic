@@ -49,6 +49,12 @@ import { join } from "node:path";
 // `let`: la pill lo pone al día con `setPath` si Claude Code se instala con este proceso vivo.
 let CLAUDE = process.env.ATIC_CLAUDE_PATH || undefined;
 
+// Artifacts de claude.ai: Claude Code los apaga por defecto cuando corre a través del SDK
+// ("sdk_default_off"), aunque en la terminal y en VS Code estén disponibles. Atic Code ya dibuja
+// su tarjeta (`code/chat.rs`); sin esto la herramienta nunca se activa. Se encienden salvo que
+// el usuario los haya apagado a propósito con la misma variable.
+if (process.env.CLAUDE_CODE_ARTIFACT === undefined) process.env.CLAUDE_CODE_ARTIFACT = "1";
+
 // El PATH (y la ruta de Claude Code) que manda la pill al conectarse y antes de lanzar un
 // agente: este proceso sobrevive a la pill y a reiniciar Atic, y sin esto se quedaría con el
 // entorno de cuando arrancó, sin el Node o los CLI instalados después. En Windows

@@ -613,6 +613,7 @@ impl AssetSource for Assets {
             "icons/check.svg" => include_bytes!("../assets/icons/check.svg"),
             "icons/folder.svg" => include_bytes!("../assets/icons/folder.svg"),
             "icons/folder-plus.svg" => include_bytes!("../assets/icons/folder-plus.svg"),
+            "icons/folders.svg" => include_bytes!("../assets/icons/folders.svg"),
             "icons/folder-open.svg" => include_bytes!("../assets/icons/folder-open.svg"),
             "icons/code.svg" => include_bytes!("../assets/icons/code.svg"),
             "icons/code-xml.svg" => include_bytes!("../assets/icons/code-xml.svg"),

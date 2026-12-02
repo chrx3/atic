@@ -304,10 +304,9 @@ impl Render for CodeView {
             window.on_next_frame(|window, _| window.refresh());
         }
         self.run_palette(window, cx);
-        // La caja y la vista previa son de la conversación a la vista (`drafts.rs`).
+        // La caja es de la conversación a la vista (`drafts.rs`).
         self.sync_draft(cx);
         self.note_draft_change(cx);
-        self.sync_preview_owner(cx);
         self.note_frame();
         self.ensure_probe(cx);
         self.load_missing_history(cx);
@@ -482,6 +481,11 @@ impl Render for CodeView {
                 covered = true;
                 el.child(menu)
             })
+            .when_some(self.group_menu_layer(window, cx), |el, menu| {
+                covered = true;
+                el.child(menu)
+            })
+            .when_some(self.drag_ghost_layer(), |el, ghost| el.child(ghost))
             .when_some(self.new_space_dialog(window, cx), |el, dialog| {
                 covered = true;
                 el.child(dialog)
@@ -552,10 +556,6 @@ impl Render for CodeView {
             })
             .child(backdrop::commit(t.light))
             .child(crate::native_controls::commit(covered));
-        // La vista previa web también va encima de todo: con un menú o un diálogo de GPUI
-        // abierto (o un aviso abajo), se cambia por su foto fija.
-        let preview_covered = covered || self.toast.is_some();
-        self.terminals.update(cx, |terminals, cx| terminals.set_covered(preview_covered, cx));
         root
     }
 }
@@ -1139,11 +1139,8 @@ pub(super) fn markdown_faded(
             let _ = diagrams.update(cx, |view, cx| view.open_diagram(diagram, cx));
         })
         .on_link(move |url, _, cx| {
-            // Un servidor local se mira en la vista previa, sin salir de Atic Code.
-            if super::preview::local_server(url).is_some() {
-                let url = url.to_string();
-                let _ = links.update(cx, |view, cx| view.terminals.update(cx, |terminals, cx| terminals.open_preview(url, cx)));
-            } else if super::files::is_safe_link(url) {
+            // Un enlace web se abre en el navegador predeterminado del sistema.
+            if super::files::is_safe_link(url) {
                 cx.open_url(url);
             } else {
                 // Una ruta local (`[x](/Users/…/x.rs)`, `file://…`): al panel, como el código en línea.
@@ -1323,7 +1320,7 @@ impl CodeView {
             }
             let view = cx.entity().downgrade();
             projects.on_reorder(move |event, _, cx| {
-                view.update(cx, |view, cx| view.reorder_spaces(event, cx)).ok();
+                view.update(cx, |view, cx| view.reorder_all_spaces(event, cx)).ok();
             })
         });
         let new_on = self.active.is_none() && self.workspaces.active().is_some();
@@ -2337,19 +2334,13 @@ impl CodeView {
     /// «Terminal» como control de AppKit (Liquid Glass por piezas).
     fn terminal_native(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let terminals = self.terminals.read(cx);
-        let (on, count, preview, devices) = (terminals.consoles_shown(), terminals.count(), terminals.preview_shown(), terminals.devices_shown());
+        let (on, count, devices) = (terminals.consoles_shown(), terminals.count(), terminals.devices_shown());
         let mut segments = vec![
             crate::native_controls::Segment {
                 label: if count > 1 { format!("Terminal {count}") } else { "Terminal".into() },
                 symbol: "terminal",
                 tip: crate::keymap::hint("Terminal (Ctrl+J)").into(),
                 selected: on,
-            },
-            crate::native_controls::Segment {
-                label: crate::i18n::t("pill.code.preview.open").into(),
-                symbol: "globe",
-                tip: crate::i18n::t("pill.code.preview.open").into(),
-                selected: preview,
             },
         ];
         // Dispositivos (emuladores) está escondido: ver `devices_view::enabled`.
@@ -2364,7 +2355,6 @@ impl CodeView {
         crate::native_controls::segmented("terminal", segments, compact, t().light, window, cx, |view, index, window, cx| {
             match index {
                 0 => view.toggle_terminal(window, cx),
-                1 => view.toggle_preview(window, cx),
                 _ => view.toggle_devices(window, cx),
             }
         })
@@ -2410,7 +2400,6 @@ impl CodeView {
             .items_center()
             .gap(px(4.))
             .child(self.console_button(compact, cx))
-            .child(self.preview_button(compact, cx))
             .when(super::devices_view::enabled(), |el| el.child(self.devices_button(compact, cx)))
             .into_any_element()
     }
@@ -2447,41 +2436,6 @@ impl CodeView {
             .child(svg().path("icons/smartphone.svg").size(px(15.)).text_color(if on { on_accent_soft() } else { muted() }))
             .when(!compact, |el| el.child(label))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.toggle_devices(window, cx)))
-            .into_any_element()
-    }
-
-    /// «Vista previa» en la barra superior: la página del panel de la terminal.
-    fn preview_button(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.terminals.read(cx).preview_shown();
-        let label = crate::i18n::t("pill.code.preview.open");
-        if expressive() {
-            return gpui_m3::Button::new("tab-preview", label)
-                .icon("monitor")
-                .text()
-                .size(gpui_m3::ButtonSize::Small)
-                .icon_only(compact)
-                .tooltip(label)
-                .selected(on)
-                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.toggle_preview(window, cx)))
-                .into_any_element();
-        }
-        div()
-            .id("tab-preview")
-            .h(px(34.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .when(compact, |el| el.w(px(34.)).justify_center())
-            .when(!compact, |el| el.px(px(12.)))
-            .gap(px(7.))
-            .rounded(px(r_btn().min(17.)))
-            .cursor_pointer()
-            .tooltip(crate::hover::tip(label))
-            .when(on, |el| el.bg(accent_soft()).text_color(on_accent_soft()))
-            .when(!on, |el| el.text_color(fg()).hover(|el| el.bg(hover_bg())))
-            .child(svg().path("icons/monitor.svg").size(px(15.)).text_color(if on { on_accent_soft() } else { muted() }))
-            .when(!compact, |el| el.child(label))
-            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.toggle_preview(window, cx)))
             .into_any_element()
     }
 

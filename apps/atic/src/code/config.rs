@@ -605,6 +605,11 @@ pub fn default_provider(states: &[ProviderState], last_used: Option<Provider>, p
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Configs {
+    /// Lo que el archivo trae y esta versión no conoce (una versión más nueva de Atic, p. ej.):
+    /// se guarda de vuelta tal cual, para que la pill de dev y la instalada, que comparten el
+    /// archivo, no se borren los campos entre sí.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
     by_workspace: HashMap<u64, ClaudeConfig>,
     /// El último modo de permisos elegido: sigue al usuario entre proyectos, así una
     /// conversación nueva en otro proyecto no vuelve a «Plan» si venía en «Omitir permisos».
@@ -644,6 +649,18 @@ pub struct Configs {
     /// aquí y no en `space-workspaces.json` (la lista de proyectos, con sus carpetas).
     #[serde(default)]
     pub order: Vec<u64>,
+    /// Las carpetas de la barra, en el orden en que se ven (p. ej. Trabajo y Personal).
+    /// Solo agrupan espacios en la barra: no tocan los proyectos ni el disco.
+    #[serde(default)]
+    pub groups: Vec<SpaceGroup>,
+    /// En qué carpeta de la barra está cada espacio; el que no aparece (o cuya carpeta
+    /// ya no existe) queda suelto.
+    #[serde(default)]
+    pub space_group: HashMap<u64, u64>,
+    /// En qué carpeta de la barra está cada chat suelto (por id de sesión); los que no
+    /// aparecen siguen en «Chats».
+    #[serde(default)]
+    pub session_group: HashMap<String, u64>,
     /// Los espacios que ya se abrieron alguna vez: al abrir uno por primera
     /// vez se despliega en la barra (`expandOnOpen` de la referencia).
     #[serde(default)]
@@ -788,6 +805,39 @@ pub fn sidebar_order(ids: &[u64], favorites: &[u64], order: &[u64]) -> Vec<u64> 
     first
 }
 
+/// Una carpeta de la barra: reúne espacios por tema (trabajo, personal…).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceGroup {
+    pub id: u64,
+    pub name: String,
+    /// Plegada: solo se ve su encabezado.
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+/// La barra ya repartida: los espacios de cada carpeta (en el orden de las carpetas) y los
+/// que quedaron sueltos. Dentro de cada grupo, favoritos primero y luego el orden del usuario.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SidebarLayout {
+    pub groups: Vec<(u64, Vec<u64>)>,
+    pub loose: Vec<u64>,
+}
+
+pub fn sidebar_layout(ids: &[u64], favorites: &[u64], order: &[u64], groups: &[SpaceGroup], space_group: &HashMap<u64, u64>) -> SidebarLayout {
+    let sorted = sidebar_order(ids, favorites, order);
+    let in_group = |id: &u64, group: u64| space_group.get(id) == Some(&group);
+    let listed: Vec<(u64, Vec<u64>)> = groups.iter().map(|g| (g.id, sorted.iter().copied().filter(|id| in_group(id, g.id)).collect())).collect();
+    let loose = sorted.iter().copied().filter(|id| !listed.iter().any(|(_, members)| members.contains(id))).collect();
+    SidebarLayout { groups: listed, loose }
+}
+
+/// Pone `new` en los mismos lugares de `all` que ocupaba `old` (los demás no se mueven):
+/// así reordenar dentro de una carpeta no cambia dónde quedan los de las otras.
+pub fn replace_in_slots(all: &[u64], old: &[u64], new: Vec<u64>) -> Vec<u64> {
+    let mut next = new.into_iter();
+    all.iter().map(|id| if old.contains(id) { next.next().unwrap_or(*id) } else { *id }).collect()
+}
+
 impl Configs {
     /// El tope de subagentes trabajando a la vez por conversación.
     pub fn subagent_limit(&self) -> usize {
@@ -850,7 +900,7 @@ impl Configs {
         };
         match serde_json::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(error) = std::fs::write(&path, text) {
+                if let Err(error) = atic_core::write_atomic_str(&path, &text) {
                     tracing::warn!(%error, "atic code: no se guardó la configuración de Claude");
                 }
             }
@@ -954,6 +1004,95 @@ impl Configs {
             None => self.favorites.push(workspace),
         }
         self.save();
+    }
+
+    /// La barra repartida en carpetas y sueltos, para los espacios `ids`.
+    pub fn layout(&self, ids: &[u64]) -> SidebarLayout {
+        sidebar_layout(ids, &self.favorites, &self.order, &self.groups, &self.space_group)
+    }
+
+    /// Crea una carpeta al final de la lista y devuelve su id.
+    pub fn create_group(&mut self, name: &str) -> u64 {
+        let id = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        self.groups.push(SpaceGroup { id, name: name.trim().to_string(), collapsed: false });
+        self.save();
+        id
+    }
+
+    /// Renombra una carpeta; un nombre vacío no cambia nada.
+    pub fn rename_group(&mut self, id: u64, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.name = name.to_string();
+            self.save();
+        }
+    }
+
+    /// Borra la carpeta; sus espacios y chats quedan sueltos.
+    pub fn delete_group(&mut self, id: u64) {
+        self.groups.retain(|g| g.id != id);
+        self.space_group.retain(|_, group| *group != id);
+        self.session_group.retain(|_, group| *group != id);
+        self.save();
+    }
+
+    /// Guarda las carpetas en el orden que quedó tras arrastrarlas.
+    pub fn set_groups(&mut self, groups: Vec<SpaceGroup>) {
+        self.groups = groups;
+        self.save();
+    }
+
+    /// Mete un chat suelto en una carpeta, o lo devuelve a «Chats» (`None`).
+    pub fn move_session_to_group(&mut self, session: &str, group: Option<u64>) {
+        match group {
+            Some(id) if self.groups.iter().any(|g| g.id == id) => {
+                self.session_group.insert(session.to_string(), id);
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.collapsed = false;
+                }
+            }
+            _ => {
+                self.session_group.remove(session);
+            }
+        }
+        self.save();
+    }
+
+    /// La carpeta de un chat suelto, si todavía existe.
+    pub fn group_of_session(&self, session: &str) -> Option<u64> {
+        self.session_group.get(session).copied().filter(|id| self.groups.iter().any(|g| g.id == *id))
+    }
+
+    /// Mete un espacio en una carpeta, o lo deja suelto (`None`). Una carpeta nueva
+    /// o plegada se despliega para que se vea adónde fue.
+    pub fn move_to_group(&mut self, workspace: u64, group: Option<u64>) {
+        match group {
+            Some(id) if self.groups.iter().any(|g| g.id == id) => {
+                self.space_group.insert(workspace, id);
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.collapsed = false;
+                }
+            }
+            _ => {
+                self.space_group.remove(&workspace);
+            }
+        }
+        self.save();
+    }
+
+    pub fn toggle_group(&mut self, id: u64) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.collapsed = !group.collapsed;
+            self.save();
+        }
+    }
+
+    /// La carpeta de un espacio, si todavía existe.
+    pub fn group_of(&self, workspace: u64) -> Option<u64> {
+        self.space_group.get(&workspace).copied().filter(|id| self.groups.iter().any(|g| g.id == *id))
     }
 
     /// Cambia la barra entre carpetas por proyecto y una sola lista.
@@ -1388,6 +1527,108 @@ mod tests {
         // Un espacio nuevo (sin lugar guardado) va al final de su grupo; uno que ya no existe se ignora.
         assert_eq!(sidebar_order(&[1, 2, 3, 5], &[], &[9, 3, 2, 1]), vec![3, 2, 1, 5]);
         assert_eq!(sidebar_order(&[1, 2, 3, 5, 6], &[6], &[3, 2, 1]), vec![6, 3, 2, 1, 5]);
+    }
+
+    fn group(id: u64, name: &str) -> SpaceGroup {
+        SpaceGroup { id, name: name.to_string(), collapsed: false }
+    }
+
+    #[test]
+    fn la_barra_se_reparte_en_carpetas_y_sueltos() {
+        let groups = [group(1, "Trabajo"), group(2, "Personal")];
+        let placed: HashMap<u64, u64> = [(1, 1), (3, 1), (4, 2)].into();
+        let layout = sidebar_layout(&[1, 2, 3, 4, 5], &[], &[], &groups, &placed);
+        assert_eq!(layout, SidebarLayout { groups: vec![(1, vec![1, 3]), (2, vec![4])], loose: vec![2, 5] });
+        // Dentro de cada carpeta, los favoritos primero y luego el orden guardado.
+        let layout = sidebar_layout(&[1, 2, 3, 4, 5], &[3], &[3, 1], &groups, &placed);
+        assert_eq!(layout.groups[0], (1, vec![3, 1]));
+    }
+
+    #[test]
+    fn una_carpeta_borrada_deja_sus_espacios_sueltos() {
+        // El mapa guardado puede apuntar a una carpeta que ya no está: ese espacio queda suelto.
+        let placed: HashMap<u64, u64> = [(1, 7)].into();
+        assert_eq!(sidebar_layout(&[1, 2], &[], &[], &[], &placed), SidebarLayout { groups: vec![], loose: vec![1, 2] });
+        // Una carpeta vacía igual se ve.
+        let layout = sidebar_layout(&[1], &[], &[], &[group(3, "Vacía")], &HashMap::new());
+        assert_eq!(layout.groups, vec![(3, vec![])]);
+    }
+
+    #[test]
+    fn reordenar_dentro_de_una_carpeta_no_mueve_los_de_afuera() {
+        // 1, 3 y 5 son de la carpeta; 2 y 4 están afuera y se quedan donde estaban.
+        assert_eq!(replace_in_slots(&[1, 2, 3, 4, 5], &[1, 3, 5], vec![5, 1, 3]), vec![5, 2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn las_carpetas_se_crean_renombran_y_borran() {
+        let mut configs = Configs::default();
+        let work = configs.create_group(" Trabajo ");
+        let home = configs.create_group("Personal");
+        assert_eq!((work, home), (1, 2));
+        assert_eq!(configs.groups[0].name, "Trabajo");
+        configs.rename_group(home, "  ");
+        assert_eq!(configs.groups[1].name, "Personal");
+        configs.rename_group(home, "Casa");
+        assert_eq!(configs.groups[1].name, "Casa");
+        configs.move_to_group(10, Some(work));
+        configs.toggle_group(work);
+        assert!(configs.groups[0].collapsed);
+        // Meter otro espacio en una carpeta plegada la despliega.
+        configs.move_to_group(11, Some(work));
+        assert!(!configs.groups[0].collapsed);
+        assert_eq!(configs.group_of(10), Some(work));
+        // Una carpeta que no existe deja el espacio suelto.
+        configs.move_to_group(10, Some(99));
+        assert_eq!(configs.group_of(10), None);
+        configs.delete_group(work);
+        assert_eq!(configs.group_of(11), None);
+        assert_eq!(configs.groups.len(), 1);
+        // Los ids no se repiten aunque se borre la del medio.
+        assert_eq!(configs.create_group("Otra"), 3);
+    }
+
+    #[test]
+    fn los_chats_sueltos_tambien_van_en_carpetas() {
+        let mut configs = Configs::default();
+        let work = configs.create_group("Trabajo");
+        let home = configs.create_group("Casa");
+        configs.move_session_to_group("s1", Some(work));
+        configs.move_session_to_group("s2", Some(home));
+        assert_eq!(configs.group_of_session("s1"), Some(work));
+        // Moverlo a otra carpeta lo saca de la anterior; `None` lo devuelve a «Chats».
+        configs.move_session_to_group("s1", Some(home));
+        assert_eq!(configs.group_of_session("s1"), Some(home));
+        configs.move_session_to_group("s1", None);
+        assert_eq!(configs.group_of_session("s1"), None);
+        // Una carpeta que no existe deja el chat suelto, y borrar la carpeta suelta sus chats.
+        configs.move_session_to_group("s3", Some(99));
+        assert_eq!(configs.group_of_session("s3"), None);
+        configs.delete_group(home);
+        assert_eq!(configs.group_of_session("s2"), None);
+        assert!(configs.session_group.is_empty());
+    }
+
+    #[test]
+    fn guardar_conserva_los_campos_que_esta_version_no_conoce() {
+        let json = r#"{"by_workspace":{},"space_group":{"5":1},"campo_futuro":{"a":[1,2]},"otro":true}"#;
+        let configs: Configs = serde_json::from_str(json).unwrap();
+        // Los campos que sí conoce, con claves numéricas, siguen leyéndose.
+        assert_eq!(configs.space_group.get(&5), Some(&1));
+        let saved: Value = serde_json::from_str(&serde_json::to_string(&configs).unwrap()).unwrap();
+        assert_eq!(saved["campo_futuro"], json!({"a": [1, 2]}));
+        assert_eq!(saved["otro"], json!(true));
+        assert_eq!(saved["space_group"], json!({"5": 1}));
+    }
+
+    #[test]
+    fn las_carpetas_se_reordenan() {
+        let mut configs = Configs::default();
+        let (a, b, c) = (configs.create_group("A"), configs.create_group("B"), configs.create_group("C"));
+        let mut groups = configs.groups.clone();
+        gpui_m3::apply_reorder(&mut groups, gpui_m3::ReorderEvent { from: 2, to: 0 });
+        configs.set_groups(groups);
+        assert_eq!(configs.groups.iter().map(|g| g.id).collect::<Vec<_>>(), vec![c, a, b]);
     }
 
     #[test]
