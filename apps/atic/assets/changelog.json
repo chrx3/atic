@@ -1,6 +1,37 @@
 {
   "versions": [
     {
+      "version": "0.7.11",
+      "date": "2026-12-02",
+      "items": [
+        {
+          "kind": "new",
+          "es": "En Atic Code puedes ordenar proyectos y conversaciones sueltas en carpetas: actívalo con «Ver por proyectos», arrástralas, y cada una tiene su menú «⋯» para renombrar, mover o borrar",
+          "en": "In Atic Code you can sort projects and loose chats into folders: turn it on with “Show by projects”, drag them around, and each has a “⋯” menu to rename, move or delete"
+        },
+        {
+          "kind": "improved",
+          "es": "La letra de Ahora suena se enciende letra por letra al ritmo de la voz, en el panel, en el vistazo y bajo el notch, con la misma fuente que Atic Play",
+          "en": "The Now Playing lyric lights up letter by letter at the pace of the voice, in the panel, the peek and under the notch, with the same font as Atic Play"
+        },
+        {
+          "kind": "improved",
+          "es": "La caja de mensaje de Atic Code selecciona la palabra con doble clic y la línea con triple clic, y entiende los atajos para moverte y borrar por palabra o línea",
+          "en": "The Atic Code message box selects a word on double click and a line on triple click, and understands the shortcuts to move and delete by word or line"
+        },
+        {
+          "kind": "improved",
+          "es": "Los enlaces de Atic Code se abren en tu navegador, y con clic derecho puedes copiarlos o abrirlos",
+          "en": "Links in Atic Code open in your browser, and with a right click you can copy or open them"
+        },
+        {
+          "kind": "fixed",
+          "es": "Los Artifacts de Claude vuelven a funcionar dentro de Atic Code, y la configuración de Atic Code ya no pierde campos que no conoce",
+          "en": "Claude Artifacts work again inside Atic Code, and the Atic Code settings no longer drop fields they do not know"
+        }
+      ]
+    },
+    {
       "version": "0.7.10",
       "date": "2026-11-30",
       "items": [
