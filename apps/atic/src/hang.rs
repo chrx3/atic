@@ -92,6 +92,16 @@ pub(crate) struct VerseLook {
 /// hasta su lugar y el nuevo siguiente entra por abajo. `id` separa las
 /// animaciones de cada lugar.
 pub(crate) fn verse_carousel(id: &str, verses: &Verses, look: VerseLook) -> AnyElement {
+    carousel(id, verses, look, None)
+}
+
+/// Como `verse_carousel`, pero el verso que suena lo pone `now` (la ola del
+/// panel Ahora suena): el carrusel, los tamaños y los colores son los mismos.
+pub(crate) fn verse_carousel_wave(id: &str, verses: &Verses, look: VerseLook, now: AnyElement) -> AnyElement {
+    carousel(id, verses, look, Some(now))
+}
+
+fn carousel(id: &str, verses: &Verses, look: VerseLook, wave: Option<AnyElement>) -> AnyElement {
     let key = verses.index.map_or(0, |i| i + 1);
     // Lo que ya pasó del cambio: si el verso empezó hace rato, en reposo.
     let start = (verses.since * 1000.0 / CAROUSEL_MS).clamp(0.0, 1.0);
@@ -102,29 +112,29 @@ pub(crate) fn verse_carousel(id: &str, verses: &Verses, look: VerseLook) -> AnyE
     let name = |part: &str| SharedString::from(format!("{id}-verse-{part}-{key}"));
     // Sin recortar: el que crece empieza con el alto del siguiente (18) y un
     // verso de dos líneas se cortaba mientras subía. Solo recorta el bloque.
-    let slot = |text: String, clamp: usize| {
+    let slot = |text: String, clamp: usize, wave: Option<AnyElement>| {
         let line = div().w_full().text_center().line_clamp(clamp);
         // El «♪» de entre versos, centrado como elemento: con `text_center`
         // solo quedaba pegado a la izquierda. El texto no: en una fila flex
         // no se parte en renglones y se cortaba a los lados.
-        let line = if text == "♪" {
-            line.flex().justify_center().child(SharedString::from(text))
-        } else {
-            line.child(SharedString::from(text))
+        let line = match wave {
+            Some(el) => line.child(el),
+            None if text == "♪" => line.flex().justify_center().child(SharedString::from(text)),
+            None => line.child(SharedString::from(text)),
         };
         div().w_full().flex().items_center().justify_center().child(line)
     };
     let shown = |text: &str| if text.trim().is_empty() { "♪".to_string() } else { text.to_string() };
     let next_line = look.next_size * 1.3;
 
-    let gone = slot(verses.prev.clone(), look.clamp)
+    let gone = slot(verses.prev.clone(), look.clamp, None)
         .h(px(look.now_h))
         .text_size(px(look.now_size))
         .line_height(px(look.now_line))
         .font_weight(FontWeight::BOLD)
         .text_color(look.now_color)
         .with_animation(name("gone"), animation(), move |el, t| el.opacity(1.0 - ease(t)));
-    let now = slot(shown(&verses.now), look.clamp).with_animation(name("now"), animation(), move |el, t| {
+    let now = slot(shown(&verses.now), look.clamp, wave).with_animation(name("now"), animation(), move |el, t| {
         let e = ease(t);
         el.h(px(lerp(look.next_h, look.now_h, e)))
             .text_size(px(lerp(look.next_size, look.now_size, e)))
@@ -132,7 +142,7 @@ pub(crate) fn verse_carousel(id: &str, verses: &Verses, look: VerseLook) -> AnyE
             .font_weight(FontWeight(lerp(FontWeight::NORMAL.0, FontWeight::BOLD.0, e)))
             .text_color(mix(look.next_color, look.now_color, e))
     });
-    let next = slot(verses.next.clone(), 1)
+    let next = slot(verses.next.clone(), 1, None)
         .h(px(look.next_h))
         .text_size(px(look.next_size))
         .line_height(px(next_line))

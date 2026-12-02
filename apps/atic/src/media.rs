@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     actions, AnyElement, canvas, div, img, relative, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, App,
-    Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding,
+    Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, Hsla, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage,
-    SharedString, Window,
+    SharedString, StyledText, Window,
 };
 
 use gpui::ElementId;
@@ -37,6 +37,7 @@ use crate::hover::HoverExt;
 use crate::theme::SmallText;
 use crate::clipboard::BAND_H;
 
+pub mod lyric_wave;
 pub mod lyrics;
 use crate::system::os::{AppAudio, Backend, Cmd, Snapshot, Want};
 
@@ -2555,6 +2556,14 @@ pub struct MediaPanel {
     /// Cuánto sube el fondo sobre el panel: fundida con el notch, la franja
     /// de la cámara hasta la orilla (`set_lift`).
     lift: f32,
+    /// La ola de la letra: el frente del verso que se canta, que no vuelve
+    /// atrás mientras canta (`lyric_wave::Fill`).
+    wave_fill: lyric_wave::Fill,
+    /// De qué letra es `wave_fill` (la dirección de su `Arc`): con otra
+    /// letra parte de cero.
+    wave_source: Option<usize>,
+    /// Ya hay un repintado de la ola encargado: no se encarga otro.
+    wave_ticking: bool,
 }
 
 impl EventEmitter<MediaEvent> for MediaPanel {}
@@ -2569,6 +2578,11 @@ impl Focusable for MediaPanel {
 /// puede ser claro u oscuro).
 fn white(alpha: f32) -> Hsla {
     crate::pill_look::ink(0xffffff).opacity(alpha)
+}
+
+/// Mezcla dos colores por `t` (0 es `a`, 1 es `b`), canal por canal.
+fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    Hsla { h: a.h + (b.h - a.h) * t, s: a.s + (b.s - a.s) * t, l: a.l + (b.l - a.l) * t, a: a.a + (b.a - a.a) * t }
 }
 
 impl MediaPanel {
@@ -2615,6 +2629,9 @@ impl MediaPanel {
             seen: 0,
             handoff: (1.0, 1.0),
             lift: 0.0,
+            wave_fill: lyric_wave::Fill::default(),
+            wave_source: None,
+            wave_ticking: false,
         }
     }
 
@@ -3005,8 +3022,25 @@ impl MediaPanel {
 
     /// A lo Apple Music: el verso actual grande y blanco, el siguiente chico
     /// y apagado; al cambiar suben como un carrusel (`hang::verse_carousel`).
-    fn render_lyrics(&self) -> Option<impl IntoElement> {
-        let verses = self.lyric()?;
+    /// El actual además se pinta letra por letra como una ola sincronizada
+    /// con la música, igual que Atic Play (`lyric_wave`).
+    fn render_lyrics(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let lines = self.media.lyrics()?;
+        let track = self.media.track()?;
+        let (position, _) = track.position_now()?;
+        let playing = track.playing;
+        let reduced = crate::anim::reduced_motion();
+        // La ola pertenece a esta letra: con otra, parte de cero.
+        let key = Arc::as_ptr(&lines) as usize;
+        if self.wave_source != Some(key) {
+            self.wave_source = Some(key);
+            self.wave_fill = lyric_wave::Fill::default();
+        }
+        // Lo que pinta la posición cambia en pasos de 1/60 s, que es lo más
+        // rápido que se ve.
+        let position = lyric_wave::quantize_time(position, lyric_wave::PAINT_HZ);
+        let active = lyrics::index(&lines, position);
+        let verses = crate::hang::verses(&lines, position);
         let look = crate::hang::VerseLook {
             now_size: 17.,
             now_line: 21.,
@@ -3017,13 +3051,103 @@ impl MediaPanel {
             next_color: white(0.32),
             clamp: 2,
         };
-        Some(
-            div()
-                .h(px(LYRICS_H))
-                .px(px(SIDE + 8.))
-                .py(px(6.))
-                .child(crate::hang::verse_carousel("media", &verses, look)),
-        )
+        let wave = self.wave_now(&lines, active, position, &look);
+        if playing && !reduced {
+            // Mientras el verso barre, un paso de 1/60 s; ya todo encendido,
+            // justo cuando parte la fila siguiente para que el barrido
+            // arranque desde la primera letra y no a medio camino.
+            let busy = active
+                .and_then(|index| Self::wave_window(&lines, index))
+                .is_some_and(|(start, end)| lyric_wave::sing_progress(start, end, position) < 1.);
+            let wait = if busy {
+                Some(lyric_wave::until_next_step(position, lyric_wave::PAINT_HZ))
+            } else {
+                lyric_wave::until_next_row(&lines, position)
+            };
+            if let Some(wait) = wait {
+                self.wave_repaint(wait, cx);
+            }
+        }
+        let carousel = match wave {
+            Some(now) => crate::hang::verse_carousel_wave("media", &verses, look, now),
+            None => crate::hang::verse_carousel("media", &verses, look),
+        };
+        Some(div().h(px(LYRICS_H)).px(px(SIDE + 8.)).py(px(6.)).child(carousel))
+    }
+
+    /// La ventana de canto del verso `index` (dónde parte y dónde termina su
+    /// barrido), `None` si está vacío. La siguiente línea recorta la ventana;
+    /// sin ella, la estimación por largo (o por los tiempos por palabra).
+    fn wave_window(lines: &[lyrics::Line], index: usize) -> Option<(f32, f32)> {
+        let line = lines.get(index)?;
+        if line.text.trim().is_empty() {
+            return None;
+        }
+        let limit = lines.iter().map(|line| line.at).find(|&at| at > line.at).unwrap_or(f32::INFINITY);
+        let last_word = line.words.last().map(|word| word.start);
+        Some((line.at, lyric_wave::sing_window(line.at, &line.text, last_word, limit)))
+    }
+
+    /// El verso que suena pintado letra por letra (`StyledText` con un
+    /// resaltado por letra): lo cantado en el blanco del panel, lo que
+    /// falta en su tenue, con el frente fundido. `None` con «reducir
+    /// movimiento» (línea activa en blanco, sin ola) o si el verso está
+    /// vacío (el «♪» lo pone el carrusel).
+    fn wave_now(
+        &mut self,
+        lines: &[lyrics::Line],
+        active: Option<usize>,
+        position: f32,
+        look: &crate::hang::VerseLook,
+    ) -> Option<AnyElement> {
+        if crate::anim::reduced_motion() {
+            return None;
+        }
+        let index = active?;
+        let line = lines.get(index)?;
+        let (start, end) = Self::wave_window(lines, index)?;
+        // El barrido crudo, monótono mientras canta: en pausa se congela y
+        // un salto lo ajusta de golpe. Parte en la primera letra aunque el
+        // primer cuadro llegue tarde, y alcanza a la voz acelerando.
+        let target = lyric_wave::sing_progress(start, end, position);
+        let fill = self.wave_fill.update(active, position, target, position - start, end - start);
+        let edge = lyric_wave::wave_edge(&line.text);
+        let starts: Vec<f32> = line.words.iter().map(|word| word.start).collect();
+        let words = lyric_wave::line_words(&line.text, &starts, start, end);
+        let highlights = lyric_wave::split_chars(&line.text, &words)
+            .iter()
+            .map(|letter| {
+                let bright = lyric_wave::char_fill(letter.at, fill, edge);
+                // Lo cantado va siempre del todo encendido: no espera el
+                // fundido de entrada de la línea, o la ola correría invisible
+                // bajo la animación y aparecería ya a medio camino.
+                let level = lyric_wave::letter_level(1.0, bright);
+                // `letter_level` mezcla el tenue (0,45) con el blanco; acá
+                // los extremos son los colores del panel.
+                let t = ((level - lyric_wave::NEXT_OPACITY) / (1.0 - lyric_wave::NEXT_OPACITY)).clamp(0.0, 1.0);
+                (
+                    letter.bytes.clone(),
+                    HighlightStyle { color: Some(mix_hsla(look.next_color, look.now_color, t)), ..Default::default() },
+                )
+            })
+            .collect::<Vec<_>>();
+        Some(StyledText::new(SharedString::from(line.text.clone())).with_highlights(highlights).into_any_element())
+    }
+
+    /// Vuelve a pintar la ola en `wait` segundos (un temporizador a la vez).
+    fn wave_repaint(&mut self, wait: f32, cx: &mut Context<Self>) {
+        if self.wave_ticking {
+            return;
+        }
+        self.wave_ticking = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(wait)).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.wave_ticking = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Encender o apagar la letra: la que cuelga del notch y los versos del panel.
@@ -3933,7 +4057,7 @@ impl Render for MediaPanel {
         let (shared, lyric_shown) = self.handoff;
         let header = header.opacity(shared);
         let controls = controls.opacity(shared);
-        let lyrics_block = self.render_lyrics().map(|block| div().opacity(lyric_shown).child(block));
+        let lyrics_block = self.render_lyrics(cx).map(|block| div().opacity(lyric_shown).child(block));
         let sources = self.render_sources(cx);
         let bottom = match m3 {
             Some(s) => self.render_bottom_m3(s, cx),

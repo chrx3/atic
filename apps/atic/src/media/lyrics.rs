@@ -16,6 +16,17 @@ use std::sync::{mpsc, Arc, Mutex};
 pub struct Line {
     pub at: f32,
     pub text: String,
+    /// Cuándo se canta cada palabra, del LRC extendido (`<mm:ss.xx>`).
+    /// Vacío en el común: ahí se reparte por largo (`lyric_wave`).
+    pub words: Vec<Word>,
+}
+
+/// Una palabra del LRC extendido: cuándo se empieza a cantar, en segundos
+/// de la canción.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub start: f32,
+    pub text: String,
 }
 
 pub type Lines = Arc<Vec<Line>>;
@@ -284,7 +295,7 @@ pub fn parse(lrc: &str) -> Vec<Line> {
             rest = body[close + 1..].trim_start();
         }
         let text = without_word_stamps(rest);
-        lines.extend(stamps.into_iter().map(|at| Line { at, text: text.clone() }));
+        lines.extend(stamps.into_iter().map(|at| Line { at, text: text.clone(), words: word_starts(rest, at) }));
     }
     lines.sort_by(|a, b| a.at.total_cmp(&b.at));
     lines
@@ -306,7 +317,16 @@ pub fn without_translation(lines: Vec<Line>) -> Vec<Line> {
             (!original.is_empty() && !translation.is_empty()).then(|| original.to_string())
         };
         if lines.iter().filter(|l| split(&l.text).is_some()).count() * 2 > sung {
-            return lines.into_iter().map(|l| Line { text: split(&l.text).unwrap_or(l.text), at: l.at }).collect();
+            return lines
+                .into_iter()
+                .map(|l| {
+                    let text = split(&l.text).unwrap_or(l.text.clone());
+                    // Los tiempos por palabra son del texto tal cual viene:
+                    // si se le sacó la traducción, ya no calzan.
+                    let words = if text == l.text { l.words } else { Vec::new() };
+                    Line { text, at: l.at, words }
+                })
+                .collect();
         }
     }
     lines
@@ -330,6 +350,60 @@ fn without_word_stamps(text: &str) -> String {
     }
     out.push_str(rest);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cuándo se canta cada palabra de una línea del LRC extendido
+/// (`<mm:ss.xx>palabra`), en segundos. Las etiquetas de un verso repetido
+/// (`[t1][t2]palabras`) son de su primera marca; las demás copias las llevan
+/// corridas a su propio inicio. Los tiempos anteriores al inicio de la línea
+/// (una etiqueta que el autor pensó relativa, o una suelta) se cantan con
+/// ella en vez de irse a negativo.
+fn word_starts(text: &str, line_at: f32) -> Vec<Word> {
+    // Los pedazos de la línea: el texto antes de la primera etiqueta (casi
+    // siempre vacío, se canta con la línea) y un pedazo por etiqueta.
+    let mut pieces: Vec<(Option<f32>, &str)> = Vec::new();
+    let mut rest = text;
+    let mut head = Some(0);
+    while let Some(start) = rest.find('<') {
+        let Some(close) = rest[start..].find('>') else {
+            break;
+        };
+        let close = start + close;
+        if stamp(&rest[start + 1..close]).is_none() {
+            // No es un tiempo (`<3` en «a <3 b»): texto plano, se sigue
+            // buscando pasado él.
+            rest = &rest[close + 1..];
+            continue;
+        }
+        if let Some(from) = head.take() {
+            pieces.push((None, &text[from..text.len() - rest.len() + start]));
+        }
+        let at = stamp(&rest[start + 1..close]).unwrap_or(0.0);
+        let after = close + 1;
+        let tail = rest[after..].find('<').map(|next| after + next).unwrap_or(rest.len());
+        pieces.push((Some(at), &rest[after..tail]));
+        rest = &rest[tail..];
+        head = None;
+    }
+    if pieces.is_empty() {
+        return Vec::new(); // LRC común: sin etiquetas por palabra.
+    }
+    let min_tag = pieces.iter().filter_map(|(at, _)| *at).fold(f32::INFINITY, f32::min);
+    let max_tag = pieces.iter().filter_map(|(at, _)| *at).fold(f32::NEG_INFINITY, f32::max);
+    let shift_by = if line_at > max_tag { line_at - min_tag } else { 0.0 };
+    let mut words = Vec::new();
+    for (at, piece) in pieces {
+        let at = match at {
+            Some(at) if shift_by > 0.0 => at + shift_by,
+            Some(at) => at.max(line_at),
+            // El texto antes de la primera etiqueta se canta con la línea.
+            None => line_at,
+        };
+        for word in piece.split_whitespace() {
+            words.push(Word { start: at, text: word.to_string() });
+        }
+    }
+    words
 }
 
 fn stamp(tag: &str) -> Option<f32> {
@@ -363,6 +437,41 @@ mod tests {
         assert_eq!(lines[0].text, "Aí que ela se");
         assert_eq!(lines[1].text, "vai, é");
         assert_eq!(parse("[00:01.00]a <b> c")[0].text, "a <b> c");
+        assert!(parse("[00:01.00]a <b> c")[0].words.is_empty());
+    }
+
+    #[test]
+    fn el_lrc_extendido_guarda_cuando_empieza_cada_palabra() {
+        let lines = parse("[00:12.00]<00:12.00>Hola <00:12.50>mundo");
+        assert_eq!(lines.len(), 1);
+        let words = &lines[0].words;
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Hola");
+        assert_eq!(words[0].start, 12.0);
+        assert_eq!(words[1].text, "mundo");
+        assert_eq!(words[1].start, 12.5);
+        // Una línea común entre medio no trae tiempos por palabra.
+        let lines = parse("[00:12.00]<00:12.00>Hola <00:12.50>mundo\n[00:15.00]otra línea");
+        assert!(lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn las_etiquetas_anteriores_a_la_linea_cantan_con_ella() {
+        // Una etiqueta que el autor pensó relativa a la línea: no se va a
+        // negativo.
+        let lines = parse("[00:12.00]<00:11.00>Hola <00:12.50>mundo");
+        assert_eq!(lines[0].words[0].start, 12.0);
+        assert_eq!(lines[0].words[1].start, 12.5);
+    }
+
+    #[test]
+    fn un_verso_repetido_corre_los_tiempos_a_cada_inicio() {
+        let lines = parse("[00:12.00][00:20.00]<00:12.00>Hola <00:12.50>mundo");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].words[1].start, 12.5);
+        assert_eq!(lines[1].at, 20.0);
+        assert_eq!(lines[1].words[0].start, 20.0);
+        assert_eq!(lines[1].words[1].start, 20.5);
     }
 
     #[test]
@@ -402,7 +511,7 @@ mod tests {
     }
 
     fn some(text: &str) -> Lookup {
-        Ok(Some(vec![Line { at: 1.0, text: text.into() }]))
+        Ok(Some(vec![Line { at: 1.0, text: text.into(), words: Vec::new() }]))
     }
 
     #[test]
