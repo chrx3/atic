@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use super::config::{model_name, same_model, ClaudeConfig};
 use super::provider_error::{ProviderFailure, ProviderFailureCard};
+use super::transfer::TransferMark;
 
 /// Lo que se guarda del resultado de una herramienta. la referencia no recorta; aquí
 /// el resultado es un solo texto en memoria que se dibuja entero al abrirlo
@@ -158,6 +159,10 @@ pub enum Item {
     /// Un proveedor de IA falló: la tarjeta con el paso siguiente, en vez del
     /// texto crudo. Una por turno (los avisos repetidos se fusionan).
     ProviderFailure(ProviderFailureCard),
+    /// Un traspaso en el mismo chat (`transfer.rs`): el separador en el punto
+    /// del cambio, con el contexto plegado. No es mensaje ni cuenta para el
+    /// título, el Rewind, el eco, las marcas ni la migración.
+    Transfer(TransferMark),
     /// Claude Code compactó el contexto (`compact_boundary`).
     Compact,
     /// Terminó un subagente o una tarea en segundo plano: Claude Code lo avisa
@@ -1552,7 +1557,7 @@ impl Chat {
             return RowState::Idle;
         }
         // Lo último que pasó en el turno, sin contar la fila de su duración ni otras marcas.
-        let last = self.items.iter().rev().find(|item| !matches!(item, Item::Turn(_) | Item::Model(_) | Item::Compact | Item::Thinking(_) | Item::Task(_) | Item::Peer(_)));
+        let last = self.items.iter().rev().find(|item| !matches!(item, Item::Turn(_) | Item::Model(_) | Item::Compact | Item::Thinking(_) | Item::Task(_) | Item::Peer(_) | Item::Transfer(_)));
         match last {
             Some(Item::ProviderFailure(_)) => RowState::NeedsYou,
             Some(Item::Notice { .. }) => RowState::Stopped,
@@ -1809,6 +1814,116 @@ impl Chat {
     /// turnos, herramientas y archivos tocados, sin imágenes ni razonamiento.
     pub fn snapshot_for_transfer(&self, origin: &str) -> super::migrate::ChatSnapshot {
         snapshot_from_items(&self.items, &self.title, &self.cwd.to_string_lossy(), origin, &self.edited)
+    }
+
+    /// Los separadores de traspaso del hilo, en orden, como registros para el
+    /// tag y el archivo local.
+    pub fn transfer_records(&self) -> Vec<super::transfer::TransferRecord> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Transfer(mark) => Some(mark.to_record(
+                    self.acp.map(str::to_string),
+                    Some(self.cwd.to_string_lossy().to_string()),
+                    self.listed_session().map(str::to_string),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// El contexto traspasado pendiente (el primer `Transfer` sin mandar): lo
+    /// marca como mandado y lo devuelve para pegarlo al próximo mensaje. Una
+    /// sola vez: el contexto oculto se pega una sola vez.
+    pub fn take_pending_transfer(&mut self) -> Option<String> {
+        let mark = self.items.iter_mut().filter_map(|item| match item {
+            Item::Transfer(mark) if !mark.sent => Some(mark),
+            _ => None,
+        }).next()?;
+        mark.sent = true;
+        Some(mark.prompt.clone())
+    }
+
+    /// Suma el historial ya leído de `other` (de una sesión previa) tras el
+    /// propio, corriendo sus filas. `other` viene de `load_history`: sin
+    /// turnos en curso ni avisos que apunten a filas.
+    pub fn append_loaded(&mut self, other: Chat) {
+        let base = self.items.len();
+        for (key, row) in other.blocks {
+            self.blocks.insert(key, row + base);
+        }
+        for (key, rows) in other.msg_blocks {
+            self.msg_blocks.insert(key, rows.into_iter().map(|(thinking, row, done)| (thinking, row + base, done)).collect());
+        }
+        self.nested.extend(other.nested);
+        self.child_seen.extend(other.child_seen);
+        for (id, row) in other.tools {
+            self.tools.insert(id, row + base);
+        }
+        self.items.extend(other.items);
+        self.chain.extend(other.chain);
+        self.pending_echo.extend(other.pending_echo.into_iter().map(|row| row + base));
+        self.pending_notes.extend(other.pending_notes.into_iter().map(|row| row + base));
+        if let Some((row, text)) = other.unanswered {
+            self.unanswered = Some((row + base, text));
+        }
+    }
+
+    /// Pone `head` (sesiones previas ya leídas y sus separadores) delante de
+    /// lo actual, corriendo las filas propias. `head` viene de `load_history`.
+    pub fn prepend_history(&mut self, mut head: Chat) {
+        let base = head.items.len();
+        if base == 0 {
+            return;
+        }
+        for row in self.blocks.values_mut() {
+            *row += base;
+        }
+        for rows in self.msg_blocks.values_mut() {
+            for (_, row, _) in rows.iter_mut() {
+                *row += base;
+            }
+        }
+        for row in self.tools.values_mut() {
+            *row += base;
+        }
+        for row in self.streaming.iter().copied().collect::<Vec<_>>() {
+            self.streaming.remove(&row);
+            self.streaming.insert(row + base);
+        }
+        let mut arrivals = std::mem::take(&mut self.arrivals);
+        self.arrivals = arrivals.drain().map(|(row, list)| (row + base, list)).collect();
+        for row in self.pending_echo.iter_mut() {
+            *row += base;
+        }
+        for row in self.pending_notes.iter_mut() {
+            *row += base;
+        }
+        if let Some((row, _)) = self.unanswered.as_mut() {
+            *row += base;
+        }
+        head.blocks.extend(std::mem::take(&mut self.blocks));
+        head.msg_blocks.extend(std::mem::take(&mut self.msg_blocks));
+        head.nested.extend(std::mem::take(&mut self.nested));
+        head.child_seen.extend(std::mem::take(&mut self.child_seen));
+        head.tools.extend(std::mem::take(&mut self.tools));
+        head.streaming.extend(std::mem::take(&mut self.streaming));
+        head.arrivals.extend(std::mem::take(&mut self.arrivals));
+        head.items.extend(std::mem::take(&mut self.items));
+        head.chain.extend(std::mem::take(&mut self.chain));
+        head.pending_echo.extend(std::mem::take(&mut self.pending_echo));
+        head.pending_notes.extend(std::mem::take(&mut self.pending_notes));
+        self.blocks = head.blocks;
+        self.msg_blocks = head.msg_blocks;
+        self.nested = head.nested;
+        self.child_seen = head.child_seen;
+        self.tools = head.tools;
+        self.streaming = head.streaming;
+        self.arrivals = head.arrivals;
+        self.items = head.items;
+        self.chain = head.chain;
+        self.pending_echo = head.pending_echo;
+        self.pending_notes = head.pending_notes;
     }
 
     /// Deja la conversación vacía para volver a leerla de su archivo
@@ -2373,6 +2488,13 @@ impl Chat {
             return;
         }
         let text = text_of(&content);
+        // El contexto traspasado que viaja oculto (`transfer.rs`): se saca acá para
+        // que el eco y el historial muestren solo lo que escribió la persona. Si no
+        // queda nada, era el envío solo del contexto: ya va el separador, sin burbuja.
+        let (hidden, text) = super::transfer::strip_hidden(&text);
+        if hidden.is_some() && text.trim().is_empty() {
+            return;
+        }
         // Terminó una tarea: una fila propia, no una burbuja con el XML (ni cuenta como
         // mensaje del usuario para el título, el eco o el Rewind).
         let (text, notes) = if text.contains(NOTE_OPEN) { split_task_notes(&text) } else { (text, Vec::new()) };
@@ -3909,5 +4031,77 @@ mod tests {
         assert_eq!(snapshot.origin, "Claude Opus 4.5");
         assert_eq!(snapshot.turns.len(), 1);
         assert_eq!(snapshot.turns[0].reply, "buenas");
+    }
+
+    fn marca(turns: usize, prompt: &str) -> super::super::transfer::TransferMark {
+        super::super::transfer::TransferMark {
+            from_provider: "claude".into(),
+            from_label: "Trabajo".into(),
+            to_provider: "codex".into(),
+            to_label: "Codex GPT-5".into(),
+            turns,
+            prompt: prompt.into(),
+            at_ms: 7,
+            prev_session: Some("s0".into()),
+            prev_account: Some("Trabajo".into()),
+            sent: false,
+            unavailable: false,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn el_contexto_pendiente_se_toma_una_sola_vez() {
+        let mut chat = chat();
+        chat.push_user("hola", Vec::new());
+        chat.items.push(Item::Transfer(marca(1, "ctx")));
+        assert_eq!(chat.take_pending_transfer().as_deref(), Some("ctx"));
+        assert_eq!(chat.take_pending_transfer(), None, "una sola vez");
+        assert!(chat.transfer_records().iter().all(|r| r.sent));
+    }
+
+    #[test]
+    fn el_historial_previo_se_antepone_corriendo_las_filas() {
+        let mut head = chat();
+        head.push_user("previo", Vec::new());
+        head.items.push(Item::Text("antes".into()));
+        let mut current = chat();
+        current.push_user("nuevo", Vec::new());
+        current.items.push(Item::Transfer(marca(1, "ctx")));
+        current.prepend_history(head);
+        let texts: Vec<&str> = current.items.iter().filter_map(|i| match i {
+            Item::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, vec!["previo", "nuevo"]);
+        assert!(matches!(current.items[2], Item::Transfer(_)), "el separador va entre medio");
+        assert_eq!(current.chain.len(), 2);
+        // Las filas del eco siguen apuntando a sus burbujas.
+        assert!(current.pending_echo.iter().all(|&row| matches!(current.items[row], Item::User { .. })));
+    }
+
+    #[test]
+    fn lo_cargado_despues_conserva_sus_filas() {
+        let mut chat = chat();
+        chat.push_user("uno", Vec::new());
+        let mut other = chat();
+        other.push_user("dos", Vec::new());
+        chat.append_loaded(other);
+        let texts: Vec<&str> = chat.items.iter().filter_map(|i| match i {
+            Item::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, vec!["uno", "dos"]);
+        assert!(chat.pending_echo.iter().all(|&row| matches!(chat.items[row], Item::User { .. })));
+    }
+
+    #[test]
+    fn el_separador_no_cuenta_como_mensaje() {
+        let mut chat = chat();
+        chat.items.push(Item::Transfer(marca(0, "ctx")));
+        assert!(chat.migrate_blockers(&[]).iter().any(|b| matches!(b, super::super::migrate::MigrateBlock::NoMessages)));
+        assert!(chat.last_user_text().is_none());
+        let snapshot = chat.snapshot_for_transfer("Claude");
+        assert!(snapshot.turns.is_empty());
     }
 }

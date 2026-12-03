@@ -21,6 +21,7 @@ use gpui::{
 use serde_json::Value;
 
 use super::chat::{Item, ToolCall};
+use super::transfer::TransferMark;
 use super::SessionInfo;
 use super::config;
 use super::backdrop;
@@ -209,7 +210,6 @@ fn rule_mark(icon: &'static str, label: String, pending: bool) -> AnyElement {
         .child(rule())
         .into_any_element()
 }
-
 /// La raya fina entre las acciones de un panel y los controles de la ventana: sin ella, la «×»
 /// de cerrar el panel quedaba pegada a la de cerrar la ventana.
 fn controls_divider() -> Div {
@@ -3426,6 +3426,8 @@ impl CodeView {
                 .child(summary.clone())
                 .into_any_element(),
             Item::Model(name) => model_mark(format!("model-{key}-{index}"), tf("pill.code.view.switchedTo", &[("name", &name)]), false),
+            // El separador de un traspaso en el mismo chat (`transfer.rs`).
+            Item::Transfer(mark) => self.transfer_mark(chat, index, mark, cx),
             Item::Notice { text, error } => div()
                 .px(px(12.))
                 .py(px(9.))
@@ -3438,6 +3440,126 @@ impl CodeView {
                 .into_any_element(),
             Item::User { .. } | Item::Text(_) | Item::Compact => div().into_any_element(),
         }
+    }
+
+    /// El separador de un traspaso en el mismo chat (`transfer.rs`): centrado y
+    /// discreto, con los logos y los chips de origen y destino y la línea de
+    /// qué sigue. Clic o chevron despliega el contexto traspasado (plegado por
+    /// defecto). La entrada es un fundido corto desde la hora del traspaso
+    /// (regla 3 de transiciones-fluidas) y no se repite al volver a dibujar.
+    fn transfer_mark(&self, chat: &super::Chat, index: usize, mark: &TransferMark, cx: &mut Context<Self>) -> AnyElement {
+        let key = chat.key.clone();
+        let id = format!("transfer-{key}-{index}");
+        let open = self.expanded.contains(&id);
+        let logo = |backend: &str| match super::delegate::agent_logo(backend) {
+            Some(path) => svg().path(path).size(px(16.)).flex_none().text_color(muted()).into_any_element(),
+            None => gpui_m3::Icon::new("cpu").size(px(16.)).color(muted()).into_any_element(),
+        };
+        let chip = |n: &str, label: &str| {
+            gpui_m3::Chip::new(SharedString::from(format!("transfer-{n}-{key}-{index}")), label.to_string())
+                .muted(true)
+                .inert(true)
+                .max_w(px(220.))
+                .into_any_element()
+        };
+        let ago = {
+            let elapsed = super::transfer::now_ms().saturating_sub(mark.at_ms);
+            if elapsed < 60_000 { crate::i18n::t("pill.code.transfer.now").to_string() } else { crate::usage::span(elapsed as i64) }
+        };
+        let continues = format!("{} · {ago}", crate::i18n::tf("pill.code.transfer.continues", &[("dest", &mark.to_label)]));
+        let context_label = if mark.turns == 1 {
+            crate::i18n::t("pill.code.transfer.contextOne").to_string()
+        } else {
+            crate::i18n::tf("pill.code.transfer.context", &[("n", &mark.turns)])
+        };
+        let toggle = {
+            let id = id.clone();
+            div()
+                .id(SharedString::from(format!("{id}-toggle")))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(faint())
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    if !view.expanded.remove(&id) {
+                        view.expanded.insert(id.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(gpui_m3::Icon::new(if open { "chevron-up" } else { "chevron-down" }).size(px(13.)).color(faint()))
+                .child(context_label)
+        };
+        let body: Option<AnyElement> = open.then(|| {
+            let mut col = div().flex().flex_col().items_center().gap(px(6.)).w_full();
+            if mark.unavailable {
+                let prev = mark.prev_account.clone().unwrap_or_else(|| crate::i18n::t("pill.code.transfer.prevFallback").to_string());
+                col = col.child(div().text_size(px(12.)).text_color(muted()).child(crate::i18n::tf("pill.code.transfer.prevIn", &[("cuenta", &prev)])));
+                let target = key.clone();
+                col = col.child(
+                    gpui_m3::Button::new(SharedString::from(format!("{id}-open")), crate::i18n::t("pill.code.transfer.open"))
+                        .text()
+                        .icon("export")
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.open_prev_session(&target, index, window, cx);
+                        })),
+                );
+            }
+            if !mark.prompt.trim().is_empty() {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .p(px(10.))
+                        .rounded(px(12.))
+                        .bg(code_bg())
+                        .text_size(px(12.))
+                        .text_color(muted())
+                        .child(gpui_m3::SelectableText::new(SharedString::from(format!("{id}-prompt")), mark.prompt.clone())),
+                );
+            }
+            col.into_any_element()
+        });
+        if !expressive() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .py(px(6.))
+                .text_size(px(12.))
+                .text_color(faint())
+                .child(div().flex().items_center().gap(px(6.)).child(mark.from_label.clone()).child("→").child(mark.to_label.clone()))
+                .child(div().child(continues))
+                .child(toggle)
+                .children(body)
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .py(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(logo(&mark.from_provider))
+                    .child(chip("from", &mark.from_label))
+                    .child(svg().path("icons/arrow-left-right.svg").size(px(14.)).flex_none().text_color(faint()))
+                    .child(logo(&mark.to_provider))
+                    .child(chip("to", &mark.to_label)),
+            )
+            .child(div().text_size(px(12.)).text_color(muted()).child(continues))
+            .child(toggle)
+            .children(body)
+            .into_any_element()
     }
 
     /// Terminó un subagente o una tarea: el estado, su nombre y lo que costó en una
@@ -3917,6 +4039,14 @@ impl CodeView {
             .size(gpui_m3::ButtonSize::Compact)
             .open(model_open)
             .on_click(cx.listener(|view, event: &ClickEvent, _, cx| view.toggle_menu(Menu::Model, event.position(), cx)));
+        // La cuenta vigente, si no es la de siempre: con el logo del proveedor.
+        if self.current_account().is_some() {
+            let cli = self.current_agent().unwrap_or("claude");
+            match super::delegate::agent_logo(cli) {
+                Some(path) => model_button = model_button.icon(path),
+                None => model_button = model_button.icon("cpu"),
+            }
+        }
         if let Some(effort) = effort.filter(|_| fit == Fit::Wide) {
             model_button = model_button.sublabel(effort);
         }

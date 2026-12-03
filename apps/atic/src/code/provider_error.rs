@@ -225,13 +225,6 @@ pub fn failover_options(states: &[ProviderState], failed: Provider, last_used: O
     out
 }
 
-/// El espacio de la conversación nueva tras un fallo: el mismo de la que
-/// falló mientras siga existiendo; si no, los chats sueltos. Pura: la carpeta
-/// la resuelve quien llama (la de origen, o `loose_dir` al caer a sueltos).
-pub fn failover_workspace(origin: u64, workspace_exists: impl Fn(u64) -> bool) -> u64 {
-    if origin == super::LOOSE || workspace_exists(origin) { origin } else { super::LOOSE }
-}
-
 /// El texto crudo del agente (o el nuestro que lo envuelve) → el tipo de fallo.
 /// Pura: el orden importa, de lo más específico a lo más general (un texto de
 /// login que además nombra un archivo sigue siendo login). Hoy los patrones son
@@ -502,13 +495,6 @@ mod tests {
         assert_eq!(failover_options(&algunos_listos(), Provider::Claude, Some(Provider::Cursor)), vec![Provider::Codex, Provider::OpenCode]);
         // Ni el que falló, aunque sea el último usado.
         assert_eq!(failover_options(&algunos_listos(), Provider::Claude, Some(Provider::Claude)), vec![Provider::Codex, Provider::OpenCode]);
-    }
-
-    #[test]
-    fn la_conversacion_nueva_hereda_el_proyecto_y_si_no_va_a_sueltas() {
-        assert_eq!(failover_workspace(7, |id| id == 7), 7);
-        assert_eq!(failover_workspace(super::super::LOOSE, |_| false), super::super::LOOSE);
-        assert_eq!(failover_workspace(7, |_| false), super::super::LOOSE);
     }
 
     #[test]

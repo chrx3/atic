@@ -218,6 +218,7 @@ pub fn chat_links(cx: &App) -> Vec<ChatLink> {
 /// Las conversaciones que el celular mira sin registro en disco (`phone::watched_chats`):
 /// sus últimas partes, desde lo que la ventana tiene en memoria. Con la ventana cerrada
 /// no hay ninguna. Lo llama el sondeo del notch (`agents.rs`), cada segundo.
+/// Si la sesión se traspasó en el mismo chat, se sigue a la nueva (`continued_as`).
 pub fn publish_watched(cx: &App) {
     let wanted = crate::phone::watched_chats();
     if wanted.is_empty() {
@@ -230,8 +231,9 @@ pub fn publish_watched(cx: &App) {
                     wanted
                         .iter()
                         .map(|session| {
+                            let followed = super::transfer::continued_as(session).filter(|next| next != session).unwrap_or_else(|| session.clone());
                             let chat = view.chats.iter().find(|chat| {
-                                [chat.session_id.as_deref(), chat.acp_session.as_deref()].into_iter().flatten().any(|s| s == session.as_str())
+                                [chat.session_id.as_deref(), chat.acp_session.as_deref()].into_iter().flatten().any(|s| s == followed.as_str())
                             });
                             (session.clone(), chat.map(|chat| crate::agents::chat_entries(&chat.items, crate::phone::CODE_WATCH_ENTRIES)))
                         })
@@ -510,6 +512,7 @@ pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), St
 /// Una conversación guardada que se le escribe desde el celular: se retoma en Atic
 /// Code sin quitarle la vista a lo que se mira (queda en la barra con su historial) y,
 /// cuando el historial ya está, sale el mensaje. La ventana tiene que estar abierta.
+/// Si la sesión se traspasó en el mismo chat, el mensaje va a la continuada.
 pub fn resume_from_phone(cx: &mut App, workspace: u64, session: String, title: String, text: String, images: Vec<(String, Vec<u8>)>) -> Result<(), String> {
     let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     let (blocks, thumbs) = image_blocks(images);
@@ -521,14 +524,15 @@ pub fn resume_from_phone(cx: &mut App, workspace: u64, session: String, title: S
             if view.workspaces.get(workspace).is_none() {
                 return Err(crate::i18n::t("pill.phone.code.noProject").to_string());
             }
-            let wanted = session.clone();
+            let followed = super::transfer::continued_as(&session).filter(|next| next != &session).unwrap_or_else(|| session.clone());
+            let wanted = followed.clone();
             let send: Box<dyn FnOnce(&mut CodeView, &mut Context<CodeView>)> = Box::new(move |view, cx| {
                 let key = view.chats.iter().find(|c| c.session_id.as_deref() == Some(wanted.as_str())).map(|c| c.key.clone());
                 if let Some(key) = key {
                     view.send_from_outside(&key, text, blocks, thumbs, false, cx);
                 }
             });
-            let info = super::SessionInfo { session_id: session, title, modified: None, branch: None, agent: None };
+            let info = super::SessionInfo { session_id: followed, title, modified: None, branch: None, agent: None };
             view.attach_session(workspace, info, Some(send), cx).map(|_| ()).ok_or_else(|| crate::i18n::t("pill.phone.code.noProject").to_string())
         })
         .unwrap_or_else(|_| Err(crate::i18n::t("pill.phone.code.closed").into()))

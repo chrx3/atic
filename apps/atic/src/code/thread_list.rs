@@ -896,12 +896,18 @@ impl CodeView {
                     // (`Bubble::entrance`).
                     // La entrada corre con el reloj de su llegada (`arrival`): volver a dibujar la
                     // fila (al volver a la vista, al cambiar el panel activo) no la repite.
-                    let since = (fresh && super::view::expressive() && matches!(item, Item::Text(_) | Item::Thinking(_) | Item::Tool(_)))
-                        .then(|| self.lists.borrow_mut().get_mut(key).and_then(|list| arrival(&mut list.entered, index, Instant::now())))
-                        .flatten();
+                    // El separador del traspaso entra solo, con su propia hora (ya
+                    // terminada no pide cuadros); el resto entra como siempre al llegar.
+                    let transfer_since = matches!(chat.items.get(index), Some(Item::Transfer(mark)) if super::view::expressive() && !ghost).then(|| mark.at);
+                    let since = transfer_since.or_else(|| {
+                        (fresh && super::view::expressive() && matches!(item, Item::Text(_) | Item::Thinking(_) | Item::Tool(_)))
+                            .then(|| self.lists.borrow_mut().get_mut(key).and_then(|list| arrival(&mut list.entered, index, Instant::now())))
+                            .flatten()
+                    });
                     match since {
                         Some(since) => {
-                            let enter = super::enter::Enter::new(SharedString::from(format!("item-in-{key}-{index}"))).from(0., 10.).since(since);
+                            let dy = if matches!(chat.items.get(index), Some(Item::Transfer(_))) { 6. } else { 10. };
+                            let enter = super::enter::Enter::new(SharedString::from(format!("item-in-{key}-{index}"))).from(0., dy).since(since);
                             enter.apply(div(), window, cx).child(row).into_any_element()
                         }
                         None => row,

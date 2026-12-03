@@ -89,6 +89,7 @@ mod term_links;
 mod terminal;
 mod thread_list;
 mod tools;
+mod transfer;
 mod usage;
 mod view;
 mod vscode;
@@ -540,6 +541,28 @@ fn cycled(keys: &[String], current: Option<&str>, forward: bool) -> Option<Strin
         None => keys.len() - 1,
     };
     (Some(keys[next].as_str()) != current).then(|| keys[next].clone())
+}
+
+/// A dónde sigue una conversación traspasada en el mismo chat (`transfer.rs`):
+/// la sesión vieja se cierra y la próxima abre con esto.
+struct TransferDest {
+    acp: Option<&'static str>,
+    acp_cfg: Option<chat::AcpConfig>,
+    want_model: Option<String>,
+    want_effort: Option<String>,
+    account: Option<String>,
+}
+
+/// Con qué se arma el separador de un traspaso en el mismo chat.
+struct TransferSeed {
+    from_provider: String,
+    from_label: String,
+    to_provider: String,
+    to_label: String,
+    turns: usize,
+    prompt: String,
+    prev_session: Option<String>,
+    prev_account: Option<String>,
 }
 
 /// La carpeta de los chats sueltos, dentro de los datos de Atic.
@@ -2627,6 +2650,12 @@ impl CodeView {
             if let Some(tag) = session.get("tag").filter(|t| !t.is_null()) {
                 delegate::adopt_token(&key, tag);
                 delegations.push((key, tag.clone(), None));
+                // La cadena del traspaso, si la hay: las sesiones previas se
+                // rehidratan delante de lo actual (`rehydrate_chain`).
+                let records = transfer::records_from_tag(tag);
+                if !records.is_empty() {
+                    self.rehydrate_chain(&key, records, cx);
+                }
             }
         }
         self.adopt_agents(hello, &mut delegations);
@@ -2843,6 +2872,7 @@ impl CodeView {
             "account": chat.account,
             "delegation": chat.delegation.as_ref().map(delegate::Delegation::to_tag),
             "hubToken": hub::session_token(key),
+            "transfers": transfer::tag_value(&chat.transfer_records()),
         });
         // Un proceso viejo no sabe `setTag`: contesta un error que no importa.
         let _ = self.sidecar.call("setTag", json!({ "key": key, "tag": tag }));
@@ -3692,48 +3722,170 @@ impl CodeView {
             view.sync_chat_settings(&settings_key, cx);
             cx.notify();
         });
-        self.request("sessionMessages", params, cx, move |_, reply, cx| {
-            // Las miniaturas de las imágenes se arman fuera del hilo de la interfaz:
-            // decodificar las capturas aquí trababa la ventana al abrir la conversación.
-            cx.spawn(async move |this, cx| {
-                let reply = cx
-                    .background_spawn(async move {
-                        if let Ok(messages) = &reply {
-                            chat::warm_thumbnails(messages.as_array().map(Vec::as_slice).unwrap_or_default());
-                        }
-                        reply
-                    })
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
-                        return;
-                    };
-                    match reply {
-                        Ok(messages) => {
-                            chat.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), None);
-                            // El nombre que le puso el usuario: `load_history` lo pisó con el primer mensaje.
-                            if let Some(title) = listed_title {
-                                chat.title = title;
-                            } else {
-                                let cwd = chat.cwd.clone();
-                                view.adopt_custom_title(&key, &session_id, &cwd, cx);
-                            }
-                        }
-                        Err(error) => chat.notice(tf("pill.code.mod.readFailed", &[("error", &error)]), true),
-                    }
-                    view.note_saved_subagents(&key);
-                    if view.panes.pane_of(key.clone()).is_some() {
-                        view.scroll_to_end(&key);
-                    }
-                    if let Some(after) = after {
-                        after(view, cx);
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+        // La cadena del traspaso, si se guardó: las sesiones previas se leen
+        // primero en una cabecera y lo actual se carga después delante de ella.
+        let mut records: Vec<transfer::TransferRecord> = transfer::chain_for(&session_id)
+            .into_iter()
+            .filter(|r| r.prev_session.as_deref().is_some_and(|s| !s.is_empty()))
+            .collect();
+        records.sort_by_key(|r| r.at_ms);
+        if records.is_empty() {
+            self.request("sessionMessages", params, cx, move |view, reply, cx| {
+                view.finish_attach(key, session_id, listed_title, None, after, reply, cx);
+            });
+            return Some(opened);
+        }
+        let head = Chat::new(format!("{opened}-prev"), workspace, cwd.clone());
+        let params_current = params.clone();
+        self.load_transfer_head(opened.clone(), head, records, cx, move |view, key, head, cx| {
+            view.request("sessionMessages", params_current, cx, move |view, reply, cx| {
+                view.finish_attach(key, session_id, listed_title, Some(head), after, reply, cx);
+            });
         });
         Some(opened)
+    }
+
+    /// Lo actual ya leído (`sessionMessages`): las miniaturas fuera del hilo,
+    /// el historial, la cabecera previa del traspaso si la hay y el resto como
+    /// siempre. `head` trae las sesiones previas ya leídas con sus separadores.
+    fn finish_attach(
+        &mut self,
+        key: String,
+        session_id: String,
+        listed_title: Option<String>,
+        head: Option<Chat>,
+        after: Option<Box<dyn FnOnce(&mut Self, &mut Context<Self>) + 'static>>,
+        reply: sidecar::Reply,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_spawn(async move {
+                    if let Ok(messages) = &reply {
+                        chat::warm_thumbnails(messages.as_array().map(Vec::as_slice).unwrap_or_default());
+                    }
+                    reply
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
+                    return;
+                };
+                match reply {
+                    Ok(messages) => {
+                        chat.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), None);
+                        // Las sesiones previas del traspaso, delante de lo actual.
+                        if let Some(head) = head {
+                            chat.prepend_history(head);
+                        }
+                        // El nombre que le puso el usuario: `load_history` lo pisó con el primer mensaje.
+                        if let Some(title) = listed_title {
+                            chat.title = title;
+                        } else {
+                            let cwd = chat.cwd.clone();
+                            view.adopt_custom_title(&key, &session_id, &cwd, cx);
+                        }
+                    }
+                    Err(error) => chat.notice(tf("pill.code.mod.readFailed", &[("error", &error)]), true),
+                }
+                view.note_saved_subagents(&key);
+                if view.panes.pane_of(key.clone()).is_some() {
+                    view.scroll_to_end(&key);
+                }
+                if let Some(after) = after {
+                    after(view, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lee las sesiones previas de un traspaso, en orden, en la cabecera `head`:
+    /// sus mensajes más el separador de cada registro. Si una no se puede
+    /// cargar (su proveedor no la trae), el separador queda igual con el enlace
+    /// para abrirla. `done` recibe la cabecera lista.
+    fn load_transfer_head(
+        &mut self,
+        key: String,
+        head: Chat,
+        records: Vec<transfer::TransferRecord>,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, String, Chat, &mut Context<Self>) + 'static,
+    ) {
+        let Some(record) = records.first().cloned() else {
+            done(self, key, head, cx);
+            return;
+        };
+        let rest = records[1..].to_vec();
+        let session = record.prev_session.clone().unwrap_or_default();
+        let dir = record.prev_cwd.clone().map(PathBuf::from).unwrap_or_else(|| head.cwd.clone());
+        let agent = record.prev_agent.as_deref().and_then(|cli| (cli != "claude").then(|| acp::agent(cli)).flatten().map(|a| a.cli));
+        let params = json!({ "sessionId": session, "dir": dir, "agent": agent, "key": key.clone() });
+        let next_key = key.clone();
+        self.request("sessionMessages", params, cx, move |view, reply, cx| {
+            let mut head = head;
+            match reply {
+                Ok(messages) => {
+                    let mut seg = Chat::new(format!("{next_key}-seg"), head.workspace, head.cwd.clone());
+                    seg.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), None);
+                    head.append_loaded(seg);
+                    head.items.push(chat::Item::Transfer(transfer::TransferMark::from_record(&record, false)));
+                }
+                Err(_) => {
+                    head.items.push(chat::Item::Transfer(transfer::TransferMark::from_record(&record, true)));
+                }
+            }
+            view.load_transfer_head(next_key, head, rest, cx, done);
+        });
+    }
+
+    /// Rehidrata la cadena del traspaso del chat `key` (del tag, al retomar del
+    /// proceso): las sesiones previas delante de lo actual, con separadores.
+    /// Sin marcas todavía: no repite lo ya rehidratado.
+    fn rehydrate_chain(&mut self, key: &str, records: Vec<transfer::TransferRecord>, cx: &mut Context<Self>) {
+        let has = self.chats.iter().find(|c| c.key == key).is_some_and(|c| c.items.iter().any(|i| matches!(i, chat::Item::Transfer(_))));
+        if has {
+            return;
+        };
+        let mut records: Vec<transfer::TransferRecord> =
+            records.into_iter().filter(|r| r.prev_session.as_deref().is_some_and(|s| !s.is_empty())).collect();
+        if records.is_empty() {
+            return;
+        }
+        records.sort_by_key(|r| r.at_ms);
+        let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
+            return;
+        };
+        let head = Chat::new(format!("{key}-prev"), chat.workspace, chat.cwd.clone());
+        let owned = key.to_string();
+        self.load_transfer_head(owned.clone(), head, records, cx, move |view, key, head, cx| {
+            let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
+                return;
+            };
+            chat.prepend_history(head);
+            view.sync_tag(&key);
+            if view.panes.pane_of(key.clone()).is_some() {
+                view.scroll_to_end(&key);
+            }
+            cx.notify();
+        });
+    }
+
+    /// «Abrir» en el separador de un traspaso: la sesión anterior en su propio
+    /// chat, para seguirla o revisarla (la continuada sigue en este).
+    fn open_prev_session(&mut self, key: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((workspace, session, title)) = self.chats.iter().find(|c| c.key == key).and_then(|chat| match chat.items.get(index) {
+            Some(chat::Item::Transfer(mark)) => mark.prev_session.clone().map(|session| {
+                let title = mark.prev_account.clone().unwrap_or_else(|| crate::i18n::t("pill.code.transfer.prevFallback").to_string());
+                (chat.workspace, session, title)
+            }),
+            _ => None,
+        }) else {
+            return;
+        };
+        let info = SessionInfo { session_id: session, title, modified: None, branch: None, agent: None };
+        self.open_session(workspace, info, window, cx);
     }
 
     /// Deja como mucho `MAX_LIVE` procesos de Claude abiertos: cierra los de
@@ -4112,8 +4264,11 @@ impl CodeView {
                     chat.applied = Some(started);
                     // Si se eligió otro modelo mientras abría, se le aplica ahora.
                     view.sync_chat_settings(&key, cx);
-                    view.sync_tag(&key);
+                    // La sesión nueva ya se sabe: la cadena del traspaso se guarda
+                    // bajo ella (además del tag) para rehidratarla al reabrir.
+                    view.note_transfer_session(&key);
                     // Un subagente ACP recién tiene sesión: queda anotado bajo su madre.
+                    view.note_subagents();
                     view.note_subagents();
                     // La sesión abrió: su sesión vale y se olvida lo anotado.
                     view.clear_provider_note(open_agent);
@@ -4387,7 +4542,12 @@ impl CodeView {
         }
         self.ensure_live(&key, cx);
         let mut guide = false;
+        // El contexto traspasado pendiente viaja oculto pegado a este mensaje:
+        // la burbuja muestra solo lo escrito y el eco lo confirma sin duplicar.
+        // Se toma una sola vez (`take_pending_transfer`).
+        let mut pending: Option<String> = None;
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+            pending = chat.take_pending_transfer();
             chat.push_user(&text, thumbs);
             chat.used_at = std::time::Instant::now();
             // Hay actividad nueva: si vuelve a quedar inactiva, puede compactarse otra vez.
@@ -4408,8 +4568,19 @@ impl CodeView {
                 });
             }
         }
-        // La burbuja muestra lo escrito; al agente ACP le llegan además las instrucciones.
-        let text = if guide { delegate::with_guide(&text) } else { text };
+        // La burbuja muestra lo escrito; al agente le llega delante el contexto
+        // traspasado (oculto) y al ACP además las instrucciones de delegación.
+        let had_pending = pending.as_ref().is_some_and(|hidden| !hidden.trim().is_empty());
+        let mut text = match pending {
+            Some(hidden) if !hidden.trim().is_empty() => transfer::wrap_hidden(&hidden, &text),
+            _ => text,
+        };
+        if guide {
+            text = delegate::with_guide(&text);
+        }
+        if had_pending {
+            self.sync_tag(&key);
+        }
         // Escribirle a una conversación «hecha» la devuelve a las activas.
         let session = self.chats.iter().find(|c| c.key == key).and_then(|c| c.session_id.clone());
         if let Some(session) = session {
@@ -4490,11 +4661,152 @@ impl CodeView {
         }
     }
 
+    /// Manda el contexto traspasado solo, sin burbuja de usuario: el hilo
+    /// muestra el separador y la respuesta que llegue. Como `dispatch_message`
+    /// pero sin `push_user` (el eco del contexto se descarta en `Chat::user`).
+    fn dispatch_hidden(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(hidden) = self.chats.iter_mut().find(|c| c.key == key).and_then(|chat| chat.take_pending_transfer()) else {
+            return;
+        };
+        if hidden.trim().is_empty() {
+            return;
+        }
+        self.ensure_live(&key, cx);
+        let guide = self.chats.iter_mut().find(|c| c.key == key).map(|chat| {
+            chat.used_at = std::time::Instant::now();
+            chat.idle_compacted = false;
+            chat.suggestion = None;
+            chat.busy = true;
+            chat.auto_turn = false;
+            std::mem::take(&mut chat.guide_pending) && chat.acp.is_some()
+        }).unwrap_or(false);
+        let mut text = transfer::wrap_hidden(&hidden, "");
+        if guide {
+            text = delegate::with_guide(&text);
+        }
+        self.limit_live(cx);
+        let mut params = json!({ "key": key, "text": text, "images": Vec::<Value>::new() });
+        // Las carpetas donde buscar los archivos que nombra con @ (como al enviar).
+        if let Some(chat) = self.chats.iter().find(|c| c.key == key && c.acp.is_some()) {
+            let isolated = chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
+            let mut roots = vec![chat.cwd.clone()];
+            if !isolated && chat.workspace != LOOSE {
+                roots.extend(self.workspaces.get(chat.workspace).map(|w| w.folders.clone()).unwrap_or_default());
+            }
+            params["roots"] = json!(roots);
+        }
+        let failed_key = key.clone();
+        self.request("send", params, cx, move |view, reply, _| {
+            if let Err(error) = reply {
+                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
+                    chat.busy = false;
+                    let agent = chat.acp;
+                    let retry = chat.last_user_text();
+                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
+                }
+            }
+        });
+        self.scroll_to_end(&key);
+        self.sync_tag(&key);
+        cx.notify();
+    }
+
+    /// El nombre de una cuenta en palabras, para los chips del separador.
+    fn account_display_name(&self, provider: accounts::AccountProvider, id: &str) -> String {
+        self.configs.accounts.iter().find(|a| a.provider == provider && a.id == id).map(|a| a.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_string())
+    }
+
+    /// Traspasa `key` en el mismo chat: la conversación conserva clave, título
+    /// y mensajes a la vista; por dentro se cierra la sesión vieja, cambian
+    /// cuenta y agente/modelo y el contexto de `seed` queda pendiente (oculto)
+    /// hasta el próximo mensaje. Deja el separador en el punto del cambio y
+    /// guarda la cadena para reabrirla. `send_now`: con texto lo manda ya
+    /// (pegado al contexto); vacío manda el contexto solo; `None` lo deja
+    /// pendiente hasta que el usuario escriba.
+    fn transfer_in_place(&mut self, key: &str, dest: TransferDest, seed: Option<TransferSeed>, send_now: Option<String>, cx: &mut Context<Self>) {
+        let Some(at) = self.chats.iter().position(|c| c.key == key) else {
+            return;
+        };
+        // Lo necesario de la original, en owned: el préstamo se suelta antes de mutar.
+        let (prev_session, prev_cwd) = {
+            let chat = &self.chats[at];
+            (chat.listed_session().map(str::to_string), chat.cwd.clone())
+        };
+        if let Some(seed) = seed.filter(|s| !s.prompt.trim().is_empty()) {
+            if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+                chat.items.push(chat::Item::Transfer(transfer::TransferMark {
+                    from_provider: seed.from_provider,
+                    from_label: seed.from_label,
+                    to_provider: seed.to_provider,
+                    to_label: seed.to_label,
+                    turns: seed.turns,
+                    prompt: seed.prompt,
+                    at_ms: transfer::now_ms(),
+                    prev_session: seed.prev_session.clone(),
+                    prev_account: seed.prev_account,
+                    sent: false,
+                    unavailable: false,
+                    at: std::time::Instant::now(),
+                }));
+            }
+        }
+        // La sesión vieja se cierra; la próxima abre sin `resume` (sesión nueva).
+        if self.chats.iter().any(|c| c.key == key && c.live) {
+            self.retire(key, cx);
+        }
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+            chat.session_id = None;
+            chat.acp_session = None;
+            chat.starting = false;
+            chat.busy = false;
+            chat.applied = None;
+            chat.acp = dest.acp;
+            if let Some(cfg) = dest.acp_cfg {
+                chat.acp_cfg = cfg;
+            }
+            chat.want_model = dest.want_model;
+            chat.want_effort = dest.want_effort;
+            chat.account = dest.account;
+            chat.used_at = std::time::Instant::now();
+        }
+        // La cadena se guarda bajo la sesión previa (y bajo la nueva cuando se
+        // sepa, en `note_transfer_session`): así se rehidrata al reabrir.
+        if let Some(chat) = self.chats.iter().find(|c| c.key == key) {
+            let records = chat.transfer_records();
+            if !records.is_empty() {
+                transfer::save_chain(None, prev_session.as_deref(), &records);
+            }
+        }
+        self.sync_tag(key);
+        match send_now {
+            Some(text) if !text.trim().is_empty() => self.dispatch_message(key.to_string(), text, Vec::new(), Vec::new(), cx),
+            Some(_) => self.dispatch_hidden(key.to_string(), cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// La sesión nueva ya se sabe (al abrir): la cadena del traspaso se guarda
+    /// bajo ella para rehidratarla al reabrir, y el tag lleva lo mismo.
+    fn note_transfer_session(&mut self, key: &str) {
+        let (session, records) = match self.chats.iter().find(|c| c.key == key) {
+            Some(chat) => (chat.listed_session().map(str::to_string), chat.transfer_records()),
+            None => return,
+        };
+        if records.is_empty() {
+            return;
+        }
+        let prev = records.iter().filter_map(|r| r.prev_session.clone()).next();
+        transfer::save_chain(session.as_deref(), prev.as_deref(), &records);
+        self.sync_tag(key);
+    }
+
     // --- Migrar a otro proveedor/modelo (paso 4) -------------------------------
     //
-    // Crea una conversación NUEVA en el destino con el contexto reconstruido
-    // como primer mensaje; la original queda intacta pero se marca como hecha
-    // para que salga de Activas. La vista (paso posterior) llama a este API.
+    // Traspasa en el MISMO chat (`transfer_in_place`): la conversación sigue
+    // con su clave y sus mensajes a la vista; por dentro cambian la sesión y
+    // el destino, y el contexto reconstruido viaja oculto (se manda al
+    // confirmar). La vista (paso posterior) llama a este API.
 
     /// Lo que impide migrar la conversación `key` ahora (puro/barato: para
     /// habilitar o no el botón). `SameTarget` lo suma `migrate_chat`.
@@ -4584,11 +4896,11 @@ impl CodeView {
         if !blockers.is_empty() {
             return Err(blockers);
         }
+        // Lo necesario de la original, en owned: el préstamo se suelta antes de
+        // mutar (el traspaso pide `&mut self`).
         let origin = &self.chats[origin_idx];
-        let workspace = origin.workspace;
-        let cwd = origin.cwd.clone();
-        let origin_title = origin.title.clone();
-        let origin_listed = origin.listed_session().map(str::to_string);
+        let (origin_acp, origin_account, origin_listed) =
+            (origin.acp, origin.account.clone(), origin.listed_session().map(str::to_string));
         let origin_label = self.migrate_origin_label(origin);
         let snapshot = origin.snapshot_for_transfer(&origin_label);
         let (origin_mode, origin_allows_all) = self.migrate_origin_mode(origin);
@@ -4609,16 +4921,27 @@ impl CodeView {
             tf("pill.code.migrate.movedFrom", &[("origen", &origin_label)]),
             migrate::render_prompt(&package)
         );
-        let mut fresh = Chat::new(self.new_key(), workspace, cwd);
+        // La cuenta solo se hereda con el mismo proveedor: los ids son por proveedor.
+        let target_cli: Option<&str> = match agent {
+            migrate::MigrateAgent::Claude => None,
+            migrate::MigrateAgent::Acp(cli) => Some(cli),
+        };
+        let mut dest = TransferDest {
+            acp: target_cli,
+            acp_cfg: None,
+            want_model: None,
+            want_effort: None,
+            account: (origin_acp == target_cli).then(|| origin_account).flatten(),
+        };
         match agent {
             migrate::MigrateAgent::Claude => {
-                // En la demo no se pide ningún modelo: el chat se crea tal cual.
+                // En la demo no se pide ningún modelo.
                 if !dry_demo {
                     if !target.model.trim().is_empty() {
-                        fresh.want_model = Some(target.model.clone());
+                        dest.want_model = Some(target.model.clone());
                     }
                     if !target.effort.trim().is_empty() {
-                        fresh.want_effort = Some(target.effort.clone());
+                        dest.want_effort = Some(target.effort.clone());
                     }
                 }
                 // El modo de Claude es por espacio, no por conversación: con el
@@ -4626,7 +4949,6 @@ impl CodeView {
                 // nunca se hereda (queda para que lo confirme la vista).
             }
             migrate::MigrateAgent::Acp(cli) => {
-                fresh.acp = Some(cli);
                 let mut cfg = self.acp_drafts.get(cli).cloned().unwrap_or_default();
                 Self::migrate_apply_acp_model(&mut cfg, &target.model);
                 Self::migrate_apply_acp_effort(&mut cfg, &target.effort);
@@ -4640,51 +4962,28 @@ impl CodeView {
                         Self::migrate_apply_acp_mode(&mut cfg, suggested);
                     }
                 }
-                fresh.acp_cfg = cfg;
+                dest.acp_cfg = Some(cfg);
             }
         }
-        let title = if origin_title.trim_end().ends_with("(migrado)") {
-            origin_title.clone()
-        } else {
-            format!("{origin_title} (migrado)")
+        let from_provider = origin_acp.unwrap_or("claude").to_string();
+        let to_provider = target_cli.unwrap_or("claude").to_string();
+        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
+        let seed = TransferSeed {
+            from_provider,
+            from_label: origin_label,
+            to_provider,
+            to_label: target_label,
+            turns: snapshot.turns.len(),
+            prompt,
+            prev_session: origin_listed,
+            prev_account,
         };
-        fresh.title = title.clone();
-        let new_key = fresh.key.clone();
-        self.chats.push(fresh);
-        self.active = Some(new_key.clone());
-        // `dispatch_message` abre la sesión sin `resume` (la nueva no trae
-        // `session_id`/`acp_session`), pone la burbuja y antepone la guía de
-        // delegación si toca (`guide_pending`): un solo mensaje. En la demo se
-        // pone la burbuja sin mandar nada: el traspaso se ve sin gastar cuota.
-        if dry_demo {
-            if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
-                fresh.push_user(&prompt, Vec::new());
-            }
-            self.scroll_to_end(&new_key);
-        } else {
-            self.dispatch_message(new_key.clone(), prompt, Vec::new(), Vec::new(), cx);
-        }
-        // `dispatch_message` titula con el primer mensaje: se devuelve el heredado.
-        if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
-            fresh.title = title;
-        }
-        if let Some(origin) = self.chats.iter_mut().find(|c| c.key == key) {
-            origin.notice(tf("pill.code.migrate.movedTo", &[("dest", &target_label)]), false);
-        }
-        // La original sale de Activas; sin sesión todavía (nunca arrancó), no
-        // hay nada que marcar. No se cierra ni se borra.
-        if let Some(session) = origin_listed.clone() {
-            self.marks.settle(&session);
-        }
-        // El reloj del traspaso (paso 6): la llegada a Hechas entra con el
-        // tramo B. Solo marca el evento; la barra deriva la animación de él.
-        self.migrate_handoff = Some(migrate_ui::MigrateHandoff {
-            new_key: new_key.clone(),
-            origin_session: origin_listed,
-            at: std::time::Instant::now(),
-        });
-        cx.notify();
-        Ok(new_key)
+        // En el mismo chat: la clave y el título se conservan. En la demo no se
+        // manda nada (se revisa el traspaso sin gastar cuota): el contexto queda
+        // pendiente hasta el próximo mensaje.
+        let send_now = (!dry_demo).then(String::new);
+        self.transfer_in_place(key, dest, Some(seed), send_now, cx);
+        Ok(key.to_string())
     }
 
     /// «Claude Opus 4.5», «Codex GPT-5»…: quién responde y con qué modelo.
@@ -4703,10 +5002,9 @@ impl CodeView {
         }
     }
 
-    /// Abre un chat nuevo con otra cuenta del mismo proveedor y le pasa el contexto
-    /// de este («Seguir con otra cuenta», fase B2): el traspaso de `migrate` si hay
-    /// turnos, si no el último mensaje del usuario con una nota. La original queda
-    /// intacta. `None` si no se puede (avisa con el motivo).
+    /// Sigue en el mismo chat con otra cuenta del mismo proveedor («Seguir con
+    /// otra cuenta», fase B2): cierra la sesión, cambia la cuenta y el contexto
+    /// viaja oculto (se manda al seguir). `None` si no se puede (avisa con el motivo).
     pub(super) fn continue_with_account(&mut self, key: &str, account: &str, cx: &mut Context<Self>) -> Option<String> {
         let origin_idx = self.chats.iter().position(|c| c.key == key)?;
         if let Some(block) = self.migrate_blockers(key).into_iter().next() {
@@ -4714,20 +5012,19 @@ impl CodeView {
             return None;
         }
         // Lo necesario de la original, en owned: el préstamo se suelta antes de
-        // crear el chat nuevo (que pide `&mut self`).
+        // mutar (el traspaso pide `&mut self`).
         let origin = &self.chats[origin_idx];
         let provider = accounts::AccountProvider::from_cli(origin.acp);
         let same = origin.account.as_deref() == Some(account);
         let known = accounts::account_known(provider, account, &self.configs.accounts);
-        let (workspace, cwd, origin_title, origin_acp, origin_cfg, origin_want_model, origin_want_effort, origin_agent) = (
-            origin.workspace,
-            origin.cwd.clone(),
-            origin.title.clone(),
+        let (origin_acp, origin_cfg, origin_want_model, origin_want_effort, origin_agent, origin_listed, origin_account) = (
             origin.acp,
             origin.acp_cfg.clone(),
             origin.want_model.clone(),
             origin.want_effort.clone(),
             origin.agent_name(),
+            origin.listed_session().map(str::to_string),
+            origin.account.clone(),
         );
         let origin_label = self.migrate_origin_label(&self.chats[origin_idx]);
         let snapshot = self.chats[origin_idx].snapshot_for_transfer(&origin_label);
@@ -4739,44 +5036,49 @@ impl CodeView {
             self.show_toast(crate::i18n::t("pill.code.account.unknownAccount"), cx);
             return None;
         }
-        let account_name = self.configs.accounts.iter().find(|a| a.provider == provider && a.id == account).map(|a| a.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| account.to_string());
-        let mut fresh = Chat::new(self.new_key(), workspace, cwd);
-        fresh.acp = origin_acp;
-        fresh.acp_cfg = origin_cfg;
-        fresh.want_model = origin_want_model;
-        fresh.want_effort = origin_want_effort;
-        fresh.account = Some(account.to_string());
-        let new_key = fresh.key.clone();
+        let account_name = self.account_display_name(provider, account);
+        let dest = TransferDest {
+            acp: origin_acp,
+            acp_cfg: Some(origin_cfg),
+            want_model: origin_want_model,
+            want_effort: origin_want_effort,
+            account: Some(account.to_string()),
+        };
+        let target_label = format!("{origin_agent} ({account_name})");
         let prompt = if snapshot.turns.is_empty() {
             match last_user.filter(|t| !t.trim().is_empty()) {
                 Some(text) => format!(
                     "{}\n\n{}\n\n{}",
                     tf("pill.code.account.continuedFrom", &[("origen", &origin_label), ("cuenta", &account_name)]),
                     text,
-                    tf("pill.code.account.firstMessageNote", &[("titulo", &origin_title)])
+                    tf("pill.code.account.firstMessageNote", &[("titulo", &self.chats[origin_idx].title.clone())])
                 ),
                 None => String::new(),
             }
         } else {
-            let target_label = format!("{origin_agent} ({account_name})");
             let package = migrate::build_transfer(&snapshot, &target_label, migrate::DEFAULT_BUDGET_CHARS);
             format!("{}\n\n{}", tf("pill.code.account.continuedFrom", &[("origen", &origin_label), ("cuenta", &account_name)]), migrate::render_prompt(&package))
         };
-        if prompt.is_empty() {
-            self.chats.push(fresh);
-            self.active = Some(new_key.clone());
-            cx.notify();
-            return Some(new_key);
+        // Sin nada que llevar, solo cambia la cuenta y resetea la sesión.
+        if prompt.trim().is_empty() {
+            self.transfer_in_place(key, dest, None, None, cx);
+            return Some(key.to_string());
         }
-        // Con algo que decir, el título heredado (como `migrate_chat`).
-        fresh.title = if origin_title.trim().is_empty() { fresh.title.clone() } else { origin_title.clone() };
-        self.chats.push(fresh);
-        self.active = Some(new_key.clone());
-        self.dispatch_message(new_key.clone(), prompt, Vec::new(), Vec::new(), cx);
-        if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
-            fresh.title = origin_title;
-        }
-        Some(new_key)
+        let from_provider = origin_acp.unwrap_or("claude").to_string();
+        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(provider, id));
+        let seed = TransferSeed {
+            from_provider: from_provider.clone(),
+            from_label: origin_label,
+            to_provider: from_provider,
+            to_label: target_label,
+            turns: snapshot.turns.len(),
+            prompt,
+            prev_session: origin_listed,
+            prev_account,
+        };
+        // Seguir es continuar ahora: el contexto se manda solo, sin burbuja.
+        self.transfer_in_place(key, dest, Some(seed), Some(String::new()), cx);
+        Some(key.to_string())
     }
 
     /// El destino en palabras, para el aviso y la cabecera del paquete.
@@ -4976,66 +5278,64 @@ impl CodeView {
         cx.notify();
     }
 
-    /// Seguir con otro proveedor tras un fallo: abre una conversación NUEVA en
-    /// el mismo proyecto (o suelta, como la que falló) con ese agente y le
-    /// manda el mismo mensaje que falló. La anterior queda intacta, con su
-    /// tarjeta de fallo y un aviso de a dónde fue el mensaje.
+    /// Seguir con otro proveedor tras un fallo, en el MISMO chat: se cierra la
+    /// sesión, cambia el agente y el contexto viaja oculto pegado al mensaje
+    /// que falló (que se reenvía). El hilo conserva lo anterior con el
+    /// separador del traspaso; la tarjeta de fallo queda como historial.
     fn failover_to(&mut self, provider: config::Provider, from_key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (workspace, cwd, retry) = match self.chats.iter().find(|c| c.key == from_key) {
-            Some(chat) => (
-                chat.workspace,
-                chat.cwd.clone(),
-                chat.items
-                    .iter()
-                    .rev()
-                    .find_map(|item| match item {
-                        chat::Item::ProviderFailure(card) => card.retry.clone(),
-                        _ => None,
-                    })
-                    .or_else(|| chat.last_user_text()),
-            ),
-            None => return,
+        let Some(at) = self.chats.iter().position(|c| c.key == from_key) else {
+            return;
         };
-        // El mismo espacio mientras siga existiendo; si no, suelta.
-        let place = provider_error::failover_workspace(workspace, |id| self.workspaces.get(id).is_some());
-        let (workspace, cwd) = if place == LOOSE && workspace != LOOSE {
-            let Some(dir) = loose_dir() else {
-                self.show_toast(crate::i18n::t("pill.code.mod.noDataFolder"), cx);
-                return;
-            };
-            (LOOSE, dir)
-        } else {
-            if place != LOOSE && self.active_workspace() != Some(place) {
-                self.select_workspace(place, cx);
-            }
-            (place, cwd)
-        };
+        let origin = &self.chats[at];
+        let origin_label = self.migrate_origin_label(origin);
+        let snapshot = origin.snapshot_for_transfer(&origin_label);
+        let retry = origin.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                chat::Item::ProviderFailure(card) => card.retry.clone(),
+                _ => None,
+            })
+            .or_else(|| origin.last_user_text());
+        let (origin_acp, origin_listed, origin_account) =
+            (origin.acp, origin.listed_session().map(str::to_string), origin.account.clone());
         let cli = provider.cli();
-        self.next_agent = cli;
-        self.configs.set_last_agent(cli);
-        if let Some(cli) = cli {
-            self.probe_agent(cli, cx);
-        }
-        let key = self.new_key();
-        let mut fresh = Chat::new(key.clone(), workspace, cwd);
-        fresh.acp = cli;
-        if let Some(draft) = cli.and_then(|cli| self.acp_drafts.get(cli)) {
-            fresh.acp_cfg = draft.clone();
-        }
-        self.chats.push(fresh);
-        self.active = Some(key.clone());
         self.failover_open = None;
         self.close_menus(cx);
         let name = provider_error::provider_label(provider);
-        // La anterior queda intacta: solo un aviso de a dónde fue el mensaje.
-        if let Some(origin) = self.chats.iter_mut().find(|c| c.key == from_key) {
-            origin.notice(crate::i18n::tf("pill.code.providerError.movedTo", &[("name", &name)]), false);
-        }
+        // La cuenta solo se hereda con el mismo proveedor: los ids son por proveedor.
+        let dest = TransferDest {
+            acp: cli,
+            acp_cfg: cli.and_then(|cli| self.acp_drafts.get(cli)).cloned(),
+            want_model: None,
+            want_effort: None,
+            account: (origin_acp == cli).then(|| origin_account).flatten(),
+        };
+        let package = migrate::build_transfer(&snapshot, &name, migrate::DEFAULT_BUDGET_CHARS);
+        let prompt = format!(
+            "{}\n\n{}",
+            tf("pill.code.migrate.movedFrom", &[("origen", &origin_label)]),
+            migrate::render_prompt(&package)
+        );
+        let from_provider = origin_acp.unwrap_or("claude").to_string();
+        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
+        let seed = TransferSeed {
+            from_provider: from_provider.clone(),
+            from_label: origin_label,
+            to_provider: cli.unwrap_or("claude").to_string(),
+            to_label: name.clone(),
+            turns: snapshot.turns.len(),
+            prompt,
+            prev_session: origin_listed,
+            prev_account,
+        };
         self.show_toast(crate::i18n::tf("pill.code.providerError.movedTo", &[("name", &name)]), cx);
-        match retry.filter(|text| !text.trim().is_empty()) {
-            Some(text) => self.dispatch_message(key, text, Vec::new(), Vec::new(), cx),
-            None => self.sync_draft(cx),
-        }
+        // El reintento sale pegado al contexto (oculto); sin nada que reintentar,
+        // el contexto queda pendiente hasta el próximo mensaje.
+        let send_now = retry.filter(|text| !text.trim().is_empty()).or(Some(String::new()));
+        let key = from_key.to_string();
+        self.transfer_in_place(&key.clone(), dest, Some(seed), send_now, cx);
+        self.sync_draft(cx);
         self.focus_composer(window, cx);
         cx.notify();
     }
