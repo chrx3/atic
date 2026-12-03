@@ -507,7 +507,37 @@ impl CodeView {
                 .child(div().pt(px(6.)).pb(px(6.)).px(px(4.)).text_size(px(12.)).font_weight(gpui::FontWeight(700.)).text_color(theme.primary).child(crate::i18n::t("pill.code.agentMenu.agent")))
                 .child(self.agent_segments(&visible, cx));
         }
-        header.children(self.effort_block(cx))
+        header.children(self.account_header_row(cx)).children(self.effort_block(cx))
+    }
+
+    /// La cuenta del proveedor elegido, bajo los agentes del encabezado (Expressive): ahí no
+    /// pasa por `sub_entries_with`, así que la fila «Cuenta» no aparecía. Solo si tiene más de una.
+    fn account_header_row(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let provider = super::accounts::AccountProvider::from_cli(self.current_agent());
+        if self.saved_accounts(provider).is_empty() {
+            return None;
+        }
+        let theme = *Theme::of(cx);
+        let name = self.current_account_name().unwrap_or_else(|| crate::i18n::t("pill.code.account.implicitName").to_string());
+        let hover = theme.on_surface.opacity(0.08);
+        Some(
+            div()
+                .id("menu-account-row")
+                .mt(px(6.))
+                .h(px(40.))
+                .px(px(10.))
+                .rounded(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(Icon::new("icons/users.svg").size(px(18.)).color(theme.on_surface_variant))
+                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).text_color(theme.on_surface).child(crate::i18n::t("pill.code.account.title")))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).text_color(theme.on_surface_variant).text_ellipsis().whitespace_nowrap().overflow_hidden().child(name))
+                .child(Icon::new("chevron-right").size(px(16.)).color(theme.on_surface_variant))
+                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.menu_act(Act::Open(Sub::Account), window, cx))),
+        )
     }
 
     /// Sin ningún proveedor listo: el aviso con el botón que lleva a conectarlos.
@@ -665,7 +695,7 @@ impl CodeView {
         }
         let name = self.current_account_name().unwrap_or_else(|| crate::i18n::t("pill.code.account.implicitName").to_string());
         let mut line = Line::new(("account", 0), crate::i18n::t("pill.code.account.title").to_string());
-        line.icon = Some("user");
+        line.icon = Some("icons/users.svg");
         line.sublabel = Some(name);
         // También con el chat empezado: el submenú ofrece seguir con otra cuenta.
         line.click = Some(boxed(cx.listener(|view, _: &ClickEvent, window, cx| view.menu_act(Act::Open(Sub::Account), window, cx))));
@@ -699,7 +729,7 @@ impl CodeView {
             let active = self.active.clone();
             for (index, (id, name, email)) in others.into_iter().enumerate() {
                 let mut line = Line::new(("account-other", index), name.clone());
-                line.icon = Some("user");
+                line.icon = Some("icons/users.svg");
                 line.inline_sub = true;
                 line.sublabel = email.clone();
                 let id = id.clone();
@@ -716,7 +746,7 @@ impl CodeView {
         }
         for (index, (id, name, email)) in rows.iter().enumerate() {
             let mut line = Line::new(("account", index + 1), name.clone());
-            line.icon = Some("user");
+            line.icon = Some("icons/users.svg");
             line.radio = Some(current.as_ref() == Some(id));
             line.inline_sub = true;
             line.sublabel = email.clone();
