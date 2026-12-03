@@ -801,14 +801,17 @@ impl CodeView {
         steer: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let turn_known = self.acp.codex_turn(key).is_some();
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
             return false;
         };
         chat.unread = false;
         // «Dirigir» desde el celular entra en el turno en curso, como Alt+Enter; donde no se
-        // puede (un agente ACP), queda en la cola.
-        if chat.busy && !(steer && chat.can_steer()) {
+        // puede (un agente ACP sin turno dirigible), queda en la cola.
+        if chat.busy && !(steer && chat.can_steer(turn_known)) {
             chat.enqueue(text, images, thumbs);
+        } else if steer && chat.busy && chat.acp == Some("codex") {
+            self.dispatch_steer(key.to_string(), text, images, thumbs, cx);
         } else {
             self.dispatch_message(key.to_string(), text, images, thumbs, cx);
         }

@@ -2119,6 +2119,13 @@ impl CodeView {
                     cx.notify();
                     return;
                 };
+                // Codex no pudo dirigir el mensaje al turno en curso: a la cola (sale
+                // solo al terminar) o ya, si el turno terminó. Sin perderse.
+                if event == "steer_failed" {
+                    self.on_steer_failed(&key, &data, cx);
+                    cx.notify();
+                    return;
+                }
                 // Un subagente que recibe su sesión queda anotado bajo la de su padre: así la
                 // barra sigue sin mostrarlo suelto después de reiniciar la pill.
                 if event == "session" {
@@ -4221,15 +4228,20 @@ impl CodeView {
         // Con un turno en curso, el mensaje queda en la cola local y sale solo al
         // terminar, sin pisar lo que Claude está haciendo; su chip ofrece «Enviar
         // ahora» (interrumpe), «Dirigir» o quitarlo. Con el ajuste «Dirigir» (o Alt+Enter),
-        // va directo al turno en curso, sin detenerlo.
+        // va directo al turno en curso, sin detenerlo. En Codex entra con `turn/steer`
+        // (su burbuja llega con el eco); si no entra, cae a la cola sin perderse.
         let busy = self.chats.iter().any(|c| c.key == key && c.busy);
         if busy {
             let steer = self.chats.iter().find(|c| c.key == key).is_some_and(|chat| {
                 let wants = self.configs.get(chat.workspace).follow_up_steer != alternate;
-                wants && chat.can_steer()
+                wants && chat.can_steer(self.acp.codex_turn(&chat.key).is_some())
             });
             if steer {
-                self.dispatch_message(key, text, images, thumbs, cx);
+                if self.chats.iter().any(|c| c.key == key && c.acp == Some("codex")) {
+                    self.dispatch_steer(key, text, images, thumbs, cx);
+                } else {
+                    self.dispatch_message(key, text, images, thumbs, cx);
+                }
             } else if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
                 chat.enqueue(text, images, thumbs);
             }
@@ -4363,6 +4375,52 @@ impl CodeView {
             }
         });
         self.scroll_to_end(&key);
+    }
+
+    /// «Dirigir» a Codex en pleno turno: el mensaje va con `turn/steer` al turno en
+    /// curso (su burbuja llega con el eco del agente, como en Claude); si no entra,
+    /// cae a la cola sin perderse. Sin turno conocido, sale como cualquier mensaje.
+    fn dispatch_steer(&mut self, key: String, text: String, images: Vec<Value>, thumbs: Vec<std::sync::Arc<gpui::Image>>, cx: &mut Context<Self>) {
+        // `/clear` con un agente ACP lo hace Atic, también en pleno turno.
+        if chat::starts_new_session(&text) {
+            return self.dispatch_message(key, text, images, thumbs, cx);
+        }
+        let params = json!({ "key": key, "text": text, "images": images });
+        let failed_key = key.clone();
+        self.request("steer", params, cx, move |view, reply, _| {
+            // Sin sesión ya no hay a dónde dirigirlo: a la cola, sin perderse.
+            if reply.is_err() {
+                if text.trim().is_empty() && images.is_empty() {
+                    return;
+                }
+                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
+                    chat.enqueue(text, images, thumbs);
+                }
+            }
+        });
+        self.scroll_to_end(&key);
+    }
+
+    /// Lo que no entró al turno de Codex con `turn/steer`: a la cola si el turno
+    /// sigue (sale solo al terminar) o ya si terminó. El turno no dirigible
+    /// (una revisión) se avisa.
+    fn on_steer_failed(&mut self, key: &str, data: &Value, cx: &mut Context<Self>) {
+        let text = data.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        let images: Vec<Value> = data.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
+        if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        let busy = self.chats.iter().any(|c| c.key == key && c.busy);
+        if busy {
+            if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+                chat.enqueue(text, images, Vec::new());
+                if data.get("notSteerable").and_then(Value::as_bool) == Some(true) {
+                    chat.notice(crate::i18n::t("pill.code.chat.notSteerable"), true);
+                }
+            }
+        } else {
+            self.dispatch_message(key.to_string(), text, images, Vec::new(), cx);
+        }
     }
 
     // --- Migrar a otro proveedor/modelo (paso 4) -------------------------------
@@ -4880,15 +4938,23 @@ impl CodeView {
     }
 
     /// «Dirigir» en un chip de la cola: el mensaje entra en el turno en curso, sin
-    /// detenerlo. Sin turno, sale como cualquier mensaje.
+    /// detenerlo. Sin turno, sale como cualquier mensaje. En Codex entra con
+    /// `turn/steer` (o sale solo al terminar, si ya no entra).
     fn steer_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(key) = self.active.clone() else {
             return;
         };
-        let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
+        let removed = self.chats.iter_mut().find(|c| c.key == key).and_then(|chat| chat.remove_queued(id));
+        let Some(message) = removed else {
+            cx.notify();
             return;
         };
-        if let Some(message) = chat.remove_queued(id) {
+        let codex = self.chats.iter().find(|c| c.key == key).is_some_and(|chat| {
+            chat.acp == Some("codex") && chat.can_steer(self.acp.codex_turn(&key).is_some())
+        });
+        if codex {
+            self.dispatch_steer(key, message.text, message.images, message.thumbs, cx);
+        } else {
             self.dispatch_message(key, message.text, message.images, message.thumbs, cx);
         }
         cx.notify();

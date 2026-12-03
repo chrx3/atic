@@ -3282,14 +3282,28 @@ impl CodeView {
     /// dentro del turno en curso si se puede, a la cola si no, o como turno nuevo
     /// (que retoma la sesión si estaba cerrada).
     fn wake_parent(&mut self, parent: &str, message: String, cx: &mut Context<Self>) {
-        let Some(chat) = self.chats.iter_mut().find(|c| c.key == parent) else {
-            return;
-        };
-        if chat.busy && !chat.can_steer() {
-            chat.enqueue(message, Vec::new(), Vec::new());
-            return;
+        let turn_known = self.acp.codex_turn(parent).is_some();
+        let action = self.chats.iter().find(|c| c.key == parent).map(|chat| {
+            if chat.busy && !chat.can_steer(turn_known) {
+                0
+            } else if chat.busy && chat.acp == Some("codex") {
+                1
+            } else {
+                2
+            }
+        });
+        match action {
+            // Con turno en curso que no se puede dirigir: a la cola.
+            Some(0) => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.key == parent) {
+                    chat.enqueue(message, Vec::new(), Vec::new());
+                }
+            }
+            // Codex con turno dirigible: dentro del turno en curso.
+            Some(1) => self.dispatch_steer(parent.to_string(), message, Vec::new(), Vec::new(), cx),
+            Some(_) => self.dispatch_message(parent.to_string(), message, Vec::new(), Vec::new(), cx),
+            None => {}
         }
-        self.dispatch_message(parent.to_string(), message, Vec::new(), Vec::new(), cx);
     }
 
     /// Un hijo pide un permiso: lo saben quienes esperan su resultado. El usuario lo ve en

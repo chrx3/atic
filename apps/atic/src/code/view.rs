@@ -3647,7 +3647,7 @@ impl CodeView {
         let queued_row: Option<AnyElement> = if let Some(chat) = self.active_chat() {
             let key = chat.key.clone();
             let chat_busy = chat.busy;
-            let can_steer = chat.can_steer();
+            let can_steer = chat.can_steer(self.acp.codex_turn(&chat.key).is_some());
             let list: Vec<(u64, String)> = chat.queued.iter().map(|m| (m.id, super::chat::queued_label(&m.text))).collect();
             if list.is_empty() {
                 None

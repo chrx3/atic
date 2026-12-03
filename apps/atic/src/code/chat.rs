@@ -1616,10 +1616,11 @@ impl Chat {
         }
     }
 
-    /// ¿Se puede mandar un mensaje dentro del turno en curso? Solo en Claude, con la sesión
-    /// abierta: los agentes ACP no aceptan mensajes a mitad de un turno.
-    pub fn can_steer(&self) -> bool {
-        self.live && self.acp.is_none()
+    /// ¿Se puede mandar un mensaje dentro del turno en curso? En Claude, con la sesión
+    /// abierta; en Codex, con un turno activo cuyo id se conoce (entra con `turn/steer`).
+    /// Los demás agentes ACP no aceptan mensajes a mitad de un turno.
+    pub fn can_steer(&self, codex_turn: bool) -> bool {
+        self.live && (self.acp.is_none() || (self.acp == Some("codex") && codex_turn))
     }
 
     /// Encola un mensaje para mandarlo apenas termine el turno en curso.
@@ -3499,6 +3500,27 @@ mod tests {
         child.delegation = super::super::delegate::Delegation::from_tag(&json!({ "parent": parent, "root": parent, "depth": 1, "backend": "claude" }));
         child.busy = busy;
         child
+    }
+
+    #[test]
+    fn dirigir_solo_con_claude_o_con_turno_de_codex() {
+        let mut claude = chat();
+        claude.live = true;
+        assert!(claude.can_steer(false), "Claude dirige con la sesión abierta");
+        claude.live = false;
+        assert!(!claude.can_steer(false));
+        let mut codex = chat();
+        codex.live = true;
+        codex.acp = Some("codex");
+        assert!(codex.can_steer(true), "Codex dirige con turno conocido");
+        assert!(!codex.can_steer(false), "Codex sin turno va a la cola");
+        codex.live = false;
+        assert!(!codex.can_steer(true));
+        let mut otro = chat();
+        otro.live = true;
+        otro.acp = Some("opencode");
+        assert!(!otro.can_steer(false), "los demás agentes ACP siguen como hoy");
+        assert!(!otro.can_steer(true));
     }
 
     #[test]
