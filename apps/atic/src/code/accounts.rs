@@ -243,7 +243,6 @@ pub fn env_for_chat(provider: AccountProvider, chat_account: Option<&str>, proje
 /// Qué cuenta rige: explícita > chat > proyecto > predeterminada > de siempre.
 /// Devuelve el id (`"default"` es la implícita). Pura, sin I/O.
 pub fn resolve(provider: AccountProvider, explicit: Option<&str>, chat: Option<&str>, project: Option<&str>, accounts: &[AgentAccount]) -> Option<String> {
-    let _ = provider;
     let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(id) = clean(explicit) {
         return Some(id);
@@ -254,7 +253,7 @@ pub fn resolve(provider: AccountProvider, explicit: Option<&str>, chat: Option<&
     if let Some(id) = clean(project) {
         return Some(id);
     }
-    if let Some(def) = accounts.iter().find(|a| a.default).map(|a| a.id.clone()).filter(|id| !id.is_empty()) {
+    if let Some(def) = accounts.iter().filter(|a| a.provider == provider).find(|a| a.default).map(|a| a.id.clone()).filter(|id| !id.is_empty()) {
         return Some(def);
     }
     Some("default".to_string())
@@ -515,6 +514,64 @@ pub fn accounts_of<'a>(all: &'a [AgentAccount], provider: AccountProvider, confi
     all.iter().filter(|a| a.provider == provider).cloned().collect()
 }
 
+/// ¿Existe la cuenta `id` para el proveedor (`"default"` siempre vale)?
+/// Pura: la lista guardada más las carpetas en disco (la fase B adopta las
+/// sueltas aunque falten en la lista).
+pub fn account_known(provider: AccountProvider, id: &str, accounts: &[AgentAccount]) -> bool {
+    let id = id.trim();
+    if id.is_empty() || id == "default" {
+        return true;
+    }
+    if accounts.iter().any(|a| a.provider == provider && a.id == id) {
+        return true;
+    }
+    installed_account_dirs(provider).iter().any(|(known, _)| known == id)
+}
+
+/// Qué cuenta rige el hijo: la pedida si viene, si no la del padre cuando es
+/// el mismo proveedor, si no la del proyecto o la predeterminada. Devuelve el
+/// id (`None` es la de siempre, que no se guarda). Pura, sin I/O: quien delega
+/// valida con `account_known` antes y guarda el resultado en el hijo.
+pub fn inherit_account(
+    parent_provider: AccountProvider,
+    parent_account: Option<&str>,
+    child_provider: AccountProvider,
+    explicit: Option<&str>,
+    project: Option<&str>,
+    accounts: &[AgentAccount],
+) -> Option<String> {
+    let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(id) = clean(explicit) {
+        return (id != "default").then_some(id);
+    }
+    if child_provider == parent_provider {
+        return clean(parent_account).filter(|id| id != "default");
+    }
+    match resolve(child_provider, None, None, project, accounts).as_deref() {
+        Some("default") | None => None,
+        Some(id) => Some(id.to_string()),
+    }
+}
+
+/// El correo que se sabe de una cuenta sin correr nada lento: Codex lo trae en
+/// su `auth.json` y agy en su blob guardado (o en el activo, si es la de
+/// siempre). Claude pide `claude auth status`: lo pone la UI, aquí `None`.
+pub fn account_email(provider: AccountProvider, account: &AgentAccount) -> Option<String> {
+    match provider {
+        AccountProvider::Claude => None,
+        AccountProvider::Codex => {
+            let id = account.id.as_str();
+            let home = account.dir.clone().or_else(|| (id != "default").then(|| account_dir(provider, id)).flatten())?;
+            let text = std::fs::read_to_string(codex_auth_path(&home)).ok()?;
+            parse_codex_identity(&text)?.email
+        }
+        AccountProvider::Agy => {
+            let id = (account.id.as_str() != "default").then(|| account.id.as_str());
+            agy_blob_for(id).as_deref().and_then(parse_agy_email)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +667,45 @@ mod tests {
         assert!(can_switch_agy(&["pill", "node"]));
         assert!(can_switch_agy(&[]));
         assert_eq!(agy_saved_item("Trabajo Uno"), "atic:agy:trabajo-uno");
+    }
+
+    #[test]
+    fn el_hijo_hereda_la_del_padre_con_el_mismo_proveedor() {
+        use AccountProvider::{Agy, Claude, Codex};
+        let accounts = vec![AgentAccount { provider: Claude, id: "b".into(), name: "B".into(), dir: None, default: true, share: vec![] }];
+        // Pedida gana siempre (y "default" es la de siempre: no se guarda).
+        assert_eq!(inherit_account(Claude, Some("a"), Claude, Some("x"), None, &accounts).as_deref(), Some("x"));
+        assert_eq!(inherit_account(Claude, Some("a"), Claude, Some("default"), None, &accounts), None);
+        // Mismo proveedor: la del padre, aunque el proyecto diga otra.
+        assert_eq!(inherit_account(Claude, Some("a"), Claude, None, Some("b"), &accounts).as_deref(), Some("a"));
+        assert_eq!(inherit_account(Claude, None, Claude, None, Some("b"), &accounts), None);
+        // Otro proveedor: la del proyecto o la predeterminada, nunca la del padre.
+        assert_eq!(inherit_account(Claude, Some("a"), Codex, None, Some("c"), &accounts).as_deref(), Some("c"));
+        assert_eq!(inherit_account(Agy, Some("a"), Claude, None, None, &accounts).as_deref(), Some("b"));
+        assert_eq!(inherit_account(Claude, Some("a"), Agy, None, None, &accounts), None);
+    }
+
+    #[test]
+    fn la_cuenta_pedida_vale_si_es_la_de_siempre_o_esta_guardada() {
+        let accounts = vec![AgentAccount { provider: AccountProvider::Claude, id: "t".into(), name: "T".into(), dir: None, default: false, share: vec![] }];
+        assert!(account_known(AccountProvider::Claude, "default", &accounts));
+        assert!(account_known(AccountProvider::Claude, "t", &accounts));
+        // De otro proveedor no vale para este.
+        assert!(!account_known(AccountProvider::Codex, "t", &accounts));
+        assert!(!account_known(AccountProvider::Claude, "otra", &accounts));
+    }
+
+    #[test]
+    fn el_correo_de_codex_sale_de_su_auth_json() {
+        let root = std::env::temp_dir().join(format!("pill-accounts-correo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("codex-t1");
+        std::fs::create_dir_all(&home).unwrap();
+        let jwt = jwt_con(json!({ "email": "codex-t1@example.com", "https://api.openai.com/auth": { "chatgpt_plan_type": "plus" } }));
+        std::fs::write(codex_auth_path(&home), json!({ "tokens": { "id_token": jwt } }).to_string()).unwrap();
+        let account = AgentAccount { provider: AccountProvider::Codex, id: "t1".into(), name: "T1".into(), dir: Some(home), default: false, share: vec![] };
+        assert_eq!(account_email(AccountProvider::Codex, &account).as_deref(), Some("codex-t1@example.com"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

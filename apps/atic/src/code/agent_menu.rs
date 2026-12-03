@@ -30,6 +30,9 @@ pub(super) const TABS: [(&str, &str); 6] =
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sub {
     Model,
+    /// La cuenta del proveedor multicuenta (Claude, Codex, agy), para el chat nuevo;
+    /// con el chat empezado, seguir con otra cuenta.
+    Account,
     Permission,
     Output,
     Mcp,
@@ -47,6 +50,7 @@ impl Sub {
     pub(super) fn title(self) -> &'static str {
         match self {
             Sub::Model => crate::i18n::t("pill.code.agentMenu.model"),
+            Sub::Account => crate::i18n::t("pill.code.account.title"),
             Sub::Permission => crate::i18n::t("pill.code.agentMenu.permissions"),
             Sub::Output => crate::i18n::t("pill.code.agentMenu.outputStyle"),
             Sub::Mcp => crate::i18n::t("pill.code.agentMenu.mcpServers"),
@@ -557,6 +561,15 @@ impl CodeView {
                 Some(path) => svg().path(path).size(px(18.)).flex_none().text_color(color).into_any_element(),
                 None => Icon::new("cpu").size(px(18.)).color(color).into_any_element(),
             };
+            // Con el proveedor elegido, la cuenta que rige si no es la de siempre.
+            let name: SharedString = if selected {
+                match self.current_account_name() {
+                    Some(account) => format!("{name} · {account}").into(),
+                    None => name.into(),
+                }
+            } else {
+                name.into()
+            };
             let segment = div()
                 .id(("agent-segment", index))
                 .h(px(40.))
@@ -571,7 +584,7 @@ impl CodeView {
                 .when(selected, |el| el.bg(theme.primary_container))
                 .when(locked || issue.is_some(), |el| el.opacity(0.45))
                 .child(logo)
-                .when(selected, |el| el.child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(name)));
+                .when(selected, |el| el.child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(name.clone())));
             let segment = if locked {
                 segment.tooltip(Tooltip::text(crate::i18n::t("pill.code.agentMenu.fixedInChat")))
             } else if selected {
@@ -641,6 +654,103 @@ impl CodeView {
                 .child(div().flex().items_center().gap(px(6.)).px(px(4.)).pb(px(4.)).text_size(px(12.)).text_color(muted).child(Icon::new("lock").size(px(14.)).color(muted)).child(crate::i18n::t("pill.code.agentMenu.fixedInChat")));
         }
         group
+    }
+
+    /// La fila «Cuenta» del submenú del proveedor (`None` si tiene una sola):
+    /// con el chat empezado muestra la que fijó; si no, la que rige ahora.
+    fn account_menu_line(&self, cx: &mut Context<Self>) -> Option<Entry> {
+        let provider = super::accounts::AccountProvider::from_cli(self.current_agent());
+        if self.saved_accounts(provider).is_empty() {
+            return None;
+        }
+        let name = self.current_account_name().unwrap_or_else(|| crate::i18n::t("pill.code.account.implicitName").to_string());
+        let mut line = Line::new(("account", 0), crate::i18n::t("pill.code.account.title").to_string());
+        line.icon = Some("user");
+        line.sublabel = Some(name);
+        // También con el chat empezado: el submenú ofrece seguir con otra cuenta.
+        line.click = Some(boxed(cx.listener(|view, _: &ClickEvent, window, cx| view.menu_act(Act::Open(Sub::Account), window, cx))));
+        Some(Entry::Line(line))
+    }
+
+    /// Las filas del submenú «Cuenta»: elegir para el chat nuevo, o seguir con
+    /// otra cuenta con el chat empezado, más la predeterminada del proyecto.
+    fn account_entries(&self, out: &mut Vec<Entry>, cx: &mut Context<Self>) {
+        let provider = super::accounts::AccountProvider::from_cli(self.current_agent());
+        let saved = self.saved_accounts(provider);
+        if saved.is_empty() {
+            return;
+        }
+        let current = self.current_account().map(|(_, id)| id);
+        let fixed = self.agent_fixed();
+        let implicit = crate::i18n::t("pill.code.account.implicitName").to_string();
+        // La de siempre primero, luego las extras con su correo si se sabe.
+        let mut rows: Vec<(String, String, Option<String>)> = vec![("default".to_string(), implicit.clone(), super::accounts::account_email(provider, &super::accounts::AgentAccount::implicit()))];
+        for account in &saved {
+            let name = account.name.trim();
+            rows.push((account.id.clone(), if name.is_empty() { account.id.clone() } else { name.to_string() }, super::accounts::account_email(provider, account)));
+        }
+        if fixed {
+            // Empezado: la cuenta queda fija; se sigue con otra en un chat nuevo.
+            let others: Vec<_> = rows.iter().filter(|(id, _, _)| Some(id) != current.as_ref()).collect();
+            if others.is_empty() {
+                return;
+            }
+            out.push(Entry::Section(crate::i18n::t("pill.code.account.continueWith")));
+            let active = self.active.clone();
+            for (index, (id, name, email)) in others.into_iter().enumerate() {
+                let mut line = Line::new(("account-other", index), name.clone());
+                line.icon = Some("user");
+                line.inline_sub = true;
+                line.sublabel = email.clone();
+                let id = id.clone();
+                let from = active.clone();
+                line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    if let Some(from) = from.clone() {
+                        view.continue_with_account(&from, &id, cx);
+                    }
+                    view.close_menus(cx);
+                })));
+                out.push(Entry::Line(line));
+            }
+            return;
+        }
+        for (index, (id, name, email)) in rows.iter().enumerate() {
+            let mut line = Line::new(("account", index + 1), name.clone());
+            line.icon = Some("user");
+            line.radio = Some(current.as_ref() == Some(id));
+            line.inline_sub = true;
+            line.sublabel = email.clone();
+            let picked = id.clone();
+            line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                let id = (picked != "default").then(|| picked.clone());
+                view.choose_account(provider, id, cx);
+                view.close_menus(cx);
+            })));
+            out.push(Entry::Line(line));
+        }
+        // La predeterminada del proyecto: toca para fijar la actual o quitarla.
+        out.push(Entry::Separator);
+        let project = self.project_account(provider);
+        let project_name = project.as_ref().and_then(|id| {
+            if id == "default" {
+                Some(implicit.clone())
+            } else {
+                saved.iter().find(|a| &a.id == id).map(|a| {
+                    let name = a.name.trim();
+                    if name.is_empty() { a.id.clone() } else { name.to_string() }
+                })
+            }
+        });
+        let current_id = current.clone().unwrap_or_else(|| "default".to_string());
+        let mut line = Line::new(("account-project", 0), crate::i18n::t("pill.code.account.projectDefault").to_string());
+        line.icon = Some("folder");
+        line.trailing = Trailing::Value(project_name.unwrap_or_else(|| "—".to_string()));
+        line.sublabel = Some(crate::i18n::t("pill.code.account.projectHint").into());
+        line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.toggle_project_account(provider, &current_id, cx);
+            view.close_menus(cx);
+        })));
+        out.push(Entry::Line(line))
     }
 
     /// La pista de un nivel de esfuerzo, para los que se conocen.
@@ -1342,6 +1452,9 @@ impl CodeView {
         let mut out = Vec::new();
         match sub {
             // Un agente ACP: sus modos, con lo que hace cada uno.
+            Sub::Account => {
+                self.account_entries(&mut out, cx);
+            }
             Sub::Permission if self.current_agent().is_some() => {
                 self.acp_mode_entries(&mut out, cx);
             }
@@ -1392,6 +1505,11 @@ impl CodeView {
                     }
                     if !choices.is_empty() {
                         out.push(Entry::Choice(choices));
+                    }
+                    // La cuenta del proveedor, si tiene más de una (fase B2).
+                    if let Some(entry) = self.account_menu_line(cx) {
+                        out.push(Entry::Separator);
+                        out.push(entry);
                     }
                     out.push(Entry::Separator);
                 }

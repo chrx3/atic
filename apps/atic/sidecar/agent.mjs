@@ -64,6 +64,29 @@ function setPath({ path, claude } = {}) {
   if (typeof claude === "string" && claude) CLAUDE = claude;
   return { ok: true };
 }
+
+// Corre `fn` con `CLAUDE_CONFIG_DIR` apuntando a la carpeta de la cuenta (`dir`)
+// y lo devuelve como estaba. El SDK lee la carpeta del proceso, así que sin esto
+// el listado y la lectura siempre saldrían de la cuenta de siempre. En serie
+// (candado): dos llamadas con distinta cuenta a la vez pisarían el env global.
+let configDirLock = Promise.resolve();
+export function withConfigDir(dir, fn) {
+  if (typeof dir !== "string" || !dir) return fn();
+  const run = configDirLock.then(async () => {
+    const key = "CLAUDE_CONFIG_DIR";
+    const prev = process.env[key];
+    const had = Object.hasOwn(process.env, key);
+    process.env[key] = dir;
+    try {
+      return await fn();
+    } finally {
+      if (had) process.env[key] = prev;
+      else delete process.env[key];
+    }
+  });
+  configDirLock = run.catch(() => {});
+  return run;
+}
 const sessions = new Map(); // key → Session
 
 const DAEMON = process.argv.includes("--daemon");
@@ -919,20 +942,51 @@ const methods = {
   remoteControl: ({ key, enabled, name }) => setRemoteControl(need(key), enabled, name),
   stopTask: ({ key, taskId }) => need(key).q.stopTask(taskId),
   backgroundTasks: ({ key, toolUseId }) => need(key).q.backgroundTasks(toolUseId),
-  listSessions: async ({ dir, limit, configDir }) => {
+  listSessions: async ({ dir, limit, configDir, configDirs, codexHomes }) => {
+    // Las sesiones de todas las cuentas de Claude: el SDK lee `CLAUDE_CONFIG_DIR`
+    // del proceso, así que se lista una carpeta cada vez (en serie, por el candado).
+    const claudeDirs = Array.isArray(configDirs) && configDirs.length ? configDirs : [typeof configDir === "string" && configDir ? configDir : null];
+    const seen = new Map();
+    for (const cfg of claudeDirs) {
+      try {
+        const list = await withConfigDir(cfg, () => listSessions({ dir, limit }));
+        await withLastActivity(list, dir, typeof cfg === "string" && cfg ? cfg : configDir);
+        for (const s of list) {
+          if (seen.has(s.sessionId)) continue;
+          if (typeof cfg === "string" && cfg) s.configDir = cfg;
+          seen.set(s.sessionId, s);
+        }
+      } catch {
+        /* una cuenta sin carpeta o ilegible no quita las demás */
+      }
+    }
     // Las de Codex se suman a las de Claude; si no se pueden leer, quedan solo las de Claude.
-    const [claude, codex] = await Promise.all([listSessions({ dir, limit }).then((list) => withLastActivity(list, dir, configDir)), listCodexSessions({ dir, limit }).catch(() => [])]);
-    const all = [...claude, ...codex].sort((a, b) => b.lastModified - a.lastModified);
+    const homes = Array.isArray(codexHomes) && codexHomes.length ? codexHomes : [null];
+    const codexLists = await Promise.all(
+      homes.map((home) =>
+        (typeof home === "string" && home ? listCodexSessions({ dir, limit, root: join(home, "sessions") }) : listCodexSessions({ dir, limit })).catch(() => []),
+      ),
+    );
+    const all = [...seen.values(), ...codexLists.flat()].sort((a, b) => b.lastModified - a.lastModified);
     return limit ? all.slice(0, limit) : all;
   },
-  deleteSession: ({ sessionId, dir, agent }) => (agent === "codex" ? deleteCodexSession({ sessionId }) : deleteSession(sessionId, { dir })),
-  sessionMessages: ({ sessionId, dir, agent }) => (agent === "codex" ? codexSessionMessages({ sessionId }) : getSessionMessages(sessionId, { dir })),
+  deleteSession: ({ sessionId, dir, agent, configDir, codexHome }) =>
+    agent === "codex"
+      ? deleteCodexSession({ sessionId, root: typeof codexHome === "string" && codexHome ? join(codexHome, "sessions") : undefined })
+      : withConfigDir(configDir, () => deleteSession(sessionId, { dir })),
+  sessionMessages: ({ sessionId, dir, agent, configDir, codexHome }) =>
+    agent === "codex"
+      ? codexSessionMessages({ sessionId, root: typeof codexHome === "string" && codexHome ? join(codexHome, "sessions") : undefined })
+      : withConfigDir(configDir, () => getSessionMessages(sessionId, { dir })),
   // Con el título generado (`aiTitle`), que `getSessionInfo` no separa del primer mensaje.
   sessionInfo: async ({ sessionId, dir, configDir }) => {
-    const [info, aiTitle] = await Promise.all([getSessionInfo(sessionId, { dir }), aiTitleOf(join(projectDir(dir, configDir), `${sessionId}.jsonl`), true)]);
-    return info ? { ...info, aiTitle } : info;
+    const [info, aiTitle] = await Promise.all([
+      withConfigDir(configDir, () => getSessionInfo(sessionId, { dir })),
+      aiTitleOf(join(projectDir(dir, configDir), `${sessionId}.jsonl`), true),
+    ]);
+    return info ? { ...info, aiTitle, ...(typeof configDir === "string" && configDir ? { configDir } : null) } : info;
   },
-  renameSession: ({ sessionId, title, dir }) => renameSession(sessionId, title, { dir }),
+  renameSession: ({ sessionId, title, dir, configDir }) => withConfigDir(configDir, () => renameSession(sessionId, title, { dir })),
   sessionSettings: ({ sessionId, dir, configDir }) => lastSettings(join(projectDir(dir, configDir), `${sessionId}.jsonl`)),
   claudeInfo: () => claudeInfo(),
   claudeUpdate: () => claudeUpdate(),

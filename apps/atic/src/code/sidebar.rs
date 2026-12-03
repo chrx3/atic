@@ -3417,6 +3417,7 @@ mod subagent_tests {
             depth: 1,
             role: None,
             backend: "codex".into(),
+            account: None,
             permission_mode: None,
             external: false,
             started: std::time::Instant::now(),

@@ -874,8 +874,7 @@ impl Configs {
 
     /// La cuenta predeterminada de un proveedor, si se marcó una.
     pub fn default_account(&self, provider: super::accounts::AccountProvider) -> Option<String> {
-        let _ = provider;
-        self.accounts.iter().find(|a| a.default).map(|a| a.id.clone())
+        self.accounts.iter().filter(|a| a.provider == provider && a.default).map(|a| a.id.clone()).find(|id| !id.is_empty())
     }
 
     /// La cuenta con que se abrió una sesión (para retomarla con la misma).
@@ -1335,6 +1334,16 @@ mod tests {
         configs.permission_mode = Some("bypassPermissions".into());
         assert_eq!(configs.get(1).permission_mode, "bypassPermissions");
         assert_eq!(configs.get(7).permission_mode, "bypassPermissions");
+    }
+
+    #[test]
+    fn la_predeterminada_es_por_proveedor() {
+        use crate::code::accounts::{AccountProvider, AgentAccount};
+        let cuenta = |provider: AccountProvider, id: &str, default: bool| AgentAccount { provider, id: id.into(), name: id.into(), dir: None, default, share: vec![] };
+        let configs = Configs { accounts: vec![cuenta(AccountProvider::Claude, "a", false), cuenta(AccountProvider::Codex, "b", true)], ..Default::default() };
+        assert_eq!(configs.default_account(AccountProvider::Claude), None);
+        assert_eq!(configs.default_account(AccountProvider::Codex).as_deref(), Some("b"));
+        assert_eq!(configs.accounts_for(AccountProvider::Claude).iter().map(|a| a.id.clone()).collect::<Vec<_>>(), vec!["a"]);
     }
 
     #[test]

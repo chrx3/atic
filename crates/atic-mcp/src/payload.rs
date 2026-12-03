@@ -129,6 +129,11 @@ pub struct SpawnRequest {
     /// `manual` (por defecto) o `auto`: fusionar al pedirlo o al terminar el grupo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrate: Option<String>,
+    /// Id de la cuenta del proveedor (`accounts` de `atic_list_agents`); sin
+    /// valor, la del padre si es el mismo proveedor, si no la del proyecto o
+    /// la predeterminada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default)]
@@ -200,6 +205,11 @@ pub struct DelegateRequest {
     pub root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Id de la cuenta del proveedor (`accounts` de `atic_list_agents`); sin
+    /// valor, la del padre si es el mismo proveedor, si no la del proyecto o
+    /// la predeterminada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_s: Option<u64>,
 }
@@ -455,6 +465,7 @@ mod tests {
             depth: 0,
             root: None,
             host: None,
+            account: None,
             wait_s: None,
         };
         let v = serde_json::to_value(&pedido).unwrap();
@@ -481,12 +492,26 @@ mod tests {
             depth: 0,
             root: None,
             host: None,
+            account: None,
         };
         let v = serde_json::to_value(&apertura).unwrap();
         assert_eq!(v["isolation"], "shared");
         assert_eq!(v["integrate"], "manual");
         assert!(v.get("owns").is_none());
         assert_eq!(serde_json::from_value::<SpawnRequest>(v).unwrap(), apertura);
+    }
+
+    #[test]
+    fn la_cuenta_viaja_solo_si_se_pide() {
+        let pedido: DelegateRequest = serde_json::from_value(serde_json::json!({ "text": "hola" })).unwrap();
+        assert!(pedido.account.is_none());
+        let pedido: DelegateRequest = serde_json::from_value(serde_json::json!({ "text": "hola", "account": "trabajo" })).unwrap();
+        assert_eq!(pedido.account.as_deref(), Some("trabajo"));
+        let v = serde_json::to_value(&pedido).unwrap();
+        assert_eq!(v["account"], "trabajo");
+        let apertura: SpawnRequest = serde_json::from_value(serde_json::json!({ "backend": "codex", "account": "t" })).unwrap();
+        assert_eq!(apertura.account.as_deref(), Some("t"));
+        assert!(serde_json::to_value(&SpawnRequest { account: None, ..apertura }).unwrap().get("account").is_none());
     }
 
     #[test]

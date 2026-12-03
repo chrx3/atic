@@ -258,6 +258,8 @@ pub struct Delegation {
     pub role: Option<String>,
     /// `claude`, `codex`, `cursor`, `opencode`, `grok` o `antigravity`.
     pub backend: String,
+    /// La cuenta del proveedor con que trabaja (`None` es la de siempre).
+    pub account: Option<String>,
     /// El modo de permisos de un hijo Claude (con techo en el del padre). El de un hijo ACP
     /// va en su `acp_cfg`, con el mismo techo.
     pub permission_mode: Option<String>,
@@ -295,6 +297,7 @@ impl Delegation {
             depth: self.depth,
             role: self.role.clone(),
             backend: self.backend.clone(),
+            account: self.account.clone(),
             permission_mode: self.permission_mode.clone(),
             external: self.external,
             wake: self.wake,
@@ -317,6 +320,7 @@ impl Delegation {
             depth: tag.depth,
             role: tag.role,
             backend: tag.backend,
+            account: tag.account,
             permission_mode: tag.permission_mode,
             external: tag.external,
             started: Instant::now().checked_sub(elapsed).unwrap_or_else(Instant::now),
@@ -340,6 +344,9 @@ struct DelegationTag {
     #[serde(default)]
     role: Option<String>,
     backend: String,
+    /// La cuenta del proveedor (`None` es la de siempre; los tags viejos no la traen).
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     permission_mode: Option<String>,
     #[serde(default)]
@@ -1216,6 +1223,9 @@ struct DelegateBody {
     keep: Option<bool>,
     /// Integración pedida (`manual` o `auto`); la fusión es de otra fase.
     integrate: Option<String>,
+    /// Id de la cuenta del proveedor (fase B2): sin valor, la del padre si es
+    /// el mismo proveedor, si no la del proyecto o la predeterminada.
+    account: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1451,6 +1461,29 @@ impl CodeView {
         self.show_toast_for(tf("pill.code.worktree.orphans", &[("n", &orphans.len().to_string())]), 7000, cx);
     }
 
+    /// Las cuentas de un proveedor multicuenta para `atic_list_agents`: la de
+    /// siempre primero y luego las extras, con su correo cuando se sabe sin
+    /// correr nada (Codex lo trae en su `auth.json`, agy en el llavero).
+    fn hub_account_list(&self, provider: super::accounts::AccountProvider) -> Value {
+        let implicit_default = !self.configs.accounts.iter().any(|a| a.provider == provider && a.default);
+        let mut out = vec![json!({
+            "id": "default",
+            "name": crate::i18n::t("pill.code.account.implicitName"),
+            "email": super::accounts::account_email(provider, &super::accounts::AgentAccount::implicit()),
+            "default": implicit_default,
+        })];
+        for account in self.configs.accounts_for(provider) {
+            let name = account.name.trim();
+            out.push(json!({
+                "id": account.id,
+                "name": if name.is_empty() { account.id.clone() } else { name.to_string() },
+                "email": super::accounts::account_email(provider, &account),
+                "default": account.default,
+            }));
+        }
+        Value::Array(out)
+    }
+
     fn hub_agents(&self) -> Value {
         let mut claude = json!({
             "id": "claude",
@@ -1461,10 +1494,16 @@ impl CodeView {
         if let Some(setup) = self.setup {
             claude["signedIn"] = json!(setup.signed_in);
         }
+        if let Some(provider) = super::accounts::AccountProvider::parse("claude") {
+            claude["accounts"] = self.hub_account_list(provider);
+        }
         let mut agents = vec![claude];
         for agent in &acp::AGENTS {
             let id = backend_of(Some(agent.cli));
             let mut entry = json!({ "id": id, "name": agent.name, "available": self.acp_installed.contains(&agent.cli), "blurb": blurb(id) });
+            if let Some(provider) = super::accounts::AccountProvider::parse(id) {
+                entry["accounts"] = self.hub_account_list(provider);
+            }
             // Con qué cuentas responde: el orquestador elige el modelo según esto.
             if agent.cli == "opencode" {
                 entry["subscriptions"] = super::subscriptions::to_json(&super::subscriptions::opencode());
@@ -1715,6 +1754,8 @@ impl CodeView {
         };
         let external = parent.is_none();
         let parent_session = parent.and_then(|chat| chat.session_id.clone());
+        let parent_account = parent.and_then(|chat| chat.account.clone());
+        let parent_provider = super::accounts::AccountProvider::from_cli(parent_cli);
         // El aislamiento pedido, validado antes de mirar agentes o modelos.
         let opts = parse_isolate_opts(request)?;
         if depth >= MAX_DEPTH {
@@ -1896,9 +1937,41 @@ impl CodeView {
             },
             _ => None,
         };
+        // La cuenta del hijo (fase B2): la pedida si existe para su proveedor, si no
+        // la del padre con el mismo proveedor, si no la del proyecto o la
+        // predeterminada. agy solo usa su cuenta activa: pedir otra es un error claro.
+        let child_provider = super::accounts::AccountProvider::from_cli(cli);
+        let project_account = self.configs.get(workspace).accounts.get(child_provider.id()).cloned();
+        let explicit = request.account.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        if let Some(id) = explicit.filter(|id| *id != "default") {
+            if !super::accounts::account_known(child_provider, id, &self.configs.accounts) {
+                let mut known = vec!["default".to_string()];
+                known.extend(self.configs.accounts_for(child_provider).iter().map(|a| a.id.clone()));
+                return Err(bad_request(format!("la cuenta «{id}» no existe para {}: usa una de: {}", backend_of(cli), known.join(", "))));
+            }
+        }
+        let account = super::accounts::inherit_account(parent_provider, parent_account.as_deref(), child_provider, explicit, project_account.as_deref(), &self.configs.accounts);
+        if child_provider == super::accounts::AccountProvider::Agy {
+            if let Some(id) = account.as_deref() {
+                if super::accounts::agy_has_live_processes() {
+                    return Err(bad_request("hay un agy abierto: ciérralo antes de delegar con otra cuenta".to_string()));
+                }
+                match super::accounts::agy_blob_for(Some(id)) {
+                    None => {
+                        return Err(bad_request(format!("la cuenta «{id}» de agy no tiene sesión guardada: actívala en Ajustes → Agentes antes de delegar con ella")));
+                    }
+                    Some(saved) => {
+                        if super::accounts::agy_blob_for(None).as_deref() != Some(saved.as_str()) {
+                            return Err(bad_request(format!("la cuenta «{id}» de agy no está activa en este Mac: actívala en Ajustes → Agentes antes de delegar con ella")));
+                        }
+                    }
+                }
+            }
+        }
         let key = key.unwrap_or_else(|| self.new_key());
         let mut chat = Chat::new(key.clone(), workspace, cwd);
         chat.acp = cli;
+        chat.account = account.clone();
         match cli {
             None => {
                 chat.want_model = model;
@@ -2007,6 +2080,7 @@ impl CodeView {
             depth: (depth + 1) as u8,
             role: request.role.clone(),
             backend: backend_of(cli).to_string(),
+            account,
             permission_mode,
             external,
             started: Instant::now(),
@@ -3026,6 +3100,7 @@ impl CodeView {
             base: None,
             keep: Some(false),
             integrate: None,
+            account: None,
         };
         let (clave, en_cola, _) = self.create_child(&pedido, caller, true).ok()?;
         let texto = self.child_start_text(&clave, Some("implementation"), &texto);
@@ -3507,6 +3582,44 @@ mod tests {
     }
 
     #[test]
+    fn el_pedido_trae_la_cuenta_solo_si_se_dice() {
+        let pedido: DelegateBody = serde_json::from_value(serde_json::json!({ "text": "hola" })).unwrap();
+        assert!(pedido.account.is_none());
+        let pedido: DelegateBody = serde_json::from_value(serde_json::json!({ "text": "hola", "account": "trabajo" })).unwrap();
+        assert_eq!(pedido.account.as_deref(), Some("trabajo"));
+    }
+
+    #[test]
+    fn la_cuenta_del_hijo_viaja_en_su_tag() {
+        let tag = DelegationTag {
+            parent: "p".into(),
+            parent_session: None,
+            root: "r".into(),
+            depth: 1,
+            role: None,
+            backend: "claude".into(),
+            account: Some("trabajo".into()),
+            permission_mode: None,
+            external: false,
+            wake: false,
+            started_ms: 0,
+            last: None,
+            owns: Vec::new(),
+            worktree: None,
+        };
+        let value = serde_json::to_value(&tag).unwrap();
+        assert_eq!(value["account"], "trabajo");
+        let back: DelegationTag = serde_json::from_value(value).unwrap();
+        assert_eq!(back, tag);
+        // Un tag viejo, sin cuenta: es la de siempre.
+        let old: DelegationTag = serde_json::from_value(serde_json::json!({
+            "parent": "p", "root": "r", "depth": 1, "backend": "claude", "started_ms": 0
+        }))
+        .unwrap();
+        assert!(old.account.is_none());
+    }
+
+    #[test]
     fn las_instrucciones_de_sistema_se_juntan() {
         assert_eq!(join_prompts(&[]), None);
         assert_eq!(join_prompts(&["".into(), "  ".into()]), None);
@@ -3547,6 +3660,7 @@ mod tests {
             depth: 1,
             role: Some("implementation".into()),
             backend: "claude".into(),
+            account: None,
             permission_mode: None,
             external: false,
             started: Instant::now(),
@@ -4081,6 +4195,7 @@ mod tests {
             depth: 1,
             role: Some("reviewer".into()),
             backend: "opencode".into(),
+            account: None,
             permission_mode: None,
             external: false,
             started: Instant::now() - Duration::from_secs(30),
@@ -4184,6 +4299,7 @@ mod tests {
             depth: 1,
             role: Some("implementation".into()),
             backend: "claude".into(),
+            account: None,
             permission_mode: None,
             external: false,
             started: Instant::now(),
