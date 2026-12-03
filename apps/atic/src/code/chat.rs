@@ -617,6 +617,24 @@ pub fn queued_label(text: &str) -> String {
     }
 }
 
+/// Cuántos chips de la cola se ven sin abrir el resumen: con más, el pie crece
+/// sin tope y tapa el compositor (ver `view.rs` `composer_box`).
+pub const QUEUED_INLINE_MAX: usize = 2;
+/// Altura máxima de la cola abierta: unos tres chips, con su propio scroll para
+/// que el compositor y su barra de opciones sigan a la vista.
+pub const QUEUED_OPEN_MAX_H: f32 = 116.;
+
+/// Cuántos mensajes de la cola se dibujan y cuántos quedan tras el «N en cola».
+/// Abierta (`open`) o corta (uno más que el tope): todos; si no, los primeros
+/// `QUEUED_INLINE_MAX` y el resto tras el resumen.
+pub fn queued_display(total: usize, open: bool) -> (usize, usize) {
+    if open || total <= QUEUED_INLINE_MAX + 1 {
+        (total, 0)
+    } else {
+        (QUEUED_INLINE_MAX, total - QUEUED_INLINE_MAX)
+    }
+}
+
 fn split_notes(text: &str, open_tag: &str, close_tag: &str, parse: fn(&str) -> Option<TaskNote>) -> (String, Vec<TaskNote>) {
     const REMINDER_OPEN: &str = "<system-reminder>";
     const REMINDER_CLOSE: &str = "</system-reminder>";
@@ -3204,6 +3222,18 @@ mod tests {
         chat.apply("closed", &json!({}));
         assert!(chat.queued.is_empty());
         assert!(matches!(chat.items.last(), Some(Item::Notice { .. })));
+    }
+
+    #[test]
+    fn la_cola_larga_se_colapsa_en_n_en_cola() {
+        // Corta (uno más que el tope): se ve entera, sin resumen.
+        assert_eq!(queued_display(0, false), (0, 0));
+        assert_eq!(queued_display(2, false), (2, 0));
+        assert_eq!(queued_display(QUEUED_INLINE_MAX + 1, false), (QUEUED_INLINE_MAX + 1, 0));
+        // Larga: los primeros y el resto tras el «N en cola».
+        assert_eq!(queued_display(QUEUED_INLINE_MAX + 2, false), (QUEUED_INLINE_MAX, 2));
+        // Abierta: todos, con su propio scroll.
+        assert_eq!(queued_display(QUEUED_INLINE_MAX + 2, true), (QUEUED_INLINE_MAX + 2, 0));
     }
 
     #[test]

@@ -1944,6 +1944,8 @@
 "pill.code.view.push": "Push",
 "pill.code.view.pushTip": "Push to the remote (push)",
  "pill.code.view.queued": "Queued: {short}",
+ "pill.code.view.queuedMore": "{n} queued · show all",
+ "pill.code.view.queuedHide": "Hide queue",
  "pill.code.view.quote": "Quote",
  "pill.code.view.quoteTip": "Put the selection in your message as a quote",
  "pill.code.view.jumpToEnd": "Jump to end",

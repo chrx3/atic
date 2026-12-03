@@ -3641,16 +3641,24 @@ impl CodeView {
         let has_chips = !self.attachments.is_empty() || self.editor_context(cx).is_some();
         // Los mensajes escritos mientras el turno corre: salen solos al terminar (los
         // manda `flush_queue`); cada chip deja enviarlo ya (interrumpiendo) o quitarlo.
-        let queued_row: Option<AnyElement> = {
-            let chat_busy = self.active_chat().is_some_and(|chat| chat.busy);
-            let can_steer = self.active_chat().is_some_and(|chat| chat.can_steer());
-            let list: Vec<(u64, String)> = self
-                .active_chat()
-                .map(|chat| chat.queued.iter().map(|m| (m.id, super::chat::queued_label(&m.text))).collect())
-                .unwrap_or_default();
-            (!list.is_empty()).then(|| {
-                let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).pb(px(8.));
-                for (id, text) in list {
+        // Con varios en cola el pie crecía sin tope y tapaba el compositor: se ven los
+        // primeros tras el «N en cola», y abierta rueda con su propio scroll acotado a
+        // unos tres chips, así el compositor y su barra de opciones siguen a la vista.
+        let queued_row: Option<AnyElement> = if let Some(chat) = self.active_chat() {
+            let key = chat.key.clone();
+            let chat_busy = chat.busy;
+            let can_steer = chat.can_steer();
+            let list: Vec<(u64, String)> = chat.queued.iter().map(|m| (m.id, super::chat::queued_label(&m.text))).collect();
+            if list.is_empty() {
+                None
+            } else {
+                let open = self.queue_open.contains(&key);
+                let long = list.len() > super::chat::QUEUED_INLINE_MAX + 1;
+                let (visible, hidden) = super::chat::queued_display(list.len(), open);
+                let shown = if hidden > 0 { &list[..visible] } else { &list[..] };
+                let mut chips = Vec::with_capacity(shown.len());
+                for (id, text) in shown {
+                    let (id, text) = (*id, text);
                     let short: String = text.chars().take(42).collect();
                     let short = if text.chars().count() > 42 { format!("{short}…") } else { short };
                     let tip: SharedString = text.clone().into();
@@ -3660,10 +3668,78 @@ impl CodeView {
                     let steer: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>> =
                         (chat_busy && can_steer).then(|| Box::new(cx.listener(move |view, _: &ClickEvent, _, cx| view.steer_queued(id, cx))) as _);
                     let chip = queued_chip(id, label, tip, chat_busy, steer, send, remove);
-                    row = row.child(chip_in(format!("queued-in-{id}"), chip, window, cx));
+                    chips.push(chip_in(format!("queued-in-{id}"), chip, window, cx));
                 }
-                row.into_any_element()
-            })
+                let toggle = long.then(|| {
+                    let label = if open {
+                        crate::i18n::t("pill.code.view.queuedHide").to_string()
+                    } else {
+                        tf("pill.code.view.queuedMore", &[("n", &hidden)])
+                    };
+                    let toggle_key = key.clone();
+                    let on_toggle = cx.listener(move |view, _: &ClickEvent, _, cx| view.toggle_queue(toggle_key.clone(), cx));
+                    if expressive() {
+                        gpui_m3::Button::new(SharedString::from(format!("queued-toggle-{key}")), label)
+                            .text()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .on_click(on_toggle)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("queued-toggle-{key}")))
+                            .h(px(22.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(accent())
+                            .hover(|el| el.bg(hover_bg()))
+                            .tooltip(crate::hover::tip_text(SharedString::from(label.clone())))
+                            .on_click(on_toggle)
+                            .child(svg().path(if open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }).size(px(11.)).text_color(accent()))
+                            .child(label)
+                            .into_any_element()
+                    }
+                });
+                // Abierta y larga: la lista rueda con su propio scroll; si no, la columna
+                // mide lo que miden sus chips (a lo más tres filas con el resumen).
+                let body: AnyElement = if open && long {
+                    let mut scrolled = div()
+                        .id(SharedString::from(format!("queued-list-{key}")))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .max_h(px(super::chat::QUEUED_OPEN_MAX_H))
+                        .overflow_y_scroll();
+                    for chip in chips {
+                        scrolled = scrolled.child(chip);
+                    }
+                    scrolled.into_any_element()
+                } else {
+                    let mut column = div().flex().flex_col().items_start().gap(px(6.));
+                    for chip in chips {
+                        column = column.child(chip);
+                    }
+                    column.into_any_element()
+                };
+                Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .pb(px(8.))
+                        .child(body)
+                        .children(toggle)
+                        .into_any_element(),
+                )
+            }
+        } else {
+            None
         };
         if t.style == Style::Expressive {
             let composer = self.composer_m3(busy, ready, attachments, model, effort, branch, fit, pane, window, cx);
@@ -3672,6 +3748,7 @@ impl CodeView {
             } else {
                 div()
                     .w_full()
+                    .flex_none()
                     .when(super::style::chat_width() > 0., |el| el.max_w(px(super::style::chat_width())).mx_auto())
                     .px(px(side))
                     .pb(px(16.))
@@ -3775,6 +3852,7 @@ impl CodeView {
             );
         div()
             .w_full()
+            .flex_none()
             // En el inicio la columna ya la pone `hero` (`HERO_W`).
             .when(!hero, |el| el.when(super::style::chat_width() > 0., |el| el.max_w(px(super::style::chat_width())).mx_auto()).px(px(side)).pb(px(12.)))
             .flex()

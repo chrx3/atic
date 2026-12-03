@@ -854,6 +854,8 @@ pub struct CodeView {
     mention_last: overlay::Last<mention::MentionShown>,
     /// Herramientas abiertas para ver su detalle.
     expanded: HashSet<String>,
+    /// Las colas de mensajes abiertas tras su «N en cola», por conversación.
+    queue_open: HashSet<String>,
     /// Cuándo apareció cada tanda de herramientas plegable (`tools::tool_group`): una que se
     /// cierra en vivo se muestra abierta un instante y se pliega con resorte.
     group_folds: std::cell::RefCell<HashMap<String, std::time::Instant>>,
@@ -1721,6 +1723,7 @@ impl CodeView {
             mention: None,
             mention_last: Default::default(),
             expanded: HashSet::new(),
+            queue_open: HashSet::new(),
             group_folds: Default::default(),
             copied: None,
             widths: Cell::default(),
@@ -4735,6 +4738,14 @@ impl CodeView {
             None => self.sync_draft(cx),
         }
         self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Abre o cierra el «N en cola» de esa conversación.
+    fn toggle_queue(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.queue_open.remove(&key) {
+            self.queue_open.insert(key);
+        }
         cx.notify();
     }
 

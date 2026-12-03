@@ -1944,6 +1944,8 @@
 "pill.code.view.push": "Subir",
 "pill.code.view.pushTip": "Subir al remoto (push)",
  "pill.code.view.queued": "En cola: {short}",
+ "pill.code.view.queuedMore": "{n} en cola · ver todo",
+ "pill.code.view.queuedHide": "Ocultar cola",
  "pill.code.view.quote": "Citar",
  "pill.code.view.quoteTip": "Poner lo seleccionado como cita en tu mensaje",
  "pill.code.view.jumpToEnd": "Ir al final",
