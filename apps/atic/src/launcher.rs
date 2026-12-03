@@ -324,23 +324,29 @@ fn workspace_folders() -> Vec<PathBuf> {
 /// hasta dar con un `"cwd"`. Del proyecto usado hace menos al más viejo.
 fn claude_folders() -> Vec<PathBuf> {
     use std::io::{BufRead, BufReader, Read};
-    let Some(root) = crate::paths::home().map(|h| h.join(".claude").join("projects")) else {
-        return Vec::new();
-    };
-    let Ok(projects) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut newest: Vec<(SystemTime, PathBuf)> = projects
-        .flatten()
-        .filter_map(|project| {
-            std::fs::read_dir(project.path())
-                .ok()?
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                .max_by_key(|(at, _)| *at)
-        })
-        .collect();
+    let mut roots = Vec::new();
+    if let Some(root) = crate::paths::home().map(|h| h.join(".claude").join("projects")) {
+        roots.push(root);
+    }
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Claude) {
+        roots.push(dir.join("projects"));
+    }
+    let mut newest: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for root in roots {
+        let Ok(projects) = std::fs::read_dir(root) else {
+            continue;
+        };
+        newest.extend(projects
+            .flatten()
+            .filter_map(|project| {
+                std::fs::read_dir(project.path())
+                    .ok()?
+                    .flatten()
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
+                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                    .max_by_key(|(at, _)| *at)
+            }));
+    }
     newest.sort_by(|a, b| b.0.cmp(&a.0));
     newest
         .into_iter()

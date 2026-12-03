@@ -1075,6 +1075,10 @@ pub struct Chat {
     /// Code). Mientras siga siendo ese, el generado lo puede reemplazar; uno que puso el
     /// usuario o quien la delegó, no.
     auto_title: Option<String>,
+    /// La cuenta del proveedor con que se abrió (`None` es la de siempre).
+    /// Fija al empezar el chat (fase B le pone selector); se persiste en el
+    /// tag y en `session_accounts` al recibir la sesión.
+    pub account: Option<String>,
 }
 
 /// Los comandos con que Claude Code empieza una sesión nueva (`/clear` y sus alias).
@@ -1492,6 +1496,7 @@ impl Chat {
             rename_pending: false,
             suggestion: None,
             auto_title: None,
+            account: None,
         }
     }
 

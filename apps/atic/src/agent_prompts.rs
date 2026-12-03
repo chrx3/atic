@@ -55,9 +55,15 @@ fn cli_of(agent: &str) -> Option<Cli> {
 /// `None` si ese CLI no tiene hooks (la consola se abre igual, sin permisos en
 /// la bandeja).
 pub fn prepare(agent: &str, line: &str) -> Option<(String, String)> {
+    prepare_in(agent, line, None)
+}
+
+/// Lo mismo, con la carpeta de la cuenta para los hooks de Codex (fase A: el
+/// perfil `atic-pill` se escribe en ese `CODEX_HOME`, no en el de siempre).
+pub fn prepare_in(agent: &str, line: &str, codex_home: Option<&std::path::Path>) -> Option<(String, String)> {
     let line = match cli_of(agent)? {
         Cli::Claude => hooks::with_claude_hooks(line, Sink::PerConsole),
-        Cli::Codex => hooks::with_codex_hooks(line, Sink::PerConsole),
+        Cli::Codex => hooks::with_codex_hooks_in(line, Sink::PerConsole, codex_home),
         _ => return None,
     };
     let nanos = std::time::SystemTime::now()

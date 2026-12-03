@@ -539,23 +539,22 @@ pub fn resume_from_phone(cx: &mut App, workspace: u64, session: String, title: S
 /// celular cuando la ventana está cerrada o todavía no carga el historial. Lo más
 /// nuevo primero; como mucho `limit`. Lee el disco: fuera del hilo de la ventana.
 pub fn saved_on_disk(dir: &std::path::Path, limit: usize) -> Vec<PhoneSession> {
-    let Some(root) = crate::agents::claude_root() else {
-        return Vec::new();
-    };
-    let folder = root.join(claude_folder(dir));
-    let Ok(read) = std::fs::read_dir(&folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(std::path::PathBuf, i64)> = read
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|p| {
-            let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-            let ms = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
-            Some((p, ms))
-        })
-        .collect();
+    let mut files: Vec<(std::path::PathBuf, i64)> = Vec::new();
+    for root in crate::agents::claude_roots() {
+        let folder = root.join(claude_folder(dir));
+        let Ok(read) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        files.extend(read
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .filter_map(|p| {
+                let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                let ms = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+                Some((p, ms))
+            }));
+    }
     files.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
     files
         .into_iter()

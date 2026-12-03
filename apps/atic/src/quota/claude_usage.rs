@@ -92,26 +92,41 @@ struct Cache {
     value: Result<ClaudeAccountUsage, String>,
 }
 
-static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
+/// Caché por carpeta de cuenta: cada `CLAUDE_CONFIG_DIR` tiene su token y su
+/// sello, si no una cuenta pisaría a la otra en el poll del modal.
+static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Cache>>> = OnceLock::new();
 
-fn cache() -> &'static Mutex<Option<Cache>> {
-    CACHE.get_or_init(|| Mutex::new(None))
+fn cache() -> &'static Mutex<std::collections::HashMap<String, Cache>> {
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cache_key_for(dir: Option<&Path>) -> String {
+    dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Consulta el uso de la cuenta. Cachea ~12 s para el poll del modal.
 pub fn fetch_account_usage() -> Result<ClaudeAccountUsage, String> {
+    fetch_account_usage_in(config_dir().as_deref())
+}
+
+/// Lo mismo para la carpeta de una cuenta extra (fase A). Duda anotada: si la
+/// carpeta no trae `<dir>/.credentials.json`, NO se prueba el llavero con un
+/// nombre derivado (`Claude Code-credentials-<8 hex de sha256(dir)>` sin
+/// verificar): se devuelve el motivo y la fase B lo muestra como «sin sesión».
+pub fn fetch_account_usage_in(dir: Option<&Path>) -> Result<ClaudeAccountUsage, String> {
+    let key = cache_key_for(dir);
     {
         let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = guard.as_ref() {
+        if let Some(c) = guard.get(&key) {
             if c.at.elapsed() < CACHE_TTL {
                 return c.value.clone();
             }
         }
     }
 
-    let result = fetch_account_usage_uncached();
+    let result = fetch_account_usage_uncached_in(dir);
     if let Ok(mut guard) = cache().lock() {
-        *guard = Some(Cache {
+        guard.insert(key, Cache {
             at: Instant::now(),
             value: result.clone(),
         });
@@ -120,12 +135,16 @@ pub fn fetch_account_usage() -> Result<ClaudeAccountUsage, String> {
 }
 
 fn fetch_account_usage_uncached() -> Result<ClaudeAccountUsage, String> {
+    fetch_account_usage_uncached_in(config_dir().as_deref())
+}
+
+fn fetch_account_usage_uncached_in(dir: Option<&Path>) -> Result<ClaudeAccountUsage, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| crate::i18n::tf("pill.quota.claude.httpClient", &[("e", &e)]))?;
 
-    let store = cred_store();
+    let store = cred_store_in(dir);
     let (mut token, plan) = load_access_token(&client, store.as_ref())?;
 
     match call_usage(&client, &token) {
@@ -334,6 +353,16 @@ pub(crate) fn credentials_path() -> Option<PathBuf> {
     Some(config_dir()?.join(".credentials.json"))
 }
 
+/// El `.credentials.json` de una carpeta de cuenta (fase A). Ver `fetch_account_usage_in`.
+pub fn credentials_path_in(dir: &Path) -> PathBuf {
+    dir.join(".credentials.json")
+}
+
+/// ¿La carpeta trae sesión? Solo archivo: el llavero no se adivina (ver fase A).
+pub fn detected_in(dir: &Path) -> bool {
+    credentials_path_in(dir).is_file()
+}
+
 /// Dónde está el OAuth de Claude en esta máquina.
 enum ClaudeStore {
     File(PathBuf),
@@ -385,6 +414,18 @@ pub fn detected() -> bool {
 }
 
 fn cred_store() -> Option<ClaudeStore> {
+    cred_store_in(config_dir().as_deref())
+}
+
+/// El store de una carpeta de cuenta: solo su archivo (ver `fetch_account_usage_in`).
+fn cred_store_in(dir: Option<&Path>) -> Option<ClaudeStore> {
+    if let Some(dir) = dir {
+        let path = credentials_path_in(dir);
+        if path.is_file() {
+            return Some(ClaudeStore::File(path));
+        }
+        return None;
+    }
     if let Some(path) = credentials_path() {
         if path.is_file() {
             return Some(ClaudeStore::File(path));

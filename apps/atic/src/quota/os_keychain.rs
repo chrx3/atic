@@ -33,6 +33,25 @@ pub fn set_generic_password(service: &str, account: &str, secret: &str) -> Resul
     }
 }
 
+/// Borra una entrada (`None` si no estaba). Fase A: para rotar cuentas de agy.
+pub fn delete_generic_password(service: &str, account: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_delete_generic_password(service, account)
+    }
+    #[cfg(windows)]
+    {
+        // TODO(Windows): CredDeleteW para `gemini:antigravity` y los `atic:agy:<id>`.
+        let _ = (service, account);
+        Err(crate::i18n::t("pill.quota.keychain.unsupported").into())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (service, account);
+        Err(crate::i18n::t("pill.quota.keychain.unsupported").into())
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn macos_generic_password(service: &str, account: &str) -> Option<String> {
     let out = std::process::Command::new("security")
@@ -48,6 +67,24 @@ fn macos_generic_password(service: &str, account: &str) -> Option<String> {
         None
     } else {
         Some(text.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_delete_generic_password(service: &str, account: &str) -> Result<(), String> {
+    let status = std::process::Command::new("security")
+        .args(["delete-generic-password", "-s", service, "-a", account])
+        .output()
+        .map_err(|e| crate::i18n::tf("pill.quota.keychain.writeFailed", &[("e", &e)]))?;
+    if status.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&status.stderr).into_owned();
+        // No estaba: no es un fallo para quien rota cuentas.
+        if err.contains("could not be found") {
+            return Ok(());
+        }
+        Err(crate::i18n::t("pill.quota.keychain.rejected").into())
     }
 }
 

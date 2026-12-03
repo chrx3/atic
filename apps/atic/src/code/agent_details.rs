@@ -25,6 +25,10 @@ pub(super) struct Account {
     pub signed_in: bool,
     /// Cómo («Suscripción de Claude», «ChatGPT», «API key»…), si se sabe.
     pub how: Option<String>,
+    /// El correo de la cuenta, si se sabe (fase A: `claude auth status`, `auth.json`…).
+    pub email: Option<String>,
+    /// El plan (`"max"`, `"plus"`…), si se sabe.
+    pub plan: Option<String>,
 }
 
 /// Lo que se sabe de un agente para su detalle.
@@ -80,6 +84,10 @@ pub(super) fn run_cli(cli: &str, args: &[&str], secs: u64) -> Option<String> {
     let (program, prefix) = atic_agents::exe::launcher(cli)?;
     let mut command = std::process::Command::new(program);
     atic_agents::exe::apply_fresh_path(&mut command);
+    run_cli_command(command, prefix, args, secs)
+}
+
+fn run_cli_command(mut command: std::process::Command, prefix: Vec<String>, args: &[&str], secs: u64) -> Option<String> {
     command.args(prefix).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
@@ -110,10 +118,14 @@ pub(super) fn run_cli(cli: &str, args: &[&str], secs: u64) -> Option<String> {
 
 /// `claude auth status` (JSON: `loggedIn`, `authMethod`, a veces `email`).
 pub(super) fn parse_claude_status(text: &str) -> Option<Account> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    let v: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
-    let signed_in = v.get("loggedIn")?.as_bool()?;
+    let id = super::accounts::parse_claude_identity(text)?;
+    let email = id.email.clone();
+    let plan = id.plan.clone();
+    let v: serde_json::Value = {
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        serde_json::from_str(&text[start..=end]).ok()?
+    };
     let method = v.get("authMethod").and_then(serde_json::Value::as_str).unwrap_or_default();
     let how = match method {
         "" => None,
@@ -121,12 +133,26 @@ pub(super) fn parse_claude_status(text: &str) -> Option<Account> {
         m if m.contains("api") || m.contains("console") => Some(tr("pill.code.agentDetails.apiKey").to_string()),
         m => Some(m.to_string()),
     };
-    let email = v.get("email").and_then(serde_json::Value::as_str).filter(|e| !e.is_empty());
-    let how = match (how, email) {
-        (Some(how), Some(email)) => Some(format!("{how} · {email}")),
-        (how, email) => how.or(email.map(str::to_string)),
+    let plan_label = plan.clone().or_else(|| v.get("subscriptionType").and_then(serde_json::Value::as_str).map(str::to_string));
+    let how = match (how, plan_label.as_deref(), email.as_deref()) {
+        (Some(how), Some(plan), Some(email)) => Some(format!("{how} · {email} · {plan}")),
+        (Some(how), Some(plan), None) => Some(format!("{how} · {plan}")),
+        (Some(how), None, Some(email)) => Some(format!("{how} · {email}")),
+        (how, _, email) => how.or(email.map(str::to_string)),
     };
-    Some(Account { signed_in, how })
+    Some(Account { signed_in: id.signed_in, how, email, plan })
+}
+
+/// Corre un CLI con el env de una cuenta (su carpeta de Claude/Codex). Fase B lo usa
+/// para el correo y el plan de cada cuenta (`claude auth status`, `codex login status`).
+pub(super) fn run_cli_with_env(cli: &str, args: &[&str], secs: u64, env: &[(String, String)]) -> Option<String> {
+    let (program, prefix) = atic_agents::exe::launcher(cli)?;
+    let mut command = std::process::Command::new(program);
+    atic_agents::exe::apply_fresh_path(&mut command);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    run_cli_command(command, prefix, args, secs)
 }
 
 /// `codex login status` («Logged in using ChatGPT», «Logged in using an API key», «Not logged in»).
@@ -134,13 +160,27 @@ pub(super) fn parse_codex_status(text: &str) -> Option<Account> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let lower = line.to_lowercase();
     if lower.contains("not logged in") {
-        return Some(Account { signed_in: false, how: None });
+        return Some(Account { signed_in: false, how: None, email: None, plan: None });
     }
     if !lower.contains("logged in") {
         return None;
     }
     let how = if lower.contains("api key") { tr("pill.code.agentDetails.apiKey").to_string() } else if lower.contains("chatgpt") { "ChatGPT".to_string() } else { line.to_string() };
-    Some(Account { signed_in: true, how: Some(how) })
+    Some(Account { signed_in: true, how: Some(how), email: None, plan: None })
+}
+
+/// La cuenta de una carpeta de Codex: correo y plan de su `auth.json` (JWT sin
+/// verificar) más el estado de `codex login status` con su env.
+pub(super) fn codex_account_in(home: &std::path::Path, status: Option<Account>) -> Account {
+    let text = std::fs::read_to_string(super::accounts::codex_auth_path(home)).unwrap_or_default();
+    let id = super::accounts::parse_codex_identity(&text);
+    let base = status.unwrap_or(Account { signed_in: id.is_some(), how: None, email: None, plan: None });
+    Account { email: id.as_ref().and_then(|i| i.email.clone()), plan: id.as_ref().and_then(|i| i.plan.clone()), ..base }
+}
+
+/// El correo de una cuenta de agy desde su blob guardado (JWT sin verificar).
+pub(super) fn agy_email_for(account: Option<&str>) -> Option<String> {
+    super::accounts::agy_blob_for(account).as_deref().and_then(super::accounts::parse_agy_email)
 }
 
 /// Lee todo lo del detalle de un agente (en otro hilo: corre CLIs y consulta cupos).
@@ -152,10 +192,10 @@ fn load(cli: &'static str) -> Info {
     };
     let subs = if cli == "opencode" { subscriptions::opencode() } else { Vec::new() };
     // OpenCode: conectado si tiene alguna credencial.
-    let account = account.or_else(|| (cli == "opencode").then(|| Account { signed_in: !subs.is_empty(), how: None }));
+    let account = account.or_else(|| (cli == "opencode").then(|| Account { signed_in: !subs.is_empty(), how: None, email: None, plan: None }));
     let quota = crate::quota::fetch_overview(false).agents.into_iter().find(|q| q.agent == cli);
     // Antigravity: si su cupo responde, la sesión de Google está abierta.
-    let account = account.or_else(|| (cli == "agy").then_some(quota.as_ref()).flatten().filter(|q| q.error.is_none() && !q.windows.is_empty()).map(|_| Account { signed_in: true, how: Some("Google".into()) }));
+    let account = account.or_else(|| (cli == "agy").then_some(quota.as_ref()).flatten().filter(|q| q.error.is_none() && !q.windows.is_empty()).map(|_| Account { signed_in: true, how: Some("Google".into()), email: agy_email_for(None), plan: None }));
     let mcp = mcp_supported(cli).then(|| atic_agents::mcp_install::instalado(cli).ok()).flatten();
     Info { account, quota, subs, mcp }
 }
@@ -258,8 +298,8 @@ impl CodeView {
             tr("pill.code.agentDetails.signedOut").into()
         } else {
             match &info.account {
-                Some(Account { signed_in: true, how: Some(how) }) => tf("pill.code.agentDetails.signedInHow", &[("how", how)]).into(),
-                Some(Account { signed_in: true, how: None }) => tr("pill.code.agentDetails.signedIn").into(),
+                Some(Account { signed_in: true, how: Some(how), .. }) => tf("pill.code.agentDetails.signedInHow", &[("how", how)]).into(),
+                Some(Account { signed_in: true, how: None, .. }) => tr("pill.code.agentDetails.signedIn").into(),
                 Some(Account { signed_in: false, .. }) => tr("pill.code.agentDetails.signedOut").into(),
                 None => match info.quota.as_ref().and_then(|q| q.plan.clone()) {
                     Some(plan) => tf("pill.code.agentDetails.plan", &[("plan", &plan)]).into(),

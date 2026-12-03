@@ -41,11 +41,17 @@ pub struct CodexAccountUsage {
 }
 
 pub fn fetch_account_usage() -> Result<CodexAccountUsage, String> {
+    fetch_account_usage_with_env(&[])
+}
+
+/// Lo mismo con el env de una cuenta (su `CODEX_HOME`). Fase B lo usa por cuenta.
+pub fn fetch_account_usage_with_env(env: &[(String, String)]) -> Result<CodexAccountUsage, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let child_slot: std::sync::Arc<Mutex<Option<Child>>> = Default::default();
     let slot = child_slot.clone();
+    let env = env.to_vec();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_inner(&slot));
+        let _ = tx.send(fetch_inner(&slot, &env));
     });
     match rx.recv_timeout(REQUEST_TIMEOUT) {
         Ok(result) => result,
@@ -64,11 +70,14 @@ fn lock_slot(slot: &Mutex<Option<Child>>) -> std::sync::MutexGuard<'_, Option<Ch
     slot.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn fetch_inner(slot: &Mutex<Option<Child>>) -> Result<CodexAccountUsage, String> {
+fn fetch_inner(slot: &Mutex<Option<Child>>, env: &[(String, String)]) -> Result<CodexAccountUsage, String> {
     let (program, prefix) = super::exe::launcher("codex")
         .ok_or_else(|| crate::i18n::t("pill.quota.codex.notFound").to_string())?;
 
     let mut cmd = Command::new(program);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
     cmd.args(prefix)
         .arg("app-server")
         .arg("--stdio")
@@ -230,9 +239,14 @@ const DAYS_TO_SCAN: usize = 5;
 /// vista puede decir «hace 3 h» en vez de presentar algo viejo como si
 /// acabara de consultarse.
 pub fn fetch_from_rollout() -> Result<CodexAccountUsage, String> {
-    let root = super::watch_codex::sessions_root()
+    fetch_from_rollout_in(super::watch_codex::sessions_root().as_deref())
+}
+
+/// Los cupos del disco de un `CODEX_HOME` (su `sessions`). Fase B lo usa por cuenta.
+pub fn fetch_from_rollout_in(root: Option<&Path>) -> Result<CodexAccountUsage, String> {
+    let root = root
         .ok_or_else(|| crate::i18n::t("pill.quota.codex.noSessionsDir").to_string())?;
-    let files = recent_rollouts(&root);
+    let files = recent_rollouts(root);
     if files.is_empty() {
         return Err(crate::i18n::t("pill.quota.codex.noSessions").to_string());
     }
@@ -251,6 +265,16 @@ pub fn detected() -> bool {
         .map(|p| p.is_dir())
         .unwrap_or(false)
         || super::exe::launcher("codex").is_some()
+}
+
+/// ¿El `CODEX_HOME` trae sesiones? (cuenta extra con historia).
+pub fn detected_in(home: &Path) -> bool {
+    home.join("sessions").is_dir()
+}
+
+/// El `auth.json` de un `CODEX_HOME` (fase A: correo y plan del JWT).
+pub fn auth_path_in(home: &Path) -> PathBuf {
+    home.join("auth.json")
 }
 
 /// Nombres de subcarpeta ordenados del más nuevo al más viejo.

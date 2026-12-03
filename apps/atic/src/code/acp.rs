@@ -319,6 +319,11 @@ impl Hub {
     /// Lo que el agente `cli` deja elegir (`configOptions`, `modes` y sus comandos),
     /// leído de una sesión de prueba en `cwd` que no manda nada y se cierra.
     pub fn probe(self: &Arc<Self>, cli: &str, cwd: PathBuf) -> oneshot::Receiver<Reply> {
+        self.probe_with_env(cli, cwd, Vec::new())
+    }
+
+    /// Lo mismo que `probe`, con el env de la cuenta (su `CODEX_HOME`).
+    pub fn probe_with_env(self: &Arc<Self>, cli: &str, cwd: PathBuf, env: Vec<(String, String)>) -> oneshot::Receiver<Reply> {
         let (reply, receiver) = oneshot::channel();
         let events = self.events.clone();
         let cli = cli.to_string();
@@ -326,6 +331,9 @@ impl Hub {
             let result = (|| {
                 let agent = agent(&cli).ok_or_else(|| tf("pill.code.acp.unknownAgent", &[("cli", &cli)]))?;
                 let session = Session::new(agent, "acp-probe", events, true);
+                if !env.is_empty() {
+                    *session.extra_env.lock_or_recover() = env;
+                }
                 // La carpeta puede no existir todavía (un perfil nuevo): se crea
                 // antes de lanzar, que un `cwd` ausente falla igual que si faltara
                 // el programa.
@@ -354,6 +362,11 @@ impl Hub {
     /// forma de los de Claude para el chat: se la pide con `session/load` a un proceso que
     /// no avisa nada al chat y se cierra al terminar. Al escribirle, `start` la retoma.
     pub fn history(self: &Arc<Self>, cli: &str, cwd: PathBuf, session_id: String) -> oneshot::Receiver<Reply> {
+        self.history_with_env(cli, cwd, session_id, Vec::new())
+    }
+
+    /// Lo mismo que `history`, con el env de la cuenta.
+    pub fn history_with_env(self: &Arc<Self>, cli: &str, cwd: PathBuf, session_id: String, env: Vec<(String, String)>) -> oneshot::Receiver<Reply> {
         let (reply, receiver) = oneshot::channel();
         let events = self.events.clone();
         let cli = cli.to_string();
@@ -361,6 +374,9 @@ impl Hub {
             let result = (|| {
                 let agent = agent(&cli).ok_or_else(|| tf("pill.code.acp.unknownAgent", &[("cli", &cli)]))?;
                 let session = Session::new(agent, "acp-history", events, true);
+                if !env.is_empty() {
+                    *session.extra_env.lock_or_recover() = env;
+                }
                 // Como en `probe`: la carpeta puede no existir todavía.
                 let _ = std::fs::create_dir_all(&cwd);
                 session.launch_local(&cwd)?;
