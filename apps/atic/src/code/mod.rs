@@ -921,6 +921,9 @@ pub struct CodeView {
     settings_open: bool,
     /// En la configuración: también los modelos viejos de cada familia.
     more_models: bool,
+    /// Con la conversación empezada, el otro proveedor que se mira en el menú «Modelo»
+    /// (su CLI, `"claude"` para Claude Code): elegir uno de sus modelos migra el contexto.
+    pub(super) model_browse: Option<String>,
     /// El panel de Teléfono de los Ajustes de la pill, en la pestaña Teléfono (`settings_m3`).
     phone_pane: std::cell::RefCell<Option<gpui::Entity<crate::phone_settings::PhonePane>>>,
     claude_path: Option<PathBuf>,
@@ -1789,6 +1792,7 @@ impl CodeView {
             models: config::MODELS.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect(),
             settings_open: false,
             more_models: false,
+            model_browse: None,
             phone_pane: Default::default(),
             claude_path: None,
             setup: None,

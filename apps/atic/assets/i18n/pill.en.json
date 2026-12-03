@@ -805,6 +805,8 @@
  "pill.code.agentMenu.fastMode": "Fast mode",
  "pill.code.agentMenu.fewerModels": "Fewer models",
  "pill.code.agentMenu.fixedInChat": "Fixed in this conversation",
+ "pill.code.agentMenu.migratesContext": "Moves the context",
+ "pill.code.agentMenu.switchMigrates": "Picking a model from another provider moves this conversation's context.",
  "pill.code.agentMenu.flagHint": "Flag a message with the Flag button under each message",
  "pill.code.agentMenu.generalSettings": "General settings…",
  "pill.code.agentMenu.linkCopied": "Link copied",

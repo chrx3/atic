@@ -532,15 +532,26 @@ impl CodeView {
 
     /// Una fila de proveedor para la columna izquierda del menú «Modelo»: el logo,
     /// el nombre y, en chico, la cuenta (si hay varias) o por qué no está listo.
-    /// El elegido va resaltado M3; con la conversación empezada los demás quedan
-    /// apagados sin clic, y los que no tienen sesión o cuota ofrecen entrar.
+    /// El elegido va resaltado M3; los que no tienen sesión o cuota ofrecen entrar.
+    /// Con la conversación empezada, tocar otro enseña sus modelos a la derecha:
+    /// elegir uno de ellos migra el contexto (con el diálogo de migrar para confirmar).
     fn provider_row(&self, index: usize, cli: Option<&'static str>, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let scheme = *Theme::of(cx);
         let current = self.current_agent();
-        let selected = cli == current;
-        let locked = self.agent_fixed() && !selected;
+        let fixed = self.agent_fixed();
+        let own = cli == current;
+        let id = cli.unwrap_or("claude");
+        // El que se ve a la derecha: el del chat o, mirando otro, ese.
+        let selected = match self.model_browse.as_deref() {
+            Some(browse) if fixed => browse == id,
+            _ => own,
+        };
+        let migrating = fixed && !own;
+        // Lo que impide migrar (un turno en curso, un permiso esperando…), con su motivo.
+        let blocked = migrating.then(|| self.migrate_hard_block()).flatten();
+        let locked = blocked.is_some();
         // Al elegir (conversación sin empezar), el estado de cada proveedor.
-        let issue = (!locked && !selected).then(|| self.provider_issue(cli, cx)).flatten();
+        let issue = (!fixed && !selected).then(|| self.provider_issue(cli, cx)).flatten();
         let logo_color = if selected { scheme.on_secondary_container } else { scheme.on_surface_variant };
         let logo = match super::delegate::agent_logo(cli.unwrap_or("claude")) {
             Some(path) => svg().path(path).size(px(18.)).flex_none().text_color(logo_color).into_any_element(),
@@ -549,8 +560,10 @@ impl CodeView {
         // Debajo del nombre, en chico: la cuenta si el proveedor tiene varias, o
         // por qué no está listo (sin sesión, sin cuota, no instalado).
         let provider = super::accounts::AccountProvider::from_cli(cli);
-        let sub = if selected && self.saved_accounts(provider).len() > 1 {
+        let sub = if own && self.saved_accounts(provider).len() > 1 {
             self.current_account_name()
+        } else if migrating && !locked {
+            Some(crate::i18n::t("pill.code.agentMenu.migratesContext").to_string())
         } else {
             issue.map(|issue| issue.label().to_string())
         };
@@ -558,8 +571,20 @@ impl CodeView {
         if let Some(sub) = sub {
             item = item.sublabel(sub);
         }
-        if locked {
-            item = item.disabled(true).tooltip(crate::i18n::t("pill.code.agentMenu.fixedInChat"));
+        if let Some(reason) = blocked {
+            item = item.disabled(true).tooltip(reason);
+        } else if fixed {
+            // Empezada: mirar sus modelos sin cerrar el menú (el propio vuelve a los suyos).
+            let target = (!own).then(|| id.to_string());
+            item = item.on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                if let Some(cli) = target.as_deref().filter(|c| *c != "claude") {
+                    if !view.acp_drafts.contains_key(cli) && !view.acp_probing.contains(cli) {
+                        view.refresh_agent(super::acp::agent(cli).map_or("claude", |a| a.cli), cx);
+                    }
+                }
+                view.model_browse = target.clone();
+                cx.notify();
+            }));
         } else if !selected {
             item = item.on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 match issue {
@@ -1513,26 +1538,24 @@ impl CodeView {
             left = left.child(self.no_provider_warning(cx));
         }
         left = left.child(div().id("agent-model-providers").max_h(col_h).overflow_y_scroll().child(left_list));
-        if self.agent_fixed() {
-            let muted = scheme.on_surface_variant;
-            left = left.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(Icon::new("lock").size(px(14.)).color(muted))
-                    .child(crate::i18n::t("pill.code.agentMenu.fixedInChat")),
-            );
-        }
         // Derecha: los modelos del proveedor elegido. Cambiar de proveedor a la
-        // izquierda enseña los suyos sin cerrar el menú.
-        let agent_name: &'static str = self.current_agent().and_then(super::acp::agent).map(|a| a.name).unwrap_or("Claude Code");
+        // izquierda enseña los suyos sin cerrar el menú. Con la conversación
+        // empezada y otro proveedor a la vista, sus modelos llevan a migrar.
+        let browse = self.model_browse.clone().filter(|_| self.agent_fixed());
+        let shown_cli = browse.as_deref().map_or(self.current_agent(), |b| (b != "claude").then_some(b));
+        let agent_name: &'static str = shown_cli.and_then(super::acp::agent).map(|a| a.name).unwrap_or("Claude Code");
         let mut entries = Vec::new();
-        self.model_list_entries(&mut entries, true, cx);
+        match browse.as_deref() {
+            Some(agent) => self.migrate_browse_entries(&mut entries, agent, cx),
+            None => {
+                self.model_list_entries(&mut entries, true, cx);
+                // Migrar ya no es una fila aparte: se elige el otro proveedor a la izquierda.
+                entries.retain(|entry| !matches!(entry, Entry::Line(line) if line.id == ("migrate", 0)));
+                while matches!(entries.last(), Some(Entry::Separator)) {
+                    entries.pop();
+                }
+            }
+        }
         // El esfuerzo fijo abajo, compacto; el resto se desplaza.
         let effort_at = entries.iter().position(|entry| matches!(entry, Entry::Line(line) if line.id == ("sub-effort", 0)));
         let effort = effort_at.map(|at| entries.remove(at));
@@ -2044,6 +2067,7 @@ impl CodeView {
     pub(super) fn close_menus(&mut self, cx: &mut Context<Self>) {
         // `menu_sub` se queda: el menú sale con lo que mostraba. Al abrirse se reinicia.
         self.menu = None;
+        self.model_browse = None;
         cx.notify();
     }
 

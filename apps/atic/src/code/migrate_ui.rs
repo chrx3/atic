@@ -650,6 +650,63 @@ impl CodeView {
     /// chat a la vista; deshabilitado con el motivo cuando algo lo impide de
     /// verdad (`NoMessages`, permisos pendientes). `Busy`, `Starting` y
     /// `LiveSubagents` se resuelven con «Detener y migrar» dentro del diálogo.
+    /// Lo que impide migrar la conversación a la vista, ya traducido (`None`: se puede).
+    /// Un turno en curso, la sesión abriéndose o subagentes vivos no cuentan: el diálogo
+    /// ofrece detener y migrar.
+    pub(super) fn migrate_hard_block(&self) -> Option<String> {
+        let key = self.active.clone()?;
+        self.chats.iter().find(|c| c.key == key)?;
+        self.migrate_blockers(&key)
+            .into_iter()
+            .find(|b| !matches!(b, migrate::MigrateBlock::Busy | migrate::MigrateBlock::Starting | migrate::MigrateBlock::LiveSubagents))
+            .map(|b| Self::migrate_block_reason(&b))
+    }
+
+    /// Los modelos de otro proveedor en el menú «Modelo», con la conversación empezada:
+    /// elegir uno abre el diálogo de migrar con ese destino ya elegido (ahí se confirma).
+    pub(super) fn migrate_browse_entries(&self, out: &mut Vec<Entry>, agent: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.active.clone() else { return };
+        out.push(Entry::Empty(tr("pill.code.agentMenu.switchMigrates")));
+        let dests = self.migrate_dests(&key, false, cx);
+        let loading = dests.loading.iter().any(|a| a == agent);
+        let mine: Vec<MigrateDest> = dests.items.into_iter().filter(|d| d.agent == agent).collect();
+        if mine.is_empty() {
+            let name = super::acp::agent(agent).map_or("Claude Code", |a| a.name);
+            let text = if loading { tf("pill.code.agentMenu.readingModels", &[("name", &name)]) } else { tr("pill.code.migrate.dlgEmpty").to_string() };
+            out.push(Entry::Empty(super::agent_menu::interned(&text)));
+            return;
+        }
+        for (index, dest) in mine.into_iter().enumerate() {
+            let mut line = Line::new(("browse-model", index), dest.label.clone());
+            line.sublabel = dest.detail.clone().or_else(|| dest.group.clone());
+            if dest.usable {
+                let key = key.clone();
+                line.click = Some(super::agent_menu::boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.close_menus(cx);
+                    view.open_migrate_to(key.clone(), dest.agent.clone(), dest.model.clone(), cx);
+                })));
+            } else {
+                line.disabled = true;
+                line.tooltip = dest.why.clone();
+            }
+            out.push(Entry::Line(line));
+        }
+    }
+
+    /// Abre el diálogo de migrar con un destino ya elegido (desde el menú «Modelo»).
+    pub(super) fn open_migrate_to(&mut self, key: String, agent: String, model: String, cx: &mut Context<Self>) {
+        self.open_migrate(key, cx);
+        if let Some(state) = self.migrate_open.as_mut() {
+            if !state.open.contains(&agent) {
+                state.open.push(agent.clone());
+            }
+            state.agent = agent;
+            state.model = model;
+        }
+        self.refresh_migrate_preview();
+        cx.notify();
+    }
+
     pub(super) fn migrate_menu_line(&self, cx: &mut Context<Self>) -> Option<Entry> {
         let key = self.active.clone()?;
         if self.chats.iter().find(|c| c.key == key).is_none() {

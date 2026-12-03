@@ -805,6 +805,8 @@
  "pill.code.agentMenu.fastMode": "Modo rápido",
  "pill.code.agentMenu.fewerModels": "Menos modelos",
  "pill.code.agentMenu.fixedInChat": "Fijo en esta conversación",
+ "pill.code.agentMenu.migratesContext": "Migra el contexto",
+ "pill.code.agentMenu.switchMigrates": "Elegir un modelo de otro proveedor migra el contexto de esta conversación.",
  "pill.code.agentMenu.flagHint": "Marca un mensaje con el botón Marcar, bajo cada mensaje",
  "pill.code.agentMenu.generalSettings": "Ajustes generales…",
  "pill.code.agentMenu.linkCopied": "Enlace copiado",
