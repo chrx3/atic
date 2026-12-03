@@ -111,6 +111,8 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     // Bajar archivos de los proyectos: apagado hasta que se prenda en Ajustes → Celular.
     if devices.files {
         features.push(feature::PROJECT_FILES);
+        // Buscar cualquier archivo del proyecto para bajarlo (mismo permiso que bajarlos).
+        features.push(feature::PROJECT_SEARCH);
     }
     if devices.prompt {
         features.push(feature::PROMPT);
