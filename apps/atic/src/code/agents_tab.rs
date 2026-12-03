@@ -667,11 +667,11 @@ impl CodeView {
             .child(gpui_m3::Avatar::new(name.to_string()).size(px(32.)))
             .child(text)
             .child(
-                gpui_m3::IconButton::new(("acct-menu", slot), "ellipsis")
+                gpui_m3::IconButton::new(("acct-menu", slot), "more")
                     .size(px(32.))
                     .target(px(40.))
                     .selected(open)
-                    .tooltip(tr("pill.code.agentMenu.conversation"))
+                    .tooltip(tr("pill.code.agentAccounts.menuTip"))
                     .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                         if view.account_menu.as_ref() == Some(&key) {
                             view.account_menu = None;
