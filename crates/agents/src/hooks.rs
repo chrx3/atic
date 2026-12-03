@@ -271,6 +271,12 @@ pub fn with_claude_hooks(command: &str, sink: Sink) -> String {
 /// `codex …` con el perfil de Atic. Los hooks que no vienen del config del
 /// usuario piden confianza en `/hooks`; el flag la da solo a esta corrida.
 pub fn with_codex_hooks(command: &str, sink: Sink) -> String {
+    with_codex_hooks_in(command, sink, None)
+}
+
+/// Lo mismo, con el `CODEX_HOME` de la cuenta (fase A: los hooks se escriben en
+/// la carpeta de esa cuenta, no en la de siempre).
+pub fn with_codex_hooks_in(command: &str, sink: Sink, home: Option<&std::path::Path>) -> String {
     let mut parts = command.splitn(2, char::is_whitespace);
     let first = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
@@ -278,7 +284,18 @@ pub fn with_codex_hooks(command: &str, sink: Sink) -> String {
     if !program_is(command, "codex") || has_shell_syntax(command) || has_profile {
         return command.to_string();
     }
-    let Some(profile) = codex_home().and_then(|home| codex_profile(sink, &home)) else {
+    let owned;
+    let home = match home {
+        Some(dir) => dir,
+        None => {
+            let Some(found) = codex_home() else {
+                return command.to_string();
+            };
+            owned = found;
+            &owned
+        }
+    };
+    let Some(profile) = codex_profile(sink, home) else {
         return command.to_string();
     };
     // Las opciones globales van antes de un subcomando (`codex resume <id>`).

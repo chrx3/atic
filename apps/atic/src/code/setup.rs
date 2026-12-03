@@ -72,8 +72,17 @@ fn start_agent(last: Option<&str>, claude_ready: bool, visible: &[&'static str])
 
 /// `claude auth status` responde un JSON con `loggedIn`. Se corta a los 10 s.
 pub(super) fn signed_in(claude: &Path) -> bool {
+    signed_in_with_env(claude, &[])
+}
+
+/// Lo mismo, con el env de la cuenta (su `CLAUDE_CONFIG_DIR`). Fase B lo usa
+/// para revisar cada cuenta sin tocar la de siempre.
+pub(super) fn signed_in_with_env(claude: &Path, env: &[(String, String)]) -> bool {
     let mut command = std::process::Command::new(claude);
     atic_agents::exe::apply_fresh_path(&mut command);
+    for (name, value) in env {
+        command.env(name, value);
+    }
     command
         .args(["auth", "status"])
         .stdin(std::process::Stdio::null())

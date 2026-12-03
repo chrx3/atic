@@ -17,6 +17,7 @@
 //! (Teléfono), `history`, `usage` o `agents`.
 
 pub(crate) mod acp;
+pub(crate) mod accounts;
 mod acp_sessions;
 mod agent_details;
 mod agent_menu;
@@ -2014,11 +2015,27 @@ impl CodeView {
         let reply = match (acp, history) {
             (_, Some(agent)) => {
                 let text = |field: &str| params.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
-                self.acp.history(agent.cli, PathBuf::from(text("dir")), text("sessionId"))
+                let env = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(|key| self.account_env_for_key(key))
+                    .unwrap_or_default();
+                self.acp.history_with_env(agent.cli, PathBuf::from(text("dir")), text("sessionId"), env)
             }
             (true, None) if acp::handles(method) => self.acp.call(method, params),
             (true, None) => return,
-            (false, None) => self.sidecar.call(method, params),
+            (false, None) => {
+                let mut params = params;
+                // El historial de Claude vive en la carpeta de su cuenta.
+                if matches!(method, "sessionMessages" | "sessionInfo" | "sessionSettings") {
+                    if let Some(dir) = params.get("key").and_then(Value::as_str).and_then(|key| self.config_dir_for_key(key)) {
+                        if let Some(obj) = params.as_object_mut() {
+                            obj.insert("configDir".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+                        }
+                    }
+                }
+                self.sidecar.call(method, params)
+            }
         };
         cx.spawn(async move |this, cx| {
             let reply = reply.await.unwrap_or_else(|_| Err(crate::i18n::t("pill.code.mod.noAnswer").into()));
@@ -2112,6 +2129,8 @@ impl CodeView {
                         }
                     }
                 }
+                let account = self.chats.iter().find(|c| c.key == key).and_then(|c| c.account.clone());
+                let session_now = (event == "session").then(|| data.get("sessionId").and_then(Value::as_str).map(str::to_string)).flatten();
                 let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
                     return;
                 };
@@ -2129,6 +2148,15 @@ impl CodeView {
                     }
                 }
                 chat.apply(&event, &data);
+                drop(chat);
+                // La sesión ya tiene id: queda anotada con su cuenta para retomarla igual.
+                if let Some(session) = session_now {
+                    self.configs.set_session_account(&session, account.as_deref());
+                    self.sync_tag(&key);
+                }
+                let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
+                    return;
+                };
                 let workspace = chat.workspace;
                 let edited = std::mem::take(&mut chat.edited);
                 if let Some(doc) = self.doc.as_mut().filter(|doc| edited.iter().any(|path| same_path(path, &doc.path))) {
@@ -2471,6 +2499,10 @@ impl CodeView {
             let fixed = dir != cwd;
             let mut chat = Chat::new(key.clone(), workspace, dir);
             chat.session_id = session_id;
+            // La cuenta con que se abrió (tag del proceso o lo anotado al recibir la sesión).
+            if let Some(account) = session.get("tag").and_then(|t| t.get("account")).and_then(Value::as_str).map(str::to_string).or_else(|| chat.session_id.as_deref().and_then(|s| self.configs.account_for_session(s)).map(str::to_string)) {
+                chat.account = Some(account);
+            }
             if let Some(title) = session.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                 chat.title = title.to_string();
             }
@@ -2586,6 +2618,11 @@ impl CodeView {
                     .unwrap_or_else(|| (self.workspace_for_cwd(&cwd), cwd.clone()));
                 let mut chat = Chat::new(key.clone(), workspace, dir);
                 chat.acp = Some(cli);
+                if chat.account.is_none() {
+                    if let Some(account) = tag.get("account").and_then(Value::as_str).map(str::to_string) {
+                        chat.account = Some(account);
+                    }
+                }
                 if let Some(title) = tag.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     chat.title = title.to_string();
                 }
@@ -2632,6 +2669,12 @@ impl CodeView {
         let pending = delegation.wake && !chat.busy;
         let working = delegation.wake && chat.busy;
         chat.delegation = Some(delegation);
+        // La cuenta también viajó en el tag.
+        if chat.account.is_none() {
+            if let Some(account) = tag.get("account").and_then(Value::as_str).map(str::to_string) {
+                chat.account = Some(account);
+            }
+        }
         // Antes de entregar nada: que la hija sepa con qué clave volvió su madre.
         self.relink_delegations(cx);
         // Sigue en su turno: se vuelve a vigilar que no se quede pegado.
@@ -2648,8 +2691,7 @@ impl CodeView {
 
     /// Le devuelve a la conversación `key` el nombre que le puso el usuario (`renameSession`),
     /// leído de su sesión. Sin nombre, queda el título que tiene (su primer mensaje).
-    fn adopt_custom_title(&mut self, key: &str, session_id: &str, cwd: &Path, cx: &mut Context<Self>) {
-        let key = key.to_string();
+    fn adopt_custom_title(&mut self, key: &str, session_id: &str, cwd: &Path, cx: &mut Context<Self>) {        let key = key.to_string();
         self.request("sessionInfo", json!({ "sessionId": session_id, "dir": cwd }), cx, move |view, reply, _| {
             if let (Ok(info), Some(chat)) = (reply, view.chats.iter_mut().find(|c| c.key == key)) {
                 chat.apply_custom_title(&info);
@@ -2746,11 +2788,36 @@ impl CodeView {
             "acpSession": chat.acp_session,
             "title": chat.title,
             "cwd": chat.cwd,
+            "account": chat.account,
             "delegation": chat.delegation.as_ref().map(delegate::Delegation::to_tag),
             "hubToken": hub::session_token(key),
         });
         // Un proceso viejo no sabe `setTag`: contesta un error que no importa.
         let _ = self.sidecar.call("setTag", json!({ "key": key, "tag": tag }));
+    }
+
+    /// El env de la cuenta que rige el chat `key` (para `params["env"]` y procesos).
+    pub(super) fn account_env_for_key(&self, key: &str) -> Vec<(String, String)> {
+        let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
+            return Vec::new();
+        };
+        let provider = accounts::AccountProvider::from_cli(chat.acp);
+        let scoped = self.configs.get(chat.workspace);
+        let project = scoped.accounts.get(provider.id()).map(String::as_str).map(str::to_string);
+        accounts::env_for_chat(provider, chat.account.as_deref(), project.as_deref(), &self.configs.accounts)
+    }
+
+    /// La carpeta de configuración de Claude del chat `key`, si usa una cuenta extra.
+    pub(super) fn config_dir_for_key(&self, key: &str) -> Option<PathBuf> {
+        let chat = self.chats.iter().find(|c| c.key == key)?;
+        if chat.acp.is_some() {
+            return None;
+        }
+        let id = chat.account.as_deref().filter(|s| !s.is_empty() && *s != "default")?;
+        if let Some(dir) = self.configs.accounts.iter().find(|a| a.id == id).and_then(|a| a.dir.clone()) {
+            return Some(dir);
+        }
+        accounts::account_dir(accounts::AccountProvider::Claude, id)
     }
 
     /// La conversación visible es un chat suelto.
@@ -3419,10 +3486,16 @@ impl CodeView {
 
     /// Corre `command` en una pestaña nueva de la terminal integrada (`inTerminal` de la referencia).
     fn run_in_terminal(&mut self, command: String, name: &str, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_in_terminal_with_env(command, name, cwd, Vec::new(), window, cx);
+    }
+
+    /// Lo mismo, con el env de una cuenta (su carpeta de Claude/Codex). Fase B lo usa
+    /// para el login y las consolas de cada cuenta.
+    pub(super) fn run_in_terminal_with_env(&mut self, command: String, name: &str, cwd: Option<PathBuf>, env: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = cwd.or_else(|| self.terminal_dir());
         let result = self.terminals.update(cx, |terminals, cx| {
             terminals.cwd = cwd;
-            terminals.open(Some(command), Some(name.to_string()), window, cx)
+            terminals.open_with_env(Some(command), Some(name.to_string()), env, window, cx)
         });
         if let Err(error) = result {
             self.show_toast(error, cx);
@@ -3515,6 +3588,9 @@ impl CodeView {
             None => chat.session_id = Some(info.session_id.clone()),
         }
         chat.title = info.title.clone();
+        if let Some(account) = self.configs.account_for_session(&info.session_id).map(str::to_string) {
+            chat.account = Some(account);
+        }
         self.chats.push(chat);
         // Si es la madre de subagentes que siguieron trabajando tras reiniciar la pill, vuelven a ella.
         for child in delegate::relink_children(&mut self.chats) {
@@ -3902,6 +3978,23 @@ impl CodeView {
         if worktree_env.as_object().is_some_and(|vars| !vars.is_empty()) {
             params["env"] = worktree_env;
         }
+        // La cuenta del chat (fase A: `Chat::account`, proyecto o predeterminada):
+        // su env se junta con el del worktree, sin pisarlo.
+        if let Some(chat) = self.chats.iter().find(|c| c.key == key) {
+            let provider = accounts::AccountProvider::from_cli(chat.acp);
+            let scoped = self.configs.get(chat.workspace);
+            let project = scoped.accounts.get(provider.id()).map(String::as_str).map(str::to_string);
+            let env = accounts::env_for_chat(provider, chat.account.as_deref(), project.as_deref(), &self.configs.accounts);
+            if !env.is_empty() {
+                let mut merged: Vec<(String, String)> = params
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
+                    .unwrap_or_default();
+                merged = accounts::merge_env_vec(merged, &env);
+                params["env"] = serde_json::Value::Object(merged.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect());
+            }
+        }
         // Claude va en el proceso del agente, que sobrevive a la pill: pudo arrancar antes
         // de que se instalaran Node o Claude Code. Lo resuelto al abrir el chat vale ahora
         // (el sidecar lo aplica con `setPath` en `start`).
@@ -3935,6 +4028,11 @@ impl CodeView {
                     }
                     if chat.acp.is_some() {
                         chat.acp_session = reply.get("sessionId").and_then(Value::as_str).map(str::to_string).or(chat.acp_session.take());
+                    }
+                    // La sesión (Claude o ACP) queda anotada con su cuenta.
+                    if let Some(session) = chat.listed_session().map(str::to_string) {
+                        let account = chat.account.clone();
+                        view.configs.set_session_account(&session, account.as_deref());
                     }
                     // OpenCode, Cursor y Grok no tienen cómo listar sus conversaciones: las anota Atic.
                     if let (Some(cli), Some(session)) = (chat.acp.filter(|cli| *cli != "codex"), chat.acp_session.as_deref()) {

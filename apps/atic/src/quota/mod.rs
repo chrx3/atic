@@ -119,6 +119,9 @@ pub struct AgentQuota {
     /// Mismo id que usa el catálogo de agentes (`claude`, `codex`,
     /// `opencode`, `agy`, `grok`, `cursor-agent`).
     pub agent: String,
+    /// La cuenta (`None` es la de siempre). Una fila por cuenta (fase A).
+    #[serde(default)]
+    pub account: Option<String>,
     pub plan: Option<String>,
     /// Vacío = este proveedor no publica cupo (o Cursor cayó al fallback).
     pub windows: Vec<QuotaWindow>,
@@ -179,12 +182,24 @@ pub fn fetch_overview(force: bool) -> QuotaOverview {
 /// En serie el peor caso es la suma de los timeouts, y un proveedor caído
 /// dejaría al hover esperando por los otros que ya estaban listos.
 fn collect() -> QuotaOverview {
+    // Una fila por cuenta (fase A): la de siempre más cada cuenta extra en disco
+    // (Claude/Codex) o guardada (agy). Cada una va en su hilo.
     let mut handles = Vec::new();
     if claude_usage::detected() {
         handles.push(std::thread::spawn(claude_quota));
     }
+    for (id, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Claude) {
+        if claude_usage::detected_in(&dir) {
+            handles.push(std::thread::spawn(move || claude_quota_in(id, dir)));
+        }
+    }
     if codex_usage::detected() {
         handles.push(std::thread::spawn(codex_quota));
+    }
+    for (id, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Codex) {
+        if codex_usage::detected_in(&dir) {
+            handles.push(std::thread::spawn(move || codex_quota_in(id, dir)));
+        }
     }
     if opencode_usage::detected() {
         handles.push(std::thread::spawn(opencode_quota));
@@ -194,6 +209,11 @@ fn collect() -> QuotaOverview {
     }
     if antigravity_usage::detected() {
         handles.push(std::thread::spawn(antigravity_quota));
+    }
+    for id in agy_saved_ids() {
+        if antigravity_usage::detected_for(&id) {
+            handles.push(std::thread::spawn(move || antigravity_quota_for(id)));
+        }
     }
     if grok_usage::detected() {
         handles.push(std::thread::spawn(grok_quota));
@@ -210,6 +230,18 @@ fn collect() -> QuotaOverview {
     }
 }
 
+/// Los ids de cuentas de agy guardadas (de `Configs::accounts`, fase A).
+fn agy_saved_ids() -> Vec<String> {
+    crate::code::config::Configs::load()
+        .accounts_for(crate::code::accounts::AccountProvider::Agy)
+        .into_iter()
+        .map(|a| a.id)
+        .filter(|id| !id.is_empty() && id != "default")
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Quién está logueado y cuándo se tocó su credencial.
 ///
 /// Si cambia (login, logout, rotar una key), la caché de un minuto no puede
@@ -224,7 +256,7 @@ fn sources_stamp() -> u64 {
     cursor_usage::detected().hash(&mut h);
     antigravity_usage::detected().hash(&mut h);
     grok_usage::detected().hash(&mut h);
-    for path in [
+    let mut paths: Vec<std::path::PathBuf> = [
         opencode_usage::auth_path(),
         grok_usage::auth_path(),
         cursor_usage::cli_config_path(),
@@ -236,6 +268,16 @@ fn sources_stamp() -> u64 {
     ]
     .into_iter()
     .flatten()
+    .collect();
+    // Cada cuenta extra aporta su credencial al sello: si entra o sale una
+    // sesión, la caché del overview no sigue pintando lo viejo.
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Claude) {
+        paths.push(crate::code::accounts::claude_credentials_path(&dir));
+    }
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Codex) {
+        paths.push(crate::code::accounts::codex_auth_path(&dir));
+    }
+    for path in paths
     {
         if let Ok(meta) = std::fs::metadata(&path) {
             if let Ok(mtime) = meta.modified() {
@@ -252,11 +294,16 @@ fn sources_stamp() -> u64 {
 /// Un proveedor que falla se muestra igual, con su motivo: esconder la fila
 /// haría que «Claude no aparece» signifique a la vez «no está instalado» y
 /// «la sesión venció», que son dos problemas con dos arreglos distintos.
-fn row<T>(agent: &str, result: Result<T, String>, map: impl FnOnce(T) -> AgentQuota) -> AgentQuota {
+fn row<T>(agent: &str, account: Option<&str>, result: Result<T, String>, map: impl FnOnce(T) -> AgentQuota) -> AgentQuota {
     match result {
-        Ok(value) => map(value),
+        Ok(value) => {
+            let mut quota = map(value);
+            quota.account = account.map(str::to_string);
+            quota
+        }
         Err(error) => AgentQuota {
             agent: agent.to_string(),
+            account: account.map(str::to_string),
             plan: None,
             windows: Vec::new(),
             spend: None,
@@ -267,7 +314,17 @@ fn row<T>(agent: &str, result: Result<T, String>, map: impl FnOnce(T) -> AgentQu
 }
 
 fn claude_quota() -> AgentQuota {
-    row("claude", claude_usage::fetch_account_usage(), |u| {
+    claude_quota_for(None, None)
+}
+
+/// La fila de una cuenta de Claude (su `<dir>/.credentials.json`; ver la duda del
+/// llavero en `claude_usage::fetch_account_usage_in`).
+fn claude_quota_in(id: String, dir: std::path::PathBuf) -> AgentQuota {
+    claude_quota_for(Some(id), Some(dir))
+}
+
+fn claude_quota_for(account: Option<String>, dir: Option<std::path::PathBuf>) -> AgentQuota {
+    row("claude", account.as_deref(), claude_usage::fetch_account_usage_in(dir.as_deref()), |u| {
         let mut windows = Vec::new();
         let mut push =
             |kind: &str, minutes: u64, win: &Option<claude_usage::UsageWindow>| {
@@ -312,6 +369,8 @@ fn claude_quota() -> AgentQuota {
 
         AgentQuota {
             agent: "claude".to_string(),
+            account: None,
+            // `row` la fija con la cuenta que toca; acá es la de siempre.
             plan: u.plan,
             windows,
             spend: None,
@@ -336,8 +395,12 @@ fn codex_rollout_is_current(u: &codex_usage::CodexAccountUsage, now_secs: i64) -
 /// Levanta `codex app-server` para pedir cupos frescos. Se paga solo cuando el
 /// rollout no sirve; el TTL del overview (60 s) acota la frecuencia.
 fn codex_fetch_fresh() -> Result<codex_usage::CodexAccountUsage, String> {
+    codex_fetch_fresh_with(&[])
+}
+
+fn codex_fetch_fresh_with(env: &[(String, String)]) -> Result<codex_usage::CodexAccountUsage, String> {
     let started = Instant::now();
-    let result = codex_usage::fetch_account_usage();
+    let result = codex_usage::fetch_account_usage_with_env(env);
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         ok = result.is_ok(),
@@ -347,17 +410,33 @@ fn codex_fetch_fresh() -> Result<codex_usage::CodexAccountUsage, String> {
 }
 
 fn codex_quota() -> AgentQuota {
-    let usage = match codex_usage::fetch_from_rollout() {
+    codex_quota_for(None, None)
+}
+
+/// La fila de una cuenta de Codex (`None` es la de siempre). Lee su `sessions`
+/// y, si hace falta, su app-server con su `CODEX_HOME`.
+fn codex_quota_in(id: String, home: std::path::PathBuf) -> AgentQuota {
+    codex_quota_for(Some(id), Some(home))
+}
+
+fn codex_quota_for(account: Option<String>, home: Option<std::path::PathBuf>) -> AgentQuota {
+    let env: Vec<(String, String)> = home
+        .as_ref()
+        .map(|h| vec![("CODEX_HOME".to_string(), h.to_string_lossy().into_owned())])
+        .unwrap_or_default();
+    let sessions = home.as_deref().map(|h| h.join("sessions"));
+    let fallback = sessions.is_none().then(watch_codex::sessions_root).flatten();
+    let usage = match codex_usage::fetch_from_rollout_in(sessions.as_deref().or(fallback.as_deref())) {
         // Vigente: el disco alcanza y no se paga el proceso.
         Ok(u) if codex_rollout_is_current(&u, Utc::now().timestamp()) => Ok(u),
         // Todo vencido: mejor preguntar de verdad; si no se puede, el dato
         // viejo se muestra igual (la vista ya lo marca de hace días).
-        Ok(stale) => Ok(codex_fetch_fresh().unwrap_or(stale)),
+        Ok(stale) => Ok(codex_fetch_fresh_with(&env).unwrap_or(stale)),
         // Sin rollout utilizable: el app-server es la única vía; si también
         // falla, se conserva el motivo original, que es más accionable.
-        Err(err) => codex_fetch_fresh().map_err(|_| err),
+        Err(err) => codex_fetch_fresh_with(&env).map_err(|_| err),
     };
-    row("codex", usage, |u| {
+    row("codex", account.as_deref(), usage, |u| {
         let mut windows = Vec::new();
         let mut push = |kind: &str, win: Option<codex_usage::CodexUsageWindow>| {
             if let Some(win) = win {
@@ -376,6 +455,7 @@ fn codex_quota() -> AgentQuota {
 
         AgentQuota {
             agent: "codex".to_string(),
+            account: None,
             plan: u.plan,
             windows,
             spend: None,
@@ -388,9 +468,11 @@ fn codex_quota() -> AgentQuota {
 fn opencode_quota() -> AgentQuota {
     row(
         "opencode",
+        None,
         opencode_usage::fetch_account_usage(),
         |u| AgentQuota {
             agent: "opencode".to_string(),
+            account: None,
             plan: None,
             windows: u
                 .windows
@@ -422,6 +504,7 @@ fn opencode_minutes(kind: &str) -> Option<u64> {
 fn cursor_quota() -> AgentQuota {
     row(
         "cursor-agent",
+        None,
         cursor_usage::fetch_account_usage(),
         cursor_from,
     )
@@ -431,6 +514,7 @@ fn cursor_from(u: cursor_usage::CursorAccountUsage) -> AgentQuota {
     let period_end = u.period_end.as_deref().and_then(rfc3339_ms);
     AgentQuota {
         agent: "cursor-agent".to_string(),
+        account: None,
         plan: u.plan,
         windows: u
             .windows
@@ -456,10 +540,21 @@ fn cursor_from(u: cursor_usage::CursorAccountUsage) -> AgentQuota {
 }
 
 fn antigravity_quota() -> AgentQuota {
-    antigravity_row(
-        antigravity_usage::fetch_account_usage(),
-        antigravity_usage::last_good(),
-    )
+    antigravity_quota_for_account(None)
+}
+
+/// La fila de una cuenta de agy (`None` es la activa): su blob guardado, sin
+/// tocar el llavero si está inactiva.
+fn antigravity_quota_for(id: String) -> AgentQuota {
+    antigravity_quota_for_account(Some(id))
+}
+
+fn antigravity_quota_for_account(account: Option<String>) -> AgentQuota {
+    let result = antigravity_usage::fetch_account_usage_for(account.as_deref());
+    let stale = antigravity_usage::last_good_for(account.as_deref());
+    let mut quota = antigravity_row(result, stale);
+    quota.account = account;
+    quota
 }
 
 /// Si la consulta falla, se conservan las barras del último snapshot bueno y
@@ -478,6 +573,7 @@ fn antigravity_row(
             }
             None => AgentQuota {
                 agent: "agy".to_string(),
+                account: None,
                 plan: None,
                 windows: Vec::new(),
                 spend: None,
@@ -492,6 +588,7 @@ fn antigravity_from(u: antigravity_usage::AntigravityAccountUsage) -> AgentQuota
     let approximate = u.approximate;
     AgentQuota {
         agent: "agy".to_string(),
+        account: None,
         plan: None,
         windows: u
             .windows
@@ -535,9 +632,10 @@ fn capitalize(s: &str) -> String {
 }
 
 fn grok_quota() -> AgentQuota {
-    row("grok", grok_usage::fetch_account_usage(), |u| {
+    row("grok", None, grok_usage::fetch_account_usage(), |u| {
         AgentQuota {
             agent: "grok".to_string(),
+            account: None,
             plan: u.plan,
             windows: u
                 .windows
@@ -615,7 +713,7 @@ mod tests {
 
     #[test]
     fn una_fila_con_error_conserva_el_motivo() {
-        let quota = row::<()>("codex", Err("sin sesiones".into()), |_| unreachable!());
+        let quota = row::<()>("codex", None, Err("sin sesiones".into()), |_| unreachable!());
         assert_eq!(quota.agent, "codex");
         assert_eq!(quota.error.as_deref(), Some("sin sesiones"));
         assert!(quota.windows.is_empty());
@@ -666,6 +764,7 @@ mod tests {
     fn cursor_row_de_prueba() -> AgentQuota {
         row(
             "cursor-agent",
+            None,
             Ok(super::cursor_usage::CursorAccountUsage {
                 spend_cents: 0.0,
                 plan: Some("pro_plus".into()),

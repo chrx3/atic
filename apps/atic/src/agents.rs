@@ -316,10 +316,10 @@ pub struct Watch {
 
 impl Watch {
     pub fn tick(&mut self, now: i64) -> Vec<Session> {
-        if let Some(root) = claude_root() {
+        for root in claude_roots() {
             self.tick_claude(&root, now);
         }
-        if let Some(root) = codex_root() {
+        for root in codex_roots() {
             self.tick_codex(&root, now);
         }
         let mut sessions: Vec<Session> = self
@@ -464,8 +464,39 @@ pub(crate) fn claude_root() -> Option<PathBuf> {
     }
 }
 
+/// Todas las carpetas `projects` de Claude: la de siempre más las de cada cuenta
+/// extra en disco (fase A: el notch mira todas, sin UI todavía).
+pub(crate) fn claude_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = claude_root() {
+        roots.push(root);
+    }
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Claude) {
+        let projects = dir.join("projects");
+        if !roots.contains(&projects) {
+            roots.push(projects);
+        }
+    }
+    roots
+}
+
 fn codex_root() -> Option<PathBuf> {
     Some(home()?.join(".codex").join("sessions"))
+}
+
+/// Todas las carpetas `sessions` de Codex: la de siempre más las de cada cuenta.
+pub(crate) fn codex_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = codex_root() {
+        roots.push(root);
+    }
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Codex) {
+        let sessions = dir.join("sessions");
+        if !roots.contains(&sessions) {
+            roots.push(sessions);
+        }
+    }
+    roots
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -1137,8 +1168,16 @@ fn find_transcript(id: &str) -> Option<(PathBuf, bool)> {
             return Some((path, false));
         }
     }
+    // Las cuentas extra: su propio `projects`.
+    for (_, dir) in crate::code::accounts::installed_account_dirs(crate::code::accounts::AccountProvider::Claude) {
+        let projects = dir.join("projects");
+        let found = std::fs::read_dir(projects).ok().into_iter().flatten().flatten().map(|project| project.path().join(format!("{id}.jsonl"))).find(|path| path.is_file());
+        if let Some(path) = found {
+            return Some((path, false));
+        }
+    }
     // Codex: la carpeta del día; una sesión mirada en vivo es de la última semana.
-    let root = codex_root()?;
+    for root in codex_roots() {
     for back in 0..7 {
         let day = chrono::Local::now() - chrono::Duration::days(back);
         let dir = root.join(day.format("%Y").to_string()).join(day.format("%m").to_string()).join(day.format("%d").to_string());
@@ -1151,6 +1190,7 @@ fn find_transcript(id: &str) -> Option<(PathBuf, bool)> {
                 return Some((path, true));
             }
         }
+    }
     }
     None
 }

@@ -376,6 +376,8 @@ function startSession(params, ctx) {
   const session = {
     key,
     cwd,
+    // La carpeta de la cuenta (de `params.env.CLAUDE_CONFIG_DIR`): sus archivos viven ahí.
+    configDir: params.env && typeof params.env.CLAUDE_CONFIG_DIR === "string" ? params.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR || null),
     q,
     input,
     buffer,
@@ -629,8 +631,10 @@ function endTurn(s) {
 // no se envíe nada: una conversación de hace días aparecería como "ahora". Se usa la hora del último
 // mensaje, leída del final del archivo.
 
-const PROJECTS = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
-const projectDir = (cwd) => join(PROJECTS, cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+const defaultProjects = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+// La carpeta `projects` de una cuenta (`configDir` de la pill; sin él, la de siempre).
+const projectsOf = (configDir) => (typeof configDir === "string" && configDir ? join(configDir, "projects") : defaultProjects());
+const projectDir = (cwd, configDir) => join(projectsOf(configDir), String(cwd).replace(/[^a-zA-Z0-9]/g, "-"));
 
 async function lastMessageTime(file) {
   let fh;
@@ -707,10 +711,10 @@ async function lastSettings(file) {
   return null;
 }
 
-async function withLastActivity(list, dir) {
+async function withLastActivity(list, dir, configDir) {
   await Promise.all(
     list.map(async (s) => {
-      const last = await lastMessageTime(join(projectDir(s.cwd || dir), `${s.sessionId}.jsonl`));
+      const last = await lastMessageTime(join(projectDir(s.cwd || dir, configDir), `${s.sessionId}.jsonl`));
       if (last?.time) s.lastModified = last.time;
       if (last?.state) s.endState = last.state;
     }),
@@ -758,7 +762,8 @@ async function lastEntryUuid(file) {
   return null;
 }
 
-const sessionFile = (s) => join(projectDir(s.cwd), `${s.sessionId}.jsonl`);
+// El archivo de una sesión, en la carpeta de su cuenta (`s.configDir` o la de siempre).
+const sessionFile = (s) => join(projectDir(s.cwd, s.configDir), `${s.sessionId}.jsonl`);
 
 // El título que Claude Code le genera a la sesión (`{"type":"ai-title","aiTitle":…}`), el último
 // que aparezca. Se escribe al principio: la primera vez se lee el archivo desde el inicio
@@ -914,21 +919,21 @@ const methods = {
   remoteControl: ({ key, enabled, name }) => setRemoteControl(need(key), enabled, name),
   stopTask: ({ key, taskId }) => need(key).q.stopTask(taskId),
   backgroundTasks: ({ key, toolUseId }) => need(key).q.backgroundTasks(toolUseId),
-  listSessions: async ({ dir, limit }) => {
+  listSessions: async ({ dir, limit, configDir }) => {
     // Las de Codex se suman a las de Claude; si no se pueden leer, quedan solo las de Claude.
-    const [claude, codex] = await Promise.all([listSessions({ dir, limit }).then((list) => withLastActivity(list, dir)), listCodexSessions({ dir, limit }).catch(() => [])]);
+    const [claude, codex] = await Promise.all([listSessions({ dir, limit }).then((list) => withLastActivity(list, dir, configDir)), listCodexSessions({ dir, limit }).catch(() => [])]);
     const all = [...claude, ...codex].sort((a, b) => b.lastModified - a.lastModified);
     return limit ? all.slice(0, limit) : all;
   },
   deleteSession: ({ sessionId, dir, agent }) => (agent === "codex" ? deleteCodexSession({ sessionId }) : deleteSession(sessionId, { dir })),
   sessionMessages: ({ sessionId, dir, agent }) => (agent === "codex" ? codexSessionMessages({ sessionId }) : getSessionMessages(sessionId, { dir })),
   // Con el título generado (`aiTitle`), que `getSessionInfo` no separa del primer mensaje.
-  sessionInfo: async ({ sessionId, dir }) => {
-    const [info, aiTitle] = await Promise.all([getSessionInfo(sessionId, { dir }), aiTitleOf(join(projectDir(dir), `${sessionId}.jsonl`), true)]);
+  sessionInfo: async ({ sessionId, dir, configDir }) => {
+    const [info, aiTitle] = await Promise.all([getSessionInfo(sessionId, { dir }), aiTitleOf(join(projectDir(dir, configDir), `${sessionId}.jsonl`), true)]);
     return info ? { ...info, aiTitle } : info;
   },
   renameSession: ({ sessionId, title, dir }) => renameSession(sessionId, title, { dir }),
-  sessionSettings: ({ sessionId, dir }) => lastSettings(join(projectDir(dir), `${sessionId}.jsonl`)),
+  sessionSettings: ({ sessionId, dir, configDir }) => lastSettings(join(projectDir(dir, configDir), `${sessionId}.jsonl`)),
   claudeInfo: () => claudeInfo(),
   claudeUpdate: () => claudeUpdate(),
   // Agentes ACP que corren aquí y no en la pill (ver «Procesos de agentes ACP»).

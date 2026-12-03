@@ -218,6 +218,9 @@ pub struct ClaudeConfig {
     /// Con un turno en curso, Enter manda el mensaje dentro de ese turno (dirigirlo) en
     /// vez de dejarlo en la cola. Alt+Enter hace lo contrario.
     pub follow_up_steer: bool,
+    /// La cuenta de cada proveedor multicuenta en este proyecto
+    /// (`"claude"` / `"codex"` / `"agy"` → id de cuenta). Sin entrada, la de siempre.
+    pub accounts: HashMap<String, String>,
 }
 
 /// Las tres opciones de Ajustes → Conversaciones. Valen para todos los proyectos
@@ -266,6 +269,7 @@ impl Default for ClaudeConfig {
             compact_idle: false,
             auto_compact_tokens: 0,
             follow_up_steer: true,
+            accounts: HashMap::new(),
         }
     }
 }
@@ -740,6 +744,14 @@ pub struct Configs {
     /// configuración de antes no trae el campo y queda en `Orchestrator`.
     #[serde(default)]
     pub model_prefs: ModelPrefs,
+    /// Las cuentas extra por proveedor (`AgentAccount`). La de siempre es
+    /// implícita y no sale en la lista.
+    #[serde(default)]
+    pub accounts: Vec<super::accounts::AgentAccount>,
+    /// La cuenta con que se abrió cada sesión (id de sesión → id de cuenta),
+    /// para retomarla con la misma. Con tope (`SESSION_ACCOUNTS_CAP`).
+    #[serde(default)]
+    pub session_accounts: HashMap<String, String>,
 }
 
 /// Subagentes trabajando a la vez por conversación, mientras el usuario no elija otro tope.
@@ -845,6 +857,55 @@ impl Configs {
             0 => DEFAULT_SUBAGENT_LIMIT,
             n => n.min(MAX_SUBAGENT_LIMIT),
         }
+    }
+
+    /// Las cuentas extra de un proveedor (fase B les pone UI).
+    pub fn accounts_for(&self, provider: super::accounts::AccountProvider) -> Vec<super::accounts::AgentAccount> {
+        let mut out: Vec<super::accounts::AgentAccount> = self.accounts.iter().filter(|a| a.provider == provider).cloned().collect();
+        // Las que están en disco aunque falten en la lista (la fase B las adopta).
+        for (id, dir) in super::accounts::installed_account_dirs(provider) {
+            if !out.iter().any(|a| a.id == id) {
+                out.push(super::accounts::AgentAccount { provider, id: id.clone(), name: id, dir: Some(dir), default: false, share: Vec::new() });
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// La cuenta predeterminada de un proveedor, si se marcó una.
+    pub fn default_account(&self, provider: super::accounts::AccountProvider) -> Option<String> {
+        let _ = provider;
+        self.accounts.iter().find(|a| a.default).map(|a| a.id.clone())
+    }
+
+    /// La cuenta con que se abrió una sesión (para retomarla con la misma).
+    pub fn account_for_session(&self, session: &str) -> Option<&str> {
+        self.session_accounts.get(session).map(String::as_str)
+    }
+
+    /// Anota con qué cuenta se abrió una sesión (con tope, sin guardar si es la de siempre).
+    pub fn set_session_account(&mut self, session: &str, account: Option<&str>) {
+        let session = session.trim();
+        if session.is_empty() {
+            return;
+        }
+        match account.map(str::trim).filter(|s| !s.is_empty() && *s != "default") {
+            Some(id) => {
+                self.session_accounts.insert(session.to_string(), id.to_string());
+            }
+            None => {
+                self.session_accounts.remove(session);
+                return;
+            }
+        }
+        while self.session_accounts.len() > super::accounts::SESSION_ACCOUNTS_CAP {
+            if let Some(first) = self.session_accounts.keys().next().cloned() {
+                self.session_accounts.remove(&first);
+            } else {
+                break;
+            }
+        }
+        self.save();
     }
 
     pub fn load() -> Self {

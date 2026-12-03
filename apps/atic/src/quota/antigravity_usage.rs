@@ -80,21 +80,30 @@ pub struct AntigravityAccountUsage {
     pub fetched_at: i64,
 }
 
-static LAST_GOOD: OnceLock<Mutex<Option<AntigravityAccountUsage>>> = OnceLock::new();
+static LAST_GOOD: OnceLock<Mutex<std::collections::HashMap<String, AntigravityAccountUsage>>> = OnceLock::new();
 
-fn last_good_slot() -> &'static Mutex<Option<AntigravityAccountUsage>> {
-    LAST_GOOD.get_or_init(|| Mutex::new(None))
+fn last_good_slot() -> &'static Mutex<std::collections::HashMap<String, AntigravityAccountUsage>> {
+    LAST_GOOD.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn remember(value: &AntigravityAccountUsage) {
+fn last_good_key(account: Option<&str>) -> String {
+    account.filter(|s| !s.is_empty() && *s != "default").unwrap_or("active").to_string()
+}
+
+fn remember(account: Option<&str>, value: &AntigravityAccountUsage) {
     if let Ok(mut guard) = last_good_slot().lock() {
-        *guard = Some(value.clone());
+        guard.insert(last_good_key(account), value.clone());
     }
 }
 
 /// Último snapshot bueno. Si la API falla, la pill sigue pintando estas barras.
 pub fn last_good() -> Option<AntigravityAccountUsage> {
-    last_good_slot().lock().ok()?.clone()
+    last_good_for(None)
+}
+
+/// Lo mismo para una cuenta guardada (`None` es la activa).
+pub fn last_good_for(account: Option<&str>) -> Option<AntigravityAccountUsage> {
+    last_good_slot().lock().ok()?.get(&last_good_key(account)).cloned()
 }
 
 /// ¿Hay sesión de `agy` en esta máquina? (credencial en el keyring)
@@ -102,18 +111,36 @@ pub fn detected() -> bool {
     read_credential_blob().is_some()
 }
 
+/// ¿La cuenta guardada `id` tiene sesión? (fase A).
+pub fn detected_for(id: &str) -> bool {
+    read_credential_blob_for(Some(id)).is_some()
+}
+
 /// Consulta el cupo por grupo de modelos y ventana (semanal y de 5 h).
 pub fn fetch_account_usage() -> Result<AntigravityAccountUsage, String> {
-    let result = fetch_account_usage_uncached();
+    fetch_account_usage_for(None)
+}
+
+/// Lo mismo para una cuenta guardada (`None` es la activa). Las guardadas no
+/// refrescan ni escriben el llavero: si su token venció, toca activarla (fase B).
+pub fn fetch_account_usage_for(account: Option<&str>) -> Result<AntigravityAccountUsage, String> {
+    let result = fetch_account_usage_uncached_for(account);
     if let Ok(ref value) = result {
-        remember(value);
+        remember(account, value);
     }
     result
 }
 
 fn fetch_account_usage_uncached() -> Result<AntigravityAccountUsage, String> {
-    let raw = read_credential_raw()
+    fetch_account_usage_uncached_for(None)
+}
+
+fn fetch_account_usage_uncached_for(account: Option<&str>) -> Result<AntigravityAccountUsage, String> {
+    let raw = read_credential_raw_for(account)
         .ok_or_else(|| crate::i18n::t("pill.quota.agy.noSession").to_string())?;
+    if account.is_some_and(|s| !s.is_empty() && s != "default") {
+        return fetch_readonly(&raw);
+    }
     let blob = decode_keyring_blob(&raw)
         .ok_or_else(|| crate::i18n::t("pill.quota.agy.credUnreadable").to_string())?;
     let mut root = parse_credential_json(&blob)?;
@@ -138,6 +165,22 @@ fn fetch_account_usage_uncached() -> Result<AntigravityAccountUsage, String> {
     match summary {
         Ok(usage) => Ok(usage),
         // Respaldo sin ventana real: la tarjeta lo avisa («datos aproximados»).
+        Err(_) => call_models(&client, &token),
+    }
+}
+
+/// Cupo de un blob guardado sin tocar el llavero (cuenta inactiva). Si el token
+/// venció, se devuelve el motivo: activarla lo renueva (fase B).
+fn fetch_readonly(raw: &str) -> Result<AntigravityAccountUsage, String> {
+    let blob = decode_keyring_blob(raw).ok_or_else(|| crate::i18n::t("pill.quota.agy.credUnreadable").to_string())?;
+    let root = parse_credential_json(&blob)?;
+    let token = live_access_token(&root)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| crate::i18n::tf("pill.quota.agy.httpClient", &[("e", &e)]))?;
+    match call_summary(&client, &token) {
+        Ok(usage) => Ok(usage),
         Err(_) => call_models(&client, &token),
     }
 }
@@ -488,7 +531,12 @@ fn group_windows(body: &Value) -> Vec<GroupWindow> {
 /// llavero `gemini` / `antigravity`. Go a veces lo envuelve en
 /// `go-keyring-base64:`.
 fn read_credential_blob() -> Option<String> {
-    let raw = read_credential_raw()?;
+    read_credential_blob_for(None)
+}
+
+/// El blob de una cuenta (`None` es el item activo).
+pub fn read_credential_blob_for(account: Option<&str>) -> Option<String> {
+    let raw = read_credential_raw_for(account)?;
     decode_keyring_blob(&raw)
 }
 
@@ -509,6 +557,28 @@ fn decode_keyring_blob(raw: &str) -> Option<String> {
         let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
         let text = String::from_utf8(bytes).ok()?;
         text.trim().starts_with('{').then_some(text)
+    }
+}
+
+/// El blob crudo de una cuenta (`None` es el item activo `gemini:antigravity`).
+fn read_credential_raw_for(account: Option<&str>) -> Option<String> {
+    match account.filter(|s| !s.is_empty() && *s != "default") {
+        None => read_credential_raw(),
+        Some(id) => read_saved_credential_raw(id),
+    }
+}
+
+/// El blob guardado de una cuenta de agy (`atic:agy:<id>`). En Windows, TODO:
+/// CredReadW del target guardado (ver `os_keychain::delete_generic_password`).
+fn read_saved_credential_raw(id: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        super::os_keychain::generic_password("atic-agy", &crate::code::accounts::agy_saved_item(id))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
     }
 }
 

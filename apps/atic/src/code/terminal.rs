@@ -766,12 +766,25 @@ impl Terminals {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.open_with_env(command, name, Vec::new(), window, cx)
+    }
+
+    /// Lo mismo que `open`, con el env de una cuenta (fase A: `CLAUDE_CONFIG_DIR` /
+    /// `CODEX_HOME` del login de esa cuenta; agy no aporta env).
+    pub fn open_with_env(
+        &mut self,
+        command: Option<String>,
+        name: Option<String>,
+        env: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let (program, args) = kit::shell();
         let launch = Launch {
             program: program.clone(),
             args,
             cwd: self.open_dir(),
-            env: Vec::new(),
+            env,
         };
         self.spawn_tab(launch, shell_name(&program), name, None, None, command, window, cx)
     }
@@ -779,9 +792,16 @@ impl Terminals {
     /// Abre un CLI de agente en una pestaña nueva, en `cmd /k` (deja el prompt al
     /// terminar), con los hooks de Atic y las demás carpetas del espacio.
     pub fn open_agent(&mut self, launcher: Launcher, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.open_agent_with_env(launcher, Vec::new(), window, cx)
+    }
+
+    /// Lo mismo que `open_agent`, con el env de la cuenta (su `CLAUDE_CONFIG_DIR` /
+    /// `CODEX_HOME`): así el login y las consolas de esa cuenta usan su carpeta.
+    pub fn open_agent_with_env(&mut self, launcher: Launcher, account_env: Vec<(String, String)>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let codex_home = account_env.iter().find(|(n, _)| n == "CODEX_HOME").map(|(_, v)| std::path::PathBuf::from(v));
         let mut line = launcher.cli.to_string();
-        let mut env = Vec::new();
-        let token = crate::agent_prompts::prepare(launcher.cli, &line).map(|(hooked, token)| {
+        let mut env = account_env;
+        let token = crate::agent_prompts::prepare_in(launcher.cli, &line, codex_home.as_deref()).map(|(hooked, token)| {
             line = hooked;
             env.push((crate::agent_prompts::token_var().to_string(), token.clone()));
             token
@@ -2580,6 +2600,7 @@ mod tests {
         let window = |kind: &str, used: f64, resets_at: Option<i64>| QuotaWindow { kind: kind.into(), minutes: None, used_percent: used, resets_at };
         let quota = AgentQuota {
             agent: "claude".into(),
+            account: None,
             plan: Some("Max".into()),
             windows: vec![window("5h", 30.0, Some(10_000)), window("weekly", 70.0, Some(20_000)), window("7dOpus", 99.0, Some(500))],
             spend: None,
