@@ -160,8 +160,17 @@ impl CodeView {
         // caja; la lista se achica al espacio que haya (`lista_h`). Solo abren hacia abajo si
         // arriba no caben ni con la lista corta (`MIN_UP`) y abajo hay más. El del proyecto,
         // bajo su botón.
+        let expressive = super::view::expressive();
         let mut lista_h = MENU_MAX_H;
         let (position, corner, hacia_abajo) = match (menu, self.composer_bounds.get()) {
+            // El de modelo (Expressive, dos columnas) abre a la derecha del botón, no
+            // hacia arriba tapando el chat: la esquina de abajo a la izquierda queda
+            // junto al clic y crece a la derecha; si no cabe, se acomoda en la ventana.
+            (Menu::Model, Some(bounds)) if expressive => {
+                let arriba = f32::from(bounds.top());
+                lista_h = (arriba - FIXED_H).clamp(MIN_LIST_H, MENU_MAX_H);
+                (point(at.x + px(6.), bounds.top() - px(8.)), Corner::BottomLeft, false)
+            }
             (Menu::Model | Menu::Actions, Some(bounds)) => {
                 let alto = f32::from(window.viewport_size().height);
                 let arriba = f32::from(bounds.top());
@@ -179,7 +188,6 @@ impl CodeView {
             (Menu::Project, _) => (point(at.x - px(20.), at.y + px(22.)), Corner::TopLeft, true),
             _ => (point(at.x - px(18.), at.y - px(22.)), Corner::BottomLeft, false),
         };
-        let expressive = super::view::expressive();
         let content = match (menu, expressive) {
             // Formal y Glass tienen el mismo menú de acciones que Expressive, con sus
             // piezas (el Rewind, Esc Esc, es un submenú también aquí).

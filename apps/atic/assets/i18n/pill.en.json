@@ -761,6 +761,7 @@
  "pill.code.transfer.retried": "Retried with a smaller context ({n} characters)",
  "pill.code.agentMenu.agent": "Agent",
  "pill.code.agentMenu.addProvider": "Add",
+ "pill.code.agentMenu.addProviderRow": "Add provider",
  "pill.code.agentMenu.addProviderTip": "Add another provider",
  "pill.code.agentMenu.attachFile": "Attach file…",
  "pill.code.agentMenu.bmAdd": "Pin",

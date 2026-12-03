@@ -7,7 +7,7 @@ use crate::i18n::{t as tr, tf};
 use std::path::PathBuf;
 
 use gpui::{div, prelude::*, px, svg, AnyElement, ClickEvent, Context, SharedString, Window};
-use gpui_m3::{Avatar, Icon, IconTab, IconTabs, MenuItem, StopSlider, Switch, Theme, Tooltip};
+use gpui_m3::{Avatar, Icon, IconTab, IconTabs, MenuItem, StopSlider, Switch, Theme};
 use serde_json::{json, Value};
 
 use super::chat::Item;
@@ -17,6 +17,11 @@ use super::{config, CodeView, Menu};
 
 const MENU_W: f32 = 340.;
 const MENU_H: f32 = 440.;
+
+/// El menú «Modelo» en dos columnas: proveedores a la izquierda, modelos a la
+/// derecha. 220 + 300 más el divisor y los márgenes.
+const MODEL_MENU_W: f32 = 540.;
+const PROVIDER_COL_W: f32 = 220.;
 
 /// La esquina del menú junto a la caja de texto, desde la que crece al abrirse: abajo a la
 /// izquierda si abre hacia arriba, arriba a la izquierda si abre hacia abajo.
@@ -493,54 +498,8 @@ impl CodeView {
         out
     }
 
-    /// Lo fijo del submenú «Modelo»: el agente y el esfuerzo. Solo la lista de modelos se
-    /// desplaza debajo. Sin ningún proveedor listo, avisa con un botón a Agentes.
-    fn model_header(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = *Theme::of(cx);
-        let mut header = div().flex().flex_col().px(px(8.)).pb(px(4.));
-        if !self.agent_fixed() && self.no_provider_ready(cx) {
-            header = header.child(self.no_provider_warning(cx));
-        }
-        let visible = self.visible_acp();
-        if !visible.is_empty() || self.current_agent().is_some() {
-            header = header
-                .child(div().pt(px(6.)).pb(px(6.)).px(px(4.)).text_size(px(12.)).font_weight(gpui::FontWeight(700.)).text_color(theme.primary).child(crate::i18n::t("pill.code.agentMenu.agent")))
-                .child(self.agent_segments(&visible, cx));
-        }
-        header.children(self.account_header_row(cx)).children(self.effort_block(cx))
-    }
-
-    /// La cuenta del proveedor elegido, bajo los agentes del encabezado (Expressive): ahí no
-    /// pasa por `sub_entries_with`, así que la fila «Cuenta» no aparecía. Solo si tiene más de una.
-    fn account_header_row(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let provider = super::accounts::AccountProvider::from_cli(self.current_agent());
-        if self.saved_accounts(provider).is_empty() {
-            return None;
-        }
-        let theme = *Theme::of(cx);
-        let name = self.current_account_name().unwrap_or_else(|| crate::i18n::t("pill.code.account.implicitName").to_string());
-        let hover = theme.on_surface.opacity(0.08);
-        Some(
-            div()
-                .id("menu-account-row")
-                .mt(px(6.))
-                .h(px(40.))
-                .px(px(10.))
-                .rounded(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(Icon::new("icons/users.svg").size(px(18.)).color(theme.on_surface_variant))
-                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).text_color(theme.on_surface).child(crate::i18n::t("pill.code.account.title")))
-                .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).text_color(theme.on_surface_variant).text_ellipsis().whitespace_nowrap().overflow_hidden().child(name))
-                .child(Icon::new("chevron-right").size(px(16.)).color(theme.on_surface_variant))
-                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.menu_act(Act::Open(Sub::Account), window, cx))),
-        )
-    }
-
     /// Sin ningún proveedor listo: el aviso con el botón que lleva a conectarlos.
+    /// Va arriba de la columna de proveedores del menú «Modelo».
     fn no_provider_warning(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = *Theme::of(cx);
         div()
@@ -571,119 +530,65 @@ impl CodeView {
             )
     }
 
-    /// Los agentes en una sola fila: el logo de cada uno y, en el elegido, su nombre. Con la
-    /// conversación empezada el agente queda fijo: los demás se apagan. Los que no tienen
-    /// sesión o cuota van atenuados con la razón y, al elegirlos, ofrecen iniciar sesión
-    /// en vez de fallar en silencio.
-    fn agent_segments(&self, visible: &[&'static str], cx: &mut Context<Self>) -> gpui::Div {
-        let theme = *Theme::of(cx);
+    /// Una fila de proveedor para la columna izquierda del menú «Modelo»: el logo,
+    /// el nombre y, en chico, la cuenta (si hay varias) o por qué no está listo.
+    /// El elegido va resaltado M3; con la conversación empezada los demás quedan
+    /// apagados sin clic, y los que no tienen sesión o cuota ofrecen entrar.
+    fn provider_row(&self, index: usize, cli: Option<&'static str>, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let scheme = *Theme::of(cx);
         let current = self.current_agent();
-        let fixed = self.agent_fixed();
-        let options = std::iter::once((None, "Claude Code")).chain(visible.iter().filter_map(|cli| super::acp::agent(cli)).map(|a| (Some(a.cli), a.name)));
-        let mut group = div().flex().gap(px(3.)).p(px(3.)).rounded(px(21.)).bg(theme.surface_container_high).when(fixed, |el| el.mb(px(2.)));
-        for (index, (cli, name)) in options.enumerate() {
-            let selected = cli == current;
-            let locked = fixed && !selected;
-            // Al elegir (conversación sin empezar), el estado de cada proveedor.
-            let issue = (!locked && !selected).then(|| self.provider_issue(cli, cx)).flatten();
-            let color = if selected { theme.on_primary_container } else { theme.on_surface_variant };
-            let logo = match super::delegate::agent_logo(cli.unwrap_or("claude")) {
-                Some(path) => svg().path(path).size(px(18.)).flex_none().text_color(color).into_any_element(),
-                None => Icon::new("cpu").size(px(18.)).color(color).into_any_element(),
-            };
-            // Con el proveedor elegido, la cuenta que rige si no es la de siempre.
-            let name: SharedString = if selected {
-                match self.current_account_name() {
-                    Some(account) => format!("{name} · {account}").into(),
-                    None => name.into(),
-                }
-            } else {
-                name.into()
-            };
-            let segment = div()
-                .id(("agent-segment", index))
-                .h(px(40.))
-                .min_w(px(40.))
-                .px(px(11.))
-                .rounded(px(18.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .text_color(color)
-                .when(selected, |el| el.bg(theme.primary_container))
-                .when(locked || issue.is_some(), |el| el.opacity(0.45))
-                .child(logo)
-                .when(selected, |el| el.child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(name.clone())));
-            let segment = if locked {
-                segment.tooltip(Tooltip::text(crate::i18n::t("pill.code.agentMenu.fixedInChat")))
-            } else if selected {
+        let selected = cli == current;
+        let locked = self.agent_fixed() && !selected;
+        // Al elegir (conversación sin empezar), el estado de cada proveedor.
+        let issue = (!locked && !selected).then(|| self.provider_issue(cli, cx)).flatten();
+        let logo_color = if selected { scheme.on_secondary_container } else { scheme.on_surface_variant };
+        let logo = match super::delegate::agent_logo(cli.unwrap_or("claude")) {
+            Some(path) => svg().path(path).size(px(18.)).flex_none().text_color(logo_color).into_any_element(),
+            None => Icon::new("cpu").size(px(18.)).color(logo_color).into_any_element(),
+        };
+        // Debajo del nombre, en chico: la cuenta si el proveedor tiene varias, o
+        // por qué no está listo (sin sesión, sin cuota, no instalado).
+        let provider = super::accounts::AccountProvider::from_cli(cli);
+        let sub = if selected && self.saved_accounts(provider).len() > 1 {
+            self.current_account_name()
+        } else {
+            issue.map(|issue| issue.label().to_string())
+        };
+        let mut item = MenuItem::new(("model-provider", index), name.to_string()).min_h(px(44.)).leading(logo).selected(selected);
+        if let Some(sub) = sub {
+            item = item.sublabel(sub);
+        }
+        if locked {
+            item = item.disabled(true).tooltip(crate::i18n::t("pill.code.agentMenu.fixedInChat"));
+        } else if !selected {
+            item = item.on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 match issue {
-                    None => segment,
-                    Some(issue) => segment.tooltip(Tooltip::text(issue.label())),
+                    // Elegido y listo: sin cerrar el menú, la columna derecha
+                    // enseña sus modelos.
+                    None => {
+                        view.choose_agent(cli, cx);
+                        view.configs.set_last_agent(cli);
+                    }
+                    // Sin cuota: se dice, no se falla en silencio.
+                    Some(inner) if inner == config::ProviderIssue::NoQuota => {
+                        view.show_toast(inner.label(), cx);
+                    }
+                    // Sin sesión o sin instalar: abre el login (lo que ya
+                    // existe para conectar el agente; Antigravity se abre
+                    // para entrar con Google ahí).
+                    Some(_) => {
+                        view.start_agent_sign_in(cli.unwrap_or("claude"), window, cx);
+                    }
                 }
-            } else {
-                let hover = theme.surface_container_highest;
-                let tip: SharedString = issue.map(|issue| issue.label().into()).unwrap_or_else(|| name.into());
-                segment
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .tooltip(Tooltip::text(tip))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                        match issue {
-                            // Elegido y listo: como siempre.
-                            None => {
-                                view.choose_agent(cli, cx);
-                                view.configs.set_last_agent(cli);
-                            }
-                            // Sin cuota: se dice, no se falla en silencio.
-                            Some(inner) if inner == config::ProviderIssue::NoQuota => {
-                                view.show_toast(inner.label(), cx);
-                            }
-                            // Sin sesión o sin instalar: abre el login (lo que ya
-                            // existe para conectar el agente; Antigravity se abre
-                            // para entrar con Google ahí).
-                            Some(_) => {
-                                view.start_agent_sign_in(cli.unwrap_or("claude"), window, cx);
-                            }
-                        }
-                    }))
-            };
-            group = group.child(segment);
+            }));
         }
-        // «Añadir»: lleva a conectar otro proveedor (Ajustes → Agentes). Está siempre, también con la
-        // conversación empezada: agregar uno no cambia el agente de este chat, deja uno listo para otro.
-        {
-            let color = theme.on_surface_variant;
-            let hover = theme.surface_container_highest;
-            group = group.child(
-                div()
-                    .id("agent-segment-add")
-                    .h(px(40.))
-                    .px(px(11.))
-                    .rounded(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_color(color)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .tooltip(Tooltip::text(crate::i18n::t("pill.code.agentMenu.addProviderTip")))
-                    .child(Icon::new("plus").size(px(16.)).color(color))
-                    .child(div().text_size(px(13.)).font_weight(gpui::FontWeight(600.)).child(crate::i18n::t("pill.code.agentMenu.addProvider")))
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings_at("agents", None, cx))),
-            );
+        // Sin sesión o cuota, atenuado con su razón (el clic sigue yendo al login).
+        let row = item.into_any_element();
+        if issue.is_some() {
+            div().opacity(0.6).child(row).into_any_element()
+        } else {
+            row
         }
-        if fixed {
-            let muted = theme.on_surface_variant;
-            return div()
-                .flex()
-                .flex_col()
-                .child(group)
-                .child(div().flex().items_center().gap(px(6.)).px(px(4.)).pb(px(4.)).text_size(px(12.)).text_color(muted).child(Icon::new("lock").size(px(14.)).color(muted)).child(crate::i18n::t("pill.code.agentMenu.fixedInChat")));
-        }
-        group
     }
 
     /// La fila «Cuenta» del submenú del proveedor (`None` si tiene una sola):
@@ -921,6 +826,68 @@ impl CodeView {
                 }
             }
             None => self.set_config(|c| c.effort = id, cx),
+        }
+    }
+
+    /// Los modelos del proveedor de ahora con su esfuerzo y «Continuar en otro
+    /// modelo…»: sin el agente ni la cuenta, que en el menú de dos columnas van a
+    /// la izquierda. `with_effort` mete la línea compacta del esfuerzo; Formal y
+    /// Glass la dibujan con sus puntitos, Expressive con su deslizador.
+    fn model_list_entries(&self, out: &mut Vec<Entry>, with_effort: bool, cx: &mut Context<Self>) {
+        // Un agente ACP: como Claude, el esfuerzo arriba y los modelos debajo (los
+        // modos van en el menú de la píldora del modo). Antes de abrir la sesión el
+        // agente todavía no dijo cuáles tiene.
+        if self.current_agent().is_some() {
+            self.acp_model_entries(out, with_effort, cx);
+            if let Some(entry) = self.migrate_menu_line(cx) {
+                out.push(Entry::Separator);
+                out.push(entry);
+            }
+            return;
+        }
+        if with_effort {
+            let mut effort = Line::new(("sub-effort", 0), crate::i18n::t("pill.code.agentMenu.effort"));
+            effort.icon = Some("gauge");
+            effort.static_row = true;
+            effort.inline_sub = true;
+            effort.sublabel = Some(config::effort_label(&self.chat_effort()).to_string());
+            effort.trailing = Trailing::Effort;
+            out.push(Entry::Line(effort));
+            out.push(Entry::Separator);
+        }
+        // El modelo de la conversación visible (puede venir como id de una
+        // sesión retomada: se compara por nombre, como `isCurrent` de la referencia).
+        let current = self.chat_model();
+        let selected = self.current_model(&current);
+        let (shown, more) = config::split_models(&self.models, selected.unwrap_or(&current));
+        let visible: Vec<usize> = if self.more_models { (0..self.models.len()).collect() } else { shown };
+        for index in visible {
+            let (id, name) = &self.models[index];
+            let mut line = Line::new(("model", index), name.clone());
+            line.chosen = Some(selected == Some(id.as_str()));
+            line.sublabel = if id.is_empty() { self.default_model_note() } else { self.model_info.get(id).cloned() };
+            let id = id.clone();
+            line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                let id = id.clone();
+                view.set_config(|c| c.model = id, cx);
+                view.close_menus(cx);
+            })));
+            out.push(Entry::Line(line));
+        }
+        if !more.is_empty() {
+            let (label, icon) =
+                if self.more_models { (crate::i18n::t("pill.code.agentMenu.fewerModels").to_string(), "chevron-down") } else { (tf("pill.code.agentMenu.moreModels", &[("n", &more.len())]), "chevron-right") };
+            let mut line = Line::new(("model-more", 0), label);
+            line.icon = Some(icon);
+            line.click = Some(boxed(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.more_models = !view.more_models;
+                cx.notify();
+            })));
+            out.push(Entry::Line(line));
+        }
+        if let Some(entry) = self.migrate_menu_line(cx) {
+            out.push(Entry::Separator);
+            out.push(entry);
         }
     }
 
@@ -1355,52 +1322,71 @@ impl CodeView {
 
     /// Una entrada más en un menú de gpui-m3.
     fn m3_add(&self, menu: gpui_m3::Menu, entry: Entry, cx: &mut Context<Self>) -> gpui_m3::Menu {
+        menu.item(self.entry_element(entry, None, cx))
+    }
+
+    /// Una entrada como elemento suelto. Con `tall`, las filas piden 40 px de
+    /// alto mínimo (el menú de dos columnas): áreas de clic cómodas sin
+    /// compactar la lista.
+    fn entry_element(&self, entry: Entry, tall: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         match entry {
-            Entry::Section(title) => menu.section(title),
-            Entry::Separator => menu.separator(),
-            Entry::Empty(text) => menu.item(div().p(px(16.)).text_center().text_color(t().muted).child(text)),
-            Entry::Line(line) => menu.item(self.m3_item(line, cx)),
-            Entry::Choice(picks) => menu.item(
-                div()
-                    .px(px(12.))
-                    .py(px(4.))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(picks.into_iter().map(|(pick, selected)| gpui_m3::Chip::new(pick.id, pick.label).filter(selected).on_click(pick.click))),
-            ),
+            Entry::Section(title) => div()
+                .pt(px(6.))
+                .pb(px(2.))
+                .px(px(10.))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight(700.))
+                .text_color(Theme::of(cx).primary)
+                .child(title)
+                .into_any_element(),
+            Entry::Separator => div().my(px(4.)).mx(px(10.)).h(px(1.)).bg(Theme::of(cx).outline_variant).into_any_element(),
+            Entry::Empty(text) => div().p(px(16.)).text_center().text_color(t().muted).child(text).into_any_element(),
+            Entry::Line(line) => {
+                let item = self.m3_item(line, cx);
+                match tall {
+                    Some(h) => item.min_h(px(h)).into_any_element(),
+                    None => item.into_any_element(),
+                }
+            }
+            Entry::Choice(picks) => div()
+                .px(px(12.))
+                .py(px(4.))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(picks.into_iter().map(|(pick, selected)| gpui_m3::Chip::new(pick.id, pick.label).filter(selected).on_click(pick.click)))
+                .into_any_element(),
             // Una tarjeta de borrador: título con su hora, segunda línea, chips de
             // adjuntos por tipo y acciones debajo (Recuperar, Descartar).
-            Entry::Block { title, subtitle, age, tags, picks } => menu.item(
-                div()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(title))
-                            .children(age.map(|age| div().flex_none().text_size(px(11.)).text_color(t().muted).child(age))),
-                    )
-                    .children(subtitle.map(|subtitle| div().truncate().text_size(px(12.)).text_color(t().muted).child(subtitle)))
-                    .when(!tags.is_empty(), |el| {
-                        el.child(div().flex().flex_wrap().gap(px(4.)).children(tags.into_iter().map(|tag| {
-                            let chip = gpui_m3::Chip::new(tag.id, tag.label).inert(true).size(gpui_m3::ChipSize::Small);
-                            match tag.kind {
-                                TagKind::File => chip.icon("file"),
-                                TagKind::Image => chip.leading(svg().path("icons/image.svg").size(px(13.)).text_color(t().muted)),
-                                TagKind::Pasted => chip.leading(svg().path("icons/clipboard.svg").size(px(13.)).text_color(t().muted)),
-                                // La cita se reconoce por sus comillas, como en la caja.
-                                TagKind::Quote => chip,
-                            }
-                        })))
-                    })
-                    .child(div().flex().gap(px(4.)).children(picks.into_iter().map(|pick| gpui_m3::Chip::new(pick.id, pick.label).on_click(pick.click)))),
-            ),
+            Entry::Block { title, subtitle, age, tags, picks } => div()
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(title))
+                        .children(age.map(|age| div().flex_none().text_size(px(11.)).text_color(t().muted).child(age))),
+                )
+                .children(subtitle.map(|subtitle| div().truncate().text_size(px(12.)).text_color(t().muted).child(subtitle)))
+                .when(!tags.is_empty(), |el| {
+                    el.child(div().flex().flex_wrap().gap(px(4.)).children(tags.into_iter().map(|tag| {
+                        let chip = gpui_m3::Chip::new(tag.id, tag.label).inert(true).size(gpui_m3::ChipSize::Small);
+                        match tag.kind {
+                            TagKind::File => chip.icon("file"),
+                            TagKind::Image => chip.leading(svg().path("icons/image.svg").size(px(13.)).text_color(t().muted)),
+                            TagKind::Pasted => chip.leading(svg().path("icons/clipboard.svg").size(px(13.)).text_color(t().muted)),
+                            // La cita se reconoce por sus comillas, como en la caja.
+                            TagKind::Quote => chip,
+                        }
+                    })))
+                })
+                .child(div().flex().gap(px(4.)).children(picks.into_iter().map(|pick| gpui_m3::Chip::new(pick.id, pick.label).on_click(pick.click))))
+                .into_any_element(),
         }
     }
 
@@ -1455,28 +1441,142 @@ impl CodeView {
     }
 
     fn sub_menu(&self, sub: Sub, below: bool, list_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        if sub == Sub::Model {
+            return self.model_menu_two_col(below, list_h, cx);
+        }
         let back = Self::back_handler(cx);
         let mut menu = gpui_m3::Menu::new("agent-sub").width(MENU_W).max_h(px(list_h.min(MENU_H))).origin(menu_origin(below)).pin_to_anchor(true).back(sub.title(), back).content_key(100 + sub as u64);
-        if sub == Sub::Model {
-            let header = div().flex().flex_col().child(self.model_header(cx)).when(self.model_search_shown(), |el| el.child(div().px(px(8.)).pb(px(6.)).child(self.model_filter.clone())));
-            menu = menu.header(header);
-        } else if matches!(sub, Sub::Output | Sub::Agents | Sub::Commands) {
+        if matches!(sub, Sub::Output | Sub::Agents | Sub::Commands) {
             // El filtro fijo: solo la lista se desplaza, como el buscador de modelos.
             menu = menu.header(div().px(px(8.)).pb(px(4.)).child(self.sub_filter.clone()));
         }
-        for entry in self.sub_entries_with(sub, sub != Sub::Model, cx) {
+        for entry in self.sub_entries(sub, cx) {
             menu = self.m3_add(menu, entry, cx);
         }
         menu.into_any_element()
     }
 
-    /// Lo que lista un submenú, para los tres estilos.
+    /// El submenú «Modelo» en dos columnas (Expressive): a la izquierda los
+    /// proveedores con su cuenta, a la derecha los modelos del elegido con el
+    /// buscador y el esfuerzo. Un solo `Menu` (un deferred dentro de otro hace
+    /// panic en GPUI): cada columna se desplaza por su cuenta.
+    fn model_menu_two_col(&self, below: bool, list_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let back = Self::back_handler(cx);
+        let scheme = *Theme::of(cx);
+        let menu = gpui_m3::Menu::new("agent-model")
+            .width(MODEL_MENU_W)
+            .origin(menu_origin(below))
+            .pin_to_anchor(true)
+            .back(Sub::Model.title(), back)
+            .content_key(100 + Sub::Model as u64);
+        // Lo fijo (títulos, buscador, esfuerzo, avisos) fuera de los scrolls: cada
+        // columna enseña lo suyo sin mover a la otra.
+        let col_h = px((list_h - 100.).max(140.));
+        // Izquierda: los proveedores, la cuenta del elegido y «Agregar proveedor».
+        let visible = self.visible_acp();
+        let options: Vec<(Option<&'static str>, &'static str)> = std::iter::once((None, "Claude Code"))
+            .chain(visible.iter().filter_map(|cli| super::acp::agent(cli)).map(|a| (Some(a.cli), a.name)))
+            .collect();
+        let mut left_list = div().flex().flex_col();
+        for (index, (cli, name)) in options.iter().enumerate() {
+            left_list = left_list.child(self.provider_row(index, *cli, name, cx));
+        }
+        // La cuenta del proveedor elegido, con «Seguir con otra cuenta» y la
+        // predeterminada del proyecto: elige sin cerrar; la derecha no depende
+        // de la cuenta.
+        let mut accounts = Vec::new();
+        self.account_entries(&mut accounts, cx);
+        if !accounts.is_empty() {
+            left_list = left_list.child(div().my(px(4.)).mx(px(10.)).h(px(1.)).bg(scheme.outline_variant));
+            for entry in accounts {
+                left_list = left_list.child(self.entry_element(entry, Some(40.), cx));
+            }
+        }
+        // «Agregar proveedor»: lleva a conectarlo (Ajustes → Agentes). Está siempre,
+        // también con la conversación empezada: no cambia el agente de este chat.
+        left_list = left_list
+            .child(div().my(px(4.)).mx(px(10.)).h(px(1.)).bg(scheme.outline_variant))
+            .child(
+                MenuItem::new("model-provider-add", crate::i18n::t("pill.code.agentMenu.addProviderRow"))
+                    .icon("plus")
+                    .min_h(px(40.))
+                    .tooltip(crate::i18n::t("pill.code.agentMenu.addProviderTip"))
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings_at("agents", None, cx))),
+            );
+        let mut left = div()
+            .w(px(PROVIDER_COL_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(self.entry_element(Entry::Section(crate::i18n::t("pill.code.agentMenu.agent")), None, cx));
+        if !self.agent_fixed() && self.no_provider_ready(cx) {
+            left = left.child(self.no_provider_warning(cx));
+        }
+        left = left.child(div().id("agent-model-providers").max_h(col_h).overflow_y_scroll().child(left_list));
+        if self.agent_fixed() {
+            let muted = scheme.on_surface_variant;
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(Icon::new("lock").size(px(14.)).color(muted))
+                    .child(crate::i18n::t("pill.code.agentMenu.fixedInChat")),
+            );
+        }
+        // Derecha: los modelos del proveedor elegido. Cambiar de proveedor a la
+        // izquierda enseña los suyos sin cerrar el menú.
+        let agent_name: &'static str = self.current_agent().and_then(super::acp::agent).map(|a| a.name).unwrap_or("Claude Code");
+        let mut entries = Vec::new();
+        self.model_list_entries(&mut entries, true, cx);
+        // El esfuerzo fijo abajo, compacto; el resto se desplaza.
+        let effort_at = entries.iter().position(|entry| matches!(entry, Entry::Line(line) if line.id == ("sub-effort", 0)));
+        let effort = effort_at.map(|at| entries.remove(at));
+        let mut right_list = div().flex().flex_col();
+        for entry in entries {
+            right_list = right_list.child(self.entry_element(entry, Some(40.), cx));
+        }
+        let mut right = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .child(self.entry_element(Entry::Section(agent_name), None, cx))
+            .when(self.model_search_shown(), |el| el.child(div().px(px(2.)).pb(px(4.)).child(self.model_filter.clone())))
+            .child(div().id("agent-model-list").max_h(col_h).overflow_y_scroll().child(right_list));
+        if let Some(effort) = effort {
+            right = right.child(
+                div()
+                    .border_t_1()
+                    .border_color(scheme.outline_variant)
+                    .mt(px(2.))
+                    .pt(px(2.))
+                    .child(self.entry_element(effort, Some(40.), cx)),
+            );
+        }
+        menu.item(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .child(left)
+                .child(div().w(px(1.)).flex_none().bg(scheme.outline_variant).my(px(4.)))
+                .child(right),
+        )
+        .into_any_element()
+    }
+
+    /// Lo que lista un submenú, para los tres estilos. En «Modelo» lleva el agente,
+    /// la cuenta y el esfuerzo arriba y los modelos debajo.
     pub(super) fn sub_entries(&self, sub: Sub, cx: &mut Context<Self>) -> Vec<Entry> {
         self.sub_entries_with(sub, true, cx)
     }
 
-    /// Igual, pero `header: false` deja fuera el agente y el esfuerzo del submenú «Modelo»: en
-    /// Expressive van fijos arriba (`model_header`) y solo la lista de modelos se desplaza.
+    /// Igual, pero `header: false` deja fuera el agente y el esfuerzo del submenú «Modelo».
     fn sub_entries_with(&self, sub: Sub, header: bool, cx: &mut Context<Self>) -> Vec<Entry> {
         let config = self.config();
         let mut out = Vec::new();
@@ -1546,58 +1646,7 @@ impl CodeView {
                 // Un agente ACP: como Claude, el esfuerzo arriba y los modelos debajo (los
                 // modos van en el menú de la píldora del modo). Antes de abrir la sesión el
                 // agente todavía no dijo cuáles tiene.
-                if current.is_some() {
-                    self.acp_model_entries(&mut out, header, cx);
-                    if let Some(entry) = self.migrate_menu_line(cx) {
-                        out.push(Entry::Separator);
-                        out.push(entry);
-                    }
-                    return out;
-                }
-                if header {
-                    let mut effort = Line::new(("sub-effort", 0), crate::i18n::t("pill.code.agentMenu.effort"));
-                    effort.icon = Some("gauge");
-                    effort.static_row = true;
-                    effort.inline_sub = true;
-                    effort.sublabel = Some(config::effort_label(&self.chat_effort()).to_string());
-                    effort.trailing = Trailing::Effort;
-                    out.push(Entry::Line(effort));
-                    out.push(Entry::Separator);
-                }
-                // El modelo de la conversación visible (puede venir como id de una
-                // sesión retomada: se compara por nombre, como `isCurrent` de la referencia).
-                let current = self.chat_model();
-                let selected = self.current_model(&current);
-                let (shown, more) = config::split_models(&self.models, selected.unwrap_or(&current));
-                let visible: Vec<usize> = if self.more_models { (0..self.models.len()).collect() } else { shown };
-                for index in visible {
-                    let (id, name) = &self.models[index];
-                    let mut line = Line::new(("model", index), name.clone());
-                    line.chosen = Some(selected == Some(id.as_str()));
-                    line.sublabel = if id.is_empty() { self.default_model_note() } else { self.model_info.get(id).cloned() };
-                    let id = id.clone();
-                    line.click = Some(boxed(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        let id = id.clone();
-                        view.set_config(|c| c.model = id, cx);
-                        view.close_menus(cx);
-                    })));
-                    out.push(Entry::Line(line));
-                }
-                if !more.is_empty() {
-                    let (label, icon) =
-                        if self.more_models { (crate::i18n::t("pill.code.agentMenu.fewerModels").to_string(), "chevron-down") } else { (tf("pill.code.agentMenu.moreModels", &[("n", &more.len())]), "chevron-right") };
-                    let mut line = Line::new(("model-more", 0), label);
-                    line.icon = Some(icon);
-                    line.click = Some(boxed(cx.listener(|view, _: &ClickEvent, _, cx| {
-                        view.more_models = !view.more_models;
-                        cx.notify();
-                    })));
-                    out.push(Entry::Line(line));
-                }
-                if let Some(entry) = self.migrate_menu_line(cx) {
-                    out.push(Entry::Separator);
-                    out.push(entry);
-                }
+                self.model_list_entries(&mut out, header, cx);
             }
             Sub::Permission => {
                 // De menos a más permisivo, cada uno con su descripción y su riesgo.
