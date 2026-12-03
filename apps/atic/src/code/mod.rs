@@ -561,6 +561,8 @@ struct TransferSeed {
     to_label: String,
     turns: usize,
     prompt: String,
+    /// Presupuesto con que se armó el contexto: para reintentar más chico.
+    budget: usize,
     prev_session: Option<String>,
     prev_account: Option<String>,
 }
@@ -2649,7 +2651,7 @@ impl CodeView {
             }
             if let Some(tag) = session.get("tag").filter(|t| !t.is_null()) {
                 delegate::adopt_token(&key, tag);
-                delegations.push((key, tag.clone(), None));
+                delegations.push((key.clone(), tag.clone(), None));
                 // La cadena del traspaso, si la hay: las sesiones previas se
                 // rehidratan delante de lo actual (`rehydrate_chain`).
                 let records = transfer::records_from_tag(tag);
@@ -4579,6 +4581,9 @@ impl CodeView {
             text = delegate::with_guide(&text);
         }
         if had_pending {
+            if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+                chat.transfer_armed = true;
+            }
             self.sync_tag(&key);
         }
         // Escribirle a una conversación «hecha» la devuelve a las activas.
@@ -4599,8 +4604,11 @@ impl CodeView {
             params["roots"] = json!(roots);
         }
         let failed_key = key.clone();
-        self.request("send", params, cx, move |view, reply, _| {
+        self.request("send", params, cx, move |view, reply, cx| {
             if let Err(error) = reply {
+                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
+                    return;
+                }
                 if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
                     chat.busy = false;
                     // Si la apertura ya dejó su tarjeta, esta se fusiona con ella.
@@ -4678,6 +4686,7 @@ impl CodeView {
             chat.suggestion = None;
             chat.busy = true;
             chat.auto_turn = false;
+            chat.transfer_armed = true;
             std::mem::take(&mut chat.guide_pending) && chat.acp.is_some()
         }).unwrap_or(false);
         let mut text = transfer::wrap_hidden(&hidden, "");
@@ -4696,8 +4705,11 @@ impl CodeView {
             params["roots"] = json!(roots);
         }
         let failed_key = key.clone();
-        self.request("send", params, cx, move |view, reply, _| {
+        self.request("send", params, cx, move |view, reply, cx| {
             if let Err(error) = reply {
+                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
+                    return;
+                }
                 if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
                     chat.busy = false;
                     let agent = chat.acp;
@@ -4710,6 +4722,100 @@ impl CodeView {
         self.scroll_to_end(&key);
         self.sync_tag(&key);
         cx.notify();
+    }
+
+    /// Reenvía un texto ya armado, sin burbuja nueva: lo usa el reintento del
+    /// traspaso (el contexto más chico pegado al mismo mensaje). Como la cola
+    /// de `dispatch_message` pero sin `push_user` ni título.
+    fn resend_text_only(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        self.ensure_live(&key, cx);
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+            chat.used_at = std::time::Instant::now();
+            chat.idle_compacted = false;
+            chat.busy = true;
+            chat.auto_turn = false;
+        }
+        self.limit_live(cx);
+        let mut params = json!({ "key": key, "text": text, "images": Vec::<Value>::new() });
+        if let Some(chat) = self.chats.iter().find(|c| c.key == key && c.acp.is_some()) {
+            let isolated = chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
+            let mut roots = vec![chat.cwd.clone()];
+            if !isolated && chat.workspace != LOOSE {
+                roots.extend(self.workspaces.get(chat.workspace).map(|w| w.folders.clone()).unwrap_or_default());
+            }
+            params["roots"] = json!(roots);
+        }
+        let failed_key = key.clone();
+        self.request("send", params, cx, move |view, reply, cx| {
+            if let Err(error) = reply {
+                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
+                    return;
+                }
+                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
+                    chat.busy = false;
+                    let agent = chat.acp;
+                    let retry = chat.last_user_text();
+                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
+                }
+            }
+        });
+        self.scroll_to_end(&key);
+    }
+
+    /// El destino rechazó el envío por tamaño y llevaba contexto traspasado:
+    /// rearma el paquete con la mitad de presupuesto y lo reenvía (sin burbuja
+    /// nueva), hasta `MAX_TRANSFER_TRIES` veces. `true` si reintentó (el turno
+    /// sigue en curso, sin tarjeta de fallo).
+    fn retry_transfer_if_too_large(&mut self, key: &str, error: &str, cx: &mut Context<Self>) -> bool {
+        if !migrate::is_too_large_error(error) {
+            return false;
+        }
+        let Some(at) = self.chats.iter().position(|c| c.key == key) else {
+            return false;
+        };
+        if !self.chats[at].transfer_armed {
+            return false;
+        }
+        let Some(mark_at) = self.chats[at].items.iter().rposition(|i| matches!(i, chat::Item::Transfer(_))) else {
+            return false;
+        };
+        let (from_label, to_label, budget, tries) = match &self.chats[at].items[mark_at] {
+            chat::Item::Transfer(mark) if mark.retry_tries < migrate::MAX_TRANSFER_TRIES && mark.retry_budget > 0 => {
+                (mark.from_label.clone(), mark.to_label.clone(), mark.retry_budget, mark.retry_tries)
+            }
+            _ => return false,
+        };
+        let budget = (budget / 2).max(migrate::MIN_BUDGET_CHARS);
+        // El contexto se rearma desde el hilo actual (el separador no cuenta).
+        let snapshot = self.chats[at].snapshot_for_transfer(&from_label);
+        let package = migrate::build_transfer(&snapshot, &to_label, budget);
+        let hidden = format!(
+            "{}\n\n{}",
+            tf("pill.code.migrate.movedFrom", &[("origen", &from_label)]),
+            migrate::render_prompt(&package)
+        );
+        // ¿Hay burbuja del usuario después del separador? El envío original la
+        // llevaba pegada: se reenvía igual, sin duplicarla.
+        let user_after = self.chats[at].items[mark_at + 1..].iter().rev().find_map(|item| match item {
+            chat::Item::User { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        let text = match user_after.filter(|text| !text.trim().is_empty()) {
+            Some(user) => transfer::wrap_hidden(&hidden, &user),
+            None => transfer::wrap_hidden(&hidden, ""),
+        };
+        if let Some(chat::Item::Transfer(mark)) = self.chats[at].items.get_mut(mark_at) {
+            mark.prompt = hidden;
+            mark.retry_budget = budget;
+            mark.retry_tries = tries + 1;
+            mark.sent = true;
+        }
+        self.chats[at].transfer_armed = true;
+        self.sync_tag(key);
+        self.show_toast(tf("pill.code.transfer.retried", &[("n", &budget)]), cx);
+        self.resend_text_only(key.to_string(), text, cx);
+        true
     }
 
     /// El nombre de una cuenta en palabras, para los chips del separador.
@@ -4729,10 +4835,7 @@ impl CodeView {
             return;
         };
         // Lo necesario de la original, en owned: el préstamo se suelta antes de mutar.
-        let (prev_session, prev_cwd) = {
-            let chat = &self.chats[at];
-            (chat.listed_session().map(str::to_string), chat.cwd.clone())
-        };
+        let prev_session = self.chats[at].listed_session().map(str::to_string);
         if let Some(seed) = seed.filter(|s| !s.prompt.trim().is_empty()) {
             if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
                 chat.items.push(chat::Item::Transfer(transfer::TransferMark {
@@ -4747,6 +4850,8 @@ impl CodeView {
                     prev_account: seed.prev_account,
                     sent: false,
                     unavailable: false,
+                    retry_budget: seed.budget,
+                    retry_tries: 0,
                     at: std::time::Instant::now(),
                 }));
             }
@@ -4834,7 +4939,7 @@ impl CodeView {
         let origin_label = self.migrate_origin_label(chat);
         let snapshot = chat.snapshot_for_transfer(&origin_label);
         let package =
-            migrate::build_transfer(&snapshot, &self.migrate_target_label(target), mode.budget_chars());
+            migrate::build_transfer(&snapshot, &self.migrate_target_label(target), migrate::budget_for(&target.agent, &target.model, mode));
         let prompt = migrate::render_prompt(&package);
         let images: usize = snapshot.turns.iter().map(|turn| turn.images).sum();
         Some(migrate::MigratePreview {
@@ -4915,7 +5020,8 @@ impl CodeView {
         };
         let suggestion =
             migrate::suggest_permission_mode(origin_mode.as_deref(), origin_allows_all, &target.agent, &target_modes);
-        let package = migrate::build_transfer(&snapshot, &target_label, mode.budget_chars());
+        let budget = migrate::budget_for(&target.agent, &target.model, mode);
+        let package = migrate::build_transfer(&snapshot, &target_label, budget);
         let prompt = format!(
             "{}\n\n{}",
             tf("pill.code.migrate.movedFrom", &[("origen", &origin_label)]),
@@ -4931,7 +5037,7 @@ impl CodeView {
             acp_cfg: None,
             want_model: None,
             want_effort: None,
-            account: (origin_acp == target_cli).then(|| origin_account).flatten(),
+            account: (origin_acp == target_cli).then(|| origin_account.clone()).flatten(),
         };
         match agent {
             migrate::MigrateAgent::Claude => {
@@ -4975,6 +5081,7 @@ impl CodeView {
             to_label: target_label,
             turns: snapshot.turns.len(),
             prompt,
+            budget,
             prev_session: origin_listed,
             prev_account,
         };
@@ -5045,6 +5152,7 @@ impl CodeView {
             account: Some(account.to_string()),
         };
         let target_label = format!("{origin_agent} ({account_name})");
+        let budget = migrate::budget_for(origin_acp.unwrap_or("claude"), "", migrate::TransferMode::Summary);
         let prompt = if snapshot.turns.is_empty() {
             match last_user.filter(|t| !t.trim().is_empty()) {
                 Some(text) => format!(
@@ -5056,7 +5164,7 @@ impl CodeView {
                 None => String::new(),
             }
         } else {
-            let package = migrate::build_transfer(&snapshot, &target_label, migrate::DEFAULT_BUDGET_CHARS);
+            let package = migrate::build_transfer(&snapshot, &target_label, budget);
             format!("{}\n\n{}", tf("pill.code.account.continuedFrom", &[("origen", &origin_label), ("cuenta", &account_name)]), migrate::render_prompt(&package))
         };
         // Sin nada que llevar, solo cambia la cuenta y resetea la sesión.
@@ -5073,6 +5181,7 @@ impl CodeView {
             to_label: target_label,
             turns: snapshot.turns.len(),
             prompt,
+            budget,
             prev_session: origin_listed,
             prev_account,
         };
@@ -5309,9 +5418,10 @@ impl CodeView {
             acp_cfg: cli.and_then(|cli| self.acp_drafts.get(cli)).cloned(),
             want_model: None,
             want_effort: None,
-            account: (origin_acp == cli).then(|| origin_account).flatten(),
+            account: (origin_acp == cli).then(|| origin_account.clone()).flatten(),
         };
-        let package = migrate::build_transfer(&snapshot, &name, migrate::DEFAULT_BUDGET_CHARS);
+        let budget = migrate::budget_for(cli.unwrap_or("claude"), "", migrate::TransferMode::Summary);
+        let package = migrate::build_transfer(&snapshot, &name, budget);
         let prompt = format!(
             "{}\n\n{}",
             tf("pill.code.migrate.movedFrom", &[("origen", &origin_label)]),
@@ -5323,9 +5433,10 @@ impl CodeView {
             from_provider: from_provider.clone(),
             from_label: origin_label,
             to_provider: cli.unwrap_or("claude").to_string(),
-            to_label: name.clone(),
+            to_label: name.to_string(),
             turns: snapshot.turns.len(),
             prompt,
+            budget,
             prev_session: origin_listed,
             prev_account,
         };

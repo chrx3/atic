@@ -3509,6 +3509,7 @@ impl CodeView {
             if !mark.prompt.trim().is_empty() {
                 col = col.child(
                     div()
+                        .id(SharedString::from(format!("{id}-prompt")))
                         .w_full()
                         .max_h(px(160.))
                         .overflow_y_scroll()
@@ -3517,7 +3518,7 @@ impl CodeView {
                         .bg(code_bg())
                         .text_size(px(12.))
                         .text_color(muted())
-                        .child(gpui_m3::SelectableText::new(SharedString::from(format!("{id}-prompt")), mark.prompt.clone())),
+                        .child(gpui_m3::SelectableText::new(SharedString::from(format!("{id}-prompt-text")), mark.prompt.clone())),
                 );
             }
             col.into_any_element()

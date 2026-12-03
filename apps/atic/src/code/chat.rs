@@ -1102,6 +1102,10 @@ pub struct Chat {
     /// Fija al empezar el chat (fase B le pone selector); se persiste en el
     /// tag y en `session_accounts` al recibir la sesión.
     pub account: Option<String>,
+    /// El último envío llevó contexto traspasado (oculto): si el destino lo
+    /// rechaza por tamaño, se reintenta solo con un paquete más chico. Se
+    /// apaga al escribir de nuevo o al terminar un turno.
+    pub transfer_armed: bool,
 }
 
 /// Los comandos con que Claude Code empieza una sesión nueva (`/clear` y sus alias).
@@ -1520,6 +1524,7 @@ impl Chat {
             suggestion: None,
             auto_title: None,
             account: None,
+            transfer_armed: false,
         }
     }
 
@@ -1748,6 +1753,9 @@ impl Chat {
     /// del usuario para el Rewind, la edición o las flechas de la caja.
     pub fn push_user(&mut self, text: &str, images: Vec<Arc<gpui::Image>>) {
         self.unanswered = None;
+        // Un mensaje nuevo desarma el reintento del traspaso: el despacho lo
+        // vuelve a armar si lleva contexto pendiente.
+        self.transfer_armed = false;
         if let Some(note) = subagent_message(text) {
             self.pending_notes.push(self.items.len());
             self.items.push(Item::Task(note));
@@ -1944,6 +1952,7 @@ impl Chat {
         self.pending_echo.clear();
         self.pending_notes.clear();
         self.unanswered = None;
+        self.transfer_armed = false;
     }
 
     /// Empieza de cero en la misma pestaña tras `/clear`: sin mensajes, con el título de
@@ -2592,6 +2601,8 @@ impl Chat {
 
     fn result(&mut self, data: &Value) {
         self.busy = false;
+        // El turno terminó (bien o mal): el reintento del traspaso ya decidió.
+        self.transfer_armed = false;
         self.finished_at = Some(std::time::Instant::now());
         self.streaming.clear();
         self.arrivals.clear();
@@ -4046,6 +4057,8 @@ mod tests {
             prev_account: Some("Trabajo".into()),
             sent: false,
             unavailable: false,
+            retry_budget: 0,
+            retry_tries: 0,
             at: std::time::Instant::now(),
         }
     }
@@ -4065,16 +4078,18 @@ mod tests {
         let mut head = chat();
         head.push_user("previo", Vec::new());
         head.items.push(Item::Text("antes".into()));
+        head.chain.push("u1".to_string());
         let mut current = chat();
         current.push_user("nuevo", Vec::new());
         current.items.push(Item::Transfer(marca(1, "ctx")));
+        current.chain.push("u2".to_string());
         current.prepend_history(head);
         let texts: Vec<&str> = current.items.iter().filter_map(|i| match i {
             Item::User { text, .. } => Some(text.as_str()),
             _ => None,
         }).collect();
         assert_eq!(texts, vec!["previo", "nuevo"]);
-        assert!(matches!(current.items[2], Item::Transfer(_)), "el separador va entre medio");
+        assert!(matches!(current.items[3], Item::Transfer(_)), "el separador va entre medio");
         assert_eq!(current.chain.len(), 2);
         // Las filas del eco siguen apuntando a sus burbujas.
         assert!(current.pending_echo.iter().all(|&row| matches!(current.items[row], Item::User { .. })));
@@ -4082,17 +4097,17 @@ mod tests {
 
     #[test]
     fn lo_cargado_despues_conserva_sus_filas() {
-        let mut chat = chat();
-        chat.push_user("uno", Vec::new());
+        let mut base = chat();
+        base.push_user("uno", Vec::new());
         let mut other = chat();
         other.push_user("dos", Vec::new());
-        chat.append_loaded(other);
-        let texts: Vec<&str> = chat.items.iter().filter_map(|i| match i {
+        base.append_loaded(other);
+        let texts: Vec<&str> = base.items.iter().filter_map(|i| match i {
             Item::User { text, .. } => Some(text.as_str()),
             _ => None,
         }).collect();
         assert_eq!(texts, vec!["uno", "dos"]);
-        assert!(chat.pending_echo.iter().all(|&row| matches!(chat.items[row], Item::User { .. })));
+        assert!(base.pending_echo.iter().all(|&row| matches!(base.items[row], Item::User { .. })));
     }
 
     #[test]

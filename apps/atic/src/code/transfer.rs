@@ -146,6 +146,10 @@ pub struct TransferMark {
     pub sent: bool,
     /// La sesión previa no se pudo cargar: con enlace para abrirla.
     pub unavailable: bool,
+    /// Presupuesto con que se mandó el contexto: para reintentar más chico.
+    pub retry_budget: usize,
+    /// Reintentos con paquete más chico ya usados (ver `MAX_TRANSFER_TRIES`).
+    pub retry_tries: u8,
     /// La entrada suave sale de acá (transiciones-fluidas, regla 3).
     pub at: Instant,
 }
@@ -185,6 +189,9 @@ impl TransferMark {
             prev_account: record.prev_account.clone(),
             sent: record.sent,
             unavailable,
+            // Sin presupuesto conocido no hay reintento automático.
+            retry_budget: 0,
+            retry_tries: 0,
             at: Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or_else(Instant::now),
         }
     }
@@ -275,6 +282,7 @@ pub fn continued_as(prev: &str) -> Option<String> {
 }
 
 /// Solo el JSON, para probar sin tocar el disco.
+#[cfg(test)]
 pub fn decode_chains(text: &str) -> HashMap<String, Vec<TransferRecord>> {
     serde_json::from_str(text).unwrap_or_default()
 }

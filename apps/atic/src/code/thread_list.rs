@@ -898,7 +898,10 @@ impl CodeView {
                     // fila (al volver a la vista, al cambiar el panel activo) no la repite.
                     // El separador del traspaso entra solo, con su propia hora (ya
                     // terminada no pide cuadros); el resto entra como siempre al llegar.
-                    let transfer_since = matches!(chat.items.get(index), Some(Item::Transfer(mark)) if super::view::expressive() && !ghost).then(|| mark.at);
+                    let transfer_since = match chat.items.get(index) {
+                        Some(Item::Transfer(mark)) if super::view::expressive() && !ghost => Some(mark.at),
+                        _ => None,
+                    };
                     let since = transfer_since.or_else(|| {
                         (fresh && super::view::expressive() && matches!(item, Item::Text(_) | Item::Thinking(_) | Item::Tool(_)))
                             .then(|| self.lists.borrow_mut().get_mut(key).and_then(|list| arrival(&mut list.entered, index, Instant::now())))

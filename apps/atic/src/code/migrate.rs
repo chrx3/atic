@@ -15,16 +15,27 @@
 //!    paso a partir de este texto fuente),
 //! 4. lista de archivos tocados.
 //!
-//! Pérdida inevitable: las cadenas de pensamiento nunca van literales, cada
-//! resultado de herramienta se recorta a `TOOL_RESULT_LIMIT` caracteres con su
-//! contador y las imágenes solo se cuentan.
+//! Pérdida inevitable: las cadenas de pensamiento nunca van literales, los
+//! resultados de herramientas van como referencia con un extracto corto (los
+//! errores, literales recortados) y las imágenes solo se cuentan.
 
 /// Presupuesto por defecto: ~8k tokens a ~4 caracteres por token.
 pub const DEFAULT_BUDGET_CHARS: usize = 32_000;
 
-/// Cada resultado de herramienta se recorta a este largo (en caracteres), con
-/// un contador «…+N caracteres fuera».
+/// Presupuesto máximo de un paquete: lo pone cada modo (`budget_chars`).
+pub const MIN_BUDGET_CHARS: usize = 4000;
+
+/// Cuántos reintentos con paquete más chico si el destino rechaza por tamaño.
+pub const MAX_TRANSFER_TRIES: u8 = 2;
+
+/// Un error de herramienta se vuelca literal hasta este largo (en
+/// caracteres), con un contador «…+N caracteres fuera». Los errores cortos
+/// suelen decir por qué falló algo; sin ellos el destino repite el error.
 const TOOL_RESULT_LIMIT: usize = 2000;
+
+/// Un resultado normal (lecturas, salidas) va como referencia con este
+/// extracto inicial como mucho (en caracteres): basta para ubicar el turno.
+const TOOL_EXTRACT_CHARS: usize = 240;
 
 /// Los turnos recientes ocupan hasta esta fracción del presupuesto.
 const RECENT_NUM: usize = 6;
@@ -383,15 +394,67 @@ fn build_header(snapshot: &ChatSnapshot, target: &str, omitted: &[String]) -> St
     )
 }
 
-/// El turno con cada resultado ya recortado a `TOOL_RESULT_LIMIT`.
+/// El turno con cada resultado ya resumido: referencia con extracto (o el
+/// error literal). Lo que rinde `render_prompt` ya cabe en el presupuesto.
 fn clipped_turn(turn: &SnapshotTurn) -> SnapshotTurn {
     let mut clipped = turn.clone();
     for tool in &mut clipped.tools {
         if let Some(result) = tool.result.clone() {
-            tool.result = Some(clip_result(&result));
+            tool.result = Some(tool_reference(&tool.name, &tool.input_summary, &result, tool.is_error));
         }
     }
     clipped
+}
+
+/// Un resultado como referencia con un extracto corto: qué se leyó o ejecutó
+/// y cuánto trajo, más el principio para ubicar el turno. Un `package.json`
+/// entero no viaja literal: «leyó package.json (2.300 caracteres)». Los
+/// errores sí van literales (recortados): sin ellos el destino repite el fallo.
+fn tool_reference(name: &str, input: &str, result: &str, is_error: bool) -> String {
+    if is_error {
+        return clip_result(result);
+    }
+    let chars = result.chars().count();
+    let input = input.trim();
+    let what = tool_verb(name, input);
+    let extract = take_chars(result.trim(), TOOL_EXTRACT_CHARS);
+    let more = chars > TOOL_EXTRACT_CHARS;
+    if more {
+        format!("{what} ({} caracteres). Extracto: {extract}…", grouped(chars))
+    } else {
+        format!("{what} ({} caracteres). Extracto: {extract}", grouped(chars))
+    }
+}
+
+/// Qué hizo la herramienta, en palabras: el verbo según su nombre y su
+/// entrada ya resumida. El texto del aviso va en español, como la cabecera.
+fn tool_verb(name: &str, input: &str) -> String {
+    if input.is_empty() {
+        return format!("usó {name}");
+    }
+    match name {
+        "Read" => format!("leyó {input}"),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => format!("escribió {input}"),
+        "Bash" => format!("ejecutó `{input}`"),
+        "Grep" | "Glob" => format!("buscó {input}"),
+        "WebFetch" => format!("leyó {input}"),
+        "WebSearch" => format!("buscó {input}"),
+        "Task" | "Agent" => format!("delegó {input}"),
+        _ => format!("{name}: {input}"),
+    }
+}
+
+/// `1234567` → `1.234.567` (miles con punto, como en el resto del aviso).
+fn grouped(n: usize) -> String {
+    let digits: Vec<char> = n.to_string().chars().collect();
+    let mut out = String::new();
+    for (i, ch) in digits.iter().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(*ch);
+    }
+    out
 }
 
 /// El resultado recortado a `TOOL_RESULT_LIMIT` caracteres con su contador.
@@ -415,16 +478,16 @@ fn compact_turn(n: usize, turn: &SnapshotTurn) -> String {
 fn format_turn(n: usize, turn: &SnapshotTurn) -> String {
     let mut out = format!("--- Turno {n} ---\nTú: {}\nRespuesta: {}", turn.user.trim_end(), turn.reply.trim_end());
     for tool in &turn.tools {
-        out.push_str(&format!("\n[{}: {}]", tool.name, tool.input_summary));
         match &tool.result {
             Some(result) => {
                 if tool.is_error {
-                    out.push_str(&format!("\n  (error) {result}"));
+                    out.push_str(&format!("\n[{}: {}]\n  (error) {result}", tool.name, tool.input_summary));
                 } else {
-                    out.push_str(&format!("\n  {result}"));
+                    // La referencia ya dice la herramienta y su entrada.
+                    out.push_str(&format!("\n{result}"));
                 }
             }
-            None => out.push_str("\n  (sin resultado)"),
+            None => out.push_str(&format!("\n[{}: {}]\n  (sin resultado)", tool.name, tool.input_summary)),
         }
     }
     if turn.images > 0 {
@@ -503,6 +566,81 @@ impl TransferMode {
 
 /// Presupuesto grande de «Llevar todo»: ~50k tokens a ~4 caracteres por token.
 pub const FULL_BUDGET_CHARS: usize = 200_000;
+
+/// Límite de contexto conocido del destino, en tokens. Conservador: lo que
+/// cada proveedor documenta para sus modelos de frente; lo desconocido supone
+/// 100k. Sirve para ajustar el presupuesto y dejar margen, no como medida
+/// exacta (el reintento con paquete más chico cubre el resto).
+fn dest_context_tokens(agent: &str) -> usize {
+    match agent.trim().to_lowercase().as_str() {
+        "claude" => 200_000,
+        "codex" => 400_000,
+        "opencode" => 200_000,
+        "cursor" | "cursor-agent" => 200_000,
+        "grok" => 2_000_000,
+        "antigravity" | "agy" => 1_000_000,
+        _ => 100_000,
+    }
+}
+
+/// El presupuesto en caracteres para el destino, con margen: como mucho un
+/// cuarto del contexto en resumido y la mitad en «llevar todo», acotados por
+/// arriba (`DEFAULT`/`FULL`) y por abajo (`MIN_BUDGET_CHARS`). Así un modelo
+/// chico no recibe de entrada un paquete que lo rebota.
+pub fn budget_for(agent: &str, _model: &str, mode: TransferMode) -> usize {
+    let limit = dest_context_tokens(agent).saturating_mul(4);
+    let wanted = match mode {
+        TransferMode::Summary => limit / 4,
+        TransferMode::Full => limit / 2,
+    };
+    wanted.clamp(MIN_BUDGET_CHARS, mode.budget_chars())
+}
+
+/// ¿Rechazó el destino por tamaño del mensaje? Patrones de ventana de
+/// contexto llena o cuerpo demasiado grande; la cuota y el login los decide
+/// otro código (`quota_error`). `true`: vale reintentar con menos contexto.
+pub fn is_too_large_error(text: &str) -> bool {
+    if quota_error(text).is_some() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    // Cuota, saldo y login no son tamaño: no se achica nada reintentando.
+    if ["quota", "cuota", "cupo", "rate limit", "rate-limit", "billing", "factura", "credit", "crédit", "balance", "saldo", "payment", "pago", "login", "sign in", "unauthorized", "unauthenticated", "api key"]
+        .iter()
+        .any(|hint| lower.contains(hint))
+    {
+        return false;
+    }
+    [
+        "too long",
+        "too many tokens",
+        "maximum context",
+        "max context",
+        "context length",
+        "context_length",
+        "token limit",
+        "max_tokens",
+        "input exceeds",
+        "exceeds the maximum",
+        "maximum input",
+        "prompt too large",
+        "prompt is too large",
+        "content too large",
+        "request too large",
+        "request entity too large",
+        "payload too large",
+        "message too large",
+        "message is too big",
+        "input too big",
+        "contexto",
+        "demasiado largo",
+        "demasiado grande",
+        "muy largo",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+        || has_standalone_code(&lower, "413")
+}
 
 /// A dónde se migra: `"claude"` o un id de agente ACP (`codex`, `opencode`,
 /// `cursor`, `grok`, `antigravity`; se aceptan los CLI `cursor-agent` y `agy`).
@@ -973,5 +1111,79 @@ mod tests {
     fn el_presupuesto_grande_es_mayor_que_el_default() {
         assert_eq!(TransferMode::Summary.budget_chars(), DEFAULT_BUDGET_CHARS);
         assert!(TransferMode::Full.budget_chars() > DEFAULT_BUDGET_CHARS);
+    }
+
+    #[test]
+    fn el_resultado_normal_va_como_referencia_con_extracto() {
+        let package = "{\n  \"name\": \"x\"\n}".to_string() + &"y".repeat(2283);
+        assert_eq!(package.chars().count(), 2300);
+        let got = tool_reference("Read", "package.json", &package, false);
+        assert!(got.starts_with("leyó package.json (2.300 caracteres). Extracto:"), "{got}");
+        assert!(got.chars().count() < 400, "corto, no los 2.300 literales");
+        // Corto: igual va con su tamaño, sin recorte.
+        let got = tool_reference("Bash", "npm test", "ok", false);
+        assert_eq!(got, "ejecutó `npm test` (2 caracteres). Extracto: ok");
+        assert_eq!(tool_reference("Otra", "", "algo", false), "usó Otra (4 caracteres). Extracto: algo");
+    }
+
+    #[test]
+    fn el_error_va_literal_y_recortado() {
+        let long = "falla\n".repeat(500);
+        let got = tool_reference("Bash", "npm test", &long, true);
+        assert!(got.starts_with("falla\n"), "literal");
+        assert!(got.ends_with("caracteres fuera"));
+        assert!(got.chars().count() < long.chars().count());
+        let short = tool_reference("Read", "a.rs", "no existe", true);
+        assert_eq!(short, "no existe");
+    }
+
+    #[test]
+    fn los_miles_llevan_punto() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1.000");
+        assert_eq!(grouped(2300), "2.300");
+        assert_eq!(grouped(1234567), "1.234.567");
+    }
+
+    #[test]
+    fn el_presupuesto_deja_margen_segun_el_destino() {
+        // Los grandes quedan como antes…
+        assert_eq!(budget_for("claude", "", TransferMode::Summary), DEFAULT_BUDGET_CHARS);
+        assert_eq!(budget_for("codex", "", TransferMode::Full), FULL_BUDGET_CHARS);
+        // …y nunca baja del mínimo ni pasa del tope del modo.
+        for agent in ["claude", "codex", "opencode", "cursor", "grok", "agy", "otro", ""] {
+            let summary = budget_for(agent, "cualquiera", TransferMode::Summary);
+            let full = budget_for(agent, "cualquiera", TransferMode::Full);
+            assert!((MIN_BUDGET_CHARS..=DEFAULT_BUDGET_CHARS).contains(&summary), "{agent}: {summary}");
+            assert!((MIN_BUDGET_CHARS..=FULL_BUDGET_CHARS).contains(&full), "{agent}: {full}");
+            assert!(full >= summary, "{agent}");
+        }
+    }
+
+    #[test]
+    fn el_detector_de_tamano_no_confunde_cuota_ni_login() {
+        for text in [
+            "Input is too long for requested model",
+            "This model's maximum context length is 200000 tokens, however you requested 250000",
+            "too many tokens: 300k > 200k",
+            "prompt too large",
+            "Request Entity Too Large",
+            "Error 413: payload too large",
+            "El contexto es demasiado largo",
+        ] {
+            assert!(is_too_large_error(text), "{text}");
+        }
+        for text in [
+            "Rate limit exceeded",
+            "quota exceeded for this month",
+            "Insufficient balance, add credits",
+            "Not logged in. Run `codex login`",
+            "401 Unauthorized",
+            "todo listo, sin errores",
+            "",
+        ] {
+            assert!(!is_too_large_error(text), "{text}");
+        }
     }
 }
