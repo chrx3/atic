@@ -9,7 +9,7 @@
 //! pasa el tope de tamaño.
 
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::proto::MAX_FILE_BYTES;
 
@@ -230,6 +230,167 @@ pub fn find_artifacts(root: &Path, since: SystemTime, limit: usize) -> Vec<Artif
     found
 }
 
+/// Cuántos calces trae un [`crate::proto::ToPhone::FileMatches`] como mucho.
+pub const SEARCH_MAX_RESULTS: usize = 200;
+/// Entradas miradas como mucho en una búsqueda: un proyecto gigante no traba nada.
+const SEARCH_MAX_VISITED: usize = 50_000;
+/// Cuánto recorre una búsqueda como mucho: pasado esto, devuelve lo que lleva.
+const SEARCH_BUDGET: Duration = Duration::from_millis(1500);
+
+/// Carpetas que no se recorren buscando por nombre. Los `.apk` viven en `build/`
+/// (ignorado por git), así que acá no vale el `.gitignore`: se salta solo lo enorme
+/// y sin nada que bajar.
+const SEARCH_SKIP_DIRS: [&str; 7] = [".git", "node_modules", "target", ".gradle", ".idea", ".venv", "__pycache__"];
+
+/// Un archivo que calzó en una búsqueda ([`search_files`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// Relativa a la raíz, con `/`: ya quedó ofrecida y se baja con
+    /// [`crate::proto::ToDesktop::FetchFile`].
+    pub rel_path: String,
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+/// Milisegundos desde 1970; 0 si el reloj no da.
+pub fn modified_ms(t: SystemTime) -> i64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Una letra sin su tilde, o `None` si no tiene (se deja en minúsculas).
+fn unaccent(c: char) -> Option<char> {
+    Some(match c {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' | 'ā' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' | 'Ā' => 'a',
+        'é' | 'è' | 'ë' | 'ê' | 'ē' | 'É' | 'È' | 'Ë' | 'Ê' | 'Ē' => 'e',
+        'í' | 'ì' | 'ï' | 'î' | 'ī' | 'Í' | 'Ì' | 'Ï' | 'Î' | 'Ī' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'ø' | 'ō' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' | 'Ø' | 'Ō' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' | 'ū' | 'Ú' | 'Ù' | 'Ü' | 'Û' | 'Ū' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        'ç' | 'Ç' => 'c',
+        'ý' | 'ÿ' | 'Ý' => 'y',
+        _ => return None,
+    })
+}
+
+/// En minúsculas y sin tildes, para comparar la consulta con las rutas.
+fn norm(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match unaccent(c) {
+            Some(base) => out.push(base),
+            None => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Los archivos de `root` que calzan con `query`, lo más parecido primero y hasta
+/// `limit`. No respeta el `.gitignore` (los `.apk` viven en `build/`), pero salta las
+/// carpetas de [`SEARCH_SKIP_DIRS`], lo bloqueado ([`is_blocked`]) y los symlinks.
+/// `truncated`: hay más, pero se cortó por los topes (entradas, tiempo o `limit`).
+///
+/// La consulta trae palabras separadas por espacio, todas tienen que estar en la ruta
+/// (en minúsculas y sin tildes); un token que parte con `.` o `*.` filtra por extensión
+/// exacta. Sin nada que buscar (vacía o puros espacios) no vuelve nada.
+pub fn search_files(root: &Path, query: &str, limit: usize) -> (Vec<SearchHit>, bool) {
+    let mut text: Vec<String> = Vec::new();
+    let mut exts: Vec<String> = Vec::new();
+    for token in query.split_whitespace().take(32) {
+        let token = norm(token);
+        let ext = token.strip_prefix("*.").or_else(|| token.strip_prefix('.'));
+        match ext {
+            Some(e) if !e.is_empty() => exts.push(format!(".{e}")),
+            _ if !token.is_empty() => text.push(token),
+            _ => {}
+        }
+    }
+    if text.is_empty() && exts.is_empty() {
+        return (Vec::new(), false);
+    }
+    let deadline = Instant::now() + SEARCH_BUDGET;
+    // (mejor nivel, peor nivel, archivo): nombre exacto > nombre que parte con >
+    // contiene en el nombre > solo en la ruta; a igual nivel, lo más nuevo primero.
+    let mut ranked: Vec<(u8, u8, SearchHit)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    let mut since_check = 0usize;
+    let mut cut = false;
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > SEARCH_MAX_VISITED {
+                cut = true;
+                break 'walk;
+            }
+            since_check += 1;
+            if since_check >= 1024 {
+                since_check = 0;
+                if Instant::now() > deadline {
+                    cut = true;
+                    break 'walk;
+                }
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if kind.is_dir() {
+                if !SEARCH_SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let rel = match path.strip_prefix(root) {
+                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if is_blocked(&rel) {
+                continue;
+            }
+            let norm_rel = norm(&rel);
+            if !text.iter().all(|t| norm_rel.contains(t)) {
+                continue;
+            }
+            let file_name = norm(rel.rsplit('/').next().unwrap_or(""));
+            if !exts.iter().all(|e| file_name.ends_with(e.as_str())) {
+                continue;
+            }
+            let (mut best, mut worst) = (3u8, 3u8);
+            for t in &text {
+                let level = if file_name == *t {
+                    0
+                } else if file_name.starts_with(t.as_str()) {
+                    1
+                } else if file_name.contains(t.as_str()) {
+                    2
+                } else {
+                    3
+                };
+                best = best.min(level);
+                worst = worst.max(level);
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            ranked.push((best, worst, SearchHit { rel_path: rel, size: meta.len(), modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) }));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.modified.cmp(&a.2.modified)));
+    let truncated = cut || ranked.len() > limit;
+    ranked.truncate(limit);
+    (ranked.into_iter().map(|(_, _, hit)| hit).collect(), truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +423,106 @@ mod tests {
         assert!(!is_artifact("src/main.rs"));
         assert!(!is_artifact("outputs/build.rs"));
         assert_eq!(mime_for("app-release.apk"), "application/vnd.android.package-archive");
+    }
+
+    fn mtime_tree() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atic-busca-{}", crate::ticket::new_token()));
+        std::fs::create_dir_all(dir.join("app/build/outputs/apk")).unwrap();
+        std::fs::create_dir_all(dir.join("app/src/main/java/com/ejemplo")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/algo")).unwrap();
+        std::fs::write(dir.join("app/build/outputs/apk/app-debug.apk"), b"apk").unwrap();
+        std::fs::write(dir.join("app/build/outputs/apk/app-release.apk"), b"apk").unwrap();
+        std::fs::write(dir.join("app/src/main/java/com/ejemplo/App.kt"), b"kt").unwrap();
+        std::fs::write(dir.join("app/src/main/java/com/ejemplo/Canción.mp4"), b"mp4").unwrap();
+        std::fs::write(dir.join("app/nota.txt"), b"nota").unwrap();
+        std::fs::write(dir.join(".env"), b"CLAVE=1").unwrap();
+        std::fs::write(dir.join(".git/objects/pack.apk"), b"git").unwrap();
+        std::fs::write(dir.join("node_modules/algo/x.apk"), b"npm").unwrap();
+        toca(&dir, "app/build/outputs/apk/app-debug.apk", 1_700_000_200);
+        toca(&dir, "app/build/outputs/apk/app-release.apk", 1_700_000_100);
+        dir
+    }
+
+    /// Mtime fijo, para que el orden por fecha no dependa del reloj.
+    fn toca(root: &Path, rel: &str, secs: u64) {
+        let path = root.join(rel);
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let times = std::fs::FileTimes::new().set_modified(t);
+        std::fs::File::options().write(true).open(&path).unwrap().set_times(times).unwrap();
+    }
+
+    #[test]
+    fn buscar_por_nombre_y_extension() {
+        let root = mtime_tree();
+        // Solo la extensión vale: trae todo lo que termina así, aunque esté en `build/`.
+        let (hits, truncated) = search_files(&root, ".apk", 200);
+        assert!(!truncated);
+        let rels: Vec<&str> = hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert_eq!(rels, ["app/build/outputs/apk/app-debug.apk", "app/build/outputs/apk/app-release.apk"]);
+        // `*.apk` es lo mismo.
+        assert_eq!(search_files(&root, "*.apk", 200).0.len(), 2);
+        // Sin nada que buscar no vuelve nada.
+        assert_eq!(search_files(&root, "   ", 200), (Vec::new(), false));
+        // Todo tiene que estar en la ruta; minúsculas y sin tildes.
+        let (hits, _) = search_files(&root, "CANCION mp4", 200);
+        assert_eq!(hits.iter().map(|h| h.rel_path.as_str()).collect::<Vec<_>>(), ["app/src/main/java/com/ejemplo/Canción.mp4"]);
+        // Lo bloqueado y las carpetas pesadas nunca salen.
+        let (hits, _) = search_files(&root, "env", 200);
+        assert!(hits.is_empty());
+        let (hits, _) = search_files(&root, "pack", 200);
+        assert!(hits.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn buscar_ordena_del_nombre_exact_a_la_ruta() {
+        let root = std::env::temp_dir().join(format!("atic-ordena-{}", crate::ticket::new_token()));
+        std::fs::create_dir_all(root.join("debug-old")).unwrap();
+        std::fs::write(root.join("debug.log"), b"1").unwrap();
+        std::fs::write(root.join("debug-app.txt"), b"2").unwrap();
+        std::fs::write(root.join("mi-debug.txt"), b"3").unwrap();
+        std::fs::write(root.join("debug-old/nota.txt"), b"4").unwrap();
+        for (rel, secs) in [("debug.log", 4), ("debug-app.txt", 3), ("mi-debug.txt", 2), ("debug-old/nota.txt", 1)] {
+            toca(&root, rel, 1_700_000_000 + secs);
+        }
+        // Nombre que parte con > contiene en el nombre > solo en la ruta.
+        let (hits, truncated) = search_files(&root, "debug", 200);
+        assert!(!truncated);
+        let rels: Vec<&str> = hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert_eq!(rels, ["debug.log", "debug-app.txt", "mi-debug.txt", "debug-old/nota.txt"]);
+        // El nombre exacto va primero.
+        let (hits, _) = search_files(&root, "debug.log", 200);
+        assert_eq!(hits.iter().map(|h| h.rel_path.as_str()).collect::<Vec<_>>(), ["debug.log"]);
+        // A igual nivel, lo más nuevo primero.
+        std::fs::create_dir_all(root.join("otros")).unwrap();
+        std::fs::write(root.join("otros/viejo.apk"), b"1").unwrap();
+        std::fs::write(root.join("nuevo.apk"), b"2").unwrap();
+        toca(&root, "otros/viejo.apk", 1_700_000_000);
+        toca(&root, "nuevo.apk", 1_700_000_100);
+        let (hits, _) = search_files(&root, ".apk", 200);
+        assert_eq!(hits.iter().map(|h| h.rel_path.as_str()).collect::<Vec<_>>(), ["nuevo.apk", "otros/viejo.apk"]);
+        // Con tope chico se avisa que hay más.
+        let (hits, truncated) = search_files(&root, "debug", 2);
+        assert!(truncated && hits.len() == 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn buscar_no_sigue_symlinks() {
+        let root = mtime_tree();
+        let fuera = std::env::temp_dir().join(format!("atic-fuera-{}", crate::ticket::new_token()));
+        std::fs::create_dir_all(&fuera).unwrap();
+        std::fs::write(fuera.join("ajeno.apk"), b"x").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(fuera.join("ajeno.apk"), root.join("enlace.apk")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(fuera.join("ajeno.apk"), root.join("enlace.apk")).is_ok();
+        if linked {
+            let (hits, _) = search_files(&root, ".apk", 200);
+            assert_eq!(hits.len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fuera);
     }
 }

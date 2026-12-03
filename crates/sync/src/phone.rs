@@ -175,6 +175,10 @@ pub enum PhoneEvent {
     FetchResult { req_id: String, ok: bool, reason: Option<String>, size: u64, name: String, mime: String },
     /// Un agente terminó un turno con un artefacto nuevo; se baja con [`Phone::fetch_file`].
     ArtifactReady { agent_id: String, rel_path: String, size: u64, mime: String },
+    /// Respuesta a [`Phone::search_files`]: lo que calzó, lo más parecido primero.
+    /// Cada ruta ya quedó ofrecida y se baja con [`Phone::fetch_file`].
+    /// `truncated`: hay más, pero el PC cortó por sus topes.
+    FileMatches { agent_id: String, req_id: String, files: Vec<crate::FileMatch>, truncated: bool },
     /// Lo que se pidió sobre un agente no se pudo hacer.
     CodeError { agent_id: Option<String>, reason: String },
 }
@@ -643,7 +647,8 @@ impl Phone {
     }
 
     /// Baja un archivo del proyecto de un agente: una ruta de la última
-    /// [`PhoneEvent::Changes`] o de un [`PhoneEvent::ArtifactReady`]. Llega
+    /// [`PhoneEvent::Changes`], de un [`PhoneEvent::ArtifactReady`] o de un
+    /// [`PhoneEvent::FileMatches`]. Llega
     /// [`PhoneEvent::FetchResult`] y, si se puede, el archivo con `header.id == req_id`
     /// (con su avance en [`PhoneEvent::FileReceiving`]). `false` si ese PC no lo permite
     /// ([`feature::PROJECT_FILES`] y [`feature::FILES`]) o este celular no tiene carpeta.
@@ -667,6 +672,20 @@ impl Phone {
             requested.lock_or_recover().remove(&req_id);
         }
         sent
+    }
+
+    /// Busca archivos por nombre en el proyecto de un agente; llega
+    /// [`PhoneEvent::FileMatches`]. La consulta trae palabras separadas por espacio
+    /// (todas tienen que estar en la ruta) y un token con `.` o `*.` filtra por
+    /// extensión exacta (`.apk`). `false` si ese PC no lo sabe ([`feature::PROJECT_SEARCH`]).
+    pub fn search_files(&self, desktop: &str, agent_id: String, query: String, req_id: String) -> bool {
+        !agent_id.is_empty()
+            && agent_id.len() <= 128
+            && !req_id.is_empty()
+            && req_id.len() <= 128
+            && query.len() <= 512
+            && self.supports(desktop, feature::PROJECT_SEARCH)
+            && self.send_to(desktop, ToDesktop::SearchFiles { agent_id, query, req_id })
     }
 
     /// La respuesta a un [`PhoneEvent::FileOffered`] de ese PC: aceptarlo (su contenido
@@ -1065,6 +1084,11 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 }
                 Some(ToPhone::ArtifactReady { agent_id, rel_path, size, mime }) if crate::project::clean_parts(&rel_path).is_some() => {
                     emit(PhoneEvent::ArtifactReady { agent_id, rel_path, size, mime })
+                }
+                Some(ToPhone::FileMatches { agent_id, req_id, files, truncated }) => {
+                    // Lo que no es una ruta limpia se descarta, como en [`ToPhone::ArtifactReady`].
+                    let files = files.into_iter().filter(|f| crate::project::clean_parts(&f.rel_path).is_some()).collect();
+                    emit(PhoneEvent::FileMatches { agent_id, req_id, files, truncated })
                 }
                 Some(ToPhone::CodeError { agent_id, reason }) => emit(PhoneEvent::CodeError { agent_id, reason }),
                 Some(ToPhone::FileAnswer { id, accept, too_large }) => ctx.answers.deliver(&id, crate::files::FileAnswer { accept, too_large }),

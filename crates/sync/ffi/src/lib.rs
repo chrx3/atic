@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atic_sync::{
     peer::{check_buzz, check_text, BuzzStep, PairedPeer, PeerEvent, Peers},
     phone::{LinkStatus, PairedDesktop, Phone, PhoneConfig, PhoneEvent, Target},
-    AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader, FileKind, InputEvent, MediaState,
+    AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
     PcCommand, PcState, PhoneNotice, ProjectInfo, PromptImage,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -161,7 +161,7 @@ pub enum CodeEvent {
     /// tarjeta que aparece en `on_agents` cuando el agente abre su sesión.
     ChatCreated { req_id: String, ok: bool, reason: Option<String>, chat_key: Option<String> },
     /// Respuesta a `list_changes`. Solo se pueden bajar estos archivos (los que no
-    /// traen `blocked` ni son borrados) y los de `ArtifactReady`.
+    /// traen `blocked` ni son borrados), los de `ArtifactReady` y los de `FileMatches`.
     Changes { agent_id: String, root_name: String, branch: Option<String>, files: Vec<ChangedFile> },
     /// Respuesta a `fetch_file` (mismo `req_id`). Con `ok`, el archivo llega después por
     /// `on_file_received` con `header.id == req_id`; antes, su avance en `FileReceiving`.
@@ -169,6 +169,11 @@ pub enum CodeEvent {
     /// Un agente terminó un turno y dejó este archivo (APK, video, imagen, zip, pdf o
     /// algo en `build/outputs`): se baja con `fetch_file(desktop, agent_id, rel_path, …)`.
     ArtifactReady { agent_id: String, rel_path: String, size: u64, mime: String },
+    /// Respuesta a `search_files` (mismo `req_id`): lo que calzó, lo más parecido
+    /// primero. Cada `rel_path` ya quedó ofrecido y se baja con
+    /// `fetch_file(desktop, agent_id, rel_path, …)`. `truncated`: hay más, pero el PC
+    /// cortó por sus topes (conviene afinar la consulta).
+    FileMatches { agent_id: String, req_id: String, files: Vec<FileMatch>, truncated: bool },
     /// Lo pedido sobre un agente no se pudo hacer (modo no permitido, ya no está…).
     CodeError { agent_id: Option<String>, reason: String },
     /// Avance de un archivo que llega de ese PC (cualquiera: `id` es el de su
@@ -550,12 +555,20 @@ impl AticPhone {
         self.phone.list_changes(&desktop_id, agent_id)
     }
 
-    /// Baja un archivo del proyecto de un agente (una ruta de la última `Changes` o de un
-    /// `ArtifactReady`). Vuelve `CodeEvent::FetchResult` y, si se pudo, el archivo por
+    /// Baja un archivo del proyecto de un agente (una ruta de la última `Changes`, de un
+    /// `ArtifactReady` o de un `FileMatches`). Vuelve `CodeEvent::FetchResult` y, si se pudo, el archivo por
     /// `on_file_received` con `header.id == req_id`. `false` si ese PC no lo permite
     /// (pide "project_files" y "files") o falta la carpeta de entrada.
     pub fn fetch_file(&self, desktop_id: String, agent_id: String, rel_path: String, req_id: String) -> bool {
         self.phone.fetch_file(&desktop_id, agent_id, rel_path, req_id)
+    }
+
+    /// Busca archivos por nombre en el proyecto de un agente; llega `on_code` con
+    /// `CodeEvent::FileMatches`. La consulta trae palabras separadas por espacio (todas
+    /// tienen que estar en la ruta) y un token con `.` o `*.` filtra por extensión exacta
+    /// (`.apk`). `false` si ese PC no lo sabe (no anuncia "project_search").
+    pub fn search_files(&self, desktop_id: String, agent_id: String, query: String, req_id: String) -> bool {
+        self.phone.search_files(&desktop_id, agent_id, query, req_id)
     }
 
     /// Empieza a mandar la pantalla a ese PC (lo que entrega MediaCodec en H.264, por
@@ -783,6 +796,9 @@ impl AticPhone {
                     }
                     PhoneEvent::ArtifactReady { agent_id, rel_path, size, mime } => {
                         listener.on_code(d, CodeEvent::ArtifactReady { agent_id, rel_path, size, mime })
+                    }
+                    PhoneEvent::FileMatches { agent_id, req_id, files, truncated } => {
+                        listener.on_code(d, CodeEvent::FileMatches { agent_id, req_id, files, truncated })
                     }
                     PhoneEvent::CodeError { agent_id, reason } => listener.on_code(d, CodeEvent::CodeError { agent_id, reason }),
                 }

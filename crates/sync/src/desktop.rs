@@ -22,7 +22,7 @@ use crate::{
     lock::MutexExt,
     proto::{
         feature, read_frame_max, write_frame, AgentCard, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader,
-        FileKind, InputEvent, PcCommand, PcState, PhoneNotice, ProjectInfo, ToDesktop, ToPhone, ALPN, MAX_CHANGED_FILES, MAX_CLIP_BYTES,
+        FileKind, FileMatch, InputEvent, PcCommand, PcState, PhoneNotice, ProjectInfo, ToDesktop, ToPhone, ALPN, MAX_CHANGED_FILES, MAX_CLIP_BYTES,
         MAX_GREETING, MAX_INPUT_TEXT, MAX_PROJECTS, MAX_PROJECT_SESSIONS,
     },
     ticket::{new_token, PairingTicket},
@@ -172,7 +172,8 @@ pub enum PhoneRequest {
     UrlResult { url: String, opened: bool },
 }
 
-/// Lo que se le mostró a un celular del proyecto de un agente: solo eso puede pedir.
+/// Lo que se le mostró a un celular del proyecto de un agente (cambios, artefactos o
+/// búsqueda): solo eso puede pedir.
 #[derive(Debug, Clone, Default)]
 struct Offered {
     root: PathBuf,
@@ -493,7 +494,8 @@ impl Desktop {
 
     /// Contesta [`PhoneRequest::ListChanges`]. `root` es la carpeta del proyecto del
     /// agente: desde ahora ese celular puede pedir esos archivos (salvo los bloqueados
-    /// y los borrados) con [`ToDesktop::FetchFile`], y nada más de ese agente.
+    /// y los borrados) con [`ToDesktop::FetchFile`], y nada más de ese agente. Lo que
+    /// después traiga una búsqueda ([`ToDesktop::SearchFiles`]) se suma a lo ofrecido.
     pub fn send_changes(&self, device_id: &str, agent_id: String, root: &Path, branch: Option<String>, mut files: Vec<ChangedFile>) -> bool {
         let Ok(to) = device_id.parse::<EndpointId>() else {
             return false;
@@ -779,14 +781,14 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                 }
                 return;
             }
-            if let Err(e) = serve(conn, &shared).await {
+            if let Err(e) = serve(conn, shared.clone()).await {
                 debug!("sesión con {device} terminó: {e:#}");
             }
         });
     }
 }
 
-async fn serve(conn: Connection, shared: &Shared) -> Result<()> {
+async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
     let device = conn.remote_id();
     let (mut send, mut recv) = tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi())
         .await
@@ -806,7 +808,7 @@ async fn serve(conn: Connection, shared: &Shared) -> Result<()> {
                 return reject(&conn, &mut send, reason).await;
             }
             write_frame(&mut send, &ToPhone::AwaitingApproval).await?;
-            if !await_approval(shared, device, &device_name, install_id.clone()).await {
+            if !await_approval(&shared, device, &device_name, install_id.clone()).await {
                 let reason = "El PC no aceptó la vinculación.";
                 return reject(&conn, &mut send, reason).await;
             }
@@ -841,7 +843,7 @@ async fn serve(conn: Connection, shared: &Shared) -> Result<()> {
         features: phone_features,
         install_id,
     });
-    let result = session(&mut send, recv, &conn, device, shared).await;
+    let result = session(&mut send, recv, &conn, device, shared.clone()).await;
     // Si otra conexión del mismo equipo la reemplazó, el celular sigue
     // conectado: avisar que se fue lo sacaba de la lista de quien hospeda.
     let current = {
@@ -1003,7 +1005,7 @@ async fn session(
     recv: RecvStream,
     conn: &Connection,
     device: EndpointId,
-    shared: &Shared,
+    shared: Arc<Shared>,
 ) -> Result<()> {
     let (mut incoming, _reader) = crate::proto::spawn_reader::<_, ToDesktop>(recv);
     let mut agents = shared.agents.subscribe();
@@ -1288,6 +1290,50 @@ async fn session(
                             });
                         }
                     }
+                }
+                Some(ToDesktop::SearchFiles { agent_id, query, req_id }) if shared.enabled(feature::PROJECT_SEARCH) => {
+                    if agent_id.is_empty() || agent_id.len() > 128 || req_id.is_empty() || req_id.len() > 128 || query.len() > 512 {
+                        continue;
+                    }
+                    // Un celular viejo no conoce la respuesta: se le ignora el pedido en vez de cortarle la sesión.
+                    if !shared.phone_features.lock_or_recover().get(&device).is_some_and(|fs| fs.iter().any(|f| f == feature::PROJECT_SEARCH)) {
+                        continue;
+                    }
+                    // La raíz es la misma que usa `FetchFile`: la que trajo `send_changes` o un artefacto.
+                    let root = shared.offered.lock_or_recover().get(&(device, agent_id.clone())).map(|o| o.root.clone());
+                    let Some(root) = root else {
+                        write_frame(send, &ToPhone::FileMatches { agent_id, req_id, files: vec![], truncated: false }).await?;
+                        continue;
+                    };
+                    // Recorrer el disco tarda: en una tarea aparte, y la respuesta sale por el canal de siempre.
+                    let pending = shared.clone();
+                    tokio::spawn(async move {
+                        let (hits, truncated) = tokio::task::spawn_blocking({
+                            let (root, query) = (root.clone(), query.clone());
+                            move || crate::project::search_files(&root, &query, crate::project::SEARCH_MAX_RESULTS)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let mut files = Vec::with_capacity(hits.len());
+                        {
+                            let mut offered = pending.offered.lock_or_recover();
+                            let list = offered.entry((device, agent_id.clone())).or_insert_with(|| Offered { root: root.clone(), paths: HashSet::new() });
+                            // Si entremedio cambió la raíz, no se mezcla con la anterior.
+                            if list.root != root {
+                                *list = Offered { root: root.clone(), paths: HashSet::new() };
+                            }
+                            for hit in &hits {
+                                if crate::project::clean_parts(&hit.rel_path).is_some() {
+                                    list.paths.insert(hit.rel_path.clone());
+                                }
+                            }
+                        }
+                        for hit in hits {
+                            let mime = crate::project::mime_for(&hit.rel_path).to_string();
+                            files.push(FileMatch { rel_path: hit.rel_path, size: hit.size, mime, modified_ms: crate::project::modified_ms(hit.modified) });
+                        }
+                        let _ = pending.notices.send((Some(device), ToPhone::FileMatches { agent_id, req_id, files, truncated }));
+                    });
                 }
                 Some(ToDesktop::FileAnswer { id, accept, too_large }) if shared.enabled(feature::FILE_OFFER) => {
                     shared.file_answers.deliver(&id, crate::files::FileAnswer { accept, too_large });

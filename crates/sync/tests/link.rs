@@ -887,6 +887,29 @@ async fn proyectos_chat_nuevo_cambios_y_archivos_del_proyecto() {
     // Uno bloqueado ni se avisa.
     assert_eq!(desktop.artifact_ready("a", &root, ".env", 7), 0);
 
+    // Buscar por nombre en el proyecto: lo que calza queda ofrecido y se baja.
+    desktop.enable(
+        vec![feature::ACCESS.into(), feature::FILES.into(), feature::PROJECTS.into(), feature::PROMPT.into(), feature::PROJECT_FILES.into(), feature::PROJECT_SEARCH.into()],
+        Some(temp_dir("pc-proyectos")),
+    );
+    next(&mut events, "búsqueda prendida", |e| has(e, feature::PROJECT_SEARCH)).await;
+    // Sin `req_id` ni sale del celular.
+    assert!(!phone.search_files(&id, "a".into(), ".apk".into(), String::new()));
+    std::fs::write(root.join("nuevo-video.mp4"), b"video nuevo").unwrap();
+    assert!(phone.search_files(&id, "a".into(), ".mp4".into(), "s1".into()));
+    let PhoneEvent::FileMatches { agent_id, req_id, files, truncated } =
+        next(&mut events, "coincidencias", |e| matches!(e, PhoneEvent::FileMatches { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((agent_id.as_str(), req_id.as_str(), truncated), ("a", "s1", false));
+    let rels: Vec<&str> = files.iter().map(|f| f.rel_path.as_str()).collect();
+    assert!(rels.contains(&"demo.mp4") && rels.contains(&"nuevo-video.mp4"), "{rels:?}");
+    assert!(files.iter().all(|f| !f.mime.is_empty() && f.modified_ms > 0));
+    // Lo encontrado se baja aunque no estuviera en los cambios.
+    assert!(phone.fetch_file(&id, "a".into(), "nuevo-video.mp4".into(), "s2".into()));
+    next(&mut events, "búsqueda bajada", |e| matches!(e, PhoneEvent::FileReceived { header, .. } if header.id == "s2")).await;
+
     phone.shutdown().await;
     desktop.shutdown().await;
 }

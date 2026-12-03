@@ -293,6 +293,27 @@ pub struct ChangedFile {
 /// Archivos que van en un [`ToPhone::Changes`].
 pub const MAX_CHANGED_FILES: usize = 2000;
 
+/// Un archivo que calzó en una búsqueda ([`ToPhone::FileMatches`]): ya quedó
+/// ofrecido, así que se baja con [`ToDesktop::FetchFile`] como lo de [`ToPhone::Changes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct FileMatch {
+    /// Relativa a la raíz del proyecto, con `/`.
+    pub rel_path: String,
+    /// En bytes.
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mime: String,
+    /// Cuándo cambió por última vez, en milisegundos desde 1970.
+    #[serde(default)]
+    pub modified_ms: i64,
+}
+
+/// Coincidencias que van en un [`ToPhone::FileMatches`].
+pub const MAX_FILE_MATCHES: usize = 200;
+
 /// Una imagen de un mensaje, achicada para el celular (JPEG de unos 720 px).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -626,6 +647,11 @@ pub mod feature {
     /// avisos de artefactos nuevos ([`super::ToPhone::ArtifactReady`]). Pide además
     /// [`FILES`]; el PC lo deja apagado hasta que se prenda en sus ajustes.
     pub const PROJECT_FILES: &str = "project_files";
+    /// Buscar archivos por nombre en el proyecto de un agente
+    /// ([`super::ToDesktop::SearchFiles`]) y bajar lo encontrado con
+    /// [`super::ToDesktop::FetchFile`]. Pide además [`PROJECTS`]; el PC lo deja
+    /// apagado hasta que se prenda en sus ajustes (junto con [`PROJECT_FILES`]).
+    pub const PROJECT_SEARCH: &str = "project_search";
     /// El PC le pide al celular que lo deje controlarlo ([`super::ToPhone::RequestControl`]).
     /// El celular lo anuncia siempre (no como [`SCREEN_CONTROL`], que solo va prendido): así
     /// el PC sabe que puede pedirlo aunque todavía no esté permitido.
@@ -640,7 +666,7 @@ pub mod feature {
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -927,11 +953,19 @@ pub enum ToDesktop {
     #[serde(rename_all = "camelCase")]
     ListChanges { agent_id: String },
     /// Bajar un archivo del proyecto de un agente: solo una ruta relativa de la última
-    /// [`ToPhone::Changes`] o de un [`ToPhone::ArtifactReady`]. Vuelve
+    /// [`ToPhone::Changes`], de un [`ToPhone::ArtifactReady`] o de un
+    /// [`ToPhone::FileMatches`]. Vuelve
     /// [`ToPhone::FetchResult`] y, si se puede, el archivo por su corriente con
     /// [`FileHeader::id`] igual a `req_id` ([`feature::PROJECT_FILES`]).
     #[serde(rename_all = "camelCase")]
     FetchFile { agent_id: String, rel_path: String, req_id: String },
+    /// Buscar archivos por nombre en el proyecto de un agente; vuelve
+    /// [`ToPhone::FileMatches`]. La consulta trae palabras separadas por espacio (todas
+    /// tienen que aparecer en la ruta) y un token que parte con `.` o `*.` filtra por
+    /// extensión exacta (así, `.apk` solo trae instalables). Lo encontrado queda ofrecido
+    /// y se baja con [`ToDesktop::FetchFile`] ([`feature::PROJECT_SEARCH`]).
+    #[serde(rename_all = "camelCase")]
+    SearchFiles { agent_id: String, query: String, req_id: String },
     /// La respuesta a un archivo que el PC ofreció ([`FileHeader::offer`], con su mismo
     /// `id`): si se acepta, el PC manda el contenido; si no, corta el envío. `too_large`:
     /// se rechazó por el tamaño del encabezado, sin preguntarle a nadie ([`feature::FILE_OFFER`]).
@@ -1092,6 +1126,18 @@ pub enum ToPhone {
     /// [`ToDesktop::FetchFile`] ([`feature::PROJECT_FILES`]).
     #[serde(rename_all = "camelCase")]
     ArtifactReady { agent_id: String, rel_path: String, size: u64, mime: String },
+    /// Respuesta a [`ToDesktop::SearchFiles`]: lo que calzó, lo más parecido primero
+    /// (hasta [`MAX_FILE_MATCHES`]). Cada ruta ya quedó ofrecida y se baja con
+    /// [`ToDesktop::FetchFile`]. `truncated`: hay más, pero se cortó por los topes.
+    #[serde(rename_all = "camelCase")]
+    FileMatches {
+        agent_id: String,
+        req_id: String,
+        #[serde(default)]
+        files: Vec<FileMatch>,
+        #[serde(default)]
+        truncated: bool,
+    },
     /// Lo que pidió el celular sobre un agente no se pudo hacer (el modo no está
     /// permitido, la conversación ya no está…).
     #[serde(rename_all = "camelCase")]
@@ -1408,6 +1454,7 @@ mod tests {
             ToDesktop::SetMode { agent_id: "a".into(), mode: "plan".into() },
             ToDesktop::ListChanges { agent_id: "a".into() },
             ToDesktop::FetchFile { agent_id: "a".into(), rel_path: "app/build/outputs/apk/app.apk".into(), req_id: "r2".into() },
+            ToDesktop::SearchFiles { agent_id: "a".into(), query: ".apk debug".into(), req_id: "r3".into() },
         ];
         for msg in to_desktop {
             let mut buf = Vec::new();
@@ -1453,6 +1500,12 @@ mod tests {
             ToPhone::Changes { agent_id: "a".into(), root_name: "atic".into(), branch: None, files: vec![file] },
             ToPhone::FetchResult { req_id: "r2".into(), ok: false, reason: Some("no".into()), size: 0, name: String::new(), mime: String::new() },
             ToPhone::ArtifactReady { agent_id: "a".into(), rel_path: "app.apk".into(), size: 9, mime: "application/vnd.android.package-archive".into() },
+            ToPhone::FileMatches {
+                req_id: "r3".into(),
+                agent_id: "a".into(),
+                files: vec![FileMatch { rel_path: "app/build/outputs/apk/app-debug.apk".into(), size: 9, mime: "application/vnd.android.package-archive".into(), modified_ms: 7 }],
+                truncated: true,
+            },
             ToPhone::CodeError { agent_id: Some("a".into()), reason: "no".into() },
         ];
         for msg in to_phone {
@@ -1460,6 +1513,19 @@ mod tests {
             write_frame(&mut buf, &msg).await.unwrap();
             assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
         }
+    }
+
+    #[test]
+    fn buscar_archivos_va_y_vuelve_y_lo_viejo_se_lee() {
+        // Lo nuevo sale con sus nombres de siempre…
+        let json = serde_json::to_string(&ToDesktop::SearchFiles { agent_id: "a".into(), query: ".apk".into(), req_id: "r".into() }).unwrap();
+        assert_eq!(json, r#"{"type":"searchFiles","agentId":"a","query":".apk","reqId":"r"}"#);
+        let back: ToDesktop = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ToDesktop::SearchFiles { agent_id: "a".into(), query: ".apk".into(), req_id: "r".into() });
+        // …y lo que manda un PC viejo (o sin nada que mostrar) se lee igual.
+        let bare: ToPhone = serde_json::from_str(r#"{"type":"fileMatches","agentId":"a","reqId":"r"}"#).unwrap();
+        assert_eq!(bare, ToPhone::FileMatches { agent_id: "a".into(), req_id: "r".into(), files: vec![], truncated: false });
+        assert!(feature::all().iter().any(|f| f == feature::PROJECT_SEARCH));
     }
 
     #[test]
