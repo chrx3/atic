@@ -684,7 +684,7 @@
  "pill.code.acpCodex.sandboxBroken": "{output}\n\nThe Codex sandbox for Windows isn't ready. Pick the Full access mode or open `codex` in the terminal so it can set it up.",
  "pill.code.acpCodex.stopped": "Codex stopped",
  "pill.code.acpCodex.turnFailed": "Codex couldn't finish the turn.",
- "pill.code.agentAccounts.menuTip": "Account options",
+ "pill.code.agentAccounts.logoutConfirm": "Sign out?",
  "pill.code.agentAccounts.addAccount": "Add {name} account",
  "pill.code.agentAccounts.addTitle": "Add {name} account",
  "pill.code.agentAccounts.agyReady": "agy account ready",

@@ -587,11 +587,6 @@ impl CodeView {
             // El id de animación de cada fila combina tarjeta y fila: único en la vista.
             let slot = index * 32 + position;
             body = body.child(self.account_row(row, &id, &name, is_default, slot, cx));
-            if self.account_menu.as_ref().is_some_and(|(cli, open)| cli == row.cli && open == &id) {
-                let info = self.account_infos.get(&(row.cli.to_string(), id.clone()));
-                let signed_in = info.is_some_and(|info| info.signed_in);
-                body = body.child(self.account_menu_el(row.cli, &id, signed_in, is_default, slot, cx));
-            }
         }
         let cli = row.cli;
         body = body.child(
@@ -657,8 +652,7 @@ impl CodeView {
                 ).child(gpui_m3::LinearProgress::new(("acct-quota", slot), (quota.used.clamp(0., 100.) / 100.) as f32).height(px(6.)).danger(quota.hot)),
             );
         }
-        let key = (row.cli.to_string(), id.to_string());
-        let open = self.account_menu.as_ref() == Some(&key);
+        let signed_in = info.is_some_and(|info| info.signed_in);
         div()
             .flex()
             .items_start()
@@ -666,67 +660,96 @@ impl CodeView {
             .py(px(8.))
             .child(gpui_m3::Avatar::new(name.to_string()).size(px(32.)))
             .child(text)
-            .child(
-                gpui_m3::IconButton::new(("acct-menu", slot), "more")
-                    .size(px(32.))
-                    .target(px(40.))
-                    .selected(open)
-                    .tooltip(tr("pill.code.agentAccounts.menuTip"))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        if view.account_menu.as_ref() == Some(&key) {
-                            view.account_menu = None;
-                        } else {
-                            view.account_menu = Some(key.clone());
-                        }
-                        cx.notify();
-                    })),
-            )
+            .child(self.account_actions(row.cli, id, signed_in, is_default, slot, cx))
             .into_any_element()
     }
 
-    /// El menú ⋮ de una cuenta: predeterminada, entrar/salir, usarla (agy) y quitar.
-    fn account_menu_el(&self, cli: &'static str, id: &str, signed_in: bool, is_default: bool, slot: usize, cx: &mut Context<Self>) -> AnyElement {
-        let mut menu = gpui_m3::Menu::new(("acct-menu", slot)).width(240.);
-        if !is_default {
-            let (cli, id) = (cli, id.to_string());
-            menu = menu.item(
-                gpui_m3::MenuItem::new(("acct-default", slot), tr("pill.code.agentAccounts.menuDefault")).on_click(
-                    cx.listener(move |view, _: &ClickEvent, _, cx| view.make_default_account(cli, &id, cx)),
-                ),
-            );
+    /// Las acciones de una cuenta, a la vista y en la misma fila (sin menú que empuje lo de
+    /// abajo): entrar o salir, predeterminada, usarla (agy) y quitar. Cerrar sesión pide
+    /// confirmación ahí mismo: los botones se cambian por «¿Cerrar sesión?» con sus dos opciones.
+    fn account_actions(&self, cli: &'static str, id: &str, signed_in: bool, is_default: bool, slot: usize, cx: &mut Context<Self>) -> AnyElement {
+        let scheme = *gpui_m3::Theme::of(cx);
+        let key = (cli.to_string(), id.to_string());
+        let confirming = self.account_menu.as_ref() == Some(&key);
+        let row = div().flex().flex_none().items_center().gap(px(2.));
+        if confirming {
+            let (id_ok, id_cancel) = (id.to_string(), key.clone());
+            return row
+                .gap(px(6.))
+                .pl(px(10.))
+                .rounded(px(20.))
+                .bg(scheme.surface_container_high)
+                .child(div().text_size(px(12.5)).text_color(scheme.on_surface).child(tr("pill.code.agentAccounts.logoutConfirm")))
+                .child(
+                    gpui_m3::Button::new(("acct-logout-no", slot), tr("pill.code.agentAccounts.cancel"))
+                        .text()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            if view.account_menu.as_ref() == Some(&id_cancel) {
+                                view.account_menu = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    gpui_m3::Button::new(("acct-logout-yes", slot), tr("pill.code.agentDetails.logout"))
+                        .size(gpui_m3::ButtonSize::Small)
+                        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                            view.account_menu = None;
+                            view.logout_account(cli, &id_ok, window, cx);
+                        })),
+                )
+                .into_any_element();
         }
+        let mut row = row;
         if signed_in {
-            let (cli, id) = (cli, id.to_string());
-            let logout = super::agent_details::auth_commands(cli).map(|(_, logout)| logout).unwrap_or_default();
-            if cli == "agy" || !logout.is_empty() {
-                menu = menu.item(
-                    gpui_m3::MenuItem::new(("acct-logout", slot), tr("pill.code.agentDetails.logout")).on_click(
-                        cx.listener(move |view, _: &ClickEvent, window, cx| view.logout_account(cli, &id, window, cx)),
-                    ),
-                );
-            }
+            let key = key.clone();
+            row = row.child(
+                gpui_m3::IconButton::new(("acct-logout", slot), "icons/log-out.svg")
+                    .size(px(32.))
+                    .target(px(40.))
+                    .tooltip(tr("pill.code.agentDetails.logout"))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        view.account_menu = Some(key.clone());
+                        cx.notify();
+                    })),
+            );
         } else {
-            let (cli, id) = (cli, id.to_string());
-            menu = menu.item(
-                gpui_m3::MenuItem::new(("acct-login", slot), tr("pill.code.agentDetails.login")).on_click(
-                    cx.listener(move |view, _: &ClickEvent, window, cx| view.login_account(cli, &id, window, cx)),
-                ),
+            let id = id.to_string();
+            row = row.child(
+                gpui_m3::IconButton::new(("acct-login", slot), "icons/log-in.svg")
+                    .size(px(32.))
+                    .target(px(40.))
+                    .tooltip(tr("pill.code.agentDetails.login"))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.login_account(cli, &id, window, cx))),
             );
         }
         if cli == "agy" && id != "default" {
             let id = id.to_string();
-            menu = menu.item(
-                gpui_m3::MenuItem::new(("acct-use", slot), tr("pill.code.agentAccounts.menuUse")).on_click(
-                    cx.listener(move |view, _: &ClickEvent, _, cx| view.use_agy_account(&id, cx)),
-                ),
+            row = row.child(
+                gpui_m3::IconButton::new(("acct-use", slot), "check")
+                    .size(px(32.))
+                    .target(px(40.))
+                    .tooltip(tr("pill.code.agentAccounts.menuUse"))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.use_agy_account(&id, cx))),
+            );
+        }
+        if !is_default {
+            let id = id.to_string();
+            row = row.child(
+                gpui_m3::IconButton::new(("acct-default", slot), "star")
+                    .size(px(32.))
+                    .target(px(40.))
+                    .tooltip(tr("pill.code.agentAccounts.menuDefault"))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.make_default_account(cli, &id, cx))),
             );
         }
         if id != "default" {
-            let key = (cli.to_string(), id.to_string());
-            menu = menu.item(
-                gpui_m3::MenuItem::new(("acct-remove", slot), tr("pill.code.agentAccounts.menuRemove"))
-                    .icon("trash")
-                    .danger(true)
+            row = row.child(
+                gpui_m3::IconButton::new(("acct-remove", slot), "trash")
+                    .size(px(32.))
+                    .target(px(40.))
+                    .tooltip(tr("pill.code.agentAccounts.menuRemove"))
                     .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                         view.account_menu = None;
                         view.account_confirm = Some(key.clone());
@@ -734,7 +757,7 @@ impl CodeView {
                     })),
             );
         }
-        div().pb(px(4.)).child(menu).into_any_element()
+        row.into_any_element()
     }
 
     /// El diálogo «Agregar cuenta de X»: nombre, qué comparte, si queda como

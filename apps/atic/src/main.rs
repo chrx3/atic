@@ -571,6 +571,8 @@ impl AssetSource for Assets {
             "icons/phone.svg" => include_bytes!("../assets/icons/phone.svg"),
             "icons/smartphone.svg" => include_bytes!("../assets/icons/smartphone.svg"),
             "icons/users.svg" => include_bytes!("../assets/icons/users.svg"),
+            "icons/log-out.svg" => include_bytes!("../assets/icons/log-out.svg"),
+            "icons/log-in.svg" => include_bytes!("../assets/icons/log-in.svg"),
             "icons/cloud.svg" => include_bytes!("../assets/icons/cloud.svg"),
             "icons/clipboard.svg" => include_bytes!("../assets/icons/clipboard.svg"),
             "icons/text-align-start.svg" => include_bytes!("../assets/icons/text-align-start.svg"),
