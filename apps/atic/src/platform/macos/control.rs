@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use super::super::control::{Action, InputEvent, MouseButton, PcKey};
+use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
 
 pub fn run(action: Action) {
     match action {
@@ -59,6 +59,7 @@ pub fn input(event: InputEvent) {
             PcKey::ShowDesktop => key(F11, 0),
             PcKey::BlackScreen => key(B, 0),
         },
+        InputEvent::Combo { mods, key: combo } => combo_keys(&mods, &combo),
     }
 }
 
@@ -78,6 +79,11 @@ const DOWN: u16 = 0x7D;
 const UP: u16 = 0x7E;
 const CONTROL: u64 = 1 << 18;
 const COMMAND: u64 = 1 << 20;
+const SHIFT: u64 = 1 << 17;
+const OPTION: u64 = 1 << 19;
+const SHIFT_KEY: u16 = 0x38;
+const CONTROL_KEY: u16 = 0x3B;
+const OPTION_KEY: u16 = 0x3A;
 
 type CGEventRef = *mut c_void;
 
@@ -155,6 +161,109 @@ fn chord(modifier: u16, code: u16, flags: u64) {
         key(code, flags);
         post(CGEventCreateKeyboardEvent(std::ptr::null(), modifier, false));
     }
+}
+
+/// Un atajo con modificadores (`Ctrl+C`, `⌘V`…): los modificadores se aprietan de
+/// verdad, la tecla va con sus banderas y todo se suelta en orden inverso, siempre
+/// (también si la tecla no se conoce: se aprieta y se suelta sin hacer nada en medio).
+fn combo_keys(mods: &[KeyModifier], key: &ComboKey) {
+    // Primary es Cmd en Mac.
+    let mut held: Vec<u16> = Vec::new();
+    let mut flags = 0u64;
+    for modifier in mods {
+        let (code, flag) = match modifier {
+            KeyModifier::Ctrl => (CONTROL_KEY, CONTROL),
+            KeyModifier::Alt => (OPTION_KEY, OPTION),
+            KeyModifier::Shift => (SHIFT_KEY, SHIFT),
+            KeyModifier::Meta | KeyModifier::Primary => (COMMAND_KEY, COMMAND),
+        };
+        flags |= flag;
+        if !held.contains(&code) {
+            held.push(code);
+        }
+    }
+    // SAFETY: cada evento se crea aquí y `post` lo manda y lo suelta.
+    unsafe {
+        for code in &held {
+            let down = CGEventCreateKeyboardEvent(std::ptr::null(), *code, true);
+            if !down.is_null() {
+                CGEventSetFlags(down, flags);
+            }
+            post(down);
+        }
+        match key {
+            ComboKey::Named { key: pc_key } => {
+                if let Some((code, extra)) = named_keycode(*pc_key) {
+                    key_with_flags(code, flags | extra, None);
+                }
+            }
+            ComboKey::Char { ch } => {
+                // El keycode US si es una letra o un signo común (con otro teclado
+                // igual llega por el Unicode que se pone abajo).
+                let code = ch.chars().next().and_then(us_keycode).unwrap_or(0);
+                key_with_flags(code, flags, Some(ch.as_str()));
+            }
+        }
+        for code in held.iter().rev() {
+            post(CGEventCreateKeyboardEvent(std::ptr::null(), *code, false));
+        }
+    }
+}
+
+/// La tecla y sus banderas propias, como en el brazo `Key` de `input`; `None`: no hace nada.
+fn named_keycode(key: PcKey) -> Option<(u16, u64)> {
+    Some(match key {
+        PcKey::Enter => (RETURN, 0),
+        PcKey::Escape => (ESCAPE, 0),
+        PcKey::Backspace => (DELETE, 0),
+        PcKey::Tab => (TAB, 0),
+        PcKey::Space => (SPACE, 0),
+        PcKey::Up => (UP, 0),
+        PcKey::Down => (DOWN, 0),
+        PcKey::Left => (LEFT, 0),
+        PcKey::Right => (RIGHT, 0),
+        PcKey::Home => (115, 0),
+        PcKey::Delete => (117, 0),
+        PcKey::Recents => return None,
+        PcKey::AppSwitch => (TAB, COMMAND),
+        PcKey::Fullscreen => (F, CONTROL | COMMAND),
+        PcKey::ShowDesktop => (F11, 0),
+        PcKey::BlackScreen => (B, 0),
+    })
+}
+
+/// La tecla con esas banderas, bajar y subir; con `text`, además va como Unicode
+/// (respaldo cuando el keycode es de la distribución US y el teclado es otro).
+fn key_with_flags(code: u16, flags: u64, text: Option<&str>) {
+    let units: Vec<u16> = text.map(|t| t.encode_utf16().collect()).unwrap_or_default();
+    for down in [true, false] {
+        // SAFETY: el evento se crea aquí y `post` lo manda y lo suelta; `units` vive durante la llamada.
+        unsafe {
+            let event = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
+            if !event.is_null() {
+                CGEventSetFlags(event, flags);
+                if !units.is_empty() {
+                    CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+                }
+            }
+            post(event);
+        }
+    }
+}
+
+/// El keycode US de una letra, un dígito o un signo común; con otro carácter
+/// igual llega por el Unicode de respaldo.
+fn us_keycode(c: char) -> Option<u16> {
+    Some(match c.to_ascii_lowercase() {
+        'a' => 0x00, 's' => 0x01, 'd' => 0x02, 'f' => 0x03, 'h' => 0x04, 'g' => 0x05,
+        'z' => 0x06, 'x' => 0x07, 'c' => 0x08, 'v' => 0x09, 'b' => 0x0B, 'q' => 0x0C,
+        'w' => 0x0D, 'e' => 0x0E, 'r' => 0x0F, 'y' => 0x10, 't' => 0x11, '1' => 0x12,
+        '2' => 0x13, '3' => 0x14, '4' => 0x15, '6' => 0x16, '5' => 0x17, '9' => 0x19,
+        '7' => 0x1A, '-' => 0x1B, '8' => 0x1C, '0' => 0x1D, 'o' => 0x1F, 'u' => 0x20,
+        'i' => 0x22, 'p' => 0x23, 'l' => 0x24, 'j' => 0x25, 'k' => 0x28, 'n' => 0x2D,
+        'm' => 0x2E, ',' => 0x2B, '.' => 0x2F, '/' => 0x2C,
+        _ => return None,
+    })
 }
 
 /// Texto tal cual, sin pasar por la distribución del teclado. `CGEvent` lleva

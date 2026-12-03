@@ -121,6 +121,8 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     if devices.control {
         features.push(feature::CONTROL);
         features.push(feature::REMOTE);
+        // Atajos con modificadores y copiar/pegar: tan sensibles como controlarlo.
+        features.push(feature::KEY_COMBOS);
         // Ver la pantalla del PC en el celular (y tocarla) es tan sensible como controlarlo.
         features.push(feature::SCREEN_OUT);
     }
@@ -214,7 +216,7 @@ pub fn access_answer(device: &str, allow: bool) {
     let allow = allow && {
         let devices = load_devices();
         let prompt = devices.prompt || features.iter().any(|f| f == feature::PROMPT);
-        let control = devices.control || features.iter().any(|f| f == feature::CONTROL || f == feature::REMOTE);
+        let control = devices.control || features.iter().any(|f| f == feature::CONTROL || f == feature::REMOTE || f == feature::KEY_COMBOS);
         set_allowed(prompt, control).map_err(|error| tracing::warn!(%error, "celular: no se pudo guardar el permiso")).is_ok()
     };
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
@@ -1006,7 +1008,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 .into_iter()
                 .filter(|f| match f.as_str() {
                     feature::PROMPT => !devices.prompt,
-                    feature::CONTROL | feature::REMOTE => !devices.control,
+                    feature::CONTROL | feature::REMOTE | feature::KEY_COMBOS => !devices.control,
                     _ => false,
                 })
                 .collect();

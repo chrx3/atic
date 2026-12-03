@@ -542,6 +542,10 @@ pub enum InputEvent {
     /// Texto tal cual, como si se tecleara.
     Text { text: String },
     Key { key: PcKey },
+    /// Teclas con modificadores (Ctrl, Alt, Shift, Cmd/Win) y atajos como copiar y pegar.
+    /// Solo a quien anuncia [`feature::KEY_COMBOS`]: un equipo viejo no lo conoce y
+    /// cortaría la sesión al leerlo.
+    Combo { mods: Vec<KeyModifier>, key: ComboKey },
     /// Poner el puntero de 0 a 1 sobre el cuadro de la pantalla compartida.
     PointerTo { x: f32, y: f32 },
 }
@@ -582,12 +586,57 @@ pub enum PcKey {
     Delete,
 }
 
-impl InputEvent {
-    /// Texto no vacío y dentro del tope, en bytes.
-    pub fn valid(&self) -> bool {
-        !matches!(self, Self::Text { text } if text.is_empty() || text.len() > MAX_INPUT_TEXT)
+/// Modificadores de un [`InputEvent::Combo`]. `Meta` es Cmd en Mac y la tecla Win
+/// en Windows; `Primary` es Cmd en Mac y Ctrl en Windows, para copiar y pegar
+/// sin que el celular sepa en qué sistema está el PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum KeyModifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Meta,
+    Primary,
+}
+
+/// La tecla de un [`InputEvent::Combo`]: una tecla con nombre o un solo carácter imprimible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ComboKey {
+    Named { key: PcKey },
+    Char { ch: String },
+}
+
+impl ComboKey {
+    /// Una tecla con nombre vale; un carácter, uno solo imprimible.
+    fn valid(&self) -> bool {
+        match self {
+            Self::Named { .. } => true,
+            Self::Char { ch } => {
+                let mut chars = ch.chars();
+                matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_control())
+            }
+        }
     }
 }
+
+impl InputEvent {
+    /// Texto no vacío y dentro del tope, en bytes; y combos con modificadores y una
+    /// tecla que vale.
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Text { text } => !text.is_empty() && text.len() <= MAX_INPUT_TEXT,
+            Self::Combo { mods, key } => !mods.is_empty() && mods.len() <= MAX_COMBO_MODS && key.valid(),
+            _ => true,
+        }
+    }
+}
+
+/// Cuántos modificadores trae un [`InputEvent::Combo`], como mucho: con los cinco
+/// repetidos ya sobra.
+pub const MAX_COMBO_MODS: usize = 4;
 
 /// Tope de un [`InputEvent::Text`]: lo que se teclea de una vez.
 pub const MAX_INPUT_TEXT: usize = 1024;
@@ -612,6 +661,10 @@ pub mod feature {
     pub const CONTROL: &str = "control";
     /// Panel táctil, teclado, atajos y suspender ([`super::InputEvent`], [`super::PcCommand::Sleep`]).
     pub const REMOTE: &str = "remote";
+    /// Atajos con modificadores (Ctrl, Cmd/Win, copiar y pegar) sobre
+    /// [`super::InputEvent::Combo`]. Pide además [`REMOTE`]: lo anuncia el PC junto
+    /// con él (mismo permiso) y el celular solo lo manda a quien lo anuncia.
+    pub const KEY_COMBOS: &str = "key_combos";
     /// El PC hace sonar el celular para encontrarlo ([`super::ToPhone::Ring`]).
     pub const FIND: &str = "find";
     /// Abrir un enlace en el otro equipo ([`super::ToDesktop::OpenUrl`], [`super::ToPhone::OpenUrl`]).
@@ -666,7 +719,7 @@ pub mod feature {
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -1315,6 +1368,33 @@ mod tests {
         assert!(!InputEvent::Text { text: String::new() }.valid());
         assert!(InputEvent::Text { text: "á".repeat(MAX_INPUT_TEXT / 2) }.valid());
         assert!(!InputEvent::Text { text: "á".repeat(MAX_INPUT_TEXT / 2 + 1) }.valid());
+    }
+
+    #[tokio::test]
+    async fn los_combos_van_y_vuelven() {
+        // El JSON que ve Kotlin: el combo, sus modificadores y su tecla.
+        let json = serde_json::to_string(&InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Char { ch: "c".into() } }).unwrap();
+        assert_eq!(json, r#"{"kind":"combo","mods":["primary"],"key":{"kind":"char","ch":"c"}}"#);
+        let events = vec![
+            InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Char { ch: "c".into() } },
+            InputEvent::Combo { mods: vec![KeyModifier::Ctrl, KeyModifier::Shift], key: ComboKey::Named { key: PcKey::Tab } },
+            InputEvent::Combo { mods: vec![KeyModifier::Meta], key: ComboKey::Char { ch: "ñ".into() } },
+        ];
+        for event in events {
+            assert!(event.valid());
+            let msg = ToDesktop::Input { event };
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        assert!(feature::all().iter().any(|f| f == feature::KEY_COMBOS));
+        // Sin modificadores, con más de la cuenta o sin una tecla que valga, no sale.
+        assert!(!InputEvent::Combo { mods: vec![], key: ComboKey::Char { ch: "c".into() } }.valid());
+        assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl; MAX_COMBO_MODS + 1], key: ComboKey::Named { key: PcKey::Enter } }.valid());
+        assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl], key: ComboKey::Char { ch: String::new() } }.valid());
+        assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl], key: ComboKey::Char { ch: "ab".into() } }.valid());
+        assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl], key: ComboKey::Char { ch: "\n".into() } }.valid());
+        assert!(InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Named { key: PcKey::Enter } }.valid());
     }
 
     #[test]

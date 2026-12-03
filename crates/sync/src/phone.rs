@@ -29,7 +29,7 @@ use crate::{
         read_frame, write_frame, AgentCard, ClipItem, Decision, PcCommand, PcState, ToDesktop, ToPhone, ALPN,
         MAX_CLIP_BYTES,
     },
-    proto::{feature, CallAction, CallState, FileHeader, FileKind, InputEvent, PhoneNotice, MAX_FILE_BYTES, MAX_INPUT_TEXT},
+    proto::{feature, CallAction, CallState, FileHeader, FileKind, InputEvent, PhoneNotice, MAX_FILE_BYTES},
     ticket::PairingTicket,
 };
 
@@ -468,9 +468,14 @@ impl Phone {
         self.send_to(desktop, ToDesktop::Command { command })
     }
 
-    /// El puntero o el teclado de ese PC, si tiene [`feature::REMOTE`].
+    /// El puntero o el teclado de ese PC, si tiene [`feature::REMOTE`]. El combo
+    /// ([`InputEvent::Combo`]) solo sale si además anuncia [`feature::KEY_COMBOS`]:
+    /// un PC viejo no lo conoce y cortaría la sesión al leerlo.
     pub fn input(&self, desktop: &str, event: InputEvent) -> bool {
-        if matches!(&event, InputEvent::Text { text } if text.is_empty() || text.len() > MAX_INPUT_TEXT) {
+        if !event.valid() {
+            return false;
+        }
+        if matches!(&event, InputEvent::Combo { .. }) && !self.supports(desktop, feature::KEY_COMBOS) {
             return false;
         }
         self.supports(desktop, feature::REMOTE) && self.send_to(desktop, ToDesktop::Input { event })

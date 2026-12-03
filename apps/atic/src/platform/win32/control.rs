@@ -7,13 +7,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
-    VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, VkKeyScanW,
 };
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
-use super::super::control::{Action, InputEvent, MouseButton, PcKey};
+use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
 
 const VK_B: VIRTUAL_KEY = 0x42;
 const VK_D: VIRTUAL_KEY = 0x44;
@@ -77,6 +77,7 @@ pub fn input(event: InputEvent) {
             PcKey::ShowDesktop => chord(VK_LWIN, VK_D),
             PcKey::BlackScreen => tap(VK_B),
         },
+        InputEvent::Combo { mods, key: combo } => combo_keys(&mods, &combo),
     }
 }
 
@@ -159,6 +160,92 @@ fn tap(vk: VIRTUAL_KEY) {
 /// Un modificador apretado alrededor de la tecla.
 fn chord(modifier: VIRTUAL_KEY, vk: VIRTUAL_KEY) {
     send(&[key(modifier, 0, 0), key(vk, 0, 0), key(vk, 0, KEYEVENTF_KEYUP), key(modifier, 0, KEYEVENTF_KEYUP)]);
+}
+
+/// Un atajo con modificadores (`Ctrl+C`, `Win+D`…): los modificadores abajo, la tecla,
+/// y todo arriba en orden inverso, en un solo `SendInput` para que nada quede apretado.
+fn combo_keys(mods: &[KeyModifier], key: &ComboKey) {
+    // Primary es Ctrl en Windows; cada modificador, una sola vez aunque venga repetido.
+    let mut held: Vec<VIRTUAL_KEY> = Vec::new();
+    for modifier in mods {
+        let vk = match modifier {
+            KeyModifier::Ctrl | KeyModifier::Primary => VK_CONTROL,
+            KeyModifier::Alt => VK_MENU,
+            KeyModifier::Shift => VK_SHIFT,
+            KeyModifier::Meta => VK_LWIN,
+        };
+        if !held.contains(&vk) {
+            held.push(vk);
+        }
+    }
+    let mut inputs: Vec<INPUT> = held.iter().map(|vk| key(*vk, 0, 0)).collect();
+    match key {
+        ComboKey::Named { key: pc_key } => {
+            if let Some(vk) = named_vk(*pc_key) {
+                inputs.push(key(vk, 0, 0));
+                inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
+            }
+        }
+        ComboKey::Char { ch } => {
+            let mut chars = ch.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                if !c.is_control() {
+                    push_char(&mut inputs, c);
+                }
+            }
+        }
+    }
+    for vk in held.iter().rev() {
+        inputs.push(key(*vk, 0, KEYEVENTF_KEYUP));
+    }
+    send(&inputs);
+}
+
+/// La tecla virtual de una tecla con nombre, como en el brazo `Key` de `input`;
+/// `None`: no hace nada.
+fn named_vk(key: PcKey) -> Option<VIRTUAL_KEY> {
+    Some(match key {
+        PcKey::Enter => VK_RETURN,
+        PcKey::Escape => VK_ESCAPE,
+        PcKey::Backspace => VK_BACK,
+        PcKey::Tab => VK_TAB,
+        PcKey::Space => VK_SPACE,
+        PcKey::Up => VK_UP,
+        PcKey::Down => VK_DOWN,
+        PcKey::Left => VK_LEFT,
+        PcKey::Right => VK_RIGHT,
+        PcKey::Home => VK_HOME,
+        PcKey::Delete => VK_DELETE,
+        PcKey::Recents => return None,
+        PcKey::AppSwitch => VK_TAB,
+        PcKey::Fullscreen => VK_F11,
+        PcKey::ShowDesktop => VK_D,
+        PcKey::BlackScreen => VK_B,
+    })
+}
+
+/// El carácter entre los modificadores: su tecla real (`VkKeyScanW`) si la hay
+/// (así `Ctrl+C` usa la tecla de la `C`, sin importar mayúsculas), o Unicode.
+fn push_char(inputs: &mut Vec<INPUT>, c: char) {
+    // SAFETY: `VkKeyScanW` no tiene precondiciones.
+    let vk = u16::try_from(c as u32).ok().and_then(|unit| {
+        let scanned = unsafe { VkKeyScanW(unit) };
+        (scanned != -1).then(|| (scanned as u16 & 0xFF) as VIRTUAL_KEY)
+    });
+    match vk {
+        Some(vk) => {
+            inputs.push(key(vk, 0, 0));
+            inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
+        }
+        None => {
+            let mut units = [0u16; 2];
+            let len = c.encode_utf16(&mut units).len();
+            for unit in &units[..len] {
+                inputs.push(key(0, *unit, KEYEVENTF_UNICODE));
+                inputs.push(key(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+        }
+    }
 }
 
 /// Texto tal cual, sin pasar por la distribución del teclado.

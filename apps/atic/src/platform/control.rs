@@ -3,7 +3,7 @@
 //! `atic_sync::InputEvent`), con lo propio de cada sistema en
 //! `win32/control.rs` y `macos/control.rs`.
 
-pub use atic_sync::{InputEvent, MouseButton, PcKey};
+pub use atic_sync::{ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
 
 use std::sync::Mutex;
 

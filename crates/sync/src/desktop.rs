@@ -23,7 +23,7 @@ use crate::{
     proto::{
         feature, read_frame_max, write_frame, AgentCard, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader,
         FileKind, FileMatch, InputEvent, PcCommand, PcState, PhoneNotice, ProjectInfo, ToDesktop, ToPhone, ALPN, MAX_CHANGED_FILES, MAX_CLIP_BYTES,
-        MAX_GREETING, MAX_INPUT_TEXT, MAX_PROJECTS, MAX_PROJECT_SESSIONS,
+        MAX_GREETING, MAX_PROJECTS, MAX_PROJECT_SESSIONS,
     },
     ticket::{new_token, PairingTicket},
 };
@@ -1195,7 +1195,10 @@ async fn session(
                     shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::Watch { agent_id } });
                 }
                 Some(ToDesktop::Input { event }) if shared.enabled(feature::REMOTE) => {
-                    if !matches!(&event, InputEvent::Text { text } if text.is_empty() || text.len() > MAX_INPUT_TEXT) {
+                    // El combo pide además `key_combos` en los dos lados: un PC viejo
+                    // nunca lo manda (no lo anuncia) y uno nuevo no lo oye sin él.
+                    let combos_ok = !matches!(&event, InputEvent::Combo { .. }) || shared.both(&device, feature::KEY_COMBOS);
+                    if combos_ok && event.valid() {
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::Input(event) });
                     }
                 }

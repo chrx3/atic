@@ -570,7 +570,7 @@ fn notice(key: &str) -> atic_sync::PhoneNotice {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn con_las_funciones_nuevas_viaja_todo() {
-    use atic_sync::{desktop::PhoneRequest, feature, CallAction, CallState, FileKind, InputEvent, PcCommand, PcKey};
+    use atic_sync::{desktop::PhoneRequest, feature, CallAction, CallState, ComboKey, FileKind, InputEvent, KeyModifier, PcCommand, PcKey};
 
     let (desktop, mut desk_events) = desktop(vec![], generate_secret_key()).await;
     let inbox = temp_dir("pc");
@@ -625,6 +625,9 @@ async fn con_las_funciones_nuevas_viaja_todo() {
     assert!(!phone.input(&id, InputEvent::Text { text: "x".repeat(atic_sync::MAX_INPUT_TEXT + 1) }));
     assert!(phone.input(&id, InputEvent::Key { key: PcKey::BlackScreen }));
     next(&mut desk_events, "tecla", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::Key { key: PcKey::BlackScreen }), .. })).await;
+    // El atajo de copiar: los dos anuncian `key_combos` (va en `feature::all`).
+    assert!(phone.input(&id, InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Char { ch: "c".into() } }));
+    next(&mut desk_events, "combo", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::Combo { .. }), .. })).await;
     assert!(phone.command(&id, PcCommand::Sleep));
     next(&mut desk_events, "suspender", |e| matches!(e, DesktopEvent::Command { command: PcCommand::Sleep, .. })).await;
 
@@ -669,6 +672,26 @@ async fn con_las_funciones_nuevas_viaja_todo() {
     assert_eq!(header.kind, FileKind::Meeting);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn los_combos_solo_van_a_quien_los_anuncia() {
+    use atic_sync::{desktop::PhoneRequest, feature, ComboKey, InputEvent, KeyModifier};
+    let (desktop, mut desk_events, phone, mut events, _) = paired_pair().await;
+    desktop.enable(vec![feature::REMOTE.into()], None);
+    next(&mut events, "remoto prendido", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::REMOTE))).await;
+    // Lo de siempre viaja; el combo, no: este PC no anuncia `key_combos`.
+    let combo = InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Char { ch: "c".into() } };
+    assert!(!phone.input(&desktop.id(), combo.clone()));
+    assert!(phone.input(&desktop.id(), InputEvent::Move { dx: 1.0, dy: 0.0 }));
+    next(&mut desk_events, "mover", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::Move { .. }), .. })).await;
+    // Prendido en el PC, el combo viaja y se recibe igual.
+    desktop.enable(vec![feature::REMOTE.into(), feature::KEY_COMBOS.into()], None);
+    next(&mut events, "combos prendidos", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::KEY_COMBOS))).await;
+    assert!(phone.input(&desktop.id(), combo.clone()));
+    next(&mut desk_events, "combo", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::Combo { .. }), .. })).await;
     phone.shutdown().await;
     desktop.shutdown().await;
 }
