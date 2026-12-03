@@ -801,6 +801,9 @@ pub struct CodeView {
     acp_installed: Vec<&'static str>,
     /// El agente elegido para la próxima conversación (`None` es Claude).
     next_agent: Option<&'static str>,
+    /// La cuenta elegida para la próxima conversación, con su proveedor (`None`
+    /// es la de siempre o la que toque por proyecto o predeterminada; fase B2).
+    next_account: Option<(accounts::AccountProvider, String)>,
     /// Lo que cada agente ACP deja elegir antes de escribir: lo leído de una sesión de
     /// prueba y lo que el usuario eligió para la próxima conversación.
     acp_drafts: HashMap<&'static str, chat::AcpConfig>,
@@ -1695,6 +1698,7 @@ impl CodeView {
             acp,
             acp_installed: Vec::new(),
             next_agent: None,
+            next_account: None,
             acp_drafts,
             acp_probing: std::collections::HashSet::new(),
             acp_raw,
@@ -2012,8 +2016,13 @@ impl CodeView {
             .then(|| params.get("agent").and_then(Value::as_str).and_then(acp::agent))
             .flatten()
             .filter(|agent| agent.cli != "codex");
-        let reply = match (acp, history) {
-            (_, Some(agent)) => {
+        // Codex también lo lee el sidecar (no su `session/load`): con su casa aparte.
+        let codex_history = (method == "sessionMessages")
+            .then(|| params.get("agent").and_then(Value::as_str))
+            .flatten()
+            .filter(|agent| *agent == "codex");
+        let reply = match (acp, history, codex_history) {
+            (_, Some(agent), _) => {
                 let text = |field: &str| params.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
                 let env = params
                     .get("key")
@@ -2022,9 +2031,19 @@ impl CodeView {
                     .unwrap_or_default();
                 self.acp.history_with_env(agent.cli, PathBuf::from(text("dir")), text("sessionId"), env)
             }
-            (true, None) if acp::handles(method) => self.acp.call(method, params),
-            (true, None) => return,
-            (false, None) => {
+            (_, _, Some(_)) => {
+                let mut params = params;
+                // El historial de Codex vive en su casa (`CODEX_HOME` de su cuenta).
+                if let Some(home) = params.get("key").and_then(Value::as_str).and_then(|key| self.codex_home_for_key(key)) {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert("codexHome".to_string(), Value::String(home.to_string_lossy().into_owned()));
+                    }
+                }
+                self.sidecar.call(method, params)
+            }
+            (true, None, None) if acp::handles(method) => self.acp.call(method, params),
+            (true, None, None) => return,
+            (false, None, None) => {
                 let mut params = params;
                 // El historial de Claude vive en la carpeta de su cuenta.
                 if matches!(method, "sessionMessages" | "sessionInfo" | "sessionSettings") {
@@ -2532,7 +2551,7 @@ impl CodeView {
                 if let Some(session_id) = chat.session_id.clone() {
                     let dir = chat.cwd.clone();
                     let retry_key = key.clone();
-                    self.request("sessionMessages", json!({ "sessionId": session_id.clone(), "dir": dir }), cx, move |view, reply, cx| {
+                    self.request("sessionMessages", json!({ "sessionId": session_id.clone(), "dir": dir, "key": retry_key.clone() }), cx, move |view, reply, cx| {
                         let list = reply.ok().filter(|messages| messages.as_array().is_some_and(|list| !list.is_empty()));
                         let Some(messages) = list.as_ref().and_then(|messages| messages.as_array()) else {
                             return;
@@ -2699,7 +2718,7 @@ impl CodeView {
     /// Le devuelve a la conversación `key` el nombre que le puso el usuario (`renameSession`),
     /// leído de su sesión. Sin nombre, queda el título que tiene (su primer mensaje).
     fn adopt_custom_title(&mut self, key: &str, session_id: &str, cwd: &Path, cx: &mut Context<Self>) {        let key = key.to_string();
-        self.request("sessionInfo", json!({ "sessionId": session_id, "dir": cwd }), cx, move |view, reply, _| {
+        self.request("sessionInfo", json!({ "sessionId": session_id, "dir": cwd, "key": key.clone() }), cx, move |view, reply, _| {
             if let (Ok(info), Some(chat)) = (reply, view.chats.iter_mut().find(|c| c.key == key)) {
                 chat.apply_custom_title(&info);
             }
@@ -2821,10 +2840,23 @@ impl CodeView {
             return None;
         }
         let id = chat.account.as_deref().filter(|s| !s.is_empty() && *s != "default")?;
-        if let Some(dir) = self.configs.accounts.iter().find(|a| a.id == id).and_then(|a| a.dir.clone()) {
+        if let Some(dir) = self.configs.accounts.iter().find(|a| a.provider == accounts::AccountProvider::Claude && a.id == id).and_then(|a| a.dir.clone()) {
             return Some(dir);
         }
         accounts::account_dir(accounts::AccountProvider::Claude, id)
+    }
+
+    /// La carpeta de Codex del chat `key`, si usa una cuenta extra (`None` es la de siempre).
+    pub(super) fn codex_home_for_key(&self, key: &str) -> Option<PathBuf> {
+        let chat = self.chats.iter().find(|c| c.key == key)?;
+        if !matches!(chat.acp, Some("codex")) {
+            return None;
+        }
+        let id = chat.account.as_deref().filter(|s| !s.is_empty() && *s != "default")?;
+        if let Some(dir) = self.configs.accounts.iter().find(|a| a.provider == accounts::AccountProvider::Codex && a.id == id).and_then(|a| a.dir.clone()) {
+            return Some(dir);
+        }
+        accounts::account_dir(accounts::AccountProvider::Codex, id)
     }
 
     /// La conversación visible es un chat suelto.
@@ -2843,7 +2875,11 @@ impl CodeView {
             self.history.insert(LOOSE, Vec::new());
             return;
         }
-        let params = json!({ "dir": dir, "limit": 40 });
+        // El historial junta las sesiones de todas las cuentas (fase B2): el sidecar
+        // las lee en la carpeta de cada una.
+        let config_dirs: Vec<String> = accounts::claude_config_dirs(&self.configs.accounts).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let codex_homes: Vec<String> = accounts::codex_home_dirs(&self.configs.accounts).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let params = json!({ "dir": dir, "limit": 40, "configDirs": config_dirs, "codexHomes": codex_homes });
         self.history_loading.insert(workspace);
         let list_dir = dir.clone();
         self.request("listSessions", params, cx, move |view, reply, _| match {
@@ -3272,7 +3308,9 @@ impl CodeView {
             return;
         }
         let key = self.new_key();
-        self.chats.push(Chat::new(key.clone(), LOOSE, dir));
+        let mut loose = Chat::new(key.clone(), LOOSE, dir);
+        loose.account = self.new_chat_account();
+        self.chats.push(loose);
         self.active = Some(key);
         self.new_pick = false;
         // Como en `new_chat`: lo instalado o iniciado fuera, en segundo plano.
@@ -3607,7 +3645,7 @@ impl CodeView {
         let session_id = info.session_id.clone();
         // El nombre de una de agente ACP es el de la lista (el de Atic o el del primer mensaje).
         let listed_title = Some(info.title.clone()).filter(|t| agent.is_some() && !t.trim().is_empty());
-        let params = json!({ "sessionId": info.session_id, "dir": cwd, "agent": agent });
+        let params = json!({ "sessionId": info.session_id, "dir": cwd, "agent": agent, "key": key.clone() });
         // Retoma el modelo y el esfuerzo con los que terminó (`adoptSessionSettings` de la referencia).
         let settings_key = key.clone();
         self.request("sessionSettings", params.clone(), cx, move |view, reply, cx| {
@@ -4199,6 +4237,7 @@ impl CodeView {
                     let key = self.new_key();
                     let mut chat = Chat::new(key.clone(), workspace, cwd);
                     chat.acp = self.next_agent;
+                    chat.account = self.new_chat_account();
                     if let Some(draft) = self.next_agent.and_then(|cli| self.acp_drafts.get(cli)) {
                         chat.acp_cfg = draft.clone();
                     }
@@ -4215,6 +4254,7 @@ impl CodeView {
                         let key = self.new_key();
                         let mut chat = Chat::new(key.clone(), LOOSE, dir);
                         chat.acp = self.next_agent;
+                        chat.account = self.new_chat_account();
                         if let Some(draft) = self.next_agent.and_then(|cli| self.acp_drafts.get(cli)) {
                             chat.acp_cfg = draft.clone();
                         }
@@ -4281,6 +4321,7 @@ impl CodeView {
         for id in &models {
             let key = self.new_key();
             let mut chat = Chat::new(key.clone(), workspace, cwd.clone());
+            chat.account = self.new_chat_account();
             // El modelo vacío es el predeterminado: no se fija.
             chat.want_model = (!id.is_empty()).then(|| id.clone());
             self.chats.push(chat);
@@ -4634,6 +4675,82 @@ impl CodeView {
         } else {
             format!("{} {model}", chat.agent_name())
         }
+    }
+
+    /// Abre un chat nuevo con otra cuenta del mismo proveedor y le pasa el contexto
+    /// de este («Seguir con otra cuenta», fase B2): el traspaso de `migrate` si hay
+    /// turnos, si no el último mensaje del usuario con una nota. La original queda
+    /// intacta. `None` si no se puede (avisa con el motivo).
+    pub(super) fn continue_with_account(&mut self, key: &str, account: &str, cx: &mut Context<Self>) -> Option<String> {
+        let origin_idx = self.chats.iter().position(|c| c.key == key)?;
+        if let Some(block) = self.migrate_blockers(key).into_iter().next() {
+            self.show_toast(Self::migrate_block_reason(&block), cx);
+            return None;
+        }
+        // Lo necesario de la original, en owned: el préstamo se suelta antes de
+        // crear el chat nuevo (que pide `&mut self`).
+        let origin = &self.chats[origin_idx];
+        let provider = accounts::AccountProvider::from_cli(origin.acp);
+        let same = origin.account.as_deref() == Some(account);
+        let known = accounts::account_known(provider, account, &self.configs.accounts);
+        let (workspace, cwd, origin_title, origin_acp, origin_cfg, origin_want_model, origin_want_effort, origin_agent) = (
+            origin.workspace,
+            origin.cwd.clone(),
+            origin.title.clone(),
+            origin.acp,
+            origin.acp_cfg.clone(),
+            origin.want_model.clone(),
+            origin.want_effort.clone(),
+            origin.agent_name(),
+        );
+        let origin_label = self.migrate_origin_label(&self.chats[origin_idx]);
+        let snapshot = self.chats[origin_idx].snapshot_for_transfer(&origin_label);
+        let last_user = self.chats[origin_idx].last_user_text();
+        if same {
+            return None;
+        }
+        if !known {
+            self.show_toast(crate::i18n::t("pill.code.account.unknownAccount"), cx);
+            return None;
+        }
+        let account_name = self.configs.accounts.iter().find(|a| a.provider == provider && a.id == account).map(|a| a.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| account.to_string());
+        let mut fresh = Chat::new(self.new_key(), workspace, cwd);
+        fresh.acp = origin_acp;
+        fresh.acp_cfg = origin_cfg;
+        fresh.want_model = origin_want_model;
+        fresh.want_effort = origin_want_effort;
+        fresh.account = Some(account.to_string());
+        let new_key = fresh.key.clone();
+        let prompt = if snapshot.turns.is_empty() {
+            match last_user.filter(|t| !t.trim().is_empty()) {
+                Some(text) => format!(
+                    "{}\n\n{}\n\n{}",
+                    tf("pill.code.account.continuedFrom", &[("origen", &origin_label), ("cuenta", &account_name)]),
+                    text,
+                    tf("pill.code.account.firstMessageNote", &[("titulo", &origin_title)])
+                ),
+                None => String::new(),
+            }
+        } else {
+            let target_label = format!("{origin_agent} ({account_name})");
+            let package = migrate::build_transfer(&snapshot, &target_label, migrate::DEFAULT_BUDGET_CHARS);
+            format!("{}\n\n{}", tf("pill.code.account.continuedFrom", &[("origen", &origin_label), ("cuenta", &account_name)]), migrate::render_prompt(&package))
+        };
+        if prompt.is_empty() {
+            self.chats.push(fresh);
+            self.active = Some(new_key.clone());
+            cx.notify();
+            return Some(new_key);
+        }
+        // Con algo que decir, el título heredado (como `migrate_chat`).
+        fresh.title = if origin_title.trim().is_empty() { fresh.title.clone() } else { origin_title.clone() };
+        self.chats.push(fresh);
+        self.active = Some(new_key.clone());
+        self.dispatch_message(new_key.clone(), prompt, Vec::new(), Vec::new(), cx);
+        if let Some(fresh) = self.chats.iter_mut().find(|c| c.key == new_key) {
+            fresh.title = origin_title;
+        }
+        Some(new_key)
     }
 
     /// El destino en palabras, para el aviso y la cabecera del paquete.
@@ -5606,6 +5723,8 @@ impl CodeView {
     /// conversación ya empezada sigue con el suyo.
     pub(super) fn choose_agent(&mut self, agent: Option<&'static str>, cx: &mut Context<Self>) {
         self.next_agent = agent;
+        // La cuenta elegida era de otro proveedor: no se arrastra.
+        self.next_account = None;
         let active = self.active.clone();
         if let Some(chat) = active.and_then(|key| self.chats.iter_mut().find(|c| c.key == key)).filter(|c| c.items.is_empty() && !c.live && c.session_id.is_none()) {
             chat.acp = agent;
@@ -5615,6 +5734,78 @@ impl CodeView {
             self.probe_agent(cli, cx);
         }
         cx.notify();
+    }
+
+    /// La cuenta de la próxima conversación (`None` es la de siempre). Con la
+    /// conversación empezada ya no se cambia: queda la que fijó al empezar.
+    pub(super) fn choose_account(&mut self, provider: accounts::AccountProvider, account: Option<String>, cx: &mut Context<Self>) {
+        self.next_account = account.clone().map(|id| (provider, id));
+        let active = self.active.clone();
+        if let Some(chat) = active.and_then(|key| self.chats.iter_mut().find(|c| c.key == key)).filter(|c| c.items.is_empty() && !c.live && c.session_id.is_none() && c.acp_session.is_none()) {
+            chat.account = account;
+        }
+        cx.notify();
+    }
+
+    /// La cuenta con que parte un chat nuevo del proveedor elegido: la elegida si
+    /// existe para él; si no, la de siempre (el proyecto o la predeterminada
+    /// resuelven solas al lanzar).
+    fn new_chat_account(&self) -> Option<String> {
+        let provider = accounts::AccountProvider::from_cli(self.next_agent);
+        self.next_account.clone().filter(|(p, _)| *p == provider).map(|(_, id)| id).filter(|id| id != "default").filter(|id| accounts::account_known(provider, id, &self.configs.accounts))
+    }
+
+    /// La cuenta que rige el proveedor de la conversación a la vista (o de la
+    /// próxima): la fijada al empezar, la elegida, o la del proyecto o la
+    /// predeterminada. `None` es la de siempre (no se muestra).
+    pub(super) fn current_account(&self) -> Option<(accounts::AccountProvider, String)> {
+        let (provider, chosen, workspace) = match self.active_chat() {
+            Some(chat) => (accounts::AccountProvider::from_cli(chat.acp), chat.account.clone(), chat.workspace),
+            None => {
+                let provider = accounts::AccountProvider::from_cli(self.next_agent);
+                let chosen = self.next_account.clone().filter(|(p, _)| *p == provider).map(|(_, id)| id);
+                (provider, chosen, self.active_workspace().unwrap_or(LOOSE))
+            }
+        };
+        let project = self.configs.get(workspace).accounts.get(provider.id()).cloned();
+        accounts::resolve(provider, None, chosen.as_deref(), project.as_deref(), &self.configs.accounts)
+            .filter(|id| id != "default")
+            .map(|id| (provider, id))
+    }
+
+    /// Las cuentas del proveedor en la lista guardada, ordenadas (sin tocar el disco).
+    pub(super) fn saved_accounts(&self, provider: accounts::AccountProvider) -> Vec<accounts::AgentAccount> {
+        let mut out: Vec<_> = self.configs.accounts.iter().filter(|a| a.provider == provider).cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// La cuenta predeterminada del proyecto para el proveedor, si se fijó una.
+    pub(super) fn project_account(&self, provider: accounts::AccountProvider) -> Option<String> {
+        let workspace = self.config_workspace()?;
+        self.configs.get(workspace).accounts.get(provider.id()).cloned()
+    }
+
+    /// Fija (o quita, si ya es esa) la cuenta predeterminada del proyecto.
+    pub(super) fn toggle_project_account(&mut self, provider: accounts::AccountProvider, account: &str, cx: &mut Context<Self>) {
+        let key = provider.id().to_string();
+        self.set_config(
+            |c| {
+                if c.accounts.get(&key).is_some_and(|current| current == account) {
+                    c.accounts.remove(&key);
+                } else {
+                    c.accounts.insert(key.clone(), account.to_string());
+                }
+            },
+            cx,
+        );
+    }
+
+    /// El nombre de la cuenta a la vista, para el encabezado y el menú.
+    pub(super) fn current_account_name(&self) -> Option<String> {
+        let (provider, id) = self.current_account()?;
+        let name = self.configs.accounts.iter().find(|a| a.provider == provider && a.id == id).map(|a| a.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.clone());
+        Some(name)
     }
 
     /// Lee lo que el agente deja elegir (modelos, esfuerzo, modos, comandos) con una

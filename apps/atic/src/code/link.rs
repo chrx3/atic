@@ -870,6 +870,7 @@ mod tests {
             depth: 1,
             role: Some("review".into()),
             backend: "claude".into(),
+            account: None,
             permission_mode: None,
             external: false,
             started: std::time::Instant::now(),

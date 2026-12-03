@@ -432,6 +432,11 @@ pub struct AbrirSesion {
     /// `auto` fusiona solo al terminar el último hijo vivo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrate: Option<ModoIntegracion>,
+    /// Id de la cuenta del proveedor (`accounts` de `atic_list_agents`); sin
+    /// valor, la del padre si es el mismo proveedor, si no la del proyecto o
+    /// la predeterminada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -535,6 +540,11 @@ pub struct Delegar {
     /// `auto` fusiona solo al terminar el último hijo vivo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrate: Option<ModoIntegracion>,
+    /// Id de la cuenta del proveedor (`accounts` de `atic_list_agents`); sin
+    /// valor, la del padre si es el mismo proveedor, si no la del proyecto o
+    /// la predeterminada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -771,6 +781,7 @@ impl AticServer {
             base: p.base,
             keep: p.keep,
             integrate: p.integrate.map(|m| m.as_str().to_string()),
+            account: p.account,
             parent: Some(padre(self.host.as_deref())),
             depth: profundidad(),
             root: raiz(),
@@ -891,6 +902,7 @@ impl AticServer {
             base: p.base,
             keep: p.keep,
             integrate: p.integrate.map(|m| m.as_str().to_string()),
+            account: p.account,
             parent: Some(padre(self.host.as_deref())),
             depth: profundidad(),
             root: raiz(),
@@ -1356,7 +1368,7 @@ mod tests {
         assert_eq!(delegado["properties"]["mode"]["default"], "async");
         assert!(delegado["properties"].get("role").is_some());
         // Los campos nuevos son opcionales: no entran en `required`.
-        for campo in ["isolation", "owns", "base", "keep", "integrate"] {
+        for campo in ["isolation", "owns", "base", "keep", "integrate", "account"] {
             assert!(delegado["properties"].get(campo).is_some(), "falta {campo}");
             assert!(!delegado["required"].as_array().unwrap().contains(&serde_json::json!(campo)), "{campo} no puede ser obligatorio");
         }

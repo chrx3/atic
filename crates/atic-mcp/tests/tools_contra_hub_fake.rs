@@ -36,6 +36,7 @@ async fn el_directorio_tiene_forma_y_la_delegacion_vuelve_con_sesion() {
                 depth: 0,
                 root: None,
                 host: None,
+                account: None,
                 wait_s: Some(5),
             },
             5,

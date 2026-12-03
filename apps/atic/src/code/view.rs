@@ -3572,6 +3572,11 @@ impl CodeView {
             (Some(agent), None) => agent.name.to_string(),
             (None, _) => model,
         };
+        // La cuenta que rige, si no es la de siempre (fase B2).
+        let model = match self.current_account_name() {
+            Some(account) => format!("{model} · {account}"),
+            None => model,
+        };
         let mode_color = match self.mode_id().as_str() {
             "acceptEdits" | "build" | "agent" => accent(),
             "plan" => green(),
