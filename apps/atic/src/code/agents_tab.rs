@@ -737,7 +737,7 @@ impl CodeView {
 
     /// El diálogo «Agregar cuenta de X»: nombre, qué comparte, si queda como
     /// predeterminada y «Iniciar sesión» para entrar en la terminal.
-    fn add_account_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn add_account_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.account_dialog.as_ref()?;
         let agent_name = rows().into_iter().find(|row| row.cli == dialog.cli).map(|row| row.name).unwrap_or(dialog.cli);
         let scheme = *gpui_m3::Theme::of(cx);
@@ -850,7 +850,7 @@ impl CodeView {
     }
 
     /// La confirmación de «Quitar»: borra la carpeta y olvida la cuenta.
-    fn remove_account_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn remove_account_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (cli, id) = self.account_confirm.clone()?;
         let provider = provider_of(&cli)?;
         let name = self
@@ -1036,9 +1036,8 @@ impl CodeView {
         }
         // Las herramientas de Atic en las consolas de un CLI.
         list = list.child(div().mt(px(16.)).child(self.delegation_sections(cx)));
-        // Diálogos (deferred: cubren la ventana aunque vivan dentro del scroll).
-        list = list.children(self.add_account_dialog(cx));
-        list = list.children(self.remove_account_dialog(cx));
+        // Los diálogos de cuentas se dibujan en la raíz de la ventana (view.rs): los Ajustes ya
+        // son un diálogo diferido y GPUI no admite uno diferido dentro de otro (se caía).
         list.into_any_element()
     }
 }

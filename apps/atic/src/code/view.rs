@@ -532,6 +532,9 @@ impl Render for CodeView {
             .when(self.palette_open, |el| el.child(self.palette.clone()))
             .when(!expressive() && self.settings_open, |el| el.child(self.settings_flat(cx)))
             .when_some(settings_exit.filter(|_| expressive()), |el, progress| el.child(self.settings_m3(progress, window, cx)))
+            // Encima de los Ajustes, como hermanos y no dentro: ver `add_account_dialog`.
+            .children(self.add_account_dialog(cx))
+            .children(self.remove_account_dialog(cx))
             .when_some(self.toast_last.show("toast-presence", self.toast.clone(), window, cx), |el, shown| {
                 let text = shown.value.clone();
                 let mut toast = gpui_m3::Toast::new(("toast", self.toast_gen as usize), text);
