@@ -106,7 +106,10 @@ fn cache_key_for(dir: Option<&Path>) -> String {
 
 /// Consulta el uso de la cuenta. Cachea ~12 s para el poll del modal.
 pub fn fetch_account_usage() -> Result<ClaudeAccountUsage, String> {
-    fetch_account_usage_in(config_dir().as_deref())
+    // La cuenta de siempre va sin carpeta: así se busca su archivo y, si no está, el llavero.
+    // Con la carpeta por defecto (`~/.claude`) solo se miraba el archivo, que en macOS no existe
+    // (la sesión vive en el llavero), y la cuenta principal salía «sin sesión».
+    fetch_account_usage_in(None)
 }
 
 /// Lo mismo para la carpeta de una cuenta extra (fase A). Duda anotada: si la
@@ -135,7 +138,7 @@ pub fn fetch_account_usage_in(dir: Option<&Path>) -> Result<ClaudeAccountUsage, 
 }
 
 fn fetch_account_usage_uncached() -> Result<ClaudeAccountUsage, String> {
-    fetch_account_usage_uncached_in(config_dir().as_deref())
+    fetch_account_usage_uncached_in(None)
 }
 
 fn fetch_account_usage_uncached_in(dir: Option<&Path>) -> Result<ClaudeAccountUsage, String> {
@@ -414,11 +417,14 @@ pub fn detected() -> bool {
 }
 
 fn cred_store() -> Option<ClaudeStore> {
-    cred_store_in(config_dir().as_deref())
+    cred_store_in(None)
 }
 
 /// El store de una carpeta de cuenta: solo su archivo (ver `fetch_account_usage_in`).
 fn cred_store_in(dir: Option<&Path>) -> Option<ClaudeStore> {
+    // La carpeta de siempre es la cuenta principal: su sesión puede estar en el llavero.
+    let home = crate::paths::home();
+    let dir = dir.filter(|d| !crate::code::accounts::is_default_dir(crate::code::accounts::AccountProvider::Claude, d, home.as_deref()));
     if let Some(dir) = dir {
         let path = credentials_path_in(dir);
         if path.is_file() {

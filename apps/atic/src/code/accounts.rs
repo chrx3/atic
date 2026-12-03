@@ -219,10 +219,24 @@ pub fn codex_home_dirs(extra: &[AgentAccount]) -> Vec<PathBuf> {
 /// llavero y no tiene env). La de siempre no aporta nada.
 pub fn env_for(provider: AccountProvider, account: &AgentAccount) -> Vec<(String, String)> {
     let (Some(var), Some(dir)) = (provider.env_var(), account.dir.clone()) else { return Vec::new() };
-    if account.is_implicit() {
+    if account.is_implicit() || is_default_dir(provider, &dir, crate::paths::home().as_deref()) {
         return Vec::new();
     }
     vec![(var.to_string(), dir.to_string_lossy().into_owned())]
+}
+
+/// ¿Es la carpeta de siempre del proveedor (`~/.claude`, `~/.codex`)? Esa nunca va en el env:
+/// en macOS, Claude Code con `CLAUDE_CONFIG_DIR` puesto busca la sesión en otra entrada del
+/// llavero (aunque apunte a `~/.claude`) y la cuenta principal queda «sin sesión».
+pub fn is_default_dir(provider: AccountProvider, dir: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    let Some(home) = home else { return false };
+    let own = match provider {
+        AccountProvider::Claude => home.join(".claude"),
+        AccountProvider::Codex => home.join(".codex"),
+        AccountProvider::Agy => return false,
+    };
+    let clean = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    clean(dir) == clean(&own)
 }
 
 /// El env de la cuenta que rige un chat (para `params["env"]` y los procesos).
@@ -235,7 +249,9 @@ pub fn env_for_chat(provider: AccountProvider, chat_account: Option<&str>, proje
     let account = accounts.iter().find(|a| a.id == id);
     let dir = account.and_then(|a| a.dir.clone()).or_else(|| account_dir(provider, &id));
     match (provider.env_var(), dir) {
-        (Some(var), Some(dir)) => vec![(var.to_string(), dir.to_string_lossy().into_owned())],
+        (Some(var), Some(dir)) if !is_default_dir(provider, &dir, crate::paths::home().as_deref()) => {
+            vec![(var.to_string(), dir.to_string_lossy().into_owned())]
+        }
         _ => Vec::new(),
     }
 }
@@ -590,6 +606,16 @@ pub fn account_email(provider: AccountProvider, account: &AgentAccount) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn la_carpeta_de_siempre_nunca_va_en_el_env() {
+        let home = std::path::Path::new("/Users/alguien");
+        assert!(is_default_dir(AccountProvider::Claude, &home.join(".claude"), Some(home)));
+        assert!(is_default_dir(AccountProvider::Claude, &home.join(".claude/"), Some(home)));
+        assert!(is_default_dir(AccountProvider::Codex, &home.join(".codex"), Some(home)));
+        assert!(!is_default_dir(AccountProvider::Claude, &home.join("x/accounts/claude/trabajo"), Some(home)));
+        assert!(!is_default_dir(AccountProvider::Claude, &home.join(".codex"), Some(home)));
+    }
+
     #[test]
     fn el_correo_de_agy_sale_del_blob_del_llavero() {
         use base64::Engine;
