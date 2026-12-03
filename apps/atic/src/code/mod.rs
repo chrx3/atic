@@ -19,6 +19,7 @@
 pub(crate) mod acp;
 pub(crate) mod accounts;
 mod acp_sessions;
+mod agent_accounts;
 mod agent_details;
 mod agent_menu;
 pub(crate) mod agent_setup;
@@ -818,6 +819,23 @@ pub struct CodeView {
     sub_filter: Entity<gpui_m3::TextField>,
     /// La versión de cada CLI de agente (`None`: no está), para la pestaña «Agentes».
     agent_versions: HashMap<&'static str, Option<String>>,
+    /// La última versión publicada (npm) de los CLI que la publican, para «→ nueva».
+    agent_latest: HashMap<&'static str, Option<String>>,
+    /// Se está preguntando la última versión (no se pide dos veces).
+    latest_loading: bool,
+    /// Lo que se sabe de cada cuenta multicuenta (por CLI e id), para sus filas.
+    account_infos: HashMap<(String, String), agent_accounts::AccountInfo>,
+    /// Se están leyendo las cuentas (no se pide dos veces).
+    accounts_loading: bool,
+    /// Algo cambió (agregar, quitar, salir, predeterminada): el próximo sondeo
+    /// refresca las filas aunque no haya un login en curso.
+    accounts_dirty: bool,
+    /// El menú ⋮ abierto de una cuenta (CLI e id).
+    account_menu: Option<(String, String)>,
+    /// El diálogo «Agregar cuenta», si está abierto.
+    account_dialog: Option<agent_accounts::AccountDialog>,
+    /// La cuenta por quitar con confirmación (CLI e id).
+    account_confirm: Option<(String, String)>,
     /// Agentes instalados cuya carpeta no está en el PATH persistido del usuario (solo Windows): ofrecen «Agregar al PATH».
     agent_path_offers: HashMap<&'static str, PathBuf>,
     versions_loading: bool,
@@ -1705,6 +1723,14 @@ impl CodeView {
             model_filter,
             sub_filter,
             agent_versions: HashMap::new(),
+            agent_latest: HashMap::new(),
+            latest_loading: false,
+            account_infos: HashMap::new(),
+            accounts_loading: false,
+            accounts_dirty: false,
+            account_menu: None,
+            account_dialog: None,
+            account_confirm: None,
             agent_path_offers: HashMap::new(),
             versions_loading: false,
             chats: Vec::new(),

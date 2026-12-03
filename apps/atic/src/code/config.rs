@@ -877,6 +877,52 @@ impl Configs {
         self.accounts.iter().filter(|a| a.provider == provider && a.default).map(|a| a.id.clone()).find(|id| !id.is_empty())
     }
 
+    /// Guarda una cuenta extra (la crea o la reemplaza por proveedor e id). Si
+    /// viene marcada como predeterminada, las demás del proveedor dejan de
+    /// serlo. La UI de Ajustes → Agentes la usa al agregar una cuenta.
+    pub fn add_account(&mut self, account: super::accounts::AgentAccount) {
+        if account.id.trim().is_empty() || account.id == "default" {
+            return;
+        }
+        if account.default {
+            for other in self.accounts.iter_mut().filter(|a| a.provider == account.provider) {
+                other.default = false;
+            }
+        }
+        match self.accounts.iter_mut().find(|a| a.provider == account.provider && a.id == account.id) {
+            Some(slot) => *slot = account,
+            None => self.accounts.push(account),
+        }
+        self.save();
+    }
+
+    /// Quita una cuenta extra por proveedor e id. La de siempre (`"default"`)
+    /// es implícita y no se puede quitar. Devuelve si había algo que quitar.
+    pub fn remove_account(&mut self, provider: super::accounts::AccountProvider, id: &str) -> bool {
+        if id.trim().is_empty() || id == "default" {
+            return false;
+        }
+        let before = self.accounts.len();
+        self.accounts.retain(|a| !(a.provider == provider && a.id == id));
+        // Las sesiones que la usaban vuelven a la de siempre.
+        self.session_accounts.retain(|_, account| account != id);
+        let removed = self.accounts.len() != before;
+        if removed {
+            self.save();
+        }
+        removed
+    }
+
+    /// Marca la cuenta predeterminada de un proveedor. Con `"default"`, ninguna
+    /// extra queda marcada y rige la de siempre.
+    pub fn set_default_account(&mut self, provider: super::accounts::AccountProvider, id: &str) {
+        let id = id.trim();
+        for account in self.accounts.iter_mut().filter(|a| a.provider == provider) {
+            account.default = account.id == id;
+        }
+        self.save();
+    }
+
     /// La cuenta con que se abrió una sesión (para retomarla con la misma).
     pub fn account_for_session(&self, session: &str) -> Option<&str> {
         self.session_accounts.get(session).map(String::as_str)
@@ -1905,5 +1951,33 @@ mod tests {
         assert_eq!(Provider::Claude.cli(), None);
         assert_eq!(Provider::Cursor.agent_id(), "cursor-agent");
         assert_eq!(Provider::Claude.agent_id(), "claude");
+    }
+
+    #[test]
+    fn las_cuentas_se_agregan_marcan_y_quitan() {
+        use super::super::accounts::{AccountProvider, AgentAccount};
+        let mut configs = Configs::default();
+        let cuenta = |id: &str, default: bool| AgentAccount {
+            provider: AccountProvider::Claude,
+            id: id.into(),
+            name: id.into(),
+            dir: None,
+            default,
+            share: Vec::new(),
+        };
+        configs.add_account(cuenta("trabajo", true));
+        configs.add_account(cuenta("personal", false));
+        assert_eq!(configs.default_account(AccountProvider::Claude).as_deref(), Some("trabajo"));
+        // Marcar otra desmarca la anterior; "default" deja a la de siempre.
+        configs.set_default_account(AccountProvider::Claude, "personal");
+        assert_eq!(configs.default_account(AccountProvider::Claude).as_deref(), Some("personal"));
+        configs.set_default_account(AccountProvider::Claude, "default");
+        assert_eq!(configs.default_account(AccountProvider::Claude), None);
+        // La de siempre no se puede quitar ni agregar.
+        assert!(!configs.remove_account(AccountProvider::Claude, "default"));
+        configs.add_account(AgentAccount { id: "default".into(), ..cuenta("x", false) });
+        assert!(configs.accounts_for(AccountProvider::Claude).iter().all(|a| a.id != "default"));
+        assert!(configs.remove_account(AccountProvider::Claude, "trabajo"));
+        assert!(!configs.remove_account(AccountProvider::Claude, "trabajo"));
     }
 }

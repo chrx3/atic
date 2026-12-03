@@ -141,10 +141,19 @@ fn entrada_mcp_presente(cfg: &Value) -> bool {
 
 /// Corre `<cli> mcp …` y devuelve su salida.
 fn mcp_cmd(cli: &str, args: &[String]) -> Result<(bool, String), String> {
+    mcp_cmd_con_env(cli, args, &[])
+}
+
+/// Lo mismo, con variables extra en el entorno del CLI (para una cuenta con su
+/// carpeta: `claude mcp add --scope user` escribe en `$CLAUDE_CONFIG_DIR`).
+fn mcp_cmd_con_env(cli: &str, args: &[String], env: &[(String, String)]) -> Result<(bool, String), String> {
     let (program, prefijo) =
         crate::exe::launcher(cli).ok_or_else(|| format!("no se encontró «{cli}» en el PATH."))?;
     let mut cmd = Command::new(program);
     cmd.args(prefijo).arg("mcp").args(args).stdin(Stdio::null());
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -395,6 +404,13 @@ pub fn instalado(cli: &str) -> Result<bool, String> {
 ///
 /// `sidecar`: la ruta de `atic-mcp` (junto al exe de la app que lo instala).
 pub fn instalar(cli: &str, sidecar: &Path) -> Result<(), String> {
+    instalar_con_env(cli, sidecar, &[])
+}
+
+/// Lo mismo, con variables extra en el entorno del CLI: así la cuenta de Claude
+/// con su carpeta (`CLAUDE_CONFIG_DIR`) registra atic-mcp en su propio
+/// `.claude.json` (`claude mcp add --scope user` escribe ahí).
+pub fn instalar_con_env(cli: &str, sidecar: &Path, env: &[(String, String)]) -> Result<(), String> {
     let host = host_de(cli).ok_or_else(|| format!("«{cli}» no se puede conectar."))?;
     let ruta = sidecar.to_string_lossy().into_owned();
     // v2 sabe registrarse solo y escribe su formato (`mcp.servers`); v1 no
@@ -409,7 +425,7 @@ pub fn instalar(cli: &str, sidecar: &Path) -> Result<(), String> {
             "--host".to_string(),
             host.to_string(),
         ];
-        let (ok, texto) = mcp_cmd(cli, &args)?;
+        let (ok, texto) = mcp_cmd_con_env(cli, &args, env)?;
         return if ok {
             Ok(())
         } else {
@@ -431,7 +447,7 @@ pub fn instalar(cli: &str, sidecar: &Path) -> Result<(), String> {
     }
     let args = args_add(cli, &ruta, host)
         .ok_or_else(|| format!("no sé cómo registrarle el MCP a «{cli}»."))?;
-    let (ok, texto) = mcp_cmd(cli, &args)?;
+    let (ok, texto) = mcp_cmd_con_env(cli, &args, env)?;
     if ok {
         Ok(())
     } else {
@@ -545,6 +561,13 @@ mod tests {
             let host = args.iter().position(|a| a == "--host").expect("lleva host");
             assert!(sep < host, "{cli}: {args:?}");
         }
+    }
+
+    #[test]
+    fn con_env_un_cli_raro_falla_antes_de_correr_nada() {
+        // Sin host no hay comando que armar: el env no cambia ese error.
+        let env = vec![("CLAUDE_CONFIG_DIR".to_string(), "/tmp/cuenta".to_string())];
+        assert!(instalar_con_env("bash", Path::new("/x/atic-mcp"), &env).is_err());
     }
 
     #[test]
