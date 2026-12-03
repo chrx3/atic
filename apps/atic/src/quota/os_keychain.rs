@@ -119,7 +119,42 @@ pub fn claude_keychain_account() -> Option<String> {
 }
 
 pub const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+
+/// La entrada del llavero de una cuenta de Claude con carpeta propia. Claude Code, con
+/// `CLAUDE_CONFIG_DIR` puesto, guarda la sesión en `Claude Code-credentials-<8 hex>`, con los
+/// primeros 8 hex del sha256 de la ruta tal como va en la variable (comprobado el 2026-12-03 con
+/// Claude Code 2.1.335). `None` fuera de macOS: ahí la sesión va en `<carpeta>/.credentials.json`.
+pub fn claude_keychain_service_for(dir: &std::path::Path) -> Option<String> {
+    let hex = sha256_hex(dir.to_string_lossy().as_bytes())?;
+    Some(format!("{CLAUDE_KEYCHAIN_SERVICE}-{}", &hex[..8]))
+}
+
+#[cfg(target_os = "macos")]
+fn sha256_hex(data: &[u8]) -> Option<String> {
+    // CommonCrypto viene con macOS: sin agregar una dependencia solo para esto.
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const std::ffi::c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let len = u32::try_from(data.len()).ok()?;
+    let mut out = [0u8; 32];
+    unsafe { CC_SHA256(data.as_ptr().cast(), len, out.as_mut_ptr()) };
+    Some(out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sha256_hex(_data: &[u8]) -> Option<String> {
+    None
+}
 pub const AGY_KEYCHAIN_SERVICE: &str = "gemini";
 pub const AGY_KEYCHAIN_ACCOUNT: &str = "antigravity";
 pub const CURSOR_KEYCHAIN_SERVICE: &str = "cursor-access-token";
 pub const CURSOR_KEYCHAIN_ACCOUNT: &str = "cursor-user";
+
+#[cfg(all(test, target_os = "macos"))]
+mod sha_tests {
+    #[test]
+    fn el_nombre_del_llavero_de_una_carpeta_es_el_de_claude_code() {
+        // sha256("abc") = ba7816bf…: la entrada queda con sus primeros 8 hex.
+        assert_eq!(super::claude_keychain_service_for(std::path::Path::new("abc")).as_deref(), Some("Claude Code-credentials-ba7816bf"));
+    }
+}

@@ -814,15 +814,7 @@ fn reveal_hide(hide: AnyElement, over: f32) -> impl IntoElement {
 
 /// La peor ventana vigente de un agente, en porcentaje.
 fn worst(row: &Row) -> Option<f64> {
-    row.quota
-        .as_ref()
-        .map(live_windows)
-        .unwrap_or_default()
-        .iter()
-        // El uso extra se gasta recién cuando se acabó el plan: no es un tope.
-        .filter(|w| w.kind != "extra")
-        .map(|w| w.used_percent)
-        .fold(None, |a: Option<f64>, p| Some(a.map_or(p, |a| a.max(p))))
+    row.quota.as_ref().and_then(worst_of)
 }
 
 /// Lo fijo de una tarjeta: el relleno, el nombre y la fila de etiquetas.
@@ -871,12 +863,134 @@ fn card_height_for(windows: usize) -> f32 {
 /// hasta cuatro o cinco, Cursor dos. Más la nota al pie de Antigravity cuando
 /// pinta el respaldo aproximado (sin ventana real).
 fn card_height(row: &Row) -> f32 {
+    if row.accounts.len() > 1 {
+        return accounts_card_height(row);
+    }
     let windows = card_windows(row);
     let mut height = card_height_for(windows.len());
     if row.family.id == "agy" && agy_approximate(&windows) {
         height += CARD_GAP + AGY_NOTE_H;
     }
     height
+}
+
+/// Con varias cuentas: el encabezado de cada una (su nombre y su plan o «sin sesión») y sus
+/// barras; sin barras, una línea con el motivo.
+const ACCOUNT_H: f32 = 16.0;
+const ACCOUNT_GAP: f32 = 10.0;
+/// La línea del motivo cuando una cuenta no trae barras.
+const ACCOUNT_NOTE_H: f32 = 13.0;
+
+fn account_windows(account: &AccountRow) -> Vec<&quota::QuotaWindow> {
+    account.quota.as_ref().map(live_windows).unwrap_or_default()
+}
+
+fn account_height(account: &AccountRow) -> f32 {
+    let m3 = crate::pill_look::content_scheme().is_some();
+    let win = if m3 { WIN_H_M3 } else { WIN_H };
+    let n = account_windows(account).len();
+    let body = if n == 0 { ACCOUNT_NOTE_H } else { n as f32 * win + (n - 1) as f32 * WIN_GAP };
+    ACCOUNT_H + 4.0 + body
+}
+
+fn accounts_card_height(row: &Row) -> f32 {
+    let m3 = crate::pill_look::content_scheme().is_some();
+    let tags = if m3 { TAGS_H_M3 } else { TAGS_H };
+    let sections: f32 = row.accounts.iter().map(account_height).sum();
+    let gaps = (row.accounts.len().saturating_sub(1)) as f32 * ACCOUNT_GAP;
+    CARD_PAD * 2.0 + NAME_H + CARD_GAP + tags + CARD_GAP + sections + gaps
+}
+
+/// Una cuenta en la tarjeta: su nombre (y si es la predeterminada), a la derecha su plan o
+/// «sin sesión», y bajo eso sus barras o el motivo. Sin sesión va atenuada.
+fn account_section(account: &AccountRow, progress: f32, palette: &crate::Palette, m3: Option<Scheme>) -> AnyElement {
+    let windows = account_windows(account);
+    let signed_out = account.quota.is_none();
+    let (fg, sub) = match m3 {
+        Some(s) => (s.on_surface, s.on_surface_variant),
+        None => (palette.text, palette.muted),
+    };
+    let name = if account.default {
+        format!("{} · {}", account.name, crate::i18n::t("pill.usage.defaultAccount"))
+    } else {
+        account.name.clone()
+    };
+    let side: String = match account.quota.as_ref() {
+        None => crate::i18n::t("settings.agents.mcpSignedOut").into(),
+        Some(q) => q.plan.clone().unwrap_or_default(),
+    };
+    let body: AnyElement = match account.quota.as_ref() {
+        Some(_) if !windows.is_empty() => div()
+            .flex()
+            .flex_col()
+            .gap(px(WIN_GAP))
+            .children(windows.iter().map(|w| match m3 {
+                Some(s) => bar_m3(w, progress, s),
+                None => bar(w, progress, palette),
+            }))
+            .into_any_element(),
+        Some(q) => div()
+            .h(px(ACCOUNT_NOTE_H))
+            .truncate()
+            .pill_text(10.5, type_scale::LABEL_SMALL)
+            .line_height(px(ACCOUNT_NOTE_H))
+            .text_color(m3.map_or(gpui::Hsla::from(gpui::rgb(WARN)).opacity(0.85), |s| s.error))
+            .child(SharedString::from(q.error.clone().unwrap_or_else(|| crate::i18n::t("pill.usage.noQuota").into())))
+            .into_any_element(),
+        // Sin sesión: la línea queda vacía; el «sin sesión» ya va arriba a la derecha.
+        None => div().h(px(ACCOUNT_NOTE_H)).into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when(signed_out, |el| el.opacity(0.6))
+        .child(
+            div()
+                .h(px(ACCOUNT_H))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .pill_text(11.5, type_scale::LABEL_LARGE)
+                        .line_height(px(ACCOUNT_H))
+                        .text_color(fg)
+                        .child(SharedString::from(name)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .pill_text(10., type_scale::LABEL_MEDIUM)
+                        .line_height(px(ACCOUNT_H))
+                        .text_color(sub)
+                        .child(SharedString::from(side)),
+                ),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// Un punto por cuenta bajo el anillo: su color dice cuánto gastó; hueco, sin sesión.
+/// La que se destaca va más grande.
+fn account_dots(row: &Row, track: gpui::Hsla, muted: gpui::Hsla) -> Option<gpui::Div> {
+    if row.accounts.len() < 2 {
+        return None;
+    }
+    Some(
+        div().flex().items_center().justify_center().gap(px(4.)).children(row.accounts.iter().enumerate().map(|(i, a)| {
+            let size = if row.shown == Some(i) { 8.0 } else { 6.0 };
+            let dot = div().size(px(size)).flex_none().rounded_full();
+            match a.quota.as_ref().and_then(worst_of) {
+                Some(p) => dot.bg(tone(p)),
+                None if a.quota.is_some() => dot.bg(track),
+                None => dot.border_1().border_color(muted),
+            }
+        })),
+    )
 }
 
 /// Las tarjetas de una línea van al alto de la más alta.
@@ -1064,6 +1178,7 @@ fn simple_item_m3(row: &Row, focused: bool, progress: f32, s: Scheme, cx: &mut C
         // Entra deslizándose un poco hacia arriba, con fundido.
         .top(px(8.0 * (1.0 - progress)))
         .opacity(progress)
+        .children(account_dots(row, track, sub).map(|dots| dots.absolute().top(px(8.)).left(px(10.))))
         .child(ring_m3(row, RING, progress, track, fg, &s))
         .child(
             div()
@@ -1080,7 +1195,7 @@ fn simple_item_m3(row: &Row, focused: bool, progress: f32, s: Scheme, cx: &mut C
                 .type_style(type_scale::LABEL_MEDIUM)
                 .line_height(px(14.))
                 .text_color(sub)
-                .child(row.family.name),
+                .child(SharedString::from(simple_label(row))),
         )
         .fx_cx(SharedString::from(format!("{group}-fx")), move |el, h, window, cx| {
             let target = if h.press > 0.5 {
@@ -1094,6 +1209,14 @@ fn simple_item_m3(row: &Row, focused: bool, progress: f32, s: Scheme, cx: &mut C
             el.rounded(px(radius)).bg(m3_layer(base, fg, h)).child(reveal_hide(hide, h.over))
         })
         .into_any_element()
+}
+
+/// El nombre bajo el anillo: con varias cuentas, también la que se destaca («Claude · Trabajo»).
+fn simple_label(row: &Row) -> String {
+    match row.shown.filter(|_| row.accounts.len() > 1).and_then(|i| row.accounts.get(i)) {
+        Some(account) => format!("{} · {}", row.family.name, account.name),
+        None => row.family.name.to_string(),
+    }
 }
 
 /// En modo simple: el anillo, el porcentaje y el nombre. Al pasar o
@@ -1208,7 +1331,15 @@ fn card(row: &Row, height: f32, progress: f32, palette: &crate::Palette, m3: Opt
         ));
     }
 
+    let multi = row.accounts.len() > 1;
+    let side = if multi { String::new() } else { side };
     let body: AnyElement = match quota {
+        _ if multi => div()
+            .flex()
+            .flex_col()
+            .gap(px(ACCOUNT_GAP))
+            .children(row.accounts.iter().map(|a| account_section(a, progress, palette, m3)))
+            .into_any_element(),
         Some(_) if !windows.is_empty() => div()
             .flex()
             .flex_col()
@@ -1327,7 +1458,7 @@ fn card(row: &Row, height: f32, progress: f32, palette: &crate::Palette, m3: Opt
                 .child(body)
                 // El respaldo de Antigravity llega sin ventana real: la tarjeta
                 // lo avisa («datos aproximados») en vez de insinuar un período.
-                .when(id == "agy" && agy_approximate(&windows), |el| {
+                .when(!multi && id == "agy" && agy_approximate(&windows), |el| {
                     el.child(
                         div()
                             .pill_text(10., type_scale::LABEL_SMALL)

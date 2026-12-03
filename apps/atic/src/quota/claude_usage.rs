@@ -112,10 +112,8 @@ pub fn fetch_account_usage() -> Result<ClaudeAccountUsage, String> {
     fetch_account_usage_in(None)
 }
 
-/// Lo mismo para la carpeta de una cuenta extra (fase A). Duda anotada: si la
-/// carpeta no trae `<dir>/.credentials.json`, NO se prueba el llavero con un
-/// nombre derivado (`Claude Code-credentials-<8 hex de sha256(dir)>` sin
-/// verificar): se devuelve el motivo y la fase B lo muestra como «sin sesión».
+/// Lo mismo para la carpeta de una cuenta extra: su `<dir>/.credentials.json` o, en macOS,
+/// su entrada del llavero (`os_keychain::claude_keychain_service_for`).
 pub fn fetch_account_usage_in(dir: Option<&Path>) -> Result<ClaudeAccountUsage, String> {
     let key = cache_key_for(dir);
     {
@@ -363,13 +361,13 @@ pub fn credentials_path_in(dir: &Path) -> PathBuf {
 
 /// ¿La carpeta trae sesión? Solo archivo: el llavero no se adivina (ver fase A).
 pub fn detected_in(dir: &Path) -> bool {
-    credentials_path_in(dir).is_file()
+    cred_store_in(Some(dir)).is_some()
 }
 
 /// Dónde está el OAuth de Claude en esta máquina.
 enum ClaudeStore {
     File(PathBuf),
-    Keychain { account: String },
+    Keychain { service: String, account: String },
 }
 
 impl ClaudeStore {
@@ -377,10 +375,7 @@ impl ClaudeStore {
         match self {
             Self::File(path) => fs::read_to_string(path)
                 .map_err(|e| crate::i18n::tf("pill.quota.claude.credsRead", &[("e", &e)])),
-            Self::Keychain { account } => super::os_keychain::generic_password(
-                super::os_keychain::CLAUDE_KEYCHAIN_SERVICE,
-                account,
-            )
+            Self::Keychain { service, account } => super::os_keychain::generic_password(service, account)
             .ok_or_else(|| crate::i18n::t("pill.quota.claude.noKeychainCreds").to_string()),
         }
     }
@@ -388,14 +383,10 @@ impl ClaudeStore {
     fn write_json(&self, root: &Value) -> Result<(), String> {
         match self {
             Self::File(path) => atomic_write_json(path, root),
-            Self::Keychain { account } => {
+            Self::Keychain { service, account } => {
                 let body = serde_json::to_string(root)
                     .map_err(|e| crate::i18n::tf("pill.quota.claude.credsSerialize", &[("e", &e)]))?;
-                super::os_keychain::set_generic_password(
-                    super::os_keychain::CLAUDE_KEYCHAIN_SERVICE,
-                    account,
-                    &body,
-                )
+                super::os_keychain::set_generic_password(service, account, &body)
             }
         }
     }
@@ -430,7 +421,10 @@ fn cred_store_in(dir: Option<&Path>) -> Option<ClaudeStore> {
         if path.is_file() {
             return Some(ClaudeStore::File(path));
         }
-        return None;
+        // En macOS la cuenta con carpeta propia guarda la sesión en su propia entrada del llavero.
+        let service = super::os_keychain::claude_keychain_service_for(dir)?;
+        let account = super::os_keychain::claude_keychain_account()?;
+        return super::os_keychain::generic_password(&service, &account).map(|_| ClaudeStore::Keychain { service, account });
     }
     if let Some(path) = credentials_path() {
         if path.is_file() {
@@ -439,7 +433,7 @@ fn cred_store_in(dir: Option<&Path>) -> Option<ClaudeStore> {
     }
     let account = super::os_keychain::claude_keychain_account()?;
     super::os_keychain::generic_password(super::os_keychain::CLAUDE_KEYCHAIN_SERVICE, &account)
-        .map(|_| ClaudeStore::Keychain { account })
+        .map(|_| ClaudeStore::Keychain { service: super::os_keychain::CLAUDE_KEYCHAIN_SERVICE.to_string(), account })
 }
 
 fn load_access_token(

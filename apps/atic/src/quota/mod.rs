@@ -323,8 +323,7 @@ fn claude_quota() -> AgentQuota {
     claude_quota_for(None, None)
 }
 
-/// La fila de una cuenta de Claude (su `<dir>/.credentials.json`; ver la duda del
-/// llavero en `claude_usage::fetch_account_usage_in`).
+/// La fila de una cuenta de Claude con carpeta propia (ver `claude_usage::fetch_account_usage_in`).
 fn claude_quota_in(id: String, dir: std::path::PathBuf) -> AgentQuota {
     claude_quota_for(Some(id), Some(dir))
 }

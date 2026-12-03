@@ -167,7 +167,97 @@ pub struct Installed {
 struct Snapshot {
     families: Vec<Installed>,
     quota: Option<QuotaOverview>,
+    /// Las cuentas extra guardadas (Claude, Codex, Antigravity): para nombrarlas y mostrar las
+    /// que no tienen sesión. Se leen junto con el cupo, no al dibujar.
+    accounts: Vec<KnownAccount>,
     at: Option<Instant>,
+}
+
+/// Una cuenta extra guardada de un proveedor.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KnownAccount {
+    /// El id de cupo del proveedor (`claude`, `codex`, `agy`).
+    agent: &'static str,
+    id: String,
+    name: String,
+    default: bool,
+}
+
+/// Una cuenta en la tarjeta de su proveedor: su nombre, si es la predeterminada y su cupo
+/// (`None` es sin sesión).
+#[derive(Clone, Debug, PartialEq)]
+struct AccountRow {
+    name: String,
+    default: bool,
+    quota: Option<AgentQuota>,
+}
+
+/// Las cuentas guardadas de los proveedores con varias (de `code-claude.json` y las carpetas).
+fn known_accounts() -> Vec<KnownAccount> {
+    use crate::code::accounts::AccountProvider;
+    let configs = crate::code::config::Configs::load();
+    [(AccountProvider::Claude, "claude"), (AccountProvider::Codex, "codex"), (AccountProvider::Agy, "agy")]
+        .into_iter()
+        .flat_map(|(provider, agent)| {
+            configs
+                .accounts_for(provider)
+                .into_iter()
+                .filter(|a| !a.id.is_empty() && a.id != "default")
+                .map(move |a| KnownAccount { agent, name: if a.name.trim().is_empty() { a.id.clone() } else { a.name.clone() }, id: a.id, default: a.default })
+        })
+        .collect()
+}
+
+/// Las cuentas de un proveedor, la principal primero. Con una sola cuenta (sin extras) es
+/// una fila. La principal sin sesión también va si hay extras, para que se vea que falta.
+fn account_rows(agent: &str, quotas: &[&AgentQuota], known: &[KnownAccount]) -> Vec<AccountRow> {
+    let extras: Vec<&KnownAccount> = known.iter().filter(|k| k.agent == agent).collect();
+    let main_quota = quotas.iter().find(|q| q.account.as_deref().is_none_or(|a| a == "default")).map(|q| (*q).clone());
+    let mut out = Vec::new();
+    if main_quota.is_some() || !extras.is_empty() {
+        out.push(AccountRow {
+            name: crate::i18n::t("pill.usage.mainAccount").into(),
+            default: !extras.iter().any(|k| k.default),
+            quota: main_quota,
+        });
+    }
+    for k in &extras {
+        let quota = quotas.iter().find(|q| q.account.as_deref() == Some(k.id.as_str())).map(|q| (*q).clone());
+        out.push(AccountRow { name: k.name.clone(), default: k.default, quota });
+    }
+    // Las que tienen cupo pero no están en la lista (una carpeta suelta): con su id.
+    for q in quotas {
+        let Some(id) = q.account.as_deref().filter(|a| *a != "default") else { continue };
+        if !extras.iter().any(|k| k.id == id) {
+            out.push(AccountRow { name: id.to_string(), default: false, quota: Some((*q).clone()) });
+        }
+    }
+    out
+}
+
+/// El peor uso de un cupo (lo que manda en el anillo), sin el uso extra.
+fn worst_of(quota: &AgentQuota) -> Option<f64> {
+    live_windows(quota)
+        .iter()
+        // El uso extra se gasta recién cuando se acabó el plan: no es un tope.
+        .filter(|w| w.kind != "extra")
+        .map(|w| w.used_percent)
+        .fold(None, |a: Option<f64>, p| Some(a.map_or(p, |a| a.max(p))))
+}
+
+/// La cuenta que se destaca en la tarjeta: la más gastada; si ninguna trae cifras, la
+/// primera con sesión.
+fn shown_account(accounts: &[AccountRow]) -> Option<usize> {
+    let by_use = accounts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.quota.as_ref().and_then(worst_of).map(|w| (i, w)))
+        .fold(None, |best: Option<(usize, f64)>, (i, w)| match best {
+            Some((_, b)) if b >= w => best,
+            _ => Some((i, w)),
+        })
+        .map(|(i, _)| i);
+    by_use.or_else(|| accounts.iter().position(|a| a.quota.is_some()))
 }
 
 /// Lo que elige el usuario: el modo, el orden de los agentes y los que
@@ -341,8 +431,9 @@ impl Usage {
                         started.elapsed().as_millis()
                     );
                 }
+                let accounts = known_accounts();
                 if let Ok(mut snap) = this.snap.lock() {
-                    *snap = Snapshot { families, quota: Some(overview), at: Some(Instant::now()) };
+                    *snap = Snapshot { families, quota: Some(overview), accounts, at: Some(Instant::now()) };
                 }
                 this.loading.store(false, Ordering::Release);
                 this.version.fetch_add(1, Ordering::Relaxed);
@@ -495,7 +586,12 @@ impl Usage {
 struct Row {
     family: &'static Family,
     installed: Installed,
+    /// El cupo que se destaca (la cuenta más gastada si hay varias).
     quota: Option<AgentQuota>,
+    /// Todas sus cuentas; con más de una, la tarjeta las lista y el anillo lleva sus puntos.
+    accounts: Vec<AccountRow>,
+    /// Cuál de `accounts` es la que se destaca.
+    shown: Option<usize>,
 }
 
 fn rows(snap: &Snapshot) -> Vec<Row> {
@@ -504,12 +600,17 @@ fn rows(snap: &Snapshot) -> Vec<Row> {
         .enumerate()
         .filter_map(|(i, family)| {
             let installed = snap.families.get(i).cloned().unwrap_or_default();
-            let quota = snap.quota.as_ref().and_then(|q| q.agents.iter().find(|a| a.agent == family.id).cloned());
+            let quotas: Vec<&AgentQuota> = snap.quota.as_ref().map(|q| q.agents.iter().filter(|a| a.agent == family.id).collect()).unwrap_or_default();
+            let accounts = account_rows(family.id, &quotas, &snap.accounts);
+            let shown = shown_account(&accounts);
+            let quota = shown.and_then(|i| accounts[i].quota.clone()).or_else(|| quotas.first().map(|q| (*q).clone()));
             // Sin nada instalado y sin cupo, el agente no va.
             (installed.cli || !installed.apps.is_empty() || quota.is_some()).then_some(Row {
                 family,
                 installed,
                 quota,
+                accounts,
+                shown,
             })
         })
         .collect()
@@ -842,6 +943,61 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quota(account: Option<&str>, used: f64) -> AgentQuota {
+        AgentQuota {
+            agent: "claude".into(),
+            account: account.map(str::to_string),
+            plan: None,
+            windows: vec![quota::QuotaWindow { kind: "5h".into(), minutes: Some(300), used_percent: used, resets_at: None }],
+            spend: None,
+            fetched_at: None,
+            error: None,
+        }
+    }
+
+    fn known(id: &str, default: bool) -> KnownAccount {
+        KnownAccount { agent: "claude", id: id.into(), name: id.to_uppercase(), default }
+    }
+
+    #[test]
+    fn una_sola_cuenta_es_una_fila() {
+        let main = quota(None, 40.0);
+        let rows = account_rows("claude", &[&main], &[]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].default);
+    }
+
+    #[test]
+    fn lista_las_cuentas_y_destaca_la_mas_gastada() {
+        let main = quota(None, 40.0);
+        let work = quota(Some("trabajo"), 98.0);
+        let accounts = [known("trabajo", false), known("personal", true)];
+        let rows = account_rows("claude", &[&main, &work], &accounts);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[1..], ["TRABAJO", "PERSONAL"]);
+        // La principal no es la predeterminada si otra lo es; «personal» no tiene sesión.
+        assert!(!rows[0].default && rows[2].default);
+        assert!(rows[2].quota.is_none());
+        assert_eq!(shown_account(&rows), Some(1));
+    }
+
+    #[test]
+    fn la_principal_sin_sesion_igual_va_si_hay_otras() {
+        let work = quota(Some("trabajo"), 10.0);
+        let rows = account_rows("claude", &[&work], &[known("trabajo", false)]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].quota.is_none());
+        assert_eq!(shown_account(&rows), Some(1));
+    }
+
+    #[test]
+    fn una_carpeta_suelta_con_cupo_aparece_con_su_id() {
+        let main = quota(None, 5.0);
+        let loose = quota(Some("vieja"), 20.0);
+        let rows = account_rows("claude", &[&main, &loose], &[]);
+        assert_eq!(rows.last().map(|r| r.name.as_str()), Some("vieja"));
+    }
 
     #[test]
     fn nombra_las_ventanas_como_atic() {
