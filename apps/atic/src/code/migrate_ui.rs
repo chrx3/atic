@@ -2,9 +2,15 @@
 //! acaba la cuota (paso 5): el aviso sobre el compositor y el diálogo de
 //! migración. La lógica ya vive en `migrate.rs` y en `CodeView`
 //! (`migrate_blockers` / `migrate_preview` / `migrate_chat`); aquí solo se
-//! dibuja y se elige el destino.
+//! dibuja y se elige el destino. Al confirmar, el traspaso ocurre en el MISMO
+//! chat con su separador (`transfer.rs`): no se crea ninguna conversación.
 //!
-//! La animación del cambio es el paso 6:
+//! El diálogo: un `Dialog` (nunca uno dentro de otro: GPUI lo rompe), con los
+//! destinos agrupados por proveedor en secciones desplegables (logo, conteo y
+//! cuota), filas compactas con radio concéntrico, esfuerzo y cantidad en
+//! controles segmentados de 40 px y la vista previa en una línea tabular.
+//!
+//! La animación del cambio:
 //! - El aviso entra con el resorte del `Banner` y sale con `Presence` (`Sink`):
 //!   al descartar se retiene lo último mostrado para que la salida se vea, con
 //!   un id estable que no reanima al cambiar de chat si ya estaba visible.
@@ -12,27 +18,20 @@
 //!   anima lo propio, en una vez y sin pedir cuadros en reposo: el bloque de
 //!   vista previa reentra al cambiar de destino (`Enter::on_change`) y el
 //!   desplegable del prompt se abre y se cierra con su alto (`motion::expand`).
-//!   La fila elegida, los chips y el interruptor ya animan por dentro
-//!   (`ChoiceRow`, `Chip` y `Switch` con resortes M3), así que no se duplican.
-//! - El traspaso en sí dura ~0,62 s en dos tramos (`anim::migrate_handoff_*`,
-//!   afinables en `tweaks.json`): el chat nuevo entra con el fade through de
-//!   `swap.rs` (ya pasa al activarlo) y la original llega a Hechas con una
-//!   entrada corta al final del tramo A (`migrate_settle_delay`, en la barra).
-//!   El chip del modelo «viajando» de un chat a otro queda como TODO: pide una
-//!   capa de relevo con coordenadas que hoy no existe (ver reporte del paso 6).
-//!   La salida de Activas es directa (las filas de la barra no tienen `Presence`;
-//!   retener la lista que sale excede este paso) y sin sesión en el origen no
-//!   hay llegada: la original se queda en Activas y solo entra el chat nuevo.
+//!   La fila elegida, los segmentos y el interruptor ya animan por dentro
+//!   (`ChoiceRow`, resortes M3), así que no se duplican.
+//! - El traspaso deja el separador en el hilo con una entrada suave (una vez,
+//!   sin bucle): el contexto viaja oculto, nunca como globo visible.
 //!
 //! Los ids de elementos son estables y semánticos (`migrate-banner`,
 //! `migrate-dialog`, `migrate-open`, `migrate-confirm`, `migrate-cancel`,
-//! `migrate-settings`, `migrate-stop`, `migrate-effort-*`, `migrate-mode-*`,
+//! `migrate-settings`, `migrate-effort-*`, `migrate-mode-*`, `migrate-prov-*`,
 //! `migrate-prompt`…).
 
 use std::time::Instant;
 
-use gpui::{canvas, div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, SharedString, Window};
-use gpui_m3::{Banner, Button, ChoiceRow, Chip, Dialog, Exit, Presence, Spring, Switch, Theme};
+use gpui::{canvas, div, prelude::*, px, svg, AnyElement, ClickEvent, Context, Div, Entity, Hsla, SharedString, Window};
+use gpui_m3::{Banner, Button, ChoiceRow, Chip, Dialog, ExpandableCard, Exit, Presence, Spring, Switch, Theme};
 use gpui_m3::motion::{self, Expand};
 
 use super::agent_menu::{Entry, Line};
@@ -56,6 +55,8 @@ pub(super) struct MigrateState {
     pub full: bool,
     pub show_prompt: bool,
     pub keep_allow: bool,
+    /// Las secciones de proveedor desplegadas (sus `agent`).
+    pub open: Vec<String>,
     pub preview: Option<migrate::MigratePreview>,
     pub error: Option<String>,
 }
@@ -171,14 +172,36 @@ fn migrate_preview_gen(state: &MigrateState) -> u64 {
     hasher.finish()
 }
 
-/// Los caracteres del paquete en corto para el tamaño estimado: `900` o
-/// `32,5 mil` (la unidad la pone el texto i18n).
-pub fn kilos(chars: usize) -> String {
+/// Los caracteres en corto, con su unidad: `900` o `5,6 mil` (`5.6k` en
+/// inglés). El `dlgSize` ya no repite la unidad.
+pub fn kilos(chars: usize, comma: bool) -> String {
     if chars < 1000 {
         return chars.to_string();
     }
     let tenths = chars.div_ceil(100);
-    format!("{}.{}", tenths / 10, tenths % 10).trim_end_matches(".0").to_string()
+    let int = tenths / 10;
+    let dec = tenths % 10;
+    if comma {
+        if dec == 0 { format!("{int} mil") } else { format!("{int},{dec} mil") }
+    } else if dec == 0 {
+        format!("{int}k")
+    } else {
+        format!("{int}.{dec}k")
+    }
+}
+
+/// El logo del proveedor, o el ícono genérico si no tiene uno.
+fn provider_logo(backend: &str, size: f32, color: Hsla) -> AnyElement {
+    match super::delegate::agent_logo(backend) {
+        Some(path) => svg().path(path).size(px(size)).flex_none().text_color(color).into_any_element(),
+        None => gpui_m3::Icon::new("cpu").size(px(size)).color(color).into_any_element(),
+    }
+}
+
+/// ¿La sección del proveedor va desplegada? Con búsqueda, las que coinciden;
+/// si no, las que el usuario dejó abiertas.
+fn provider_open(open: &[String], agent: &str, searching: bool) -> bool {
+    searching || open.iter().any(|a| a == agent)
 }
 
 // --- Lectura del estado ------------------------------------------------------
@@ -464,6 +487,12 @@ impl CodeView {
         };
         let (agent, model) = dest.map(|d| (d.agent, d.model)).unwrap_or_default();
         self.migrate_query.update(cx, |field, cx| field.set_text("", cx));
+        // La sección del proveedor actual y la del destino elegido parten abiertas.
+        let origin = self.migrate_agent_cli(&key);
+        let mut open = vec![origin];
+        if open[0] != agent {
+            open.push(agent.clone());
+        }
         self.migrate_open = Some(MigrateState {
             key: key.clone(),
             agent,
@@ -473,6 +502,7 @@ impl CodeView {
             full: false,
             show_prompt: false,
             keep_allow: false,
+            open,
             preview: None,
             error: None,
         });
@@ -715,15 +745,18 @@ impl CodeView {
         let mut body = div().flex().flex_col().gap(px(10.)).text_color(theme.on_surface_variant);
         body = body.child(self.migrate_query.clone());
 
-        // Destinos agrupados por agente, con su cuota.
-        let mut groups: Vec<(String, Vec<&MigrateDest>)> = Vec::new();
+        // Destinos agrupados por proveedor, en secciones desplegables con su
+        // logo: la del proveedor actual o la elegida parte abierta, las demás
+        // plegadas con su conteo. Con búsqueda, se abren las que coinciden.
+        let mut groups: Vec<(String, String, Vec<&MigrateDest>)> = Vec::new();
         for dest in shown {
-            match groups.iter_mut().find(|(name, _)| *name == dest.agent_name) {
-                Some((_, list)) => list.push(dest),
-                None => groups.push((dest.agent_name.clone(), vec![dest])),
+            match groups.iter_mut().find(|(agent, _, _)| *agent == dest.agent) {
+                Some((_, _, list)) => list.push(dest),
+                None => groups.push((dest.agent.clone(), dest.agent_name.clone(), vec![dest])),
             }
         }
-        let mut list = div().flex().flex_col().gap(px(6.));
+        let searching = !query.is_empty();
+        let mut list = div().flex().flex_col().gap(px(2.));
         if groups.is_empty() {
             let empty = if dests.loading.is_empty() {
                 div()
@@ -752,25 +785,32 @@ impl CodeView {
             };
             list = list.child(empty);
         }
-        for (index, (agent_name, models)) in groups.iter().enumerate() {
-            let agent = models[0].agent.clone();
-            let quota_note = self.migrate_quota_note(&agent, cx);
-            list = list.child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .pt(if index == 0 { px(0.) } else { px(6.) })
-                    .child(div().text_size(px(12.)).font_weight(gpui::FontWeight(700.)).text_color(theme.primary).child(agent_name.clone()))
-                    .children(quota_note.map(|note| div().text_size(px(11.5)).text_color(theme.on_surface_variant).child(note))),
-            );
+        for (agent, agent_name, models) in groups.iter() {
+            let open = provider_open(&state.open, agent, searching);
+            let count = if models.len() == 1 {
+                tr("pill.code.migrate.modelsOne").to_string()
+            } else {
+                tf("pill.code.migrate.models", &[("n", &models.len())])
+            };
+            let quota_note = self.migrate_quota_note(agent, cx);
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(px(32.))
+                .child(provider_logo(agent, 20., theme.on_surface_variant))
+                .child(div().text_size(px(13.)).text_color(theme.on_surface).child(agent_name.clone()))
+                .child(div().text_size(px(12.)).text_color(theme.on_surface_variant).child(count))
+                .children(quota_note.map(|note| div().text_size(px(12.)).text_color(theme.on_surface_variant).child(note)));
+            let mut rows = div().flex().flex_col();
             for (n, dest) in models.iter().enumerate() {
                 let selected = state.agent == dest.agent && state.model == dest.model;
                 let mut row = ChoiceRow::radio(
-                    SharedString::from(format!("migrate-model-{}-{n}", dest.agent)),
+                    SharedString::from(format!("migrate-model-{agent}-{n}")),
                     dest.label.clone(),
                     selected,
-                );
+                )
+                .trailing(provider_logo(&dest.agent, 16., theme.on_surface_variant));
                 let mut description = dest.detail.clone().unwrap_or_default();
                 if let Some(group) = dest.group.clone().filter(|g| *g != dest.agent_name) {
                     if !description.is_empty() {
@@ -803,34 +843,50 @@ impl CodeView {
                 } else {
                     row = row.disabled(true);
                 }
-                list = list.child(row);
+                rows = rows.child(row);
             }
+            let weak_toggle = weak.clone();
+            let toggle_agent = agent.clone();
+            list = list.child(
+                ExpandableCard::new(SharedString::from(format!("migrate-prov-{agent}")))
+                    .plain(true)
+                    .open(open)
+                    .header(header)
+                    .on_toggle(move |open_now, _, cx| {
+                        let _ = weak_toggle.update(cx, |view: &mut CodeView, cx| {
+                            if let Some(state) = view.migrate_open.as_mut() {
+                                if open_now {
+                                    if !state.open.iter().any(|a| a == &toggle_agent) {
+                                        state.open.push(toggle_agent.clone());
+                                    }
+                                } else {
+                                    state.open.retain(|a| a != &toggle_agent);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(rows),
+            );
         }
         body = body.child(div().id("migrate-dests").max_h(px(280.)).overflow_y_scroll().child(list));
 
-        // Esfuerzo, si el destino lo ofrece.
+        // Esfuerzo, si el destino lo ofrece: control segmentado compacto.
         let levels = self.migrate_effort_levels(&state.agent);
         if !levels.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap(px(6.));
-            let pick = |effort: String| {
-                let weak = weak.clone();
-                super::agent_menu::boxed(move |_, _, cx: &mut gpui::App| {
-                    let _ = weak.update(cx, |view: &mut CodeView, cx| {
+            let mut options = vec![(String::new(), tr("pill.code.agentMenu.default").to_string())];
+            options.extend(levels.into_iter().map(|(id, name)| (id, name)));
+            body = body.child(
+                div().flex().flex_col().gap(px(6.)).child(div().text_color(theme.on_surface).child(tr("pill.code.agentMenu.effort"))).child(
+                    self.segmented("migrate-effort", &options, &state.effort, cx, move |effort, view: &mut CodeView, cx: &mut Context<CodeView>| {
                         if let Some(open) = view.migrate_open.as_mut() {
-                            open.effort = effort.clone();
+                            open.effort = effort;
                             open.error = None;
                         }
                         view.refresh_migrate_preview();
                         cx.notify();
-                    });
-                })
-            };
-            chips = chips.child(Chip::new("migrate-effort-default", tr("pill.code.agentMenu.default")).filter(state.effort.is_empty()).on_click(pick(String::new())));
-            for (n, (id, name)) in levels.iter().enumerate() {
-                chips = chips.child(Chip::new(("migrate-effort", n), name.clone()).filter(state.effort == *id).on_click(pick(id.clone())));
-            }
-            body = body.child(
-                div().flex().flex_col().gap(px(6.)).child(div().text_color(theme.on_surface).child(tr("pill.code.agentMenu.effort"))).child(chips),
+                    }),
+                ),
             );
         }
 
@@ -840,7 +896,7 @@ impl CodeView {
         // prompt se abre y se cierra con su alto, como `ExpandableCard`.
         if let Some(preview) = state.preview.clone() {
             let gen = migrate_preview_gen(&state);
-            let block = self.migrate_preview_block(&preview, state.full, &weak, cx);
+            let block = self.migrate_preview_block(&preview, state.full, state.show_prompt, cx);
             body = body.child(super::enter::Enter::new("migrate-preview-enter").on_change(gen).from(0., 10.).apply(div().child(block), window, cx));
             // El alto natural, medido al dibujarlo: de ahí sale el resorte que
             // abre y cierra el desplegable (ver `dictation_settings.rs`).
@@ -926,13 +982,58 @@ impl CodeView {
         super::terminal::quota_chip(&quota, chrono::Utc::now().timestamp_millis()).map(|chip| chip.label)
     }
 
-    /// El bloque de vista previa: conteos, tamaño, Resumir/Llevar todo y el
-    /// desplegable del mensaje.
+    /// Control segmentado compacto: las opciones en una píldora, la elegida
+    /// rellena. Cada segmento mide 40 px de alto; `pick` recibe el id elegido.
+    fn segmented(
+        &self,
+        base: &str,
+        options: &[(String, String)],
+        selected: &str,
+        cx: &mut Context<Self>,
+        pick: impl Fn(String, &mut Self, &mut Context<Self>) + Clone + 'static,
+    ) -> Div {
+        let theme = *Theme::of(cx);
+        let mut row =
+            div().flex().items_center().gap(px(2.)).p(px(2.)).rounded(px(22.)).bg(theme.surface_container_high);
+        for (id, name) in options {
+            let on = selected == id;
+            let pick_id = id.clone();
+            let pick = pick.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{base}-{pick_id}")))
+                    .h(px(36.))
+                    .my(px(2.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(18.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .when(on, |el| {
+                        el.bg(theme.primary_container)
+                            .text_color(theme.on_primary_container)
+                            .font_weight(gpui::FontWeight(600.))
+                    })
+                    .when(!on, |el| {
+                        el.text_color(theme.on_surface_variant)
+                            .hover(|el| el.bg(theme.surface_container_highest).text_color(theme.on_surface))
+                    })
+                    .child(name.clone())
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| pick(pick_id.clone(), view, cx))),
+            );
+        }
+        row
+    }
+
+    /// La vista previa del paquete: tamaño y turnos en una línea (números
+    /// tabulares), cuánto llevar y el desplegable del mensaje, juntos.
     fn migrate_preview_block(
         &self,
         preview: &migrate::MigratePreview,
         full: bool,
-        weak: &gpui::WeakEntity<CodeView>,
+        show_prompt: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *Theme::of(cx);
@@ -940,6 +1041,7 @@ impl CodeView {
             if n == 1 { tf(one, &[("n", &n.to_string())]) } else { tf(many, &[("n", &n.to_string())]) }
         };
         let mut carry = vec![
+            tf("pill.code.migrate.dlgSize", &[("n", &kilos(preview.chars, !crate::i18n::english()))]),
             count("pill.code.migrate.carryTurnsOne", "pill.code.migrate.carryTurns", preview.literal_turns),
             count("pill.code.migrate.carrySummarizedOne", "pill.code.migrate.carrySummarized", preview.summarized_turns),
             count("pill.code.migrate.carryFilesOne", "pill.code.migrate.carryFiles", preview.files),
@@ -951,43 +1053,38 @@ impl CodeView {
             }
             carry.push(images);
         }
-        let pick = |full: bool| {
-            let weak = weak.clone();
-            super::agent_menu::boxed(move |_, _, cx: &mut gpui::App| {
-                let _ = weak.update(cx, |view: &mut CodeView, cx| {
-                    if let Some(open) = view.migrate_open.as_mut() {
-                        open.full = full;
-                        open.error = None;
-                    }
-                    view.refresh_migrate_preview();
-                    cx.notify();
-                });
-            })
-        };
+        let amounts =
+            vec![("summary".to_string(), tr("pill.code.migrate.modeSummary").to_string()), ("full".to_string(), tr("pill.code.migrate.modeFull").to_string())];
+        let picked = if full { "full" } else { "summary" };
+        let amount = self.segmented("migrate-mode", &amounts, picked, cx, move |id, view: &mut CodeView, cx: &mut Context<CodeView>| {
+            if let Some(open) = view.migrate_open.as_mut() {
+                open.full = id == "full";
+                open.error = None;
+            }
+            view.refresh_migrate_preview();
+            cx.notify();
+        });
+        let prompt_toggle = Button::new("migrate-prompt", tr("pill.code.migrate.promptToggle"))
+            .text()
+            .icon(if show_prompt { "chevron-up" } else { "chevron-down" })
+            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                if let Some(open) = view.migrate_open.as_mut() {
+                    open.show_prompt = !open.show_prompt;
+                }
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(div().text_color(theme.on_surface).child(carry.join(" · ")))
-            .child(div().text_size(px(12.)).child(tf("pill.code.migrate.dlgSize", &[("n", &kilos(preview.chars))])))
+            .gap(px(8.))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(Chip::new("migrate-mode-summary", tr("pill.code.migrate.modeSummary")).filter(!full).on_click(pick(false)))
-                    .child(Chip::new("migrate-mode-full", tr("pill.code.migrate.modeFull")).filter(full).on_click(pick(true))),
+                    .font_family(gpui_m3::theme::MONO_FONT_FAMILY)
+                    .text_size(px(12.))
+                    .text_color(theme.on_surface_variant)
+                    .child(carry.join(" · ")),
             )
-            .child(
-                Chip::new("migrate-prompt", tr("pill.code.migrate.promptToggle"))
-                    .filter(self.migrate_open.as_ref().is_some_and(|s| s.show_prompt))
-                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                        if let Some(open) = view.migrate_open.as_mut() {
-                            open.show_prompt = !open.show_prompt;
-                        }
-                        cx.notify();
-                    })),
-            )
+            .child(div().flex().items_center().flex_wrap().gap(px(8.)).child(amount).child(prompt_toggle))
             .into_any_element()
     }
 
@@ -1002,7 +1099,7 @@ impl CodeView {
             let weak = cx.weak_entity();
             block = block.child(div().text_color(theme.on_surface).child(tr("pill.code.migrate.permBypassQ")));
             let keep = self.migrate_keep_option(&state.agent);
-            let mut row = div().flex().items_center().gap(px(8.));
+            let mut row = div().flex().items_center().gap(px(8.)).min_h(px(40.));
             let choice = if state.keep_allow {
                 tr("pill.code.migrate.permYes").to_string()
             } else {
@@ -1104,13 +1201,25 @@ mod tests {
     }
 
     #[test]
-    fn el_tamano_se_corta_en_miles_con_un_decimal() {
-        assert_eq!(kilos(0), "0");
-        assert_eq!(kilos(900), "900");
-        assert_eq!(kilos(1000), "1");
-        assert_eq!(kilos(3200), "3.2");
-        assert_eq!(kilos(32500), "32.5");
-        assert_eq!(kilos(200000), "200");
+    fn el_tamano_lleva_su_unidad_en_cada_idioma() {        assert_eq!(kilos(0, true), "0");
+        assert_eq!(kilos(900, false), "900");
+        assert_eq!(kilos(1000, true), "1 mil");
+        assert_eq!(kilos(1000, false), "1k");
+        assert_eq!(kilos(3200, true), "3,2 mil");
+        assert_eq!(kilos(3200, false), "3.2k");
+        assert_eq!(kilos(32500, true), "32,5 mil");
+        assert_eq!(kilos(5600, false), "5.6k");
+        assert_eq!(kilos(200000, true), "200 mil");
+    }
+
+    #[test]
+    fn las_secciones_abren_con_busqueda_o_al_dejarlas_abiertas() {
+        let open = vec!["claude".to_string()];
+        assert!(provider_open(&open, "claude", false));
+        assert!(!provider_open(&open, "codex", false));
+        assert!(provider_open(&open, "codex", true), "la búsqueda abre las que coinciden");
+        assert!(provider_open(&[], "codex", true));
+        assert!(!provider_open(&[], "codex", false));
     }
 
     #[test]
