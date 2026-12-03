@@ -205,6 +205,64 @@ pub(super) fn config(models: &[Value], model: &str, effort: &str) -> Value {
     Value::Array(options)
 }
 
+/// El `input` de un mensaje para Codex (texto e imágenes del usuario, estas como
+/// URL de datos): igual para `turn/start` y para `turn/steer`.
+pub(super) fn prompt_input(text: &str, images: &[Value]) -> Vec<Value> {
+    let mut input: Vec<Value> = images
+        .iter()
+        .map(|image| {
+            let media = image.get("mediaType").and_then(Value::as_str).unwrap_or("image/png");
+            let data = image.get("data").and_then(Value::as_str).unwrap_or_default();
+            json!({ "type": "image", "url": format!("data:{media};base64,{data}") })
+        })
+        .collect();
+    input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+    input
+}
+
+/// El id del turno en curso, si se conoce (para dirigirlo con `turn/steer`).
+pub(super) fn open_turn(state: &State) -> Option<String> {
+    state.turn_open.then(|| state.turn.clone()).flatten()
+}
+
+/// El pedido `turn/steer` para dirigir el turno en curso: el hilo, el id del turno
+/// que se espera seguir (el servidor lo exige) y lo nuevo del usuario.
+/// Confirmado contra `codex app-server generate-json-schema` (0.171.0) y en vivo:
+/// responde `{"turnId": <el mismo>}` y el turno sigue; sin turno activo falla con
+/// `no active turn to steer`, con otro id con `expected active turn id …`, y en un
+/// turno no dirigible (`/review`, `/compact`) con `ActiveTurnNotSteerable`.
+pub(super) fn steer_params(thread: &str, turn: &str, input: Vec<Value>) -> Value {
+    json!({ "threadId": thread, "expectedTurnId": turn, "input": input })
+}
+
+/// El eco de un mensaje dirigido que entró al turno: sin `isReplay` para que arme
+/// su burbuja (no hay una local) y con las imágenes para verlas, con la forma que
+/// entiende el chat.
+pub(super) fn steer_echo(text: &str, images: &[Value]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for image in images {
+        let media = image.get("mediaType").and_then(Value::as_str).unwrap_or("image/png");
+        let data = image.get("data").and_then(Value::as_str).unwrap_or_default();
+        content.push(json!({ "type": "image", "source": { "media_type": media, "data": data } }));
+    }
+    json!({ "content": content })
+}
+
+/// Si el fallo de `turn/steer` es que el turno no acepta dirigidos
+/// (`ActiveTurnNotSteerable`, p. ej. una revisión): para avisarlo al encolar.
+/// El código viene anidado donde Codex lo ponga, así que se busca en todo el error.
+pub(super) fn is_not_steerable(error: &Value) -> bool {
+    fn has(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.contains("ctiveTurnNotSteerable"),
+            Value::Array(items) => items.iter().any(has),
+            Value::Object(map) => map.iter().any(|(key, value)| key.contains("ctiveTurnNotSteerable") || has(value)),
+            _ => false,
+        }
+    }
+    has(error)
+}
+
 /// Lo que Codex aguanta una herramienta MCP (`atic_delegate` con `mode: "wait"` espera
 /// hasta una hora).
 const MCP_TOOL_TIMEOUT: u64 = 3900;
@@ -642,16 +700,8 @@ impl Session {
     /// Un mensaje: `turn/start` con el modelo, el razonamiento y, si cambió, el modo. El
     /// fin del turno llega aparte (`turn/completed`).
     pub(super) fn codex_prompt(self: &Arc<Self>, text: String, images: Vec<Value>) {
-        let mut input: Vec<Value> = images
-            .iter()
-            .map(|image| {
-                let media = image.get("mediaType").and_then(Value::as_str).unwrap_or("image/png");
-                let data = image.get("data").and_then(Value::as_str).unwrap_or_default();
-                json!({ "type": "image", "url": format!("data:{media};base64,{data}") })
-            })
-            .collect();
+        let input = prompt_input(&text, &images);
         let slash = text.clone();
-        input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
         let session = self.clone();
         std::thread::spawn(move || {
             let Some(thread) = session.wait_open() else {
@@ -695,6 +745,62 @@ impl Session {
                 }
             }
         });
+    }
+
+    /// Dirigir el turno en curso: `turn/steer` con lo nuevo del usuario, sin
+    /// detenerlo. El eco (y con él la burbuja) sale solo si entra: lo que no
+    /// entra cae a la cola de la conversación con `steer_failed`, sin perderse.
+    /// Sin turno conocido, sale como un mensaje normal.
+    pub(super) fn codex_steer(self: Arc<Self>, text: String, images: Vec<Value>) {
+        std::thread::spawn(move || {
+            let Some(thread) = self.wait_open() else {
+                // La sesión se cayó entre el envío y ahora: a la cola (la vista la
+                // suelta con aviso si ya se cerró, o la manda al reabrir).
+                self.steer_failed(text, images, false);
+                return;
+            };
+            let turn = open_turn(&self.codex.lock_or_recover());
+            let Some(turn) = turn else {
+                // El turno terminó entre el envío y ahora: como un mensaje normal
+                // (su eco crea la burbuja, como en el dirigido).
+                self.emit("user", steer_echo(&text, &images));
+                self.translate.lock_or_recover().begin_turn();
+                self.codex_prompt(text, images);
+                return;
+            };
+            // Lo que abre un turno propio (`/compact`, `/review`) no se dirige:
+            // a la cola, que sale al terminar.
+            if slash_request(&text, &thread).is_some() {
+                self.steer_failed(text, images, false);
+                return;
+            }
+            let input = prompt_input(&text, &images);
+            let reply = match self.request("turn/steer", steer_params(&thread, &turn, input)) {
+                Ok(receiver) => receiver.recv().unwrap_or_else(|_| Err(json!({ "message": tr("pill.code.acpCodex.stopped") }))),
+                Err(error) => Err(json!({ "message": error })),
+            };
+            match reply {
+                Ok(result) => {
+                    if let Some(id) = result.get("turnId").and_then(Value::as_str) {
+                        self.codex.lock_or_recover().turn = Some(id.to_string());
+                    }
+                    // Si el turno venía de un aviso (`turn/started`), el traductor
+                    // todavía no cuenta: lo dirigido no se pierde.
+                    if self.translate.lock_or_recover().started.is_none() {
+                        self.translate.lock_or_recover().begin_turn();
+                    }
+                    self.emit("user", steer_echo(&text, &images));
+                }
+                Err(error) => self.steer_failed(text, images, is_not_steerable(&error)),
+            }
+        });
+    }
+
+    /// `turn/steer` no entró (o no había a dónde): la vista lo encola (o lo manda
+    /// ya si el turno terminó), sin perderlo. `not_steerable` si el turno no acepta
+    /// dirigidos (una revisión): se avisa.
+    fn steer_failed(&self, text: String, images: Vec<Value>, not_steerable: bool) {
+        self.emit("steer_failed", json!({ "text": text, "images": images, "notSteerable": not_steerable }));
     }
 
     /// El proceso de Codex terminó (`gone`) o dejó de oírse. Codex cierra sus turnos con un
@@ -765,6 +871,60 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirigir_arma_turn_steer_con_su_turno_y_sus_imagenes() {
+        let images = vec![json!({ "mediaType": "image/png", "data": "AAA" }), json!({ "mediaType": "image/jpeg", "data": "BBB" })];
+        let input = prompt_input("mira esto", &images);
+        assert_eq!(
+            input,
+            vec![
+                json!({ "type": "image", "url": "data:image/png;base64,AAA" }),
+                json!({ "type": "image", "url": "data:image/jpeg;base64,BBB" }),
+                json!({ "type": "text", "text": "mira esto", "text_elements": [] }),
+            ],
+            "las imágenes van como en `turn/start`, que las acepta"
+        );
+        // Sin imágenes, solo el texto.
+        assert_eq!(prompt_input("hola", &[]), vec![json!({ "type": "text", "text": "hola", "text_elements": [] })]);
+        // Método y parámetros confirmados contra el esquema de `codex app-server`
+        // (0.171.0) y en vivo: el turno sigue con el mismo id.
+        assert_eq!(
+            steer_params("th-1", "tu-9", input.clone()),
+            json!({ "threadId": "th-1", "expectedTurnId": "tu-9", "input": input })
+        );
+        // Solo se dirige con un turno activo cuyo id se conoce.
+        let mut state = State::default();
+        assert_eq!(open_turn(&state), None);
+        turn_accepted(&mut state, &json!({ "turn": { "id": "tu-9" } }));
+        assert_eq!(open_turn(&state).as_deref(), Some("tu-9"));
+        turn_lost(&mut state);
+        assert_eq!(open_turn(&state), None);
+    }
+
+    #[test]
+    fn el_eco_del_dirigido_crea_su_burbuja_con_imagenes() {
+        let echo = steer_echo("mira", &[json!({ "mediaType": "image/png", "data": "AAA" })]);
+        assert!(echo.get("isReplay").is_none(), "sin eco local, la burbuja la crea este eco");
+        let content = echo.get("content").and_then(Value::as_array).expect("contenido");
+        assert_eq!(content[0], json!({ "type": "text", "text": "mira" }));
+        assert_eq!(content[1], json!({ "type": "image", "source": { "media_type": "image/png", "data": "AAA" } }));
+        assert_eq!(steer_echo("solo texto", &[]), json!({ "content": [{ "type": "text", "text": "solo texto" }] }));
+    }
+
+    #[test]
+    fn el_fallo_del_dirigido_siempre_cae_a_la_cola_y_el_no_dirigible_se_avisa() {
+        // `ActiveTurnNotSteerable` venga anidado donde venga (objeto o texto, con
+        // minúscula o mayúscula inicial).
+        assert!(is_not_steerable(&json!({ "data": { "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "review" } } } })));
+        assert!(is_not_steerable(&json!({ "message": "ActiveTurnNotSteerable: el turno no acepta dirigidos" })));
+        assert!(is_not_steerable(&json!([{ "activeTurnNotSteerable": {} }])));
+        // Los demás fallos (sin turno, otro id, corte) también encolan, sin aviso.
+        assert!(!is_not_steerable(&json!({ "code": -32600, "message": "no active turn to steer" })));
+        assert!(!is_not_steerable(&json!({ "code": -32600, "message": "expected active turn id `a` but found `b`" })));
+        assert!(!is_not_steerable(&json!({ "message": "stopped" })));
+        assert!(!is_not_steerable(&Value::Null));
+    }
 
     #[test]
     fn compact_y_review_van_como_pedidos_de_codex() {

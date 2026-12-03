@@ -3643,7 +3643,10 @@ impl CodeView {
         // manda `flush_queue`); cada chip deja enviarlo ya (interrumpiendo) o quitarlo.
         let queued_row: Option<AnyElement> = {
             let chat_busy = self.active_chat().is_some_and(|chat| chat.busy);
-            let can_steer = self.active_chat().is_some_and(|chat| chat.can_steer());
+            let can_steer = self.active_chat().is_some_and(|chat| {
+                let turn = self.acp.codex_turn(&chat.key).is_some();
+                chat.can_steer(turn)
+            });
             let list: Vec<(u64, String)> = self
                 .active_chat()
                 .map(|chat| chat.queued.iter().map(|m| (m.id, super::chat::queued_label(&m.text))).collect())

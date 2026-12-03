@@ -80,9 +80,9 @@ pub fn agent(cli: &str) -> Option<&'static AcpAgent> {
 }
 
 /// Los métodos del sidecar que un agente ACP atiende; el resto (uso de Claude, MCP,
-/// Rewind…) responde vacío.
+/// Rewind…) responde vacío. `steer` dirige el turno de Codex en curso.
 pub fn handles(method: &str) -> bool {
-    matches!(method, "start" | "send" | "interrupt" | "permission" | "close" | "setConfig" | "setMode")
+    matches!(method, "start" | "send" | "steer" | "interrupt" | "permission" | "close" | "setConfig" | "setMode")
 }
 
 /// Las sesiones ACP de la ventana, por la clave de la conversación.
@@ -121,6 +121,12 @@ impl Hub {
     /// La conversación corre en el daemon (no en un tubo propio).
     pub fn remote(&self, key: &str) -> bool {
         self.session(key).is_some_and(|s| matches!(s.pipe.get(), Some(Pipe::Daemon { .. })))
+    }
+
+    /// El id del turno de Codex en curso, si se conoce (para dirigirlo con
+    /// `turn/steer`).
+    pub fn codex_turn(&self, key: &str) -> Option<String> {
+        self.session(key).and_then(|session| session.codex_turn())
     }
 
     /// La conversación corre en un tubo propio y su proceso sigue vivo.
@@ -262,6 +268,13 @@ impl Hub {
             "send" => {
                 let result = match session {
                     Some(session) => session.prompt(&params).map(|_| json!({ "ok": true })),
+                    None => Err(tr("pill.code.acp.sessionNotOpen").into()),
+                };
+                let _ = reply.send(result);
+            }
+            "steer" => {
+                let result = match session {
+                    Some(session) => session.steer(&params).map(|_| json!({ "ok": true })),
                     None => Err(tr("pill.code.acp.sessionNotOpen").into()),
                 };
                 let _ = reply.send(result);
@@ -973,6 +986,30 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Dirigir el turno en curso (solo Codex, con `turn/steer`): el eco y el turno
+    /// los maneja `codex_steer`. Sin sesión, error (la vista lo encola).
+    fn steer(self: &Arc<Self>, params: &Value) -> Result<(), String> {
+        if !self.agent.codex {
+            return Err(tr("pill.code.acp.sessionNotOpen").into());
+        }
+        let text = params.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        let images: Vec<Value> = params.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(tr("pill.code.acp.sessionNotOpen").into());
+        }
+        self.clone().codex_steer(text, images);
+        Ok(())
+    }
+
+    /// El id del turno de Codex en curso, si se conoce (para dirigirlo).
+    fn codex_turn(&self) -> Option<String> {
+        if !self.agent.codex {
+            return None;
+        }
+        let state = self.codex.lock_or_recover();
+        codex::open_turn(&state)
     }
 
     /// Un mensaje del usuario: el eco para el chat y `session/prompt`, cuya respuesta
