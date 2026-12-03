@@ -685,6 +685,7 @@
  "pill.code.acpCodex.stopped": "Codex se detuvo",
  "pill.code.acpCodex.turnFailed": "Codex no pudo terminar el turno.",
  "pill.code.agentAccounts.logoutConfirm": "¿Cerrar sesión?",
+ "pill.code.agentAccounts.logoutConfirmMain": "¿Cerrar sesión en todo el equipo, también en la terminal?",
  "pill.code.agentAccounts.addAccount": "Agregar cuenta de {name}",
  "pill.code.agentAccounts.addTitle": "Agregar cuenta de {name}",
  "pill.code.agentAccounts.agyReady": "Cuenta de agy lista",

@@ -679,7 +679,13 @@ impl CodeView {
                 .pl(px(10.))
                 .rounded(px(20.))
                 .bg(scheme.surface_container_high)
-                .child(div().text_size(px(12.5)).text_color(scheme.on_surface).child(tr("pill.code.agentAccounts.logoutConfirm")))
+                // La cuenta de siempre es la del equipo: su logout la cierra también en la terminal
+                // y en todo lo que use ese agente. Se dice antes de confirmar.
+                .child(div().text_size(px(12.5)).text_color(scheme.on_surface).child(tr(if id == "default" {
+                    "pill.code.agentAccounts.logoutConfirmMain"
+                } else {
+                    "pill.code.agentAccounts.logoutConfirm"
+                })))
                 .child(
                     gpui_m3::Button::new(("acct-logout-no", slot), tr("pill.code.agentAccounts.cancel"))
                         .text()

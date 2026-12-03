@@ -685,6 +685,7 @@
  "pill.code.acpCodex.stopped": "Codex stopped",
  "pill.code.acpCodex.turnFailed": "Codex couldn't finish the turn.",
  "pill.code.agentAccounts.logoutConfirm": "Sign out?",
+ "pill.code.agentAccounts.logoutConfirmMain": "Sign out on this whole computer, terminal included?",
  "pill.code.agentAccounts.addAccount": "Add {name} account",
  "pill.code.agentAccounts.addTitle": "Add {name} account",
  "pill.code.agentAccounts.agyReady": "agy account ready",
