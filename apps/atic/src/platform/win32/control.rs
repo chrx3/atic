@@ -164,7 +164,7 @@ fn chord(modifier: VIRTUAL_KEY, vk: VIRTUAL_KEY) {
 
 /// Un atajo con modificadores (`Ctrl+C`, `Win+D`…): los modificadores abajo, la tecla,
 /// y todo arriba en orden inverso, en un solo `SendInput` para que nada quede apretado.
-fn combo_keys(mods: &[KeyModifier], key: &ComboKey) {
+fn combo_keys(mods: &[KeyModifier], combo: &ComboKey) {
     // Primary es Ctrl en Windows; cada modificador, una sola vez aunque venga repetido.
     let mut held: Vec<VIRTUAL_KEY> = Vec::new();
     for modifier in mods {
@@ -179,7 +179,7 @@ fn combo_keys(mods: &[KeyModifier], key: &ComboKey) {
         }
     }
     let mut inputs: Vec<INPUT> = held.iter().map(|vk| key(*vk, 0, 0)).collect();
-    match key {
+    match combo {
         ComboKey::Named { key: pc_key } => {
             if let Some(vk) = named_vk(*pc_key) {
                 inputs.push(key(vk, 0, 0));
