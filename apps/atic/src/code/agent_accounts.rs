@@ -546,30 +546,46 @@ impl CodeView {
     }
 }
 
-/// «Servidores MCP» marcado: la cuenta nueva enlaza el `~/.claude.json` de la
-/// principal (donde `claude mcp add -s user` escribe) en vez de tener el suyo.
-/// Sin casilla, cada cuenta tiene el suyo y atic-mcp se instala en cada uno.
+/// «Servidores MCP» marcado: la cuenta nueva parte con los MCP de usuario de la principal
+/// (`mcpServers` de `~/.claude.json`, donde escribe `claude mcp add -s user`). Se copia solo
+/// esa clave: enlazar el archivo entero compartía también la sesión (`oauthAccount`) y el
+/// login de la cuenta nueva pisaba los datos de la principal.
 fn share_user_mcp(dir: &std::path::Path) {
     let Some(home) = crate::paths::home().map(std::path::PathBuf::from) else { return };
-    let from = home.join(".claude.json");
     let to = dir.join(".claude.json");
-    if !from.exists() || to.exists() || to.is_symlink() {
+    if to.exists() || to.is_symlink() {
         return;
     }
-    #[cfg(unix)]
-    {
-        let _ = std::os::unix::fs::symlink(&from, &to);
+    let Ok(text) = std::fs::read_to_string(home.join(".claude.json")) else { return };
+    if let Some(seed) = user_mcp_seed(&text) {
+        let _ = std::fs::write(&to, seed);
     }
-    #[cfg(windows)]
-    {
-        // Sin permiso de symlink, una copia puntual: los MCP quedan iguales.
-        let _ = std::fs::copy(&from, &to);
+}
+
+/// El `.claude.json` inicial de una cuenta: solo los `mcpServers` del de la principal.
+fn user_mcp_seed(principal: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(principal).ok()?;
+    let servers = value.get("mcpServers")?.as_object()?.clone();
+    if servers.is_empty() {
+        return None;
     }
+    serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": servers })).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn los_mcp_se_copian_sin_la_sesion_de_la_principal() {
+        let principal = r#"{"oauthAccount":{"emailAddress":"x@y.z"},"mcpServers":{"atic":{"command":"atic-mcp"}},"projects":{}}"#;
+        let seed = user_mcp_seed(principal).expect("trae MCP");
+        assert!(seed.contains("atic-mcp"));
+        assert!(!seed.contains("oauthAccount"));
+        assert!(!seed.contains("projects"));
+        assert_eq!(user_mcp_seed(r#"{"mcpServers":{}}"#), None);
+        assert_eq!(user_mcp_seed("no es json"), None);
+    }
 
     #[test]
     fn la_ultima_version_sale_de_npm_y_se_compara_por_partes() {
