@@ -219,7 +219,9 @@ impl CodeView {
                 if view.agent_latest.is_empty() {
                     view.load_agent_latest(cx);
                 }
-                if view.login_watching() || view.accounts_dirty {
+                // También la primera vez: sin esto las filas se quedaban en «Revisando…»
+                // hasta tocar algo de una cuenta.
+                if view.login_watching() || view.accounts_dirty || view.account_infos.is_empty() {
                     view.load_account_rows(cx);
                 }
                 cx.notify();
