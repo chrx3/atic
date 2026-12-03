@@ -287,8 +287,11 @@ impl CodeView {
     /// un CLI por cuenta.
     pub(super) fn load_account_rows(&mut self, cx: &mut Context<Self>) {
         if self.accounts_loading {
+            // Llega un pedido con otra carga en curso: se repite al terminar esa.
+            self.accounts_dirty = true;
             return;
         }
+        self.accounts_dirty = false;
         let mut targets: Vec<(String, String)> = Vec::new();
         for cli in ["claude", "codex", "agy"] {
             if !self.agent_versions.get(cli).is_some_and(|v| v.is_some()) {
@@ -347,7 +350,9 @@ impl CodeView {
                     apply_quota(&mut info, &cli, &id, &overview);
                     view.account_infos.insert((cli, id), info);
                 }
-                view.accounts_dirty = false;
+                if view.accounts_dirty {
+                    view.load_account_rows(cx);
+                }
                 cx.notify();
             });
         })
@@ -523,13 +528,24 @@ impl CodeView {
         if logout.is_empty() {
             return;
         }
+        // Sin terminal: el logout es instantáneo y no pide nada. Al terminar se recarga la
+        // fila (antes se recargaba antes de salir y seguía mostrando la sesión abierta).
         let env = self.account_env_for(provider, id);
-        let name = self.configs.accounts.iter().find(|a| a.provider == provider && a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| id.to_string());
-        let title = tf("pill.code.agentDetails.logoutTitle", &[("name", &name)]);
-        self.run_in_terminal_with_env(super::agents_tab::with_resolved_cli(cli, logout), &title, None, env, window, cx);
-        self.begin_login_watch(cli);
-        self.accounts_dirty = true;
-        self.load_account_rows(cx);
+        let args: Vec<String> = logout.split_whitespace().skip(1).map(str::to_string).collect();
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                super::agent_details::run_cli_with_env(cli, &args, 20, &env)
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.accounts_dirty = true;
+                view.load_account_rows(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// «Usar esta cuenta» (agy): intercambia el item activo por el guardado.
