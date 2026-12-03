@@ -155,6 +155,12 @@ fn cache() -> &'static Mutex<Option<Cache>> {
 /// Snapshot de los cupos de los agentes detectados en esta máquina.
 ///
 /// `force` salta la caché: es para el botón de refrescar, no para el poll.
+/// Lo último que se consultó, aunque esté vencido: para dibujar algo al tiro mientras se
+/// vuelve a preguntar.
+pub fn cached_overview() -> Option<QuotaOverview> {
+    cache().lock().ok().and_then(|guard| guard.as_ref().map(|hit| hit.value.clone()))
+}
+
 pub fn fetch_overview(force: bool) -> QuotaOverview {
     let stamp = sources_stamp();
     if !force {

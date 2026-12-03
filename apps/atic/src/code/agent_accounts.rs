@@ -225,7 +225,9 @@ fn codex_home_for(id: &str, all: &[AgentAccount]) -> std::path::PathBuf {
 
 /// Lee lo de una cuenta (correo, plan, cuota): corre en hilos, nunca en el de
 /// la ventana. `overview` es el `fetch_overview` compartido del lote.
-pub(super) fn load_account_info(cli: &str, id: &str, all: &[AgentAccount], overview: &QuotaOverview) -> AccountInfo {
+/// Quién es la cuenta: lo rápido. Codex sale de su `auth.json` (sin arrancar su CLI, que
+/// tarda segundos); Claude sí necesita `claude auth status`.
+pub(super) fn load_account_identity(cli: &str, id: &str, all: &[AgentAccount]) -> AccountInfo {
     let provider = provider_of(cli);
     let env = provider.map(|p| env_for_id(p, id, all)).unwrap_or_default();
     let (mut signed_in, mut email, mut plan) = (false, None, None);
@@ -241,10 +243,7 @@ pub(super) fn load_account_info(cli: &str, id: &str, all: &[AgentAccount], overv
             }
         }
         "codex" => {
-            let status = super::agent_details::run_cli_with_env("codex", &["login", "status"], 15, &env)
-                .as_deref()
-                .and_then(super::agent_details::parse_codex_status);
-            let account = super::agent_details::codex_account_in(&codex_home_for(id, all), status);
+            let account = super::agent_details::codex_account_in(&codex_home_for(id, all), None);
             signed_in = account.signed_in;
             email = account.email;
             plan = account.plan;
@@ -254,15 +253,22 @@ pub(super) fn load_account_info(cli: &str, id: &str, all: &[AgentAccount], overv
         }
         _ => {}
     }
+    if cli == "agy" {
+        signed_in = email.is_some();
+    }
+    AccountInfo { signed_in, email, plan, quota: None, resets: None }
+}
+
+/// La cuota de la cuenta, de lo consultado (puede llegar después que la identidad).
+pub(super) fn apply_quota(info: &mut AccountInfo, cli: &str, id: &str, overview: &QuotaOverview) {
     let row = overview.agents.iter().find(|q| q.agent == cli && q.account.as_deref() == if id == "default" { None } else { Some(id) });
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let quota = row.and_then(|q| quota_view(&q.windows));
-    let resets = row.and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min()).and_then(|at| resets_text(Some(at), now_ms));
+    info.quota = row.and_then(|q| quota_view(&q.windows));
+    info.resets = row.and_then(|q| q.windows.iter().filter_map(|w| w.resets_at).min()).and_then(|at| resets_text(Some(at), now_ms));
     if cli == "agy" {
         // Sin blob guardado pero con cuota que responde, la sesión está abierta.
-        signed_in = email.is_some() || row.is_some_and(|q| q.error.is_none() && !q.windows.is_empty());
+        info.signed_in = info.email.is_some() || row.is_some_and(|q| q.error.is_none() && !q.windows.is_empty());
     }
-    AccountInfo { signed_in, email, plan, quota, resets }
 }
 
 /// El diálogo «Agregar cuenta»: a qué proveedor, su campo de nombre, qué
@@ -291,7 +297,7 @@ impl CodeView {
             let Some(provider) = provider_of(cli) else { continue };
             targets.push((cli.to_string(), "default".to_string()));
             for account in self.configs.accounts_for(provider) {
-                if !targets.iter().any(|(_, id)| id == &account.id) {
+                if !targets.iter().any(|(c, id)| c == cli && id == &account.id) {
                     targets.push((cli.to_string(), account.id));
                 }
             }
@@ -302,17 +308,25 @@ impl CodeView {
         self.accounts_loading = true;
         cx.notify();
         let snapshot = self.configs.accounts.clone();
+        // Dos tiempos: primero quién es cada cuenta (y la última cuota conocida), que llega
+        // en un momento; después la cuota fresca, que puede tardar varios segundos. Antes se
+        // esperaba todo junto y las filas quedaban en «Revisando…».
         cx.spawn(async move |this, cx| {
-            let infos = cx
+            let quick_targets = targets.clone();
+            let quick_snapshot = snapshot.clone();
+            let quick = cx
                 .background_spawn(async move {
-                    let overview = crate::quota::fetch_overview(false);
-                    let handles: Vec<_> = targets
+                    let cached = crate::quota::cached_overview();
+                    let handles: Vec<_> = quick_targets
                         .into_iter()
                         .map(|(cli, id)| {
-                            let snapshot = snapshot.clone();
-                            let overview = overview.clone();
+                            let snapshot = quick_snapshot.clone();
+                            let cached = cached.clone();
                             std::thread::spawn(move || {
-                                let info = load_account_info(&cli, &id, &snapshot, &overview);
+                                let mut info = load_account_identity(&cli, &id, &snapshot);
+                                if let Some(cached) = cached.as_ref() {
+                                    apply_quota(&mut info, &cli, &id, cached);
+                                }
                                 ((cli, id), info)
                             })
                         })
@@ -321,8 +335,16 @@ impl CodeView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                for ((cli, id), info) in quick.iter().cloned() {
+                    view.account_infos.insert((cli, id), info);
+                }
+                cx.notify();
+            });
+            let overview = cx.background_spawn(async move { crate::quota::fetch_overview(false) }).await;
+            let _ = this.update(cx, |view, cx| {
                 view.accounts_loading = false;
-                for ((cli, id), info) in infos {
+                for ((cli, id), mut info) in quick {
+                    apply_quota(&mut info, &cli, &id, &overview);
                     view.account_infos.insert((cli, id), info);
                 }
                 view.accounts_dirty = false;
