@@ -431,11 +431,27 @@ pub fn parse_codex_identity(text: &str) -> Option<CodexIdentity> {
 }
 
 /// El correo de una cuenta de agy, del `id_token` del blob del llavero.
-pub fn parse_agy_email(blob_json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(blob_json).ok()?;
-    let id_token = v.get("id_token").and_then(|v| v.as_str())?;
-    let payload = jwt_payload(id_token)?;
-    payload.get("email").and_then(|v| v.as_str()).filter(|s| s.contains('@')).map(str::to_string)
+pub fn parse_agy_email(blob: &str) -> Option<String> {
+    use base64::Engine;
+    // agy lo guarda como `go-keyring-base64:<JSON en base64>`, con el correo ya en
+    // `id_token_email`; se acepta también el JSON plano y un `id_token` JWT.
+    let text = blob.trim();
+    let decoded;
+    let json = match text.strip_prefix("go-keyring-base64:") {
+        Some(b64) => {
+            decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+            std::str::from_utf8(&decoded).ok()?
+        }
+        None => text,
+    };
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let direct = v.get("id_token_email").and_then(|v| v.as_str()).map(str::to_string);
+    let from_jwt = || {
+        let id_token = v.get("id_token").and_then(|v| v.as_str())?;
+        let payload = jwt_payload(id_token)?;
+        payload.get("email").and_then(|v| v.as_str()).map(str::to_string)
+    };
+    direct.or_else(from_jwt).filter(|s| s.contains('@'))
 }
 
 fn jwt_payload(jwt: &str) -> Option<serde_json::Value> {
@@ -574,6 +590,16 @@ pub fn account_email(provider: AccountProvider, account: &AgentAccount) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn el_correo_de_agy_sale_del_blob_del_llavero() {
+        use base64::Engine;
+        let json = r#"{"token":{"access_token":"x"},"auth_method":"google","id_token_email":"persona@ejemplo.cl"}"#;
+        let blob = format!("go-keyring-base64:{}", base64::engine::general_purpose::STANDARD.encode(json));
+        assert_eq!(parse_agy_email(&blob).as_deref(), Some("persona@ejemplo.cl"));
+        assert_eq!(parse_agy_email(json).as_deref(), Some("persona@ejemplo.cl"));
+        assert_eq!(parse_agy_email("go-keyring-base64:@@@"), None);
+    }
+
     use super::*;
     use serde_json::json;
 
