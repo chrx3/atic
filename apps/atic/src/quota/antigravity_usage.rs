@@ -18,9 +18,9 @@
 //! Manager, entrada genérica `gemini:antigravity`, con un JSON
 //! `{ token: { access_token, refresh_token, expiry }, auth_method }` (a veces
 //! con BOM). En macOS es el llavero `gemini` / `antigravity`, a menudo
-//! envuelto en `go-keyring-base64:`. Si el access token venció, se refresca
-//! con Google OAuth y se escribe de vuelta: si no, el hover solo vería Agy
-//! cuando el CLI acaba de correr.
+//! envuelto en `go-keyring-base64:`. Solo se lee: si el access token venció,
+//! la tarjeta lo dice y lo renueva `agy` al usarse. Renovarlo y escribirlo
+//! acá competía con el CLI por el mismo llavero.
 //!
 //! # Ventanas
 //!
@@ -41,10 +41,6 @@ const MODELS_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:fetchAv
 /// (todo al 100 % con reinicio a 7 días exactos); en `daily` sale lo real.
 const SUMMARY_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
-const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// Client id público del CLI Gemini / Antigravity. El `id_token` trae el mismo.
-const FALLBACK_CLIENT_ID: &str =
-    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 /// UA con la forma del cliente oficial (`antigravity/<ver> <so>/<arch>`).
 const USER_AGENT: &str = "antigravity/1.1.23 windows/amd64";
 /// Con este UA la summary trae los dos grupos (Gemini y Claude+GPT); con el
@@ -135,39 +131,11 @@ fn fetch_account_usage_uncached() -> Result<AntigravityAccountUsage, String> {
 fn fetch_account_usage_uncached_for(account: Option<&str>) -> Result<AntigravityAccountUsage, String> {
     let raw = read_credential_raw_for(account)
         .ok_or_else(|| crate::i18n::t("pill.quota.agy.noSession").to_string())?;
-    if account.is_some_and(|s| !s.is_empty() && s != "default") {
-        return fetch_readonly(&raw);
-    }
-    let blob = decode_keyring_blob(&raw)
-        .ok_or_else(|| crate::i18n::t("pill.quota.agy.credUnreadable").to_string())?;
-    let mut root = parse_credential_json(&blob)?;
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| crate::i18n::tf("pill.quota.agy.httpClient", &[("e", &e)]))?;
-
-    let mut token = match live_access_token(&root) {
-        Ok(token) => token,
-        Err(_) => refresh_google_token(&client, &mut root, &raw)?,
-    };
-
-    let mut summary = call_summary(&client, &token);
-    if let Err(err) = &summary {
-        if err.contains("401") || err.contains("403") {
-            token = refresh_google_token(&client, &mut root, &raw)?;
-            summary = call_summary(&client, &token);
-        }
-    }
-    match summary {
-        Ok(usage) => Ok(usage),
-        // Respaldo sin ventana real: la tarjeta lo avisa («datos aproximados»).
-        Err(_) => call_models(&client, &token),
-    }
+    fetch_readonly(&raw)
 }
 
-/// Cupo de un blob guardado sin tocar el llavero (cuenta inactiva). Si el token
-/// venció, se devuelve el motivo: activarla lo renueva (fase B).
+/// Cupo de un blob sin tocar el llavero. Si el token venció, se devuelve el
+/// motivo: lo renueva `agy` (o activar la cuenta, si es una guardada).
 fn fetch_readonly(raw: &str) -> Result<AntigravityAccountUsage, String> {
     let blob = decode_keyring_blob(raw).ok_or_else(|| crate::i18n::t("pill.quota.agy.credUnreadable").to_string())?;
     let root = parse_credential_json(&blob)?;
@@ -178,6 +146,10 @@ fn fetch_readonly(raw: &str) -> Result<AntigravityAccountUsage, String> {
         .map_err(|e| crate::i18n::tf("pill.quota.agy.httpClient", &[("e", &e)]))?;
     match call_summary(&client, &token) {
         Ok(usage) => Ok(usage),
+        Err(err) if err.contains("401") || err.contains("403") => {
+            Err(crate::i18n::t("pill.quota.agy.sessionExpired").to_string())
+        }
+        // Respaldo sin ventana real: la tarjeta lo avisa («datos aproximados»).
         Err(_) => call_models(&client, &token),
     }
 }
@@ -361,115 +333,6 @@ fn token_expired(root: &Value) -> bool {
     when.with_timezone(&Utc).timestamp_millis() - Utc::now().timestamp_millis() < EXPIRY_SKEW_MS
 }
 
-fn refresh_google_token(
-    client: &reqwest::blocking::Client,
-    root: &mut Value,
-    original_raw: &str,
-) -> Result<String, String> {
-    let refresh = root
-        .pointer("/token/refresh_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::i18n::t("pill.quota.agy.sessionExpired").to_string())?
-        .to_string();
-    let client_id = google_client_id(root);
-    let resp = client
-        .post(GOOGLE_TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
-            ("client_id", client_id.as_str()),
-        ])
-        .send()
-        .map_err(|e| crate::i18n::tf("pill.quota.agy.renewFailed", &[("e", &e)]))?;
-    let status = resp.status();
-    let text = resp.text().unwrap_or_default();
-    if !status.is_success() {
-        return Err(crate::i18n::t("pill.quota.agy.sessionExpired").into());
-    }
-    let body: Value =
-        serde_json::from_str(&text).map_err(|e| crate::i18n::tf("pill.quota.agy.refreshUnreadable", &[("e", &e)]))?;
-    let access = body
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::i18n::t("pill.quota.agy.refreshNoToken").to_string())?
-        .to_string();
-    let expires_in = body
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .unwrap_or(3600);
-    let expiry = (Utc::now() + chrono::Duration::seconds(expires_in)).to_rfc3339();
-
-    {
-        let token_obj = root
-            .pointer_mut("/token")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| crate::i18n::t("pill.quota.agy.noTokenObject").to_string())?;
-        token_obj.insert("access_token".into(), Value::String(access.clone()));
-        token_obj.insert("expiry".into(), Value::String(expiry));
-        if let Some(r) = body.get("refresh_token").and_then(Value::as_str) {
-            if !r.is_empty() {
-                token_obj.insert("refresh_token".into(), Value::String(r.to_string()));
-            }
-        }
-    }
-    if let Some(id_token) = body.get("id_token").and_then(Value::as_str) {
-        if !id_token.is_empty() {
-            if let Some(obj) = root.as_object_mut() {
-                obj.insert("id_token".into(), Value::String(id_token.to_string()));
-            }
-        }
-    }
-    let _ = persist_credential_blob(root, original_raw);
-    Ok(access)
-}
-
-fn google_client_id(root: &Value) -> String {
-    root.get("id_token")
-        .and_then(Value::as_str)
-        .and_then(azp_from_jwt)
-        .unwrap_or_else(|| FALLBACK_CLIENT_ID.to_string())
-}
-
-fn azp_from_jwt(jwt: &str) -> Option<String> {
-    use base64::Engine;
-    let payload = jwt.split('.').nth(1)?;
-    let mut padded = payload.replace('-', "+").replace('_', "/");
-    while padded.len() % 4 != 0 {
-        padded.push('=');
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(padded)
-        .ok()?;
-    let body: Value = serde_json::from_slice(&bytes).ok()?;
-    body.get("azp")
-        .or_else(|| body.get("aud"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn persist_credential_blob(root: &Value, original_raw: &str) -> Result<(), String> {
-    let json = serde_json::to_string(root).map_err(|e| crate::i18n::tf("pill.quota.agy.serialize", &[("e", &e)]))?;
-    write_credential_raw(&encode_keyring_blob(&json, original_raw))
-}
-
-fn encode_keyring_blob(json: &str, original_raw: &str) -> String {
-    let raw = original_raw.trim().trim_start_matches('\u{feff}');
-    if raw.starts_with("go-keyring-base64:") {
-        use base64::Engine;
-        format!(
-            "go-keyring-base64:{}",
-            base64::engine::general_purpose::STANDARD.encode(json.as_bytes())
-        )
-    } else {
-        json.to_string()
-    }
-}
-
 /// Reduce `models` (mapa id → modelo) a las ventanas por grupo.
 ///
 /// Solo el respaldo (`fetchAvailableModels`) la usa: los ids internos
@@ -590,22 +453,6 @@ fn read_credential_raw() -> Option<String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn read_credential_raw() -> Option<String> {
     None
-}
-
-fn write_credential_raw(secret: &str) -> Result<(), String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        super::os_keychain::set_generic_password(
-            super::os_keychain::AGY_KEYCHAIN_SERVICE,
-            super::os_keychain::AGY_KEYCHAIN_ACCOUNT,
-            secret,
-        )
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = secret;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -887,21 +734,5 @@ mod tests {
             Some(json)
         );
         assert!(decode_keyring_blob("secreto-opaco").is_none());
-        assert_eq!(encode_keyring_blob(json, &wrapped), wrapped);
-    }
-
-    #[test]
-    fn el_client_id_sale_del_id_token() {
-        use base64::Engine;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"azp":"abc.apps.googleusercontent.com","aud":"other"}"#);
-        let jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
-        assert_eq!(
-            azp_from_jwt(&jwt).as_deref(),
-            Some("abc.apps.googleusercontent.com")
-        );
-        let root = json!({ "id_token": jwt });
-        assert_eq!(google_client_id(&root), "abc.apps.googleusercontent.com");
-        assert_eq!(google_client_id(&json!({})), FALLBACK_CLIENT_ID);
     }
 }

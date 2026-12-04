@@ -5,8 +5,9 @@
 //!
 //! El TUI los muestra con `/usage`. Atic lee el mismo endpoint que usa ese
 //! comando: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`,
-//! autenticado con el bearer de `~/.grok/auth.json`. Si el access token
-//! venció, se refresca con el `refresh_token` OIDC y se escribe de vuelta.
+//! autenticado con el bearer de `~/.grok/auth.json`. Solo se lee: si el
+//! token venció, la tarjeta lo dice y lo renueva el CLI al usarse. Renovarlo
+//! acá rotaba el `refresh_token` y podía dejar al CLI con uno inválido.
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 const BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,45 +64,31 @@ pub fn detected() -> bool {
 #[derive(Debug, Clone)]
 struct GrokSession {
     key: String,
-    refresh_token: Option<String>,
     expires_at: Option<DateTime<Utc>>,
-    oidc_issuer: Option<String>,
-    oidc_client_id: Option<String>,
-    slot: String,
 }
 
 pub fn fetch_account_usage() -> Result<GrokAccountUsage, String> {
     let path = auth_path().ok_or_else(|| crate::i18n::t("pill.quota.grok.noDir").to_string())?;
     let text =
         fs::read_to_string(&path).map_err(|e| crate::i18n::tf("pill.quota.grok.authRead", &[("e", &e)]))?;
-    let mut root: Value =
+    let root: Value =
         serde_json::from_str(&text).map_err(|_| crate::i18n::t("pill.quota.grok.authUnreadable").to_string())?;
-    let mut session =
+    let session =
         session_from_auth(&root).ok_or_else(|| crate::i18n::t("pill.quota.grok.noSession").to_string())?;
+    if session.expired() {
+        return Err(crate::i18n::t("pill.quota.grok.sessionExpired").to_string());
+    }
 
     let client = reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|e| crate::i18n::tf("pill.quota.grok.httpClient", &[("e", &e)]))?;
 
-    if session.needs_refresh() {
-        refresh_session(&client, &mut session)?;
-        persist_session(&path, &mut root, &session)?;
-    }
-
-    match call_billing(&client, &session.key) {
-        Ok(usage) => Ok(usage),
-        Err(err) if err.contains("401") || err.contains("403") => {
-            refresh_session(&client, &mut session)?;
-            persist_session(&path, &mut root, &session)?;
-            call_billing(&client, &session.key)
-        }
-        Err(err) => Err(err),
-    }
+    call_billing(&client, &session.key)
 }
 
 impl GrokSession {
-    fn needs_refresh(&self) -> bool {
+    fn expired(&self) -> bool {
         let Some(when) = self.expires_at else {
             return false;
         };
@@ -134,7 +121,7 @@ fn session_from_auth(root: &Value) -> Option<GrokSession> {
             best = Some((slot.clone(), entry, stamp));
         }
     }
-    let (slot, entry, _) = best?;
+    let (_, entry, _) = best?;
     let key = entry
         .get("key")
         .and_then(Value::as_str)
@@ -143,99 +130,12 @@ fn session_from_auth(root: &Value) -> Option<GrokSession> {
         .to_string();
     Some(GrokSession {
         key,
-        refresh_token: entry
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
         expires_at: entry
             .get("expires_at")
             .and_then(Value::as_str)
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Utc)),
-        oidc_issuer: entry
-            .get("oidc_issuer")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        oidc_client_id: entry
-            .get("oidc_client_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        slot,
     })
-}
-
-fn refresh_session(
-    client: &reqwest::blocking::Client,
-    session: &mut GrokSession,
-) -> Result<(), String> {
-    let refresh = session
-        .refresh_token
-        .as_deref()
-        .ok_or_else(|| crate::i18n::t("pill.quota.grok.sessionExpired").to_string())?;
-    let issuer = session
-        .oidc_issuer
-        .as_deref()
-        .unwrap_or("https://auth.x.ai")
-        .trim_end_matches('/');
-    let mut form = vec![
-        ("grant_type", "refresh_token".to_string()),
-        ("refresh_token", refresh.to_string()),
-    ];
-    if let Some(id) = session.oidc_client_id.as_deref() {
-        form.push(("client_id", id.to_string()));
-    }
-    let resp = client
-        .post(format!("{issuer}/oauth2/token"))
-        .form(&form)
-        .send()
-        .map_err(|e| crate::i18n::tf("pill.quota.grok.renewFailed", &[("e", &e)]))?;
-    let status = resp.status();
-    let text = resp.text().unwrap_or_default();
-    if !status.is_success() {
-        return Err(crate::i18n::t("pill.quota.grok.sessionExpired").into());
-    }
-    let body: Value =
-        serde_json::from_str(&text).map_err(|e| crate::i18n::tf("pill.quota.grok.refreshUnreadable", &[("e", &e)]))?;
-    let access = body
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::i18n::t("pill.quota.grok.refreshNoToken").to_string())?;
-    session.key = access.to_string();
-    if let Some(r) = body.get("refresh_token").and_then(Value::as_str) {
-        if !r.is_empty() {
-            session.refresh_token = Some(r.to_string());
-        }
-    }
-    let expires_in = body
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .unwrap_or(3600);
-    session.expires_at = Some(Utc::now() + chrono::Duration::seconds(expires_in));
-    Ok(())
-}
-
-fn persist_session(
-    path: &std::path::Path,
-    root: &mut Value,
-    session: &GrokSession,
-) -> Result<(), String> {
-    let entry = root
-        .get_mut(&session.slot)
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| crate::i18n::t("pill.quota.grok.authChanged").to_string())?;
-    entry.insert("key".into(), json!(session.key));
-    if let Some(r) = session.refresh_token.as_deref() {
-        entry.insert("refresh_token".into(), json!(r));
-    }
-    if let Some(when) = session.expires_at {
-        entry.insert("expires_at".into(), json!(when.to_rfc3339()));
-    }
-    let body = serde_json::to_string_pretty(root).map_err(|e| crate::i18n::tf("pill.quota.grok.serialize", &[("e", &e)]))?;
-    fs::write(path, body).map_err(|e| crate::i18n::tf("pill.quota.grok.authWrite", &[("e", &e)]))?;
-    Ok(())
 }
 
 fn call_billing(
@@ -252,7 +152,7 @@ fn call_billing(
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(crate::i18n::tf("pill.quota.grok.status", &[("status", &status)]));
+        return Err(crate::i18n::t("pill.quota.grok.sessionExpired").to_string());
     }
     if !status.is_success() {
         return Err(crate::i18n::tf("pill.quota.grok.apiStatus", &[("status", &status)]));
@@ -325,7 +225,14 @@ mod tests {
         });
         let session = session_from_auth(&root).unwrap();
         assert_eq!(session.key, "new-key");
-        assert_eq!(session.slot, "https://auth.x.ai::new");
-        assert_eq!(session.refresh_token.as_deref(), Some("rt"));
+        assert!(!session.expired());
+    }
+
+    #[test]
+    fn la_sesion_vencida_no_se_renueva() {
+        let root = serde_json::json!({
+            "https://auth.x.ai::a": { "key": "k", "expires_at": "2020-01-01T00:00:00Z" }
+        });
+        assert!(session_from_auth(&root).unwrap().expired());
     }
 }
