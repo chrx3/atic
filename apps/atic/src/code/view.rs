@@ -418,6 +418,7 @@ impl Render for CodeView {
         }
         let root = div()
             .id("atic-code")
+            .relative()
             .key_context("AticCode")
             .on_action(cx.listener(Self::close_menu))
             .on_action(cx.listener(Self::open_palette_action))
@@ -454,6 +455,17 @@ impl Render for CodeView {
             .track_focus(&self.focus)
             // Con paneles flotantes, aire alrededor del chat y del panel derecho.
             .when(t.gap > 0., |el| el.py(px(t.gap)).pr(px(t.gap)))
+            // Borde superior flotante también arrastra la ventana (dejando TOP_EDGE px en Windows).
+            .when(t.gap > 0., |el| {
+                let top = if cfg!(windows) { chrome::TOP_EDGE } else { 0.0 };
+                let side = if cfg!(windows) { chrome::TOP_EDGE } else { 0.0 };
+                let h = (t.gap - top).max(0.0);
+                el.when(h > 0., |el| {
+                    el.child(
+                        chrome::movable(div().absolute().top(px(top)).left(px(side)).right(px(side)).h(px(h))).occlude(),
+                    )
+                })
+            })
             // La barra, el chat y el panel derecho van en vistas cacheadas (`section.rs`), cada
             // una en la caja que ocupaba aquí; los indicadores de carga, en su capa encima.
             .children(super::section::element(&sections.sidebar, self.sidebar_box(), cx))
@@ -1246,7 +1258,7 @@ impl CodeView {
             .pb(px(10.))
             .bg(side_bg())
             .when(t.gap == 0., |el| el.border_r_1().border_color(line()))
-            .child(div().h(px(chrome::RAIL_TOP)).w_full().child(chrome::drag(chrome::RAIL_TOP)))
+            .child(div().relative().h(px(chrome::RAIL_TOP)).w_full().child(chrome::drag_backdrop_inset(chrome::top_inset(t.gap), true, false)))
             .child(item("rail-menu", "icons/panel-left.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.sidebarTip")), false).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
                     view.sidebar_open = true;
@@ -1275,7 +1287,7 @@ impl CodeView {
             .child(item("rail-search", "icons/search.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.commandsTip")), self.palette_open).on_click(cx.listener(
                 |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
             )))
-            .child(div().flex_1().w_full().child(chrome::drag(200.)))
+            .child(div().relative().flex_1().w_full().child(chrome::drag_backdrop_inset(0.0, true, false)))
             .child(item("rail-style", "icons/highlighter.svg", crate::i18n::t("pill.code.view.appearance"), false).on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
                 view.toggle_style_menu(event.position(), cx);
             })))
@@ -1378,6 +1390,7 @@ impl CodeView {
             ))
             .child(
                 div()
+                    .relative()
                     .h(px(HEAD_H))
                     .flex_none()
                     .flex()
@@ -1385,23 +1398,24 @@ impl CodeView {
                     .gap(px(10.))
                     .pl(px(16.))
                     .pr(px(8.))
-                    .child(chrome::lights())
+                    .child(chrome::drag_backdrop_inset(chrome::top_inset(t.gap), true, false))
+                    .child(div().flex_none().w(px(chrome::LIGHTS_W)).h_full())
                     // El logo y el nombre también mueven la ventana: son la barra de título.
                     // Con la barra angosta, el nombre se recorta: la lupa y plegar no se salen.
-                    .child(chrome::movable(div().min_w(px(0.)).flex_shrink().flex().items_center().gap(px(10.)).h_full()
+                    .child(div().min_w(px(0.)).flex_shrink().flex().items_center().gap(px(10.)).h_full()
                         .child(div().flex_none().child(chrome::logo(20.0)))
-                        .child(div().min_w(px(0.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Atic Code"))))
-                    .child(chrome::drag(HEAD_H))
+                        .child(div().min_w(px(0.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Atic Code")))
+                    .child(div().flex_1())
                     // Buscar (la paleta) y plegar la barra, como en Expressive.
-                    .child(icon_action("side-search", "icons/search.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.commandsTip")), cx.listener(
+                    .child(chrome::no_drag(icon_action("side-search", "icons/search.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.commandsTip")), cx.listener(
                         |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
-                    )))
-                    .child(icon_action("side-hide", "icons/panel-left.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.sidebarTip")), cx.listener(
+                    ))))
+                    .child(chrome::no_drag(icon_action("side-hide", "icons/panel-left.svg", crate::keymap::hint(crate::i18n::t("pill.code.view.sidebarTip")), cx.listener(
                         |view, _: &ClickEvent, _, cx| {
                             view.sidebar_open = false;
                             cx.notify();
                         },
-                    ))),
+                    )))),
             )
             .child(div().px(px(10.)).pt(px(4.)).child(new_chat))
             .child(
@@ -1675,10 +1689,10 @@ impl CodeView {
         let terminal = if native { self.terminal_native(icons, window, cx) } else { self.terminal_button(icons, cx) };
         let native_tabs = (native && has_workspace && !loose && !tight).then(|| self.side_tabs_native(icons, changed, window, cx));
         // Con la conversación empezada, el título se renombra con un clic (como en la referencia).
-        let renamable = !self.history_page && chat.is_some_and(|c| c.session_id.is_some() && !c.items.is_empty());
+        let renamable = !self.history_page && chat.is_some_and(|c| c.listed_session().is_some() && !c.items.is_empty());
         let renaming_here = self.rename_in_header && self.renaming.is_some();
         let title_el: AnyElement = if renaming_here {
-            div().w(px((ctx.width - 220.).clamp(120., 320.))).child(self.rename_field.clone()).into_any_element()
+            chrome::no_drag(div().w(px((ctx.width - 220.).clamp(120., 320.))).child(self.rename_field.clone())).into_any_element()
         } else if renamable {
             div()
                 .id("header-title")
@@ -1688,22 +1702,30 @@ impl CodeView {
                 .flex_shrink()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .tooltip(crate::hover::tip(crate::i18n::t("pill.code.view.renameChat")))
-                .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.start_header_rename(window, cx)))
-                .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(
+                .gap(px(4.))
+                .child(div().min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(chrome::no_drag(
                     div()
-                        .invisible()
-                        .group_hover("header-title", |el| el.visible())
-                        .child(gpui_m3::Icon::new("pen").size(px(12.)).color(faint())),
-                )
+                        .id("header-rename")
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(r_ctl().min(12.)))
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover("header-title", |el| el.opacity(1.))
+                        .hover(|el| el.opacity(1.).bg(hover_bg()))
+                        .tooltip(crate::hover::tip(crate::i18n::t("pill.code.view.renameChat")))
+                        .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.start_header_rename(window, cx)))
+                        .child(gpui_m3::Icon::new("pen").size(px(12.)).color(muted())),
+                ))
                 .into_any_element()
         } else {
-            chrome::movable(div().max_w(px(420.)).min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).child(title)).into_any_element()
+            div().max_w(px(420.)).min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).child(title).into_any_element()
         };
         let header = div()
+            .relative()
             .h(px(HEAD_H))
             .flex_none()
             .flex()
@@ -1711,13 +1733,14 @@ impl CodeView {
             .overflow_hidden()
             .gap(px(if tight { 8. } else { 14. }))
             .pl(px(if compact { 14. } else { 22. }))
+            .child(chrome::drag_backdrop(chrome::top_inset(t().gap)))
             .child(title_el)
-            .when_some(project.filter(|_| !compact), |el, project| el.child(chrome::movable(div().flex_none().text_color(muted()).child(project))))
-            .child(chrome::drag(HEAD_H))
-            .child(terminal)
-            .when_some(native_tabs, |el, tabs| el.child(tabs))
+            .when_some(project.filter(|_| !compact), |el, project| el.child(div().flex_none().text_color(muted()).child(project)))
+            .child(div().flex_1())
+            .child(chrome::no_drag(terminal))
+            .when_some(native_tabs, |el, tabs| el.child(chrome::no_drag(tabs)))
             .when(has_workspace && !loose && !tight && !native, |el| {
-                el.child(crate::coach::anchor(
+                el.child(chrome::no_drag(crate::coach::anchor(
                     "code.panel",
                     div()
                         .flex()
@@ -1792,10 +1815,10 @@ impl CodeView {
                                 .child(crate::glide::mark(side_glide.clone(), SIDE_FILES))
                                 .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.toggle_side(Side::Files, cx))),
                         )),
-                ))
+                )))
             })
             .when(ctx.closable, |el| {
-                el.child(div().flex_none().child(icon_action(
+                el.child(chrome::no_drag(icon_action(
                     ("pane-close", pane),
                     "icons/x.svg",
                     crate::i18n::t("pill.code.view.closePane"),
@@ -2199,6 +2222,7 @@ impl CodeView {
         let chat = key.as_ref().and_then(|k| self.chats.iter().find(|c| &c.key == k));
         let title: SharedString = chat.map_or_else(|| crate::i18n::t("pill.code.view.newConversation").into(), |c| c.title.clone().into());
         let header = div()
+            .relative()
             .h(px(HEAD_H))
             .flex_none()
             .flex()
@@ -2206,14 +2230,16 @@ impl CodeView {
             .overflow_hidden()
             .gap(px(10.))
             .pl(px(if ctx.fit == Fit::Wide { 22. } else { 14. }))
-            .child(chrome::movable(div().min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).text_color(muted()).child(title)))
-            .child(chrome::drag(HEAD_H))
+            .child(chrome::drag_backdrop(chrome::top_inset(t.gap)))
+            .child(div().min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).text_color(muted()).child(title))
+            .child(div().flex_1())
             // Se cierra al presionar: el panel se enfoca con ese mismo mouse down (en la captura)
             // y, al enfocarse, su encabezado pasa a ser el principal, así que el clic ya no
             // llegaba a esta «×».
             .child(
                 div()
                     .flex_none()
+                    .occlude()
                     .mr(px(if ctx.controls { 4. } else { 14. }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4476,16 +4502,18 @@ impl CodeView {
         // El ancho que dejó el usuario, el mismo para todas las pestañas.
         let Widths { right: width, right_max: max_w, .. } = self.widths.get();
         // Una sola tira con todas las pestañas (`panel.rs`); a su lado, lo propio de la que
-        // está a la vista y cerrar el panel. La tira llena el ancho (su línea de abajo llega
-        // hasta los botones): la ventana se mueve desde la cabecera del chat.
+        // está a la vista y cerrar el panel. Los huecos libres de esta cabecera también
+        // mueven la ventana (`drag_backdrop`).
         let strip = self.panel_strip(cx);
         let header = div()
+            .relative()
             .h(px(HEAD_H))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(6.))
             .pl(px(4.))
+            .child(chrome::drag_backdrop(chrome::top_inset(t().gap)))
             .child(strip)
             .when(side == Some(Side::Diff) && self.doc.as_ref().is_some_and(|d| d.diff.is_some()), |el| {
                 // «Abrir» (la referencia): del diff al archivo en el editor.
@@ -4494,33 +4522,34 @@ impl CodeView {
                         view.open_file(doc.path, cx);
                     }
                 });
-                if expressive() {
-                    el.child(gpui_m3::Button::new("doc-toggle", crate::i18n::t("pill.code.view.open")).icon("pen").outlined().size(gpui_m3::ButtonSize::Small).on_click(open))
+                let button = if expressive() {
+                    gpui_m3::Button::new("doc-toggle", crate::i18n::t("pill.code.view.open")).icon("pen").outlined().size(gpui_m3::ButtonSize::Small).on_click(open).into_any_element()
                 } else {
-                    el.child(chip("doc-toggle", crate::i18n::t("pill.code.view.open"), false).on_click(open))
-                }
+                    chip("doc-toggle", crate::i18n::t("pill.code.view.open"), false).on_click(open).into_any_element()
+                };
+                el.child(chrome::no_drag(button))
             })
             .when(side == Some(Side::Changes), |el| {
                 // Mientras se actualiza, el indicador de carga en lugar del botón.
                 if self.refreshing {
                     el.child(div().size(px(28.)).flex().items_center().justify_center().child(super::spinners::slot(20.)))
                 } else {
-                    el.child(icon_action(
+                    el.child(chrome::no_drag(icon_action(
                         "changes-refresh",
                         "icons/rotate-cw.svg",
                         crate::i18n::t("pill.code.view.refresh"),
                         cx.listener(|view, _: &ClickEvent, _, cx| view.refresh_changes_now(cx)),
-                    ))
+                    )))
                 }
             })
-            .when(side == Some(Side::Term), |el| el.child(self.terminals.update(cx, |terminals, cx| terminals.tools(cx))))
+            .when(side == Some(Side::Term), |el| el.child(chrome::no_drag(self.terminals.update(cx, |terminals, cx| terminals.tools(cx)))))
             // Cerrar el panel no cierra ninguna pestaña ni mata las consolas.
-            .child(icon_action(
+            .child(chrome::no_drag(icon_action(
                 "side-close",
                 "icons/x.svg",
                 crate::i18n::t("pill.code.view.closePanel"),
                 cx.listener(|view, _: &ClickEvent, _, cx| view.set_side(None, cx)),
-            ))
+            )))
             .child(controls_divider())
             .child(chrome::controls_colored(maximized, HEAD_H, fg(), hover_bg()));
         let body = match side {

@@ -22,7 +22,7 @@ const ICON_PNG: &[u8] = include_bytes!("../../assets/atic.png");
 const LOGO_PX: u32 = 48;
 /// Los primeros píxeles de arriba no son zona de arrastre: ahí se agarra el
 /// borde para cambiar el alto de la ventana.
-const TOP_EDGE: f32 = 5.0;
+pub const TOP_EDGE: f32 = 5.0;
 /// Ancho de cada botón de ventana, el de Windows 11.
 const CONTROL_W: f32 = 46.0;
 
@@ -97,6 +97,40 @@ pub fn logo(size: f32) -> impl IntoElement {
 /// Tapada por este elemento, la raíz ni se entera.
 pub fn drag(height: f32) -> Div {
     movable(div().flex_1().mt(px(TOP_EDGE)).h(px(height - TOP_EDGE))).occlude()
+}
+
+/// Píxeles a dejar libres arriba en Windows dentro de una barra que empieza a
+/// `offset_y` px del borde superior de la ventana (`0` si ya está por debajo de
+/// `TOP_EDGE`, p. ej. con paneles flotantes `gap = 8`).
+pub fn top_inset(offset_y: f32) -> f32 {
+    (TOP_EDGE - offset_y).max(0.0)
+}
+
+/// Capa de arrastre detrás de toda una barra superior: cubre cada píxel libre
+/// (rellenos, huecos y el espacio arriba/abajo de los botones).
+///
+/// Va como **hermana** (antes) de los controles de la barra; cada botón encima
+/// va envuelto con [`no_drag`] (`.occlude()`) para cortar el `hit_test` antes
+/// de llegar a `WindowControlArea::Drag` en Windows y evitar `mac_titlebar` en macOS.
+///
+/// `edge_left` / `edge_right`: en Windows deja `TOP_EDGE` px libres en ese borde
+/// exterior para que siga funcionando el redimensionado lateral de la ventana.
+pub fn drag_backdrop_inset(top_inset: f32, edge_left: bool, edge_right: bool) -> Div {
+    let top = if cfg!(windows) { top_inset.max(0.0) } else { 0.0 };
+    let left = if cfg!(windows) && edge_left { TOP_EDGE } else { 0.0 };
+    let right = if cfg!(windows) && edge_right { TOP_EDGE } else { 0.0 };
+    movable(div().absolute().top(px(top)).left(px(left)).right(px(right)).bottom_0()).occlude()
+}
+
+/// Atajo de [`drag_backdrop_inset`] para barras interiores (sin borde exterior lateral).
+pub fn drag_backdrop(top_inset: f32) -> Div {
+    drag_backdrop_inset(top_inset, false, false)
+}
+
+/// Envuelve un control interactivo encima de [`drag_backdrop`] para que reciba
+/// clics y hover sin activar el arrastre de la ventana.
+pub fn no_drag(el: impl IntoElement) -> Div {
+    div().flex_none().occlude().child(el)
 }
 
 /// Lo que hace de barra de título: el espacio libre de `drag` y también lo
@@ -342,4 +376,16 @@ pub fn set_system_corners(window: &Window, round: bool) {
 
 #[cfg(not(windows))]
 pub fn set_system_corners(_: &Window, _: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_inset_respeta_borde_superior_en_ventanas_pegadas_y_flotantes() {
+        assert_eq!(top_inset(0.0), TOP_EDGE);
+        assert_eq!(top_inset(3.0), 2.0);
+        assert_eq!(top_inset(8.0), 0.0);
+    }
+}
 

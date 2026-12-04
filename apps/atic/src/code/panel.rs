@@ -323,7 +323,7 @@ impl CodeView {
         if let Some(buttons) = new_buttons {
             strip = strip.trailing(buttons);
         }
-        div().flex_1().min_w(px(0.)).child(strip).children(agent_menu).into_any_element()
+        div().flex_1().min_w(px(0.)).occlude().child(strip).children(agent_menu).into_any_element()
     }
 }
 

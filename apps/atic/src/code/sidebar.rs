@@ -266,23 +266,29 @@ impl CodeView {
             return self.rail(cx);
         }
         let top = div()
+            .relative()
             .h(px(TOP_H))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(2.))
             .px(px(10.))
-            .child(crate::kit::chrome::lights())
-            .child(crate::kit::chrome::drag(TOP_H))
-            .child(IconButton::new("side-search", "search").size(px(32.)).tooltip(crate::keymap::hint(crate::i18n::t("pill.code.sidebar.commandsTip"))).on_click(cx.listener(
-                |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
-            )))
-            .child(IconButton::new("side-hide", "panel-left").size(px(32.)).tooltip(crate::keymap::hint(crate::i18n::t("pill.code.sidebar.sidebarTip"))).on_click(cx.listener(
-                |view, _: &ClickEvent, _, cx| {
-                    view.sidebar_open = false;
-                    cx.notify();
-                },
-            )));
+            .child(crate::kit::chrome::drag_backdrop_inset(crate::kit::chrome::top_inset(super::style::t().gap), true, false))
+            .child(div().flex_none().w(px(crate::kit::chrome::LIGHTS_W)).h_full())
+            .child(div().flex_1())
+            .child(crate::kit::chrome::no_drag(
+                IconButton::new("side-search", "search").size(px(32.)).tooltip(crate::keymap::hint(crate::i18n::t("pill.code.sidebar.commandsTip"))).on_click(cx.listener(
+                    |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
+                )),
+            ))
+            .child(crate::kit::chrome::no_drag(
+                IconButton::new("side-hide", "panel-left").size(px(32.)).tooltip(crate::keymap::hint(crate::i18n::t("pill.code.sidebar.sidebarTip"))).on_click(cx.listener(
+                    |view, _: &ClickEvent, _, cx| {
+                        view.sidebar_open = false;
+                        cx.notify();
+                    },
+                )),
+            ));
         let on_new = cx.listener(|view, _: &ClickEvent, window, cx| view.new_conversation(window, cx));
         // Sin proyecto activo, la «Nueva conversación» ofrece dónde empezar; sin
         // ningún proveedor listo, el chat nuevo lo avisa con un botón a Agentes.
@@ -2013,7 +2019,7 @@ impl CodeView {
             .items_center()
             .gap(px(4.))
             .pb(px(8.))
-            .child(div().h(px(crate::kit::chrome::RAIL_TOP)).w_full().child(crate::kit::chrome::drag(crate::kit::chrome::RAIL_TOP)))
+            .child(div().relative().h(px(crate::kit::chrome::RAIL_TOP)).w_full().child(crate::kit::chrome::drag_backdrop_inset(crate::kit::chrome::top_inset(super::style::t().gap), true, false)))
             .child(IconButton::new("rail-menu", "panel-left").size(px(40.)).tooltip(crate::keymap::hint(crate::i18n::t("pill.code.sidebar.sidebarTip"))).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
                     view.sidebar_open = true;
@@ -2039,7 +2045,7 @@ impl CodeView {
             .child(RailItem::new("rail-search", "search", crate::i18n::t("pill.code.sidebar.search")).selected(self.palette_open).on_click(cx.listener(
                 |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
             )))
-            .child(div().flex_1().w_full().child(crate::kit::chrome::drag(200.)))
+            .child(div().relative().flex_1().w_full().child(crate::kit::chrome::drag_backdrop_inset(0.0, true, false)))
             .child(crate::coach::help_button(&super::view::GUIDE, px(40.)))
             .child(IconButton::new("rail-style", "palette").size(px(40.)).tooltip(crate::i18n::t("pill.code.sidebar.appearance")).on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
                 view.toggle_style_menu(event.position(), cx);
@@ -3029,7 +3035,7 @@ impl CodeView {
         let Some(chat) = self.active_chat() else {
             return;
         };
-        let Some(session_id) = chat.session_id.clone() else {
+        let Some(session_id) = chat.listed_session().map(str::to_string) else {
             return;
         };
         let target = SessionRef { workspace: chat.workspace, session_id, title: chat.title.clone() };
