@@ -50,9 +50,6 @@ const USER_AGENT: &str = "antigravity/1.1.23 windows/amd64";
 /// Con este UA la summary trae los dos grupos (Gemini y Claude+GPT); con el
 /// de arriba omite el grupo Gemini. Confirmado el 30-nov-2026.
 const SUMMARY_USER_AGENT: &str = "antigravity/cli/1.5.8";
-/// Entrada del Credential Manager donde `agy` guarda su OAuth.
-#[cfg(windows)]
-const CRED_TARGET: &str = "gemini:antigravity";
 /// Skew antes de considerar el access token vencido.
 const EXPIRY_SKEW_MS: i64 = 60_000;
 
@@ -568,14 +565,13 @@ fn read_credential_raw_for(account: Option<&str>) -> Option<String> {
     }
 }
 
-/// El blob guardado de una cuenta de agy (`atic:agy:<id>`). En Windows, TODO:
-/// CredReadW del target guardado (ver `os_keychain::delete_generic_password`).
+/// El blob guardado de una cuenta de agy (`atic:agy:<id>`).
 fn read_saved_credential_raw(id: &str) -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         super::os_keychain::generic_password("atic-agy", &crate::code::accounts::agy_saved_item(id))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = id;
         None
@@ -583,40 +579,7 @@ fn read_saved_credential_raw(id: &str) -> Option<String> {
 }
 
 /// El blob de la credencial `gemini:antigravity`, como texto crudo.
-#[cfg(windows)]
-fn read_credential_raw() -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Security::Credentials::{
-        CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
-    };
-
-    let target: Vec<u16> = OsStr::new(CRED_TARGET)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) == 0 || cred.is_null() {
-            return None;
-        }
-        let blob = {
-            let c = &*cred;
-            if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
-                None
-            } else {
-                let bytes =
-                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-                String::from_utf8(bytes.to_vec()).ok()
-            }
-        };
-        CredFree(cred as *mut _);
-        blob
-    }
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_credential_raw() -> Option<String> {
     super::os_keychain::generic_password(
         super::os_keychain::AGY_KEYCHAIN_SERVICE,
@@ -630,7 +593,7 @@ fn read_credential_raw() -> Option<String> {
 }
 
 fn write_credential_raw(secret: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         super::os_keychain::set_generic_password(
             super::os_keychain::AGY_KEYCHAIN_SERVICE,
@@ -638,7 +601,7 @@ fn write_credential_raw(secret: &str) -> Result<(), String> {
             secret,
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = secret;
         Ok(())
