@@ -44,7 +44,7 @@ import { open as openFile } from "node:fs/promises";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { homedir, userInfo } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
 // `let`: la pill lo pone al día con `setPath` si Claude Code se instala con este proceso vivo.
 let CLAUDE = process.env.ATIC_CLAUDE_PATH || undefined;
@@ -65,13 +65,35 @@ function setPath({ path, claude } = {}) {
   return { ok: true };
 }
 
+// `CLAUDE_CONFIG_DIR` tal como llegó al arrancar: `withConfigDir` lo cambia por un
+// rato y lo que se lanza mientras tanto no debe heredar el cambio.
+const STARTUP_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR;
+
+// El entorno para lanzar un proceso: el de este, pero con `CLAUDE_CONFIG_DIR` como
+// al arrancar. Si un chat se relanzaba justo mientras se listaba el historial,
+// heredaba la carpeta de la cuenta; con la variable puesta (aunque sea `~/.claude`)
+// Claude Code busca su sesión en otra entrada del llavero y arrancaba «Not logged in».
+export function launchEnv(extra = {}) {
+  const env = { ...process.env };
+  if (STARTUP_CONFIG_DIR === undefined) delete env.CLAUDE_CONFIG_DIR;
+  else env.CLAUDE_CONFIG_DIR = STARTUP_CONFIG_DIR;
+  return { ...env, ...extra };
+}
+
+// La carpeta de siempre (`~/.claude`, sin `CLAUDE_CONFIG_DIR` al arrancar) no
+// necesita tocar el env: el SDK ya lee de ahí.
+function isDefaultConfigDir(dir) {
+  return STARTUP_CONFIG_DIR === undefined && resolvePath(dir) === resolvePath(join(homedir(), ".claude"));
+}
+
 // Corre `fn` con `CLAUDE_CONFIG_DIR` apuntando a la carpeta de la cuenta (`dir`)
 // y lo devuelve como estaba. El SDK lee la carpeta del proceso, así que sin esto
 // el listado y la lectura siempre saldrían de la cuenta de siempre. En serie
 // (candado): dos llamadas con distinta cuenta a la vez pisarían el env global.
+// Lo que se lance entretanto usa `launchEnv`, que no ve este cambio.
 let configDirLock = Promise.resolve();
 export function withConfigDir(dir, fn) {
-  if (typeof dir !== "string" || !dir) return fn();
+  if (typeof dir !== "string" || !dir || isDefaultConfigDir(dir)) return fn();
   const run = configDirLock.then(async () => {
     const key = "CLAUDE_CONFIG_DIR";
     const prev = process.env[key];
@@ -336,7 +358,7 @@ function startSession(params, ctx) {
     cwd,
     pathToClaudeCodeExecutable: CLAUDE,
     // Sin esto el SDK anota la sesión como `sdk-ts` y el `/resume` de Claude Code la esconde.
-    env: { ...process.env, CLAUDE_CODE_ENTRYPOINT: "atic-code" },
+    env: launchEnv({ CLAUDE_CODE_ENTRYPOINT: "atic-code" }),
     includePartialMessages: true,
     enableFileCheckpointing: true,
     // Lo que el usuario probablemente escriba después: llega tras el resultado de cada turno y
@@ -400,7 +422,7 @@ function startSession(params, ctx) {
     key,
     cwd,
     // La carpeta de la cuenta (de `params.env.CLAUDE_CONFIG_DIR`): sus archivos viven ahí.
-    configDir: params.env && typeof params.env.CLAUDE_CONFIG_DIR === "string" ? params.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR || null),
+    configDir: params.env && typeof params.env.CLAUDE_CONFIG_DIR === "string" ? params.env.CLAUDE_CONFIG_DIR : (STARTUP_CONFIG_DIR || null),
     q,
     input,
     buffer,
@@ -1062,7 +1084,7 @@ let updating = null;
 function claudeUpdate() {
   // Un solo `claude update` a la vez: si ya hay uno en curso se espera ese mismo.
   updating ??= new Promise((resolve) => {
-    const p = spawn(claudeBin(), ["update"], { env: process.env });
+    const p = spawn(claudeBin(), ["update"], { env: launchEnv() });
     const chunk = (d) => emit("claudeUpdate", null, { text: String(d) });
     p.stdout.on("data", chunk);
     p.stderr.on("data", chunk);
@@ -1242,7 +1264,7 @@ function procSpawn({ key, program, args, cwd, meta, tag, path, env }, ctx) {
       if (cwd) mkdirSync(cwd, { recursive: true });
       child = spawn(program, argv, {
         cwd: cwd || undefined,
-        env: { ...process.env, ...extraEnv(env) },
+        env: launchEnv(extraEnv(env)),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         // En Unix, su propio grupo: así se mata con sus hijos.
