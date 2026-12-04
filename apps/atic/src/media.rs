@@ -49,6 +49,8 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// El disco, si la app lo informa (para elegir la letra de esa edición).
+    pub album: String,
     /// La app que reproduce (su AppUserModelID, para el nombre).
     pub source: String,
     pub playing: bool,
@@ -512,6 +514,7 @@ impl Media {
                         key,
                         title: t.title.clone(),
                         artist: t.artist.clone(),
+                        album: t.album.clone(),
                         duration: t.position.map(|(_, end)| end),
                     });
                 }
@@ -1546,6 +1549,7 @@ mod imp {
         let props = wait(session.TryGetMediaPropertiesAsync())?;
         let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
         let artist = props.Artist().map(|a| a.to_string()).unwrap_or_default();
+        let album = props.AlbumTitle().map(|a| a.to_string()).unwrap_or_default();
         if title.is_empty() {
             return Some((None, None));
         }
@@ -1582,6 +1586,7 @@ mod imp {
             id,
             title,
             artist,
+            album,
             source,
             playing,
             position,
@@ -1773,6 +1778,27 @@ mod itunes {
         (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
     }
 
+    /// Como [`fetch`], pero con el código HTTP (para los servicios que dicen
+    /// «no lo tengo» con un 404) y un plazo propio, en segundos. `None` si no
+    /// hubo respuesta.
+    pub(super) fn fetch_status(url: &str, max_time: u32) -> Option<(u16, Vec<u8>)> {
+        let mut cmd = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+        let max_time = max_time.to_string();
+        cmd.args(["-sSL", "--max-time", &max_time, "-A", "Atic-pill-gpui", "-w", "%{http_code}", url]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut out = cmd.output().ok()?.stdout;
+        // `-w` deja el código (tres cifras) al final del cuerpo.
+        let code_at = out.len().checked_sub(3)?;
+        let code: u16 = std::str::from_utf8(&out[code_at..]).ok()?.parse().ok()?;
+        out.truncate(code_at);
+        (code != 0).then_some((code, out))
+    }
+
     pub(super) fn encode(text: &str) -> String {
         text.bytes()
             .map(|b| match b {
@@ -1920,7 +1946,7 @@ function read(lastKey) {
     if (data) art = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
   }
   return {
-    playing: !!R.localIsPlaying, title: title, artist: txt('Artist'), app: app, bundle: bundle,
+    playing: !!R.localIsPlaying, title: title, artist: txt('Artist'), album: txt('Album'), app: app, bundle: bundle,
     duration: num('Duration'), elapsed: num('ElapsedTime'), rate: num('PlaybackRate'),
     stamp: stamp ? stamp.timeIntervalSince1970 : null, key: key, art: art,
   };
@@ -1960,6 +1986,7 @@ function run() {
         playing: bool,
         title: String,
         artist: String,
+        album: String,
         app: String,
         bundle: String,
         duration: Option<f64>,
@@ -1994,6 +2021,7 @@ function run() {
             id: id.clone(),
             title: raw.title.clone(),
             artist: raw.artist.clone(),
+            album: raw.album.clone(),
             source: if raw.app.is_empty() { id } else { raw.bundle.clone() },
             playing: raw.playing,
             position,
@@ -2581,12 +2609,14 @@ fn white(alpha: f32) -> Hsla {
 }
 
 /// La ventana de canto del verso `index` (dónde parte y dónde termina su
-/// barrido), `None` si está vacío. La tasa la mide la canción de sus propios
-/// versos; la línea siguiente recorta la ventana y sin ella vale lo estimado
-/// (o los tiempos por palabra).
+/// barrido), `None` si está vacío o no trae tiempos por palabra. El último
+/// ataque, con lo que dura cantarlo a la tasa de la canción, marca el fin;
+/// la línea siguiente recorta la ventana.
 pub(crate) fn wave_window(lines: &[lyrics::Line], index: usize) -> Option<(f32, f32)> {
     let line = lines.get(index)?;
-    if line.text.trim().is_empty() {
+    // La ola avanza solo con tiempos reales por palabra (como en el
+    // celular): sin ellos el verso se pinta entero al llegar su tiempo.
+    if !lyrics::has_word_timing(line) {
         return None;
     }
     let limit = lines.iter().map(|line| line.at).find(|&at| at > line.at).unwrap_or(f32::INFINITY);
