@@ -1,5 +1,5 @@
-// Copiado de `apps/desktop/src-tauri/src/agents/claude_usage.rs` (Atic) sin cambios de
-// lógica: solo las rutas entre módulos. Si Atic lo cambia, copiar de nuevo.
+// Basado en `apps/desktop/src-tauri/src/agents/claude_usage.rs` (Atic): solo
+// cambian las rutas entre módulos y que acá no se renuevan credenciales.
 
 //! Uso / cupos de la cuenta Claude (suscripción Pro/Max).
 //!
@@ -8,29 +8,24 @@
 //! (`GET /api/oauth/usage`) con el token de `~/.claude/.credentials.json`
 //! o, en macOS, el llavero `Claude Code-credentials`.
 //!
-//! Si el access token está vencido o la API responde 401, se refresca una vez
-//! (client_id público de Claude Code) y se escribe el token rotado de vuelta
-//! preservando el resto del JSON — Claude Code comparte ese archivo o llavero.
+//! Atic no renueva ni escribe esas credenciales: el refresh token lo rota
+//! Claude Code y, si Atic lo canjeara, los chats abiertos quedarían «Not
+//! logged in». Si el access token venció, se pide volver a iniciar sesión.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::skills::config_dir;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const TOKEN_URL_PRIMARY: &str = "https://platform.claude.com/v1/oauth/token";
-const TOKEN_URL_LEGACY: &str = "https://console.anthropic.com/v1/oauth/token";
 const FALLBACK_CLI_VERSION: &str = "2.1.223";
-/// Skew antes de considerar el access token vencido.
-const EXPIRY_SKEW_MS: i64 = 60_000;
 /// Evita golpear la API en cada tick del poll del modal (~10–15 s).
 const CACHE_TTL: Duration = Duration::from_secs(12);
 
@@ -146,22 +141,16 @@ fn fetch_account_usage_uncached_in(dir: Option<&Path>) -> Result<ClaudeAccountUs
         .map_err(|e| crate::i18n::tf("pill.quota.claude.httpClient", &[("e", &e)]))?;
 
     let store = cred_store_in(dir);
-    let (mut token, plan) = load_access_token(&client, store.as_ref())?;
+    let (token, plan) = load_access_token(store.as_ref())?;
 
     match call_usage(&client, &token) {
         Ok(mut usage) => {
             usage.plan = plan.or(usage.plan);
             Ok(usage)
         }
-        Err(UsageErr::Unauthorized) => {
-            let store = store.ok_or_else(|| {
-                crate::i18n::t("pill.quota.claude.noOauthOpen").to_string()
-            })?;
-            token = refresh_and_persist(&client, &store)?;
-            let mut usage = call_usage(&client, &token).map_err(|e| e.to_string())?;
-            usage.plan = plan.or(usage.plan);
-            Ok(usage)
-        }
+        // No se renueva: el refresh token es de Claude Code y rotarlo dejaría
+        // inválidos los chats que ya están abiertos.
+        Err(err @ UsageErr::Unauthorized) => Err(err.to_string()),
         Err(UsageErr::Other(msg)) => Err(msg),
     }
 }
@@ -379,24 +368,6 @@ impl ClaudeStore {
             .ok_or_else(|| crate::i18n::t("pill.quota.claude.noKeychainCreds").to_string()),
         }
     }
-
-    fn write_json(&self, root: &Value) -> Result<(), String> {
-        match self {
-            Self::File(path) => atomic_write_json(path, root),
-            Self::Keychain { service, account } => {
-                let body = serde_json::to_string(root)
-                    .map_err(|e| crate::i18n::tf("pill.quota.claude.credsSerialize", &[("e", &e)]))?;
-                super::os_keychain::set_generic_password(service, account, &body)
-            }
-        }
-    }
-
-    fn mtime(&self) -> Option<SystemTime> {
-        match self {
-            Self::File(path) => fs::metadata(path).and_then(|m| m.modified()).ok(),
-            Self::Keychain { .. } => None,
-        }
-    }
 }
 
 /// ¿Hay sesión OAuth de Claude? Archivo (Windows) o llavero (macOS).
@@ -436,10 +407,7 @@ fn cred_store_in(dir: Option<&Path>) -> Option<ClaudeStore> {
         .map(|_| ClaudeStore::Keychain { service: super::os_keychain::CLAUDE_KEYCHAIN_SERVICE.to_string(), account })
 }
 
-fn load_access_token(
-    client: &reqwest::blocking::Client,
-    store: Option<&ClaudeStore>,
-) -> Result<(String, Option<String>), String> {
+fn load_access_token(store: Option<&ClaudeStore>) -> Result<(String, Option<String>), String> {
     if let Ok(env_token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
         let t = env_token.trim().to_string();
         if !t.is_empty() {
@@ -487,26 +455,17 @@ fn load_access_token(
         .to_string();
 
     let expires_at = oauth.get("expiresAt").and_then(as_epoch_ms);
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let expiring = expires_at
-        .map(|e| e <= now_ms + EXPIRY_SKEW_MS)
-        .unwrap_or(false);
-
-    if expiring {
-        match refresh_and_persist(client, store) {
-            Ok(t) => return Ok((t, plan)),
-            Err(e) => {
-                // Si el refresh falla pero el token aún no venció del todo, seguir.
-                if expires_at.map(|e| e > now_ms).unwrap_or(false) {
-                    tracing::warn!("claude usage: refresh falló, se reusa el token: {e}");
-                } else {
-                    return Err(e);
-                }
-            }
-        }
+    if token_expired(expires_at, chrono::Utc::now().timestamp_millis()) {
+        return Err(crate::i18n::t("pill.quota.claude.sessionExpired").to_string());
     }
 
     Ok((access, plan))
+}
+
+/// ¿El access token ya venció? Sin `expiresAt` se asume vigente: Atic no
+/// renueva credenciales de Claude Code, solo las lee.
+fn token_expired(expires_at: Option<i64>, now_ms: i64) -> bool {
+    expires_at.is_some_and(|e| e <= now_ms)
 }
 
 fn as_epoch_ms(v: &Value) -> Option<i64> {
@@ -519,157 +478,6 @@ fn prettify_plan(raw: &str) -> String {
     raw.trim_start_matches("default_")
         .trim_start_matches("claude_")
         .replace('_', " ")
-}
-
-fn refresh_and_persist(
-    client: &reqwest::blocking::Client,
-    store: &ClaudeStore,
-) -> Result<String, String> {
-    let text = store.read()?;
-    let mut root: Value = serde_json::from_str(&text)
-        .map_err(|_| crate::i18n::t("pill.quota.claude.refreshUnreadable").to_string())?;
-    let oauth = root
-        .get("claudeAiOauth")
-        .cloned()
-        .ok_or_else(|| crate::i18n::t("pill.quota.claude.refreshNoOauth").to_string())?;
-    let refresh = oauth
-        .get("refreshToken")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::i18n::t("pill.quota.claude.noRefreshToken").to_string())?
-        .to_string();
-
-    let scopes: Vec<String> = oauth
-        .get("scopes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut body = json!({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh,
-        "client_id": CLIENT_ID,
-    });
-    if !scopes.is_empty() {
-        body["scope"] = json!(scopes.join(" "));
-    }
-
-    let mtime_before = store.mtime();
-
-    let mut last_err = String::from(crate::i18n::t("pill.quota.claude.refreshFailed"));
-    let mut parsed: Option<Value> = None;
-    for (i, url) in [TOKEN_URL_PRIMARY, TOKEN_URL_LEGACY].iter().enumerate() {
-        let resp = client
-            .post(*url)
-            .header(reqwest::header::USER_AGENT, user_agent())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .map_err(|e| crate::i18n::tf("pill.quota.claude.refreshOauth", &[("e", &e)]))?;
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if status.is_success() {
-            parsed = Some(
-                serde_json::from_str(&text)
-                    .map_err(|e| crate::i18n::tf("pill.quota.claude.refreshInvalid", &[("e", &e)]))?,
-            );
-            break;
-        }
-        let moved = status.as_u16() == 404 || status.as_u16() == 405;
-        last_err = crate::i18n::tf("pill.quota.claude.refreshStatus", &[("status", &status)]);
-        if moved && i + 1 < 2 {
-            continue;
-        }
-        if status.as_u16() == 400 || status.as_u16() == 401 {
-            return Err(crate::i18n::t("pill.quota.claude.sessionEnded").to_string());
-        }
-        return Err(last_err);
-    }
-
-    let resp = parsed.ok_or(last_err)?;
-    let access = resp
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| crate::i18n::t("pill.quota.claude.refreshNoToken").to_string())?
-        .to_string();
-    let expires_in = resp
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .unwrap_or(28_800);
-    let expires_ms = chrono::Utc::now().timestamp_millis() + expires_in * 1000;
-
-    // Si Claude Code rotó el archivo mientras pedíamos refresh, no pisar.
-    let mtime_after = store.mtime();
-    if mtime_changed(mtime_before, mtime_after) {
-        // Releer y usar el access token nuevo si ya está.
-        if let Ok((t, _)) = load_access_token_no_refresh(store) {
-            return Ok(t);
-        }
-        return Err(crate::i18n::t("pill.quota.claude.credsChanged").to_string());
-    }
-
-    let oauth_obj = root
-        .get_mut("claudeAiOauth")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| crate::i18n::t("pill.quota.claude.noOauthObject").to_string())?;
-    oauth_obj.insert("accessToken".into(), json!(access));
-    oauth_obj.insert("expiresAt".into(), json!(expires_ms));
-    if let Some(r) = resp.get("refresh_token").and_then(Value::as_str) {
-        if !r.is_empty() {
-            oauth_obj.insert("refreshToken".into(), json!(r));
-        }
-    }
-    if let Some(sc) = resp.get("scope").and_then(Value::as_str) {
-        let list: Vec<&str> = sc.split_whitespace().collect();
-        if !list.is_empty() {
-            oauth_obj.insert("scopes".into(), json!(list));
-        }
-    }
-
-    store.write_json(&root)?;
-    Ok(access)
-}
-
-fn load_access_token_no_refresh(store: &ClaudeStore) -> Result<(String, Option<String>), String> {
-    let text = store.read()?;
-    let root: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let oauth = root.get("claudeAiOauth").ok_or(crate::i18n::t("pill.quota.claude.noOauth"))?;
-    let access = oauth
-        .get("accessToken")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or(crate::i18n::t("pill.quota.claude.noToken"))?
-        .to_string();
-    Ok((access, None))
-}
-
-fn mtime_changed(before: Option<SystemTime>, after: Option<SystemTime>) -> bool {
-    match (before, after) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    }
-}
-
-fn atomic_write_json(path: &Path, value: &Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| crate::i18n::t("pill.quota.claude.noCredsDir").to_string())?;
-    let tmp = parent.join(format!(".credentials.{}.tmp", std::process::id()));
-    let body =
-        serde_json::to_string_pretty(value).map_err(|e| crate::i18n::tf("pill.quota.claude.credsSerialize", &[("e", &e)]))?;
-    fs::write(&tmp, body.as_bytes()).map_err(|e| crate::i18n::tf("pill.quota.claude.credsTemp", &[("e", &e)]))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        crate::i18n::tf("pill.quota.claude.credsUpdate", &[("e", &e)])
-    })?;
-    Ok(())
 }
 
 fn user_agent() -> String {
@@ -699,6 +507,17 @@ fn detect_claude_version() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Un token vencido no se usa ni se intenta renovar; uno vigente sí, y sin
+    /// `expiresAt` se asume vigente.
+    #[test]
+    fn un_token_vencido_no_se_usa() {
+        assert!(token_expired(Some(1_000), 1_000));
+        assert!(token_expired(Some(999), 1_000));
+        assert!(!token_expired(Some(1_001), 1_000));
+        assert!(!token_expired(None, 1_000));
+    }
 
     /// La API suma una ventana por modelo nuevo. Aparecen sin tocar nada.
     #[test]
