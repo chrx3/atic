@@ -1912,44 +1912,119 @@ mod imp {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
 
-    /// `read(lastKey)`: lo que suena, como objeto; la carátula solo si la
-    /// pista no es `lastKey`. La usan el lector y los controles.
+    /// `snapshot(lastKeys)`: lo que tiene cada app, como `{active, items}`.
+    /// `MRNowPlayingRequest` solo da la app que macOS considera actual, que
+    /// puede ser un video en pausa en el navegador mientras la música suena
+    /// en otra app; por eso se abre un `MRNowPlayingController` por app (sí
+    /// contesta a `osascript`). `active` es la actual de macOS, para desempatar.
+    /// La carátula de cada una viaja solo hasta que se manda (`lastKeys`, por
+    /// id). La usan el lector y los controles.
     const READ: &str = r#"
 ObjC.import('Foundation');
 ObjC.import('AppKit');
 $.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MediaRemote.framework/').load;
-function read(lastKey) {
-  const R = $.NSClassFromString('MRNowPlayingRequest');
-  if (!R) return { empty: true };
-  const item = R.localNowPlayingItem;
-  if (!item || item.isNil()) return { empty: true };
-  const info = item.nowPlayingInfo;
-  if (!info || info.isNil()) return { empty: true };
+const MR = (name) => $.NSClassFromString(name);
+const players = {};
+const names = {};
+function unwrap(v) { return v && !v.isNil() ? ObjC.unwrap(v) : ''; }
+function controller(pid, bundle) {
+  const client = MR('MRClient').alloc.initWithProcessIdentifierBundleIdentifier(pid, bundle);
+  const path = MR('MRPlayerPath').alloc.initWithOriginClientPlayer(MR('MROrigin').localOrigin, client, $());
+  const cfg = MR('MRNowPlayingControllerConfiguration').alloc.initWithDestination(MR('MRDestination').alloc.initWithPlayerPath(path));
+  cfg.requestPlaybackState = true;
+  cfg.requestPlaybackQueue = true;
+  const req = cfg.playbackQueueRequest;
+  if (req && !req.isNil()) {
+    req.artworkWidth = 600; req.artworkHeight = 600; req.hasArtworkWidth = true; req.hasArtworkHeight = true;
+    cfg.playbackQueueRequest = req;
+  }
+  const ctrl = MR('MRNowPlayingController').alloc.initWithConfiguration(cfg);
+  ctrl.beginLoadingUpdates;
+  return { bundle: bundle, ctrl: ctrl, made: Date.now() };
+}
+// El de esa app. Una app que no tenía medios al abrirlo queda con error
+// para siempre: se rehace cada 5 s por si empezó a sonar.
+function player(pid, bundle) {
+  const p = players[pid];
+  if (p && p.bundle === bundle) {
+    const resp = p.ctrl.response;
+    const err = p.ctrl.lastError;
+    if (!(err && !err.isNil() && (!resp || resp.isNil())) || Date.now() - p.made < 5000) return p;
+    p.ctrl.endLoadingUpdates;
+  }
+  return (players[pid] = controller(pid, bundle));
+}
+function appName(bundle) {
+  if (bundle in names) return names[bundle];
+  let name = '';
+  const url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(bundle);
+  if (url && !url.isNil()) name = unwrap($.NSFileManager.defaultManager.displayNameAtPath(url.path)).replace(/\.app$/, '');
+  return (names[bundle] = name);
+}
+// La app actual de macOS (puede ser un proceso de fondo, como las pestañas de Safari).
+function active() {
+  const path = MR('MRNowPlayingRequest').localNowPlayingPlayerPath;
+  if (!path || path.isNil() || path.client.isNil()) return null;
+  return { pid: Number(path.client.processIdentifier), bundle: unwrap(path.client.bundleIdentifier) };
+}
+function sync() {
+  const alive = {};
+  const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+  for (let i = 0; i < Number(apps.count); i++) {
+    const a = apps.objectAtIndex(i);
+    if (Number(a.activationPolicy) !== 0) continue;
+    const bundle = unwrap(a.bundleIdentifier);
+    if (bundle) alive[Number(a.processIdentifier)] = bundle;
+  }
+  const now = active();
+  if (now && now.pid > 0 && now.bundle) alive[now.pid] = now.bundle;
+  for (const pid in players) {
+    if (alive[pid] !== players[pid].bundle) { players[pid].ctrl.endLoadingUpdates; delete players[pid]; }
+  }
+  for (const pid in alive) player(Number(pid), alive[pid]);
+  return now;
+}
+function itemOf(pid, p, lastKeys, ids) {
+  const resp = p.ctrl.response;
+  if (!resp || resp.isNil()) return null;
+  const queue = resp.playbackQueue;
+  if (!queue || queue.isNil()) return null;
+  const items = queue.contentItems;
+  if (!items || items.isNil() || Number(items.count) === 0) return null;
+  const info = items.objectAtIndex(0).nowPlayingInfo;
+  if (!info || info.isNil()) return null;
   const get = (k) => { const v = info.objectForKey('kMRMediaRemoteNowPlayingInfo' + k); return v && !v.isNil() ? v : null; };
   const txt = (k) => { const v = get(k); return v ? ObjC.unwrap(v) : ''; };
   const num = (k) => { const v = get(k); return v ? Number(ObjC.unwrap(v)) : null; };
   const title = txt('Title');
-  if (!title) return { empty: true };
-  const path = R.localNowPlayingPlayerPath;
-  let bundle = '';
-  if (path && !path.isNil() && !path.client.isNil()) bundle = ObjC.unwrap(path.client.bundleIdentifier) || '';
-  let app = '';
-  if (bundle) {
-    const url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(bundle);
-    if (url && !url.isNil()) app = ObjC.unwrap($.NSFileManager.defaultManager.displayNameAtPath(url.path)).replace(/\.app$/, '');
+  if (!title) return null;
+  const bundle = p.bundle;
+  const id = ids[bundle] ? bundle + '#' + pid : bundle;
+  ids[bundle] = true;
+  const key = title + '|' + txt('Artist');
+  let art = '';
+  if (lastKeys[id] !== key) {
+    const data = get('ArtworkData');
+    if (data) { art = ObjC.unwrap(data.base64EncodedStringWithOptions(0)); lastKeys[id] = key; }
   }
   const stamp = get('Timestamp');
-  const key = bundle + ':' + title + '|' + txt('Artist');
-  let art = '';
-  if (key !== lastKey) {
-    const data = get('ArtworkData');
-    if (data) art = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
-  }
   return {
-    playing: !!R.localIsPlaying, title: title, artist: txt('Artist'), album: txt('Album'), app: app, bundle: bundle,
-    duration: num('Duration'), elapsed: num('ElapsedTime'), rate: num('PlaybackRate'),
+    id: id, pid: pid, playing: Number(resp.playbackState) === 1, title: title, artist: txt('Artist'), album: txt('Album'),
+    app: appName(bundle), bundle: bundle, duration: num('Duration'), elapsed: num('ElapsedTime'),
     stamp: stamp ? stamp.timeIntervalSince1970 : null, key: key, art: art,
   };
+}
+function snapshot(lastKeys) {
+  const now = sync();
+  const items = [];
+  const ids = {};
+  for (const pid in players) {
+    let item = null;
+    try { item = itemOf(Number(pid), players[pid], lastKeys, ids); } catch (e) {}
+    if (item) items.push(item);
+  }
+  const current = now ? items.find((i) => i.pid === now.pid) : null;
+  return { active: current ? current.id : '', items: items };
 }
 "#;
 
@@ -1957,32 +2032,43 @@ function read(lastKey) {
     const WATCH: &str = r#"
 function run() {
   const out = $.NSFileHandle.fileHandleWithStandardOutput;
-  let lastKey = '';
+  const lastKeys = {};
   let last = '';
   let quiet = 0;
   while (true) {
     let now;
-    try { now = read(lastKey); } catch (e) { now = { empty: true }; }
-    if (now.key) lastKey = now.key;
+    try { now = snapshot(lastKeys); } catch (e) { now = { active: '', items: [] }; }
     const line = JSON.stringify(now);
     // Sin cambios no se escribe, salvo un latido cada tanto: la pill sabe
     // que el lector sigue vivo y, si los controles dejaron otra cosa (ver
     // `REMOTE`), vuelve a lo que de verdad suena.
-    const plain = JSON.stringify(Object.assign({}, now, { art: '' }));
-    if (plain !== last || now.art || ++quiet >= 4) {
+    const plain = JSON.stringify(now.items.map((i) => Object.assign({}, i, { art: '' })));
+    const art = now.items.some((i) => i.art);
+    if (plain !== last || art || ++quiet >= 4) {
       last = plain;
       quiet = 0;
       out.writeData($(line + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
     }
-    delay(now.playing ? 0.5 : 1.0);
+    delay(now.items.some((i) => i.playing) ? 0.5 : 1.0);
   }
 }
 "#;
 
-    #[derive(serde::Deserialize, Default)]
+    /// Una línea del lector: lo que tiene cada app.
+    #[derive(serde::Deserialize, Default, Clone)]
+    #[serde(default)]
+    struct Snapshot {
+        /// La app actual de macOS (su `id`), si tiene pista.
+        active: String,
+        items: Vec<Raw>,
+    }
+
+    #[derive(serde::Deserialize, Default, Clone)]
     #[serde(default)]
     struct Raw {
-        empty: bool,
+        /// El bundle de la app, con `#pid` si hay dos de la misma.
+        id: String,
+        pid: i32,
         playing: bool,
         title: String,
         artist: String,
@@ -1998,7 +2084,7 @@ function run() {
 
     /// La línea del lector como pista, con la posición llevada a «ahora».
     fn track_of(raw: &Raw) -> Option<Track> {
-        if raw.empty || raw.title.is_empty() {
+        if raw.title.is_empty() {
             return None;
         }
         let duration = raw.duration.filter(|d| *d > 0.0);
@@ -2016,7 +2102,7 @@ function run() {
             }
             _ => None,
         };
-        let id = if raw.bundle.is_empty() { "mac".to_string() } else { raw.bundle.clone() };
+        let id = [&raw.id, &raw.bundle].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_else(|| "mac".into());
         Some(Track {
             id: id.clone(),
             title: raw.title.clone(),
@@ -2031,14 +2117,7 @@ function run() {
     }
 
     pub fn run(media: Media, rx: mpsc::Receiver<(Option<String>, Control)>) {
-        // La app que suena (su bundle), para los controles que van por AppleScript.
-        let source: Arc<Mutex<Option<String>>> = Arc::default();
-        let sink = Sink {
-            media: media.clone(),
-            art_tx: spawn_art(media.clone()),
-            source: source.clone(),
-            last_key: Arc::default(),
-        };
+        let sink = Sink { media: media.clone(), art_tx: spawn_art(media.clone()), seen: Arc::default() };
         {
             let sink = sink.clone();
             let _ = std::thread::Builder::new().name("medios-lector".into()).spawn(move || reader(sink));
@@ -2123,22 +2202,73 @@ function run() {
                 }
             });
         }
-        while let Ok((_, control)) = rx.recv() {
-            let bundle = source.lock().ok().and_then(|s| s.clone()).unwrap_or_default();
-            let playing = media.track.lock().ok().and_then(|t| t.as_ref().map(|t| t.playing)).unwrap_or(false);
-            // `control_on` ya movió la posición de la pista a donde va: un salto
-            // (±10 s) es ir a esa posición.
-            let position = media.track.lock().ok().and_then(|t| t.as_ref().and_then(|t| t.position)).map(|(at, _)| at);
+        while let Ok((id, control)) = rx.recv() {
+            if matches!(control, Control::Refresh) {
+                remote.sink.choose();
+                continue;
+            }
+            // Sin fuente conocida va a la actual de macOS.
+            let target = remote.sink.target(id.as_deref()).unwrap_or_default();
+            let track = match id {
+                Some(id) => media.others.lock().ok().and_then(|o| o.1.iter().find(|t| t.id == id).cloned()),
+                None => media.track.lock().ok().and_then(|t| t.clone()),
+            };
+            let playing = track.as_ref().is_some_and(|t| t.playing);
+            // `control_on` ya movió la posición de la principal a donde va: un
+            // salto (±10 s) es ir a esa posición.
+            let position = track.and_then(|t| t.position).map(|(at, _)| at);
             match control {
-                Control::Toggle => remote.send(Remote::Toggle, &bundle),
-                Control::Stop if playing => remote.send(Remote::Toggle, &bundle),
-                Control::Next => remote.send(Remote::Next, &bundle),
-                Control::Previous => remote.send(Remote::Previous, &bundle),
-                Control::Seek(to) => remote.send(Remote::Seek(to), &bundle),
-                Control::Jump(by) => remote.send(Remote::Seek(position.unwrap_or(by.max(0.0))), &bundle),
+                Control::Toggle => remote.send(Remote::Toggle, &target),
+                Control::Stop if playing => remote.send(Remote::Toggle, &target),
+                Control::Next => remote.send(Remote::Next, &target),
+                Control::Previous => remote.send(Remote::Previous, &target),
+                Control::Seek(to) => remote.send(Remote::Seek(to), &target),
+                Control::Jump(by) => remote.send(Remote::Seek(position.unwrap_or(by.max(0.0))), &target),
                 _ => {}
             }
         }
+    }
+
+    /// La app a la que va un control: su proceso y su bundle.
+    #[derive(Clone, Default)]
+    struct Target {
+        pid: i32,
+        bundle: String,
+    }
+
+    /// Lo que el `Sink` recuerda entre lecturas.
+    #[derive(Default)]
+    struct Seen {
+        /// La última lectura, para volver a elegir al cambiar de fuente.
+        last: Snapshot,
+        /// Desde cuándo suena cada fuente.
+        since: std::collections::HashMap<String, Instant>,
+        /// La carátula de cada fuente y de qué pista es.
+        art: std::collections::HashMap<String, (String, Option<Vec<u8>>)>,
+        /// La carátula que ya se mandó: la de la portada y las chicas.
+        sent: Option<(String, String)>,
+        sent_minis: std::collections::HashMap<String, String>,
+        /// La principal y a dónde van los controles de cada fuente.
+        primary: Option<String>,
+        targets: std::collections::HashMap<String, Target>,
+    }
+
+    /// La fuente principal: la última que empezó a sonar (o la elegida
+    /// después, `pin`); si nada suena, la actual de macOS.
+    fn pick(snapshot: &Snapshot, since: &mut std::collections::HashMap<String, Instant>, pin: Option<(String, Instant)>) -> Option<String> {
+        let now = Instant::now();
+        since.retain(|id, _| snapshot.items.iter().any(|r| &r.id == id && r.playing));
+        for raw in snapshot.items.iter().filter(|r| r.playing) {
+            since.entry(raw.id.clone()).or_insert(now);
+        }
+        // Con dos que empezaron juntas (al abrir), gana la actual de macOS.
+        let mut states: Vec<(String, Option<Instant>)> =
+            snapshot.items.iter().map(|r| (r.id.clone(), since.get(&r.id).copied())).collect();
+        states.sort_by_key(|(id, _)| *id != snapshot.active);
+        let pin = pin.filter(|(id, _)| snapshot.items.iter().any(|r| &r.id == id));
+        choose(&states, pin)
+            .or_else(|| (!snapshot.active.is_empty()).then(|| snapshot.active.clone()))
+            .or_else(|| snapshot.items.first().map(|r| r.id.clone()))
     }
 
     /// Lo que comparten el lector y los controles al recibir una lectura.
@@ -2146,40 +2276,75 @@ function run() {
     struct Sink {
         media: Media,
         art_tx: mpsc::Sender<ArtJob>,
-        source: Arc<Mutex<Option<String>>>,
-        /// La última pista cuya carátula se pidió.
-        last_key: Arc<Mutex<String>>,
+        seen: Arc<Mutex<Seen>>,
     }
 
     impl Sink {
-        fn take(&self, raw: &Raw) {
+        fn take(&self, snapshot: Snapshot) {
             use base64::Engine;
-            let track = track_of(raw);
-            if let Ok(mut slot) = self.source.lock() {
-                *slot = track.as_ref().map(|_| raw.bundle.clone());
-            }
-            if let Some(track) = &track {
-                let fresh = self.last_key.lock().is_ok_and(|mut last| {
-                    let fresh = *last != raw.key || !raw.art.is_empty();
-                    *last = raw.key.clone();
-                    fresh
-                });
-                if fresh {
-                    let bytes = (!raw.art.is_empty())
-                        .then(|| base64::engine::general_purpose::STANDARD.decode(&raw.art).ok())
-                        .flatten();
-                    let _ = self.art_tx.send(ArtJob::Thumb {
-                        key: track_key(track),
-                        title: track.title.clone(),
-                        artist: track.artist.clone(),
-                        bytes,
-                    });
+            if let Ok(mut seen) = self.seen.lock() {
+                for raw in snapshot.items.iter().filter(|r| !r.art.is_empty()) {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(&raw.art).ok();
+                    seen.art.insert(raw.id.clone(), (raw.key.clone(), bytes));
                 }
-                self.media.publish_others(vec![track.id.clone()], Vec::new());
-            } else {
-                self.media.publish_others(Vec::new(), Vec::new());
+                seen.last = snapshot;
             }
-            self.media.publish(track);
+            self.choose();
+        }
+
+        /// Elige la principal de la última lectura y la publica con las demás.
+        fn choose(&self) {
+            let Ok(mut seen) = self.seen.lock() else {
+                return;
+            };
+            let seen = &mut *seen;
+            let primary = pick(&seen.last, &mut seen.since, self.media.pinned());
+            seen.targets = seen.last.items.iter().map(|r| (r.id.clone(), Target { pid: r.pid, bundle: r.bundle.clone() })).collect();
+            seen.primary = primary.clone();
+            // Solo la carátula de esa pista: la de la anterior no le corresponde.
+            let art_of = |seen: &Seen, raw: &Raw| {
+                seen.art.get(&raw.id).filter(|(key, _)| *key == raw.key).and_then(|(_, bytes)| bytes.clone())
+            };
+            let mut main = None;
+            let mut others = Vec::new();
+            for raw in &seen.last.items {
+                let Some(track) = track_of(raw) else {
+                    continue;
+                };
+                let art = art_of(seen, raw);
+                // Se manda al cambiar de pista o al llegar su carátula.
+                let stamp = format!("{}\u{1}{}", raw.key, art.is_some());
+                if primary.as_ref() == Some(&raw.id) {
+                    let sent = (raw.id.clone(), stamp);
+                    if seen.sent.as_ref() != Some(&sent) {
+                        seen.sent = Some(sent);
+                        let _ = self.art_tx.send(ArtJob::Thumb {
+                            key: track_key(&track),
+                            title: track.title.clone(),
+                            artist: track.artist.clone(),
+                            bytes: art,
+                        });
+                    }
+                    main = Some(track);
+                } else {
+                    if seen.sent_minis.get(&raw.id) != Some(&stamp) {
+                        seen.sent_minis.insert(raw.id.clone(), stamp);
+                        let _ = self.art_tx.send(ArtJob::Mini { id: raw.id.clone(), bytes: art });
+                    }
+                    others.push(track);
+                }
+            }
+            seen.sent_minis.retain(|id, _| others.iter().any(|t| &t.id == id));
+            let order = seen.last.items.iter().map(|r| r.id.clone()).collect();
+            self.media.publish_others(order, others);
+            self.media.publish(main);
+        }
+
+        /// A dónde va un control para esa fuente (`None`: la principal).
+        fn target(&self, id: Option<&str>) -> Option<Target> {
+            let seen = self.seen.lock().ok()?;
+            let id = id.map(str::to_string).or_else(|| seen.primary.clone())?;
+            seen.targets.get(&id).cloned()
         }
     }
 
@@ -2207,8 +2372,8 @@ function run() {
                 let Ok(line) = line else {
                     break;
                 };
-                if let Ok(raw) = serde_json::from_str::<Raw>(&line) {
-                    sink.take(&raw);
+                if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&line) {
+                    sink.take(snapshot);
                 }
             }
             let _ = child.kill();
@@ -2270,23 +2435,24 @@ function run() {
     struct Controls {
         sink: Sink,
         child: Option<(std::process::Child, std::process::ChildStdin)>,
-        /// Las órdenes que esperan respuesta, en orden, con la app que sonaba.
-        pending: Arc<Mutex<std::collections::VecDeque<(Remote, String)>>>,
+        /// Las órdenes que esperan respuesta, en orden, con su app.
+        pending: Arc<Mutex<std::collections::VecDeque<(Remote, Target)>>>,
     }
 
     impl Controls {
         /// Manda el control por MediaRemote desde `osascript` (JXA, que sí
-        /// tiene permiso: ver `READ`): llega a quien suena, sea app o pestaña
-        /// del navegador, y mover la canción funciona en todos. Si MediaRemote
-        /// no contesta, las teclas multimedia o AppleScript de Spotify y Música.
-        fn send(&mut self, control: Remote, bundle: &str) {
+        /// tiene permiso: ver `READ`) a esa app, sea cual sea la actual de
+        /// macOS; mover la canción funciona en todas. Si MediaRemote no
+        /// contesta, las teclas multimedia o AppleScript de Spotify y Música.
+        fn send(&mut self, control: Remote, target: &Target) {
             use std::io::Write;
-            let line = match control {
-                Remote::Toggle => "toggle 0".to_string(),
-                Remote::Next => "next 0".to_string(),
-                Remote::Previous => "previous 0".to_string(),
-                Remote::Seek(to) => format!("seek {}", to.max(0.0)),
+            let (what, at) = match control {
+                Remote::Toggle => ("toggle", 0.0),
+                Remote::Next => ("next", 0.0),
+                Remote::Previous => ("previous", 0.0),
+                Remote::Seek(to) => ("seek", to.max(0.0)),
             };
+            let line = format!("{what} {at} {} {}", target.pid, target.bundle);
             // Si se cayó, se rearma una vez.
             for _ in 0..2 {
                 if self.child.is_none() {
@@ -2296,7 +2462,7 @@ function run() {
                     break;
                 };
                 if let Ok(mut pending) = self.pending.lock() {
-                    pending.push_back((control, bundle.to_string()));
+                    pending.push_back((control, target.clone()));
                 }
                 if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_ok() {
                     return;
@@ -2310,7 +2476,7 @@ function run() {
                 }
             }
             tracing::warn!("medios: sin osascript para los controles; respaldo");
-            fallback(control, bundle);
+            fallback(control, &target.bundle);
         }
 
         fn spawn(&self) -> Option<(std::process::Child, std::process::ChildStdin)> {
@@ -2335,24 +2501,24 @@ function run() {
                     };
                     if let Ok(Ack { ack }) = serde_json::from_str::<Ack>(&line) {
                         let next = pending.lock().ok().and_then(|mut p| p.pop_front());
-                        if let (false, Some((control, bundle))) = (ack, next) {
+                        if let (false, Some((control, target))) = (ack, next) {
                             tracing::warn!("medios: MediaRemote no tomó el control; respaldo");
-                            fallback(control, &bundle);
+                            fallback(control, &target.bundle);
                         }
-                    } else if let Ok(raw) = serde_json::from_str::<Raw>(&line) {
+                    } else if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&line) {
                         // Justo al cambiar de pista MediaRemote puede decir que
                         // no suena nada: eso lo decide el lector, que no lo
                         // repetiría (para él nada cambió) y el tab quedaría
                         // vacío hasta su próximo latido.
-                        if !raw.empty && !raw.title.is_empty() {
-                            sink.take(&raw);
+                        if !snapshot.items.is_empty() {
+                            sink.take(snapshot);
                         }
                     }
                 }
                 // Se cerró: lo que quedó sin respuesta va por el respaldo.
                 let left: Vec<_> = pending.lock().map(|mut p| p.drain(..).collect()).unwrap_or_default();
-                for (control, bundle) in left {
-                    fallback(control, &bundle);
+                for (control, target) in left {
+                    fallback(control, &target.bundle);
                 }
             });
             Some((child, stdin))
@@ -2385,9 +2551,10 @@ function run() {
     }
 
     /// Una orden por línea en stdin: qué (`toggle`, `next`, `previous`,
-    /// `seek`) y el segundo. Contesta `{"ack":…}` y, si la tomó, lee cada
-    /// 0,1 s hasta ver el cambio (o 1,5 s) y escribe cada lectura nueva.
-    /// `MRMediaRemoteSendCommand`: 2 alternar, 4 siguiente, 5 anterior.
+    /// `seek`), el segundo y la app (pid y bundle; pid 0 es la actual de
+    /// macOS). Contesta `{"ack":…}` y, si la tomó, lee cada 0,1 s hasta ver
+    /// el cambio (o 1,5 s) y escribe cada lectura nueva. Comandos de
+    /// MediaRemote: 2 alternar, 4 siguiente, 5 anterior, 24 ir al segundo.
     const REMOTE: &str = r#"
 ObjC.bindFunction('MRMediaRemoteSendCommand', ['bool', ['int', 'id']]);
 ObjC.bindFunction('MRMediaRemoteSetElapsedTime', ['void', ['double']]);
@@ -2395,11 +2562,11 @@ function run() {
   const input = $.NSFileHandle.fileHandleWithStandardInput;
   const out = $.NSFileHandle.fileHandleWithStandardOutput;
   const say = (o) => out.writeData($(JSON.stringify(o) + '\n').dataUsingEncoding($.NSUTF8StringEncoding));
-  const safe = (lastKey) => { try { return read(lastKey); } catch (e) { return { empty: true }; } };
-  const plain = (o) => JSON.stringify(Object.assign({}, o, { art: '', stamp: null, elapsed: null }));
-  const codes = { toggle: 2, next: 4, previous: 5 };
+  const lastKeys = {};
+  const safe = () => { try { return snapshot(lastKeys); } catch (e) { return { active: '', items: [] }; } };
+  const plain = (o) => JSON.stringify(o.items.map((i) => Object.assign({}, i, { art: '', stamp: null, elapsed: null })));
+  const codes = { toggle: 2, next: 4, previous: 5, seek: 24 };
   let pending = '';
-  let lastKey = '';
   while (true) {
     const data = input.availableData;
     // Sin datos: la pill se cerró.
@@ -2411,11 +2578,20 @@ function run() {
       const parts = line.trim().split(' ');
       const what = parts[0];
       if (!what) continue;
-      if (what !== 'seek' && !(what in codes)) { say({ ack: false }); continue; }
-      const before = safe(lastKey);
-      if (before.key) lastKey = before.key;
+      if (!(what in codes)) { say({ ack: false }); continue; }
+      const at = Number(parts[1]) || 0;
+      const pid = Number(parts[2]) || 0;
+      const bundle = parts.slice(3).join(' ');
+      const before = safe();
       let sent = true;
-      if (what === 'seek') $.MRMediaRemoteSetElapsedTime(Number(parts[1]));
+      if (pid > 0 && bundle) {
+        const fresh = !players[pid];
+        const p = player(pid, bundle);
+        // Recién abierto todavía no conoce la app.
+        if (fresh) delay(0.3);
+        const opts = what === 'seek' ? $.NSDictionary.dictionaryWithObjectForKey($(at), 'kMRMediaRemoteOptionPlaybackPosition') : $();
+        p.ctrl.sendCommandOptionsCompletion(codes[what], opts, $());
+      } else if (what === 'seek') $.MRMediaRemoteSetElapsedTime(at);
       else sent = !!$.MRMediaRemoteSendCommand(codes[what], $());
       say({ ack: sent });
       if (!sent) continue;
@@ -2424,8 +2600,7 @@ function run() {
       let seen = false;
       for (let i = 0; i < 15; i++) {
         delay(0.1);
-        const now = safe(lastKey);
-        if (now.key) lastKey = now.key;
+        const now = safe();
         const p = plain(now);
         if (p !== last) { last = p; say(now); seen = true; }
         else if (seen) break;
@@ -2463,14 +2638,53 @@ function run() {
         #[test]
         fn la_pista_de_mediaremote() {
             let raw: Raw = serde_json::from_str(
-                r#"{"playing":false,"title":"Luz","artist":"Marea","app":"Spotify","bundle":"com.spotify.client","duration":200,"elapsed":30,"stamp":1,"key":"k","art":""}"#,
+                r#"{"id":"com.spotify.client","pid":7,"playing":false,"title":"Luz","artist":"Marea","app":"Spotify","bundle":"com.spotify.client","duration":200,"elapsed":30,"stamp":1,"key":"k","art":""}"#,
             )
             .unwrap();
             let track = track_of(&raw).unwrap();
             assert_eq!(track.id, "com.spotify.client");
             assert_eq!(track.position, Some((30.0, 200.0)));
             assert_eq!(source_label(&track.source), "Spotify");
-            assert!(track_of(&serde_json::from_str::<Raw>(r#"{"empty":true}"#).unwrap()).is_none());
+            assert!(track_of(&Raw::default()).is_none());
+        }
+
+        fn item(id: &str, playing: bool) -> Raw {
+            Raw { id: id.into(), bundle: id.into(), title: "t".into(), playing, ..Default::default() }
+        }
+
+        #[test]
+        fn la_musica_que_suena_gana_al_video_en_pausa_del_navegador() {
+            let snapshot = Snapshot {
+                active: "app.zen-browser.zen".into(),
+                items: vec![item("app.zen-browser.zen", false), item("com.google.Chrome", true)],
+            };
+            let mut since = Default::default();
+            assert_eq!(pick(&snapshot, &mut since, None).as_deref(), Some("com.google.Chrome"));
+        }
+
+        #[test]
+        fn sin_nada_sonando_queda_la_actual_de_macos() {
+            let snapshot = Snapshot {
+                active: "com.spotify.client".into(),
+                items: vec![item("app.zen-browser.zen", false), item("com.spotify.client", false)],
+            };
+            let mut since = Default::default();
+            assert_eq!(pick(&snapshot, &mut since, None).as_deref(), Some("com.spotify.client"));
+        }
+
+        #[test]
+        fn con_dos_sonando_al_abrir_gana_la_actual_y_despues_la_ultima_que_empezo() {
+            let mut snapshot = Snapshot {
+                active: "com.spotify.client".into(),
+                items: vec![item("app.zen-browser.zen", true), item("com.spotify.client", true)],
+            };
+            let mut since = Default::default();
+            assert_eq!(pick(&snapshot, &mut since, None).as_deref(), Some("com.spotify.client"));
+            snapshot.items[0].playing = false;
+            pick(&snapshot, &mut since, None);
+            std::thread::sleep(Duration::from_millis(5));
+            snapshot.items[0].playing = true;
+            assert_eq!(pick(&snapshot, &mut since, None).as_deref(), Some("app.zen-browser.zen"));
         }
     }
 }
