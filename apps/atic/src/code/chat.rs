@@ -929,6 +929,26 @@ impl AcpConfig {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| option.current.clone())
     }
+
+    /// El id del modelo elegido en la sesión ACP, si hay opción de modelo con valor.
+    pub fn model_id(&self) -> Option<&str> {
+        self.options.iter().find(|o| o.category == "model").map(|o| o.current.as_str()).filter(|v| !v.is_empty())
+    }
+
+    /// El nombre legible de un modelo de esta sesión ACP (como el del chip de la barra).
+    pub fn model_display(&self, id: &str) -> String {
+        self.options
+            .iter()
+            .find(|o| o.category == "model")
+            .and_then(|o| o.choices.iter().find(|c| c.value == id))
+            .map(|c| super::acp::model_entry(&c.value, &c.name).0)
+            .unwrap_or_else(|| super::acp::model_entry(id, id).0)
+    }
+
+    /// El nivel de razonamiento elegido en la sesión ACP, si el agente ofrece esa opción.
+    pub fn effort_id(&self) -> Option<&str> {
+        self.options.iter().find(|o| o.category == "thought_level").map(|o| o.current.as_str())
+    }
 }
 
 /// Un mensaje escrito mientras el turno corre: sale tal cual cuando el turno termina,
@@ -1693,15 +1713,23 @@ impl Chat {
     /// Al enviar con otro modelo que el del último mensaje, deja la marca
     /// «Cambiado a X» y recuerda el nuevo (`noteModelForSend` de la referencia).
     pub fn note_model_for_send(&mut self, list: &[(String, String)], model: &str) {
+        if self.acp.is_some() {
+            if model.is_empty() {
+                return;
+            }
+            if !self.items.is_empty() && self.sent_model.as_deref().is_some_and(|sent| sent != model) {
+                self.items.push(Item::Model(self.acp_cfg.model_display(model)));
+            }
+            self.sent_model = Some(model.to_string());
+            return;
+        }
         if !self.items.is_empty() && self.sent_model.as_deref().is_some_and(|sent| !same_model(list, sent, model)) {
             self.items.push(Item::Model(model_name(list, model)));
         }
         self.sent_model = Some(model.to_string());
         // Lo enviado queda como el modelo de esta conversación: sin esto, seguiría el del
         // espacio y otro chat de la misma carpeta se lo cambiaría al elegir el suyo.
-        if self.acp.is_none() {
-            self.want_model.get_or_insert_with(|| model.to_string());
-        }
+        self.want_model.get_or_insert_with(|| model.to_string());
     }
 
     /// Lo mismo con el esfuerzo: si cambió desde el último mensaje, se suma a la
@@ -1709,7 +1737,8 @@ impl Chat {
     /// deja la suya («Cambiado a esfuerzo alto»). Va después de `note_model_for_send`.
     pub fn note_effort_for_send(&mut self, effort: &str) {
         if !self.items.is_empty() && self.sent_effort.as_deref().is_some_and(|sent| sent != effort) {
-            let word = tf("pill.code.chat.effortMark", &[("level", &super::config::effort_name(effort).to_lowercase())]);
+            let level = if self.acp.is_some() { super::acp::effort_name(effort) } else { super::config::effort_name(effort).to_string() };
+            let word = tf("pill.code.chat.effortMark", &[("level", &level.to_lowercase())]);
             // Una marca al final solo puede ser la de este envío: las demás quedan
             // antes de un mensaje del usuario.
             match self.items.last_mut() {
@@ -1723,10 +1752,41 @@ impl Chat {
         }
     }
 
+    /// Anota el modelo y el esfuerzo del turno que se envía (en Claude o en ACP),
+    /// poniendo la marca «Cambiado a …» si difieren del último turno enviado.
+    pub fn note_turn_model(&mut self, list: &[(String, String)], config: &ClaudeConfig) {
+        if self.acp.is_some() {
+            if let Some(model) = self.acp_cfg.model_id().map(str::to_string) {
+                self.note_model_for_send(list, &model);
+            }
+            if let Some(effort) = self.acp_cfg.effort_id().map(str::to_string) {
+                self.note_effort_for_send(&effort);
+            }
+        } else {
+            let model = self.chosen_model(config);
+            self.note_model_for_send(list, &model);
+            let effort = self.chosen_effort(config);
+            self.note_effort_for_send(&effort);
+        }
+    }
+
+    /// Fija el modelo y el esfuerzo enviados con los actuales de `acp_cfg` (al
+    /// retomar una sesión ACP viva, sin poner marca de cambio).
+    pub fn sync_sent_acp(&mut self) {
+        if self.acp.is_some() {
+            self.sent_model = self.acp_cfg.model_id().map(str::to_string);
+            self.sent_effort = self.acp_cfg.effort_id().map(str::to_string);
+        }
+    }
+
     /// Se eligió otro modelo con la conversación ya empezada: el nombre que
     /// usará el próximo mensaje (`pendingModel` de la referencia).
     pub fn pending_model(&self, list: &[(String, String)], config: &ClaudeConfig) -> Option<String> {
         let sent = self.sent_model.as_deref()?;
+        if self.acp.is_some() {
+            let chosen = self.acp_cfg.model_id()?;
+            return (!self.items.is_empty() && !self.busy && chosen != sent).then(|| self.acp_cfg.model_display(chosen));
+        }
         let chosen = self.chosen_model(config);
         (!self.items.is_empty() && !self.busy && !same_model(list, &chosen, sent)).then(|| model_name(list, &chosen))
     }
@@ -1970,6 +2030,8 @@ impl Chat {
         self.edited.clear();
         self.artifact = None;
         self.idle_compacted = false;
+        self.sent_model = None;
+        self.sent_effort = None;
         self.cleared = true;
     }
 
@@ -2166,7 +2228,17 @@ impl Chat {
             "suggestion" => {
                 self.suggestion = data.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
             }
-            "acp_config" => self.acp_cfg.read(data),
+            "acp_config" => {
+                self.acp_cfg.read(data);
+                if !self.items.is_empty() {
+                    if self.sent_model.is_none() {
+                        self.sent_model = self.acp_cfg.model_id().map(str::to_string);
+                    }
+                    if self.sent_effort.is_none() {
+                        self.sent_effort = self.acp_cfg.effort_id().map(str::to_string);
+                    }
+                }
+            }
             "acp_commands" => self.acp_cfg.read_commands(data.get("commands").unwrap_or(&Value::Null)),
             // El contexto de un agente ACP (`usage_update`), como el que Claude da al pedirlo.
             "acp_usage" => {
@@ -2944,6 +3016,62 @@ mod tests {
         chat.note_model_for_send(&list, "sonnet");
         chat.note_effort_for_send("max");
         assert!(matches!(chat.items.last(), Some(Item::Model(m)) if m.starts_with("Sonnet 4.5 · ")));
+    }
+
+    #[test]
+    fn la_marca_en_acp_usa_el_modelo_del_agente_y_no_el_de_claude() {
+        let list = models();
+        let config = ClaudeConfig { model: "sonnet".into(), effort: "high".into(), ..Default::default() };
+        let mut chat = chat();
+        chat.acp = Some("antigravity");
+        chat.apply(
+            "acp_config",
+            &json!({ "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-hydrogen",
+                    "options": [
+                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" },
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thinking",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "high", "name": "High" },
+                        { "value": "low", "name": "Low" }
+                    ]
+                }
+            ]}),
+        );
+        // Primer turno (o turno oculto tras migrar): fija el modelo ACP sin poner marca.
+        chat.note_turn_model(&list, &config);
+        assert!(chat.items.is_empty());
+        chat.push_user("hola", Vec::new());
+        chat.busy = false;
+        assert_eq!(chat.pending_model(&list, &config), None);
+        // Mismo modelo ACP aunque el espacio de Claude tenga Sonnet: sin marca ni pendiente.
+        chat.note_turn_model(&list, &config);
+        assert!(!chat.items.iter().any(|i| matches!(i, Item::Model(_))));
+        // Cambia a Gemini 4 Neon: pendiente y marca muestran el nombre ACP, no Sonnet.
+        chat.acp_cfg.set("model", "gemini-4-neon");
+        assert_eq!(chat.pending_model(&list, &config).as_deref(), Some("Gemini 4 Neon"));
+        chat.note_turn_model(&list, &config);
+        assert_eq!(chat.items.last(), Some(&Item::Model("Gemini 4 Neon".into())));
+        assert_eq!(chat.pending_model(&list, &config), None);
+        // Cambia solo el esfuerzo en ACP: marca propia, sin volver a Sonnet.
+        chat.push_user("otra", Vec::new());
+        chat.busy = false;
+        chat.acp_cfg.set("thought_level", "low");
+        chat.note_turn_model(&list, &config);
+        assert!(matches!(chat.items.last(), Some(Item::Model(m)) if !m.contains("Sonnet") && !m.contains("Gemini")));
     }
 
     #[test]

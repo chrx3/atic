@@ -4456,7 +4456,16 @@ impl CodeView {
     /// La línea de estado de la conversación visible (la referencia la muestra solo con una).
     fn status_text(&self) -> Option<String> {
         let chat = self.active_chat()?;
-        Some(super::status_line(&self.model_label(&self.chat_model()), chat.context, chat.total_cost, chat.last_duration_ms))
+        let model = match chat.acp {
+            Some(cli) => chat
+                .acp_cfg
+                .model_id()
+                .map(|id| chat.acp_cfg.model_display(id))
+                .or_else(|| super::acp::agent(cli).map(|a| a.name.to_string()))
+                .unwrap_or_default(),
+            None => self.model_label(&self.chat_model()),
+        };
+        Some(super::status_line(&model, chat.context, chat.total_cost, chat.last_duration_ms))
     }
 
     // --- Derecha: cambios, archivos y visor -----------------------------------------

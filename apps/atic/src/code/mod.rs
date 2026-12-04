@@ -2729,6 +2729,9 @@ impl CodeView {
             }
             chat.acp = Some(cli);
             chat.acp_session = adopted.session_id.or_else(|| tag.get("acpSession").and_then(Value::as_str).map(str::to_string)).or(chat.acp_session.take());
+            if !chat.items.is_empty() {
+                chat.sync_sent_acp();
+            }
             chat.live = true;
             chat.starting = false;
             chat.busy = busy;
@@ -3720,6 +3723,9 @@ impl CodeView {
             let Some(chat) = view.chats.iter_mut().find(|c| c.key == settings_key) else {
                 return;
             };
+            if chat.acp.is_some() {
+                return;
+            }
             chat.want_model = Some(model.to_string());
             if let Some(effort) = last.get("effort").and_then(Value::as_str).filter(|e| !e.is_empty()) {
                 chat.want_effort = Some(effort.to_string());
@@ -4541,10 +4547,7 @@ impl CodeView {
         // Si se cambió de modelo desde el último mensaje, la marca queda en la conversación.
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
             let config = self.configs.get(chat.workspace);
-            let model = chat.chosen_model(&config);
-            chat.note_model_for_send(&self.models, &model);
-            let effort = chat.chosen_effort(&config);
-            chat.note_effort_for_send(&effort);
+            chat.note_turn_model(&self.models, &config);
         }
         self.ensure_live(&key, cx);
         let mut guide = false;
@@ -4682,6 +4685,10 @@ impl CodeView {
         };
         if hidden.trim().is_empty() {
             return;
+        }
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+            let config = self.configs.get(chat.workspace);
+            chat.note_turn_model(&self.models, &config);
         }
         self.ensure_live(&key, cx);
         let guide = self.chats.iter_mut().find(|c| c.key == key).map(|chat| {
@@ -4870,10 +4877,10 @@ impl CodeView {
             chat.starting = false;
             chat.busy = false;
             chat.applied = None;
+            chat.sent_model = None;
+            chat.sent_effort = None;
             chat.acp = dest.acp;
-            if let Some(cfg) = dest.acp_cfg {
-                chat.acp_cfg = cfg;
-            }
+            chat.acp_cfg = dest.acp_cfg.unwrap_or_default();
             chat.want_model = dest.want_model;
             chat.want_effort = dest.want_effort;
             chat.account = dest.account;
