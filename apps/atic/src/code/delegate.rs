@@ -136,6 +136,13 @@ pub(super) fn touch(key: &str) {
     }
 }
 
+/// ¿El permiso pendiente lo espera el usuario (y no quien delegó)? Un hijo externo siempre
+/// espera al usuario; uno interno solo si ni el orquestador decide por él ni el modo de su
+/// padre le deja aprobarlo.
+fn permission_waits_user(external: bool, decides: bool, parent_allows: bool) -> bool {
+    external || !(decides || parent_allows)
+}
+
 /// ¿Parece pegado un hijo que lleva `idle` sin eventos? No si espera que el usuario le
 /// conteste un permiso: ahí el silencio es del usuario.
 fn stalled(idle: Duration, waiting_user: bool) -> bool {
@@ -495,6 +502,29 @@ pub(super) fn child_mode(global: &str, own: &str) -> String {
     capped_mode(Some(global), own)
 }
 
+/// Calcula qué hijos Claude vivos deben bajar su modo de permisos al cambiar el modo global
+/// a `mode` y actualiza su `delegation.permission_mode`. Si `decides` está activo, los hijos
+/// internos no se acotan (el orquestador decide por ellos).
+fn cap_live_children(chats: &mut [Chat], mode: &str, decides: bool) -> Vec<(String, String)> {
+    chats
+        .iter_mut()
+        .filter(|chat| chat.live && chat.acp.is_none())
+        .filter_map(|chat| {
+            let delegation = chat.delegation.as_mut()?;
+            if decides && !delegation.external {
+                return None;
+            }
+            let own = delegation.permission_mode.as_mut()?;
+            let capped = child_mode(mode, own.as_str());
+            if capped == *own {
+                return None;
+            }
+            *own = capped.clone();
+            Some((chat.key.clone(), capped))
+        })
+        .collect()
+}
+
 /// Un modo de un agente ACP que no deja editar ni correr comandos sin pedirlo.
 fn acp_read_only(mode: &str) -> bool {
     matches!(mode, "read-only" | "plan" | "ask")
@@ -535,21 +565,28 @@ fn capped_acp_mode(cli: &str, wanted: Option<&str>, available: &[&str], ceiling:
         let mode = wanted.filter(|mode| codex_rank(*mode) <= codex_rank(top)).unwrap_or(top);
         return Some(mode.to_string());
     }
-    if cli == "agy" && (1..=2).contains(&rank) {
-        let agy_rank = |mode: &str| match mode {
-            "plan" => 0,
-            "default" => 1,
-            "accept-edits" => 2,
-            _ => 3,
-        };
-        let top = if rank == 2 { "accept-edits" } else { "default" };
-        let mode = match wanted {
-            Some(mode) if agy_rank(mode) <= agy_rank(top) => mode,
-            Some(_) => top,
-            // Explícito: sin modo valdría el que dejó el usuario en su configuración.
-            None => "default",
-        };
-        return Some(mode.to_string());
+    if cli == "agy" {
+        if rank == 3 {
+            // Igual que Codex: con un padre que no pregunta (o cuando el orquestador decide),
+            // sin modo explícito queda en `auto` en vez del borrador (`default` o `plan`).
+            return Some(wanted.unwrap_or("auto").to_string());
+        }
+        if (1..=2).contains(&rank) {
+            let agy_rank = |mode: &str| match mode {
+                "plan" => 0,
+                "default" => 1,
+                "accept-edits" => 2,
+                _ => 3,
+            };
+            let top = if rank == 2 { "accept-edits" } else { "default" };
+            let mode = match wanted {
+                Some(mode) if agy_rank(mode) <= agy_rank(top) => mode,
+                Some(_) => top,
+                // Explícito: sin modo valdría el que dejó el usuario en su configuración.
+                None => "default",
+            };
+            return Some(mode.to_string());
+        }
     }
     if rank == 0 && !wanted.is_some_and(acp_read_only) {
         if let Some(mode) = available.iter().find(|mode| acp_read_only(mode)) {
@@ -2185,13 +2222,17 @@ impl CodeView {
     /// detiene: si termina después, su resultado llega como siempre.
     fn check_stall(&mut self, key: &str, turn: u64, cx: &mut Context<Self>) -> Option<Duration> {
         let idle = watch_idle(key, turn)?;
+        let decides = self.configs.orchestrator_decides;
+        let parent_allows = self.parent_allows(key);
         let chat = self.chats.iter_mut().find(|c| c.key == key);
         let watched = chat.filter(|chat| chat.busy && chat.delegation.as_ref().is_some_and(Delegation::pending));
         let Some(chat) = watched else {
             unwatch(key, Some(turn));
             return None;
         };
-        if !stalled(idle, !chat.permissions.is_empty()) {
+        let waiting_user = !chat.permissions.is_empty()
+            && chat.delegation.as_ref().is_some_and(|d| permission_waits_user(d.external, decides, parent_allows));
+        if !stalled(idle, waiting_user) {
             return Some(stall_recheck(idle));
         }
         unwatch(key, Some(turn));
@@ -2217,20 +2258,7 @@ impl CodeView {
     /// El usuario cambió el modo de permisos a `mode`: a los hijos Claude abiertos que dejaban
     /// hacer más se les baja (`child_mode`); a ninguno se le sube sobre el techo de su padre.
     pub(super) fn cap_children(&mut self, mode: &str, cx: &mut Context<Self>) {
-        let lowered: Vec<(String, String)> = self
-            .chats
-            .iter_mut()
-            .filter(|chat| chat.live && chat.acp.is_none())
-            .filter_map(|chat| {
-                let own = chat.delegation.as_mut()?.permission_mode.as_mut()?;
-                let capped = child_mode(mode, own.as_str());
-                if capped == *own {
-                    return None;
-                }
-                *own = capped.clone();
-                Some((chat.key.clone(), capped))
-            })
-            .collect();
+        let lowered = cap_live_children(&mut self.chats, mode, self.configs.orchestrator_decides);
         for (key, mode) in lowered {
             self.fire("setPermissionMode", json!({ "key": key, "mode": mode }), cx);
             self.sync_tag(&key);
@@ -3814,6 +3842,34 @@ mod tests {
     }
 
     #[test]
+    fn cambiar_el_modo_global_no_baja_a_hijos_internos_si_el_orquestador_decide() {
+        let mut interno = Chat::new("c2".into(), 7, PathBuf::from("."));
+        interno.live = true;
+        interno.delegation = Delegation::from_tag(&json!({
+            "parent": "c1", "root": "c1", "depth": 1, "backend": "claude",
+            "permission_mode": "bypassPermissions", "external": false,
+        }));
+        let mut externo = Chat::new("c3".into(), 7, PathBuf::from("."));
+        externo.live = true;
+        externo.delegation = Delegation::from_tag(&json!({
+            "parent": "external", "root": "external", "depth": 1, "backend": "claude",
+            "permission_mode": "acceptEdits", "external": true,
+        }));
+        let mut chats = vec![interno, externo];
+
+        // Con el orquestador decidiendo, el hijo interno conserva su modo; el externo sí baja.
+        let lowered = cap_live_children(&mut chats, "default", true);
+        assert_eq!(lowered, vec![("c3".to_string(), "default".to_string())]);
+        assert_eq!(chats[0].delegation.as_ref().unwrap().permission_mode.as_deref(), Some("bypassPermissions"));
+        assert_eq!(chats[1].delegation.as_ref().unwrap().permission_mode.as_deref(), Some("default"));
+
+        // Sin esa opción, el hijo interno también baja al modo global.
+        let lowered = cap_live_children(&mut chats, "default", false);
+        assert_eq!(lowered, vec![("c2".to_string(), "default".to_string())]);
+        assert_eq!(chats[0].delegation.as_ref().unwrap().permission_mode.as_deref(), Some("default"));
+    }
+
+    #[test]
     fn un_hijo_sin_eventos_por_mucho_rato_se_da_por_pegado() {
         let minutes = |m: u64| Duration::from_secs(m * 60);
         assert!(!stalled(Duration::ZERO, false));
@@ -3827,6 +3883,20 @@ mod tests {
         assert_eq!(stall_recheck(minutes(5)), STALL_AFTER - minutes(5));
         assert_eq!(stall_recheck(STALL_AFTER - Duration::from_secs(5)), STALL_RECHECK);
         assert_eq!(stall_recheck(STALL_AFTER + minutes(30)), STALL_RECHECK);
+    }
+
+    #[test]
+    fn un_permiso_sin_contestar_por_el_orquestador_si_se_da_por_pegado() {
+        // Permiso que espera al usuario (interno sin `decides`/`parent_allows`, o externo): no se da por pegado.
+        assert!(permission_waits_user(false, false, false));
+        assert!(!stalled(STALL_AFTER, permission_waits_user(false, false, false)));
+        assert!(permission_waits_user(true, true, true));
+        assert!(!stalled(STALL_AFTER, permission_waits_user(true, true, true)));
+        // Permiso que le tocaba contestar al orquestador (`decides`) o al padre (`parent_allows`): sí se da por pegado.
+        assert!(!permission_waits_user(false, true, false));
+        assert!(stalled(STALL_AFTER, permission_waits_user(false, true, false)));
+        assert!(!permission_waits_user(false, false, true));
+        assert!(stalled(STALL_AFTER, permission_waits_user(false, false, true)));
     }
 
     #[test]
@@ -3975,6 +4045,7 @@ mod tests {
         assert_eq!(agy(Some("plan"), "acceptEdits").as_deref(), Some("plan"));
         assert_eq!(agy(Some("auto"), "plan").as_deref(), Some("plan"));
         assert_eq!(agy(Some("auto"), "bypassPermissions").as_deref(), Some("auto"));
+        assert_eq!(agy(None, "bypassPermissions").as_deref(), Some("auto"));
     }
 
     #[test]
@@ -3999,6 +4070,9 @@ mod tests {
         let mut config = AcpConfig { mode: Some("workspace-write".into()), ..Default::default() };
         cap_acp_config(&mut config, "codex", "bypassPermissions", true);
         assert_eq!(config.mode.as_deref(), Some("full-access"));
+        let mut config = AcpConfig { mode: Some("default".into()), ..Default::default() };
+        cap_acp_config(&mut config, "agy", "bypassPermissions", true);
+        assert_eq!(config.mode.as_deref(), Some("auto"));
     }
 
     #[test]

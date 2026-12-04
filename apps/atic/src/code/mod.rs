@@ -2771,6 +2771,12 @@ impl CodeView {
         if working {
             self.watch_stall(key, cx);
         }
+        // Los eventos de permiso pendientes llegaron antes de tener `chat.delegation`: se
+        // reevalúan ahora que la hija ya sabe quién la delegó.
+        if !pending && self.chats.iter().any(|c| c.key == key && !c.permissions.is_empty()) {
+            self.prepare_permission(key, cx);
+            self.delegate_permission(key, cx);
+        }
         if pending {
             let ended = last.map_or(delegate::Ended::Done, |result| delegate::Ended::of(false, result));
             let error = last.and_then(|result| result.pointer("/errors/0")).and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string);

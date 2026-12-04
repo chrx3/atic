@@ -604,9 +604,10 @@ pub struct ContestarPermiso {
     /// Se puede omitir si hay uno solo pendiente.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_id: Option<String>,
-    /// `deny` siempre se puede. `allow` solo si tu propio modo de permisos ya
-    /// no pregunta; si no, falla con `needs_user` y lo contesta el usuario.
-    /// `allow_always` vale como `allow` (solo esta vez).
+    /// `deny` siempre se puede. `allow` funciona cuando el usuario dejó que
+    /// decidas por tus subagentes (`orchestrator_decides`) o cuando tu propio
+    /// modo de permisos ya no pregunta (si no, falla con `needs_user` y lo
+    /// contesta el usuario). `allow_always` vale como `allow` (solo esta vez).
     pub decision: DecisionPermiso,
     /// Con `deny`: lo que le dices al subagente, por ejemplo tu respuesta a su
     /// pregunta (AskUserQuestion) o qué hacer en vez de lo que pidió.
@@ -929,7 +930,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_wait",
-        description = "Espera el resultado de un turno sin mandar otro mensaje. No la llames sobre una tarea async en curso antes de que su resultado te despierte. Si recibes status timeout con hint, sigue el hint y termina tu turno. Si recibes stalled, el subagente lleva mucho rato sin dar señales y puede estar pegado: no terminó ni se detuvo; sigue el hint (seguir sin él, o cortarlo con atic_cancel y delegar de nuevo) y no lo esperes en bucle. Si recibes permission_required, el permiso lo contesta el usuario en Atic Code: no lo apruebes por él; termina tu turno."
+        description = "Espera el resultado de un turno sin mandar otro mensaje. No la llames sobre una tarea async en curso antes de que su resultado te despierte. Si recibes status timeout con hint, sigue el hint y termina tu turno. Si recibes stalled, el subagente lleva mucho rato sin dar señales y puede estar pegado: no terminó ni se detuvo; sigue el hint (seguir sin él, o cortarlo con atic_cancel y delegar de nuevo) y no lo esperes en bucle. Si recibes permission_required, sigue el hint: si dice que te toca decidir a ti (porque el usuario dejó que decidas por tus subagentes o tu modo no pregunta), contéstalo con atic_permission; si le toca al usuario en Atic Code, termina tu turno."
     )]
     async fn atic_wait(
         &self,
@@ -960,7 +961,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_permission",
-        description = "Rechaza (deny) un permiso que pidió una sesión que tú abriste. Sigue el hint que llega con el permiso. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él; allow solo funciona si tu propio modo de permisos ya no pregunta (si no, falla con needs_user). Si el hint dice que el usuario dejó que decidas tú, contéstalo con allow o deny; a una pregunta del subagente se le responde con deny y tu respuesta en `message`. La lista `permissions` de atic_delegate, atic_prompt o atic_wait (status permission_required) trae el id, la herramienta y lo que quiere hacer."
+        description = "Rechaza (deny) o aprueba (allow) un permiso que pidió una sesión que tú abriste. Sigue el hint que llega con el permiso. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él; allow funciona cuando el usuario dejó que decidas por tus subagentes (`orchestrator_decides`) o cuando tu propio modo de permisos ya no pregunta (si no, falla con `needs_user` y lo contesta el usuario). Si el hint dice que te toca decidir a ti, contéstalo con `allow` o `deny`; a una pregunta del subagente se le responde con `deny` y tu respuesta en `message`. La lista `permissions` de atic_delegate, atic_prompt o atic_wait (status permission_required) trae el id, la herramienta y lo que quiere hacer."
     )]
     async fn atic_permission(
         &self,
