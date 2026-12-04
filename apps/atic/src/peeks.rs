@@ -2164,6 +2164,72 @@ impl Pill {
                         .child(t("pill.kvm.inSettings"))
                 })
                 .into_any_element()]
+        } else if tool == crate::MEDIA_TOOL && self.media.track().is_some() {
+            // Junto a «Abrir Ahora suena»: encender o apagar la letra, como el
+            // botón «Letra» del panel (lleno encendido, con borde apagado). Con
+            // el carrusel a la derecha del pie no cabe el nombre: va solo el
+            // ícono en un botón redondo, como las carpetas de Capturas.
+            let on = self.media.show_lyrics();
+            let (faint, text, m3) = (c.faint, c.text, c.m3);
+            let compact = !narrow && self.peek_pages().len() >= 2;
+            let hit = compact && m3.is_some();
+            vec![div()
+                .id("peek-media-lyrics")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .text_size(px(11.))
+                .cursor_pointer()
+                .map(|el| match (compact, hit) {
+                    // El redondo de 26 va dentro de un blanco de 40, con
+                    // margen negativo: el pie no se corre.
+                    (_, true) => el.size(px(HIT_M3)).m(px(-(HIT_M3 - 26.0) / 2.0)),
+                    (true, false) => el.size(px(26.)).rounded_full(),
+                    (false, _) => el.h(px(28.)).px(px(12.)).rounded_full(),
+                })
+                .when_some(m3.filter(|_| !hit), |el, s| {
+                    el.type_style(type_scale::LABEL_LARGE).when(!on, |el| el.border_1().border_color(s.outline_variant))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|pill, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let on = !pill.media.show_lyrics();
+                        pill.media.set_show_lyrics(on);
+                        cx.notify();
+                    }),
+                )
+                .fx(("peek-media-lyrics", 1usize), move |el, h| {
+                    let fg = match m3 {
+                        Some(s) if on => s.on_secondary_container,
+                        Some(s) => s.on_surface_variant,
+                        None if on => text,
+                        None => h.mix(faint, text),
+                    };
+                    let bg = match m3 {
+                        Some(s) if on => Some(state_layer(s.secondary_container, s.on_secondary_container, h)),
+                        Some(_) => Some(m3_layer(fg.opacity(0.0), fg, h)),
+                        None if compact => Some(text.opacity(0.07 + 0.09 * h.t)),
+                        None => None,
+                    };
+                    let icon = svg().path(crate::icons::themed("icons/mic-vocal.svg")).size(px(14.)).text_color(fg);
+                    if hit {
+                        return el.child(
+                            div()
+                                .size(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .when(!on, |el| el.when_some(m3, |el, s| el.border_1().border_color(s.outline_variant)))
+                                .when_some(bg, |el, bg| el.bg(bg))
+                                .child(icon),
+                        );
+                    }
+                    el.text_color(fg).when_some(bg, |el, bg| el.bg(bg)).child(icon).when(!compact, |el| el.child(crate::i18n::t("pill.media.lyrics")))
+                })
+                .into_any_element()]
         } else {
             Vec::new()
         };
