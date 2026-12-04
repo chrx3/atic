@@ -183,6 +183,23 @@ fn hide_subagents<'a>(groups: &mut [Vec<Conv<'a>>; 4], parent_open: impl Fn(&str
     }
 }
 
+/// Las sesiones previas ya reemplazadas por chats vivos visibles en la barra.
+fn live_superseded(chats: &[super::Chat], is_shown: impl Fn(&super::Chat) -> bool) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for chat in chats {
+        if !is_shown(chat) {
+            continue;
+        }
+        let listed = chat.listed_session();
+        for prev in chat.transfer_prev_sessions() {
+            if listed != Some(prev) {
+                out.insert(prev.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// La fecha de una sesión en segundos (el sidecar la da en segundos o en milisegundos).
 fn seconds(time: Option<f64>) -> f64 {
     let time = time.unwrap_or(0.);
@@ -768,14 +785,24 @@ impl CodeView {
     /// Los chats sueltos (abiertos y guardados) de una carpeta (`Some`) o los que no están en
     /// ninguna (`None`).
     fn folder_convs(&self, folder: Option<u64>) -> (Vec<&super::Chat>, Vec<(u64, &SessionInfo)>) {
-        let live = self.chats.iter().filter(|c| c.workspace == LOOSE && self.unlisted(c) && self.chat_folder(c.listed_session()) == folder).collect();
+        let live = self
+            .chats
+            .iter()
+            .filter(|c| c.workspace == LOOSE && self.unlisted(c) && self.chat_folder(c.listed_session().or_else(|| c.last_transfer_prev())) == folder)
+            .collect();
         let sessions = self.visible_sessions(LOOSE).into_iter().filter(|info| self.chat_folder(Some(&info.session_id)) == folder).map(|info| (LOOSE, info)).collect();
         (live, sessions)
     }
 
     /// Los chats de una carpeta, para su contador.
     fn folder_chat_count(&self, id: u64) -> usize {
-        self.history.get(&LOOSE).into_iter().flatten().filter(|info| self.chat_folder(Some(&info.session_id)) == Some(id)).count()
+        let superseded = self.superseded_sessions();
+        self.history
+            .get(&LOOSE)
+            .into_iter()
+            .flatten()
+            .filter(|info| !superseded.contains(&info.session_id) && self.chat_folder(Some(&info.session_id)) == Some(id))
+            .count()
     }
 
     /// Los chats sueltos de una carpeta, con las mismas secciones que «Chats» (Fijadas,
@@ -1006,13 +1033,14 @@ impl CodeView {
         match scope {
             Some(workspace) => self.visible_sessions(workspace).into_iter().map(|info| (workspace, info)).collect(),
             None => {
+                let superseded = self.superseded_sessions();
                 let mut all: Vec<(u64, &SessionInfo)> = self
                     .workspaces
                     .list()
                     .iter()
                     .map(|w| w.id)
                     .chain(std::iter::once(LOOSE))
-                    .flat_map(|id| self.visible_sessions(id).into_iter().map(move |info| (id, info)))
+                    .flat_map(|id| self.visible_sessions_in(id, &superseded).into_iter().map(move |info| (id, info)))
                     .collect();
                 all.sort_by(|a, b| seconds(b.1.modified).total_cmp(&seconds(a.1.modified)));
                 dedupe_sessions(all, |session| self.chats.iter().find(|c| c.listed_session() == Some(session)).map(|c| c.workspace))
@@ -1022,6 +1050,7 @@ impl CodeView {
 
     /// Las pospuestas (salvo la que está abierta), para su repisa.
     fn snoozed_convs(&self, scope: Option<u64>) -> Vec<Conv<'_>> {
+        let superseded = self.superseded_sessions();
         let spaces: Vec<u64> = match scope {
             Some(workspace) => vec![workspace],
             None => self.workspaces.list().iter().map(|w| w.id).chain(std::iter::once(LOOSE)).collect(),
@@ -1029,7 +1058,7 @@ impl CodeView {
         let mut out: Vec<Conv<'_>> = spaces
             .into_iter()
             .flat_map(|workspace| self.history.get(&workspace).into_iter().flatten().map(move |info| (workspace, info)))
-            .filter(|(_, info)| self.is_snoozed(&info.session_id))
+            .filter(|(_, info)| !superseded.contains(&info.session_id) && self.is_snoozed(&info.session_id))
             .filter_map(|(workspace, info)| {
                 let chat = self.chats.iter().find(|c| c.listed_session() == Some(info.session_id.as_str()));
                 // La abierta sigue a la vista entre las demás: no va a la repisa.
@@ -1241,13 +1270,44 @@ impl CodeView {
         }
     }
 
-    fn visible_sessions(&self, workspace: u64) -> Vec<&SessionInfo> {
+    fn session_in_history(&self, session: &str) -> bool {
+        self.history.values().flatten().any(|info| info.session_id == session)
+    }
+
+    fn is_known_session(&self, session: &str) -> bool {
+        self.chats.iter().any(|c| c.listed_session() == Some(session)) || self.session_in_history(session)
+    }
+
+    fn is_shown_session(&self, session: &str) -> bool {
+        self.chats.iter().any(|c| {
+            c.listed_session() == Some(session)
+                && (self.active.as_deref() == Some(c.key.as_str()) || self.panes.pane_of(c.key.clone()).is_some())
+        })
+    }
+
+    pub(super) fn superseded_sessions(&self) -> std::collections::HashSet<String> {
+        let mut out = super::transfer::superseded_with(|next| self.is_known_session(next));
+        out.extend(live_superseded(&self.chats, |chat| {
+            self.unlisted(chat) || chat.listed_session().is_some_and(|id| self.session_in_history(id))
+        }));
+        out
+    }
+
+    fn visible_sessions_in(&self, workspace: u64, superseded: &std::collections::HashSet<String>) -> Vec<&SessionInfo> {
         self.history
             .get(&workspace)
             .into_iter()
             .flatten()
-            .filter(|info| !self.is_snoozed(&info.session_id) || self.chats.iter().any(|c| c.listed_session() == Some(info.session_id.as_str()) && self.active.as_deref() == Some(c.key.as_str())))
+            .filter(|info| {
+                let active = self.is_shown_session(&info.session_id);
+                (!superseded.contains(&info.session_id) || active) && (!self.is_snoozed(&info.session_id) || active)
+            })
             .collect()
+    }
+
+    fn visible_sessions(&self, workspace: u64) -> Vec<&SessionInfo> {
+        let superseded = self.superseded_sessions();
+        self.visible_sessions_in(workspace, &superseded)
     }
 
     /// Reparte las conversaciones de un espacio en la barra: Fijadas arriba, Trabajando (el
@@ -1266,7 +1326,8 @@ impl CodeView {
             if in_group(Some(chat)) {
                 continue;
             }
-            groups[bucket_of(false, working(Some(chat)), false) as usize].push((chat.workspace, None, Some(chat)));
+            let pinned = chat.listed_session().or_else(|| chat.last_transfer_prev()).is_some_and(|s| self.is_bookmarked(s));
+            groups[bucket_of(pinned, working(Some(chat)), false) as usize].push((chat.workspace, None, Some(chat)));
         }
         for (workspace, info) in sessions {
             let chat = self.chats.iter().find(|c| c.listed_session() == Some(info.session_id.as_str()));
@@ -1457,7 +1518,10 @@ impl CodeView {
         let open_session = session.clone();
         let (drop_key, drop_session) = (key.clone(), session.clone());
         let (key_key, key_session) = (key.clone(), session.clone());
-        let session_id = session.as_ref().map(|s| s.session_id.clone()).or_else(|| chat.and_then(|c| c.session_id.clone()));
+        let session_id = session
+            .as_ref()
+            .map(|s| s.session_id.clone())
+            .or_else(|| chat.and_then(|c| c.listed_session().or_else(|| c.last_transfer_prev()).map(str::to_string)));
         let bookmarked = session_id.is_some_and(|s| self.is_bookmarked(&s));
         let open = cx.listener({
             let (open_key, open_session) = (open_key.clone(), open_session.clone());
@@ -2084,9 +2148,11 @@ impl CodeView {
             .map(|w| (w.id, w.name.clone()))
             .chain(std::iter::once((super::LOOSE, crate::i18n::t("pill.code.sidebar.chats").to_string())))
             .collect();
+        let superseded = self.superseded_sessions();
         let mut sessions: Vec<(u64, String, SessionInfo)> = spaces
             .iter()
             .flat_map(|(id, name)| self.history.get(id).into_iter().flatten().map(move |s| (*id, name.clone(), s.clone())))
+            .filter(|(_, _, s)| !superseded.contains(&s.session_id))
             .filter(|(_, _, s)| !marked || self.is_bookmarked(&s.session_id))
             .filter(|(_, name, s)| query.is_empty() || s.title.to_lowercase().contains(&query) || name.to_lowercase().contains(&query))
             .collect();
@@ -3144,7 +3210,13 @@ impl CodeView {
             self.load_history_for(workspace, cx);
             return;
         }
-        self.request("renameSession", json!({ "sessionId": target.session_id, "title": title, "dir": dir }), cx, move |view, reply, cx| {
+        let config_dir = self
+            .chats
+            .iter()
+            .find(|c| c.listed_session() == Some(target.session_id.as_str()))
+            .and_then(|c| self.config_dir_for_key(&c.key))
+            .or_else(|| self.configs.account_for_session(&target.session_id).and_then(|id| self.account_dir_for(super::accounts::AccountProvider::Claude, id)));
+        self.request("renameSession", json!({ "sessionId": target.session_id, "title": title, "dir": dir, "configDir": config_dir }), cx, move |view, reply, cx| {
             if let Err(error) = reply {
                 view.show_toast(error, cx);
             }
@@ -3499,5 +3571,62 @@ mod dedupe_tests {
         let out = dedupe_sessions(vec![(1, &a), (2, &a)], |_| Some(2));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, 2);
+    }
+}
+
+#[cfg(test)]
+mod transfer_sidebar_tests {
+    use super::live_superseded;
+    use crate::code::chat::{Chat, Item};
+    use crate::code::transfer::TransferMark;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn mark(prev: Option<&str>) -> TransferMark {
+        TransferMark {
+            from_provider: "claude".into(),
+            from_label: "Claude".into(),
+            to_provider: "agy".into(),
+            to_label: "Antigravity".into(),
+            turns: 1,
+            prompt: "ctx".into(),
+            at_ms: 10,
+            prev_session: prev.map(str::to_string),
+            prev_account: None,
+            sent: true,
+            unavailable: false,
+            retry_budget: 0,
+            retry_tries: 0,
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn chat_recien_traspasado_oculta_la_sesion_previa_de_inmediato() {
+        let mut chat = Chat::new("c1".into(), 0, PathBuf::from("."));
+        chat.items.push(Item::Transfer(mark(Some("s0"))));
+        let hidden = live_superseded(&[chat], |_| true);
+        assert_eq!(hidden, HashSet::from(["s0".to_string()]));
+    }
+
+    #[test]
+    fn traspaso_multisaldo_oculta_las_previas_pero_no_la_actual() {
+        let mut chat = Chat::new("c1".into(), 0, PathBuf::from("."));
+        chat.acp = Some("agy");
+        chat.acp_session = Some("s2".into());
+        chat.items.push(Item::Transfer(mark(Some("s0"))));
+        chat.items.push(Item::Transfer(mark(Some("s1"))));
+        chat.items.push(Item::Transfer(mark(Some("s2"))));
+        let hidden = live_superseded(&[chat], |_| true);
+        assert_eq!(hidden, HashSet::from(["s0".to_string(), "s1".to_string()]));
+    }
+
+    #[test]
+    fn chat_no_mostrado_no_oculta_nada() {
+        let mut chat = Chat::new("c1".into(), 0, PathBuf::from("."));
+        chat.items.push(Item::Transfer(mark(Some("s0"))));
+        let hidden = live_superseded(&[chat], |_| false);
+        assert!(hidden.is_empty());
     }
 }

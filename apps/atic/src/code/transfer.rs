@@ -15,7 +15,8 @@
 //! Lógica pura y testeable: sin `gpui`, sin E/S salvo el guardado local
 //! (`chain_for`/`save_chain`), que lee y escribe un JSON como `acp_sessions`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,13 @@ const MAX_CHAINS: usize = 60;
 const MAX_RECORDS: usize = 12;
 
 const FILE: &str = "code-transfer-chains.json";
+const MAX_HOPS: usize = 16;
+
+static CACHE: OnceLock<Mutex<HashMap<String, Vec<TransferRecord>>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, Vec<TransferRecord>>> {
+    CACHE.get_or_init(|| Mutex::new(load_all()))
+}
 
 /// Milisegundos desde 1970 (para `at_ms` y el «hace un momento»).
 pub fn now_ms() -> u64 {
@@ -222,15 +230,7 @@ fn load_all() -> HashMap<String, Vec<TransferRecord>> {
     }).collect()
 }
 
-fn save_all(map: &HashMap<String, Vec<TransferRecord>>) {
-    // Una ventana abierta para capturas no guarda nada (como `history_cache`).
-    if std::env::var_os("CODE_OPEN").is_some() {
-        return;
-    }
-    let Some(path) = crate::paths::file(FILE) else {
-        return;
-    };
-    let mut map = map.clone();
+fn trim_chains(map: &mut HashMap<String, Vec<TransferRecord>>) {
     if map.len() > MAX_CHAINS {
         let mut keys: Vec<(String, u64)> = map
             .iter()
@@ -241,9 +241,136 @@ fn save_all(map: &HashMap<String, Vec<TransferRecord>>) {
             map.remove(&key);
         }
     }
+}
+
+fn save_all(map: &HashMap<String, Vec<TransferRecord>>) {
+    // Una ventana abierta para capturas no guarda nada (como `history_cache`).
+    if std::env::var_os("CODE_OPEN").is_some() {
+        return;
+    }
+    let Some(path) = crate::paths::file(FILE) else {
+        return;
+    };
+    let mut map = map.clone();
+    trim_chains(&mut map);
     if let Err(error) = atic_core::write_atomic_str(&path, &serde_json::to_string(&map).unwrap_or_default()) {
         tracing::warn!(%error, "atic code: no se guardó la cadena de traspasos");
     }
+}
+
+/// Registra en `map` la cadena de traspasos bajo `session` (o provisoriamente bajo
+/// `prev_session` mientras llega el id nuevo). Limpia entradas provisorias al recibir
+/// `session` y conserva cadenas previas en traspasos multi-salto.
+pub fn record_chain(
+    map: &mut HashMap<String, Vec<TransferRecord>>,
+    session: Option<&str>,
+    prev_session: Option<&str>,
+    records: &[TransferRecord],
+) {
+    if records.is_empty() {
+        return;
+    }
+    let mut records: Vec<TransferRecord> = records.to_vec();
+    records.truncate(MAX_RECORDS);
+    let session = session.filter(|s| !s.is_empty());
+    let prev = prev_session.filter(|s| !s.is_empty());
+    if let Some(session) = session {
+        map.insert(session.to_string(), records);
+        if let Some(prev) = prev.filter(|p| *p != session) {
+            let empty = if let Some(existing) = map.get_mut(prev) {
+                existing.retain(|r| !(r.prev_session.as_deref() == Some(prev) && r.new_session.is_none()));
+                for r in existing.iter_mut() {
+                    if r.new_session.is_none() {
+                        r.new_session = Some(prev.to_string());
+                    }
+                }
+                existing.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                map.remove(prev);
+            }
+        }
+    } else if let Some(prev) = prev {
+        map.insert(prev.to_string(), records);
+    }
+    trim_chains(map);
+}
+
+/// La cadena de traspasos que sigue la sesión `session`, dentro de `map`.
+pub fn chain_for_in(map: &HashMap<String, Vec<TransferRecord>>, session: &str) -> Vec<TransferRecord> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let Some(mut list) = map.get(session).cloned() else {
+        return Vec::new();
+    };
+    list.sort_by_key(|r| r.at_ms);
+    list.into_iter().take_while(|r| r.prev_session.as_deref() != Some(session)).collect()
+}
+
+/// La sesión más reciente que continúa a `prev` dentro de `map`, siguiendo saltos acotados.
+pub fn continued_as_in(map: &HashMap<String, Vec<TransferRecord>>, prev: &str) -> Option<String> {
+    if prev.is_empty() {
+        return None;
+    }
+    let mut cur = prev;
+    let mut seen = vec![prev];
+    for _ in 0..MAX_HOPS {
+        let next = map
+            .values()
+            .flatten()
+            .filter(|r| r.prev_session.as_deref() == Some(cur))
+            .filter_map(|r| {
+                let next = r.new_session.as_deref().filter(|s| !s.is_empty() && *s != cur && !seen.contains(s))?;
+                Some((r.at_ms, next))
+            })
+            .max_by(|(t1, s1), (t2, s2)| t1.cmp(t2).then_with(|| s1.cmp(s2)))
+            .map(|(_, s)| s);
+        let Some(next) = next else {
+            break;
+        };
+        seen.push(next);
+        cur = next;
+    }
+    (cur != prev).then(|| cur.to_string())
+}
+
+/// Las sesiones ya traspasadas que tienen al menos una continuación viva según `exists`.
+pub fn superseded_in(map: &HashMap<String, Vec<TransferRecord>>, mut exists: impl FnMut(&str) -> bool) -> HashSet<String> {
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for record in map.values().flatten() {
+        let Some(prev) = record.prev_session.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(next) = record.new_session.as_deref().filter(|s| !s.is_empty() && *s != prev) else {
+            continue;
+        };
+        edges.entry(prev).or_default().push(next);
+    }
+    let mut out = HashSet::new();
+    for &prev in edges.keys() {
+        let mut seen = HashSet::from([prev]);
+        let mut queue = VecDeque::from([prev]);
+        while let Some(cur) = queue.pop_front() {
+            let Some(nexts) = edges.get(cur) else {
+                continue;
+            };
+            for &next in nexts {
+                if seen.len() >= MAX_HOPS || !seen.insert(next) {
+                    continue;
+                }
+                if exists(next) {
+                    out.insert(prev.to_string());
+                    queue.clear();
+                    break;
+                }
+                queue.push_back(next);
+            }
+        }
+    }
+    out
 }
 
 /// Guarda la cadena de traspasos de la sesión `session` (la nueva que sigue).
@@ -253,16 +380,12 @@ pub fn save_chain(session: Option<&str>, prev_session: Option<&str>, records: &[
     if records.is_empty() {
         return;
     }
-    let mut map = load_all();
-    let mut records: Vec<TransferRecord> = records.to_vec();
-    records.truncate(MAX_RECORDS);
-    if let Some(session) = session.filter(|s| !s.is_empty()) {
-        map.insert(session.to_string(), records.clone());
-    }
-    if let Some(prev) = prev_session.filter(|s| !s.is_empty()) {
-        map.insert(prev.to_string(), records);
-    }
-    save_all(&map);
+    let snapshot = {
+        let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+        record_chain(&mut map, session, prev_session, records);
+        map.clone()
+    };
+    save_all(&snapshot);
 }
 
 /// La cadena de traspasos que sigue la sesión `session`, si se guardó.
@@ -270,7 +393,8 @@ pub fn chain_for(session: &str) -> Vec<TransferRecord> {
     if session.is_empty() {
         return Vec::new();
     }
-    load_all().remove(session).unwrap_or_default()
+    let map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    chain_for_in(&map, session)
 }
 
 /// La sesión nueva que sigue a `prev`, si ya se traspasó y se sabe.
@@ -278,7 +402,14 @@ pub fn continued_as(prev: &str) -> Option<String> {
     if prev.is_empty() {
         return None;
     }
-    load_all().values().flatten().filter(|r| r.prev_session.as_deref() == Some(prev)).filter_map(|r| r.new_session.clone()).find(|s| !s.is_empty())
+    let map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    continued_as_in(&map, prev)
+}
+
+/// Las sesiones ya traspasadas cuya continuación existe según `exists` (sin tocar disco).
+pub fn superseded_with(exists: impl FnMut(&str) -> bool) -> HashSet<String> {
+    let map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    superseded_in(&map, exists)
 }
 
 /// Solo el JSON, para probar sin tocar el disco.
@@ -383,5 +514,98 @@ mod tests {
         assert_eq!(map["s1"].len(), 1);
         // Sin `sent` vale como ya mandado (los viejos no lo traen).
         assert!(map["s1"][0].sent);
+    }
+
+    fn rec(prev: Option<&str>, next: Option<&str>, at_ms: u64) -> TransferRecord {
+        TransferRecord {
+            from_provider: "claude".into(),
+            from_label: "Claude".into(),
+            to_provider: "agy".into(),
+            to_label: "Antigravity".into(),
+            turns: 1,
+            prompt: "ctx".into(),
+            at_ms,
+            prev_session: prev.map(str::to_string),
+            prev_account: None,
+            prev_agent: None,
+            prev_cwd: None,
+            new_session: next.map(str::to_string),
+            sent: true,
+        }
+    }
+
+    #[test]
+    fn salto_simple_oculta_previa_solo_si_existe_continuacion() {
+        let mut map = HashMap::new();
+        // Mientras no llega `new_session`, no oculta `s0` por cadena persistida.
+        record_chain(&mut map, None, Some("s0"), &[rec(Some("s0"), None, 10)]);
+        assert!(superseded_in(&map, |_| true).is_empty());
+
+        record_chain(&mut map, Some("s1"), Some("s0"), &[rec(Some("s0"), Some("s1"), 10)]);
+        assert!(!map.contains_key("s0"));
+        assert_eq!(continued_as_in(&map, "s0").as_deref(), Some("s1"));
+        assert_eq!(superseded_in(&map, |s| s == "s1"), HashSet::from(["s0".to_string()]));
+        // Si `s1` fue borrada, `s0` vuelve a mostrarse.
+        assert!(superseded_in(&map, |_| false).is_empty());
+    }
+
+    #[test]
+    fn multisalto_conserva_cadenas_y_oculta_las_anteriores() {
+        let mut map = HashMap::new();
+        record_chain(&mut map, Some("s1"), Some("s0"), &[rec(Some("s0"), Some("s1"), 10)]);
+        // Comienza el segundo salto `s1 -> s2` con `new_session` aún pendiente.
+        record_chain(
+            &mut map,
+            None,
+            Some("s1"),
+            &[rec(Some("s0"), None, 10), rec(Some("s1"), None, 20)],
+        );
+        // Llega `s2`: debe conservar `[s0 -> s1]` bajo `s1` y `[s0 -> s2, s1 -> s2]` bajo `s2`.
+        record_chain(
+            &mut map,
+            Some("s2"),
+            Some("s1"),
+            &[rec(Some("s0"), Some("s2"), 10), rec(Some("s1"), Some("s2"), 20)],
+        );
+        assert_eq!(map["s1"], vec![rec(Some("s0"), Some("s1"), 10)]);
+        assert_eq!(map["s2"].len(), 2);
+        assert_eq!(continued_as_in(&map, "s0").as_deref(), Some("s2"));
+        assert_eq!(continued_as_in(&map, "s1").as_deref(), Some("s2"));
+        assert_eq!(
+            superseded_in(&map, |s| s == "s2"),
+            HashSet::from(["s0".to_string(), "s1".to_string()])
+        );
+        // Si se borra `s2` pero sigue `s1`, `s1` reaparece y `s0` queda oculta.
+        assert_eq!(
+            superseded_in(&map, |s| s == "s1"),
+            HashSet::from(["s0".to_string()])
+        );
+    }
+
+    #[test]
+    fn compatibilidad_legacy_evita_rehidratar_la_propia_sesion() {
+        let mut map = HashMap::new();
+        let records = vec![rec(Some("s0"), Some("s1"), 10), rec(Some("s1"), Some("s2"), 20)];
+        map.insert("s0".to_string(), records.clone());
+        map.insert("s1".to_string(), records);
+        assert!(chain_for_in(&map, "s0").is_empty());
+        assert_eq!(chain_for_in(&map, "s1"), vec![rec(Some("s0"), Some("s1"), 10)]);
+    }
+
+    #[test]
+    fn ciclos_no_traban_continued_as_ni_superseded() {
+        let mut map = HashMap::new();
+        map.insert("s0".to_string(), vec![rec(Some("s1"), Some("s0"), 10)]);
+        map.insert("s1".to_string(), vec![rec(Some("s0"), Some("s1"), 20)]);
+        let next = continued_as_in(&map, "s0");
+        assert_eq!(next.as_deref(), Some("s1"));
+        assert_eq!(
+            superseded_in(&map, |s| s == "s1"),
+            HashSet::from(["s0".to_string()])
+        );
+        assert_eq!(
+            superseded_in(&map, |s| s == "s0" || s == "s1"),
+            HashSet::from(["s0".to_string(), "s1".to_string()])
+        );
     }
 }

@@ -295,6 +295,15 @@ fn to_ms(modified: f64) -> i64 {
 /// Las conversaciones de un espacio para el celular: las abiertas (con sesión) y las
 /// guardadas, sin repetir y lo más nuevo primero.
 fn sessions_of(chats: &[Chat], saved: &[super::SessionInfo], workspace: u64) -> Vec<PhoneSession> {
+    sessions_of_filtered(chats, saved, workspace, &std::collections::HashSet::new())
+}
+
+fn sessions_of_filtered(
+    chats: &[Chat],
+    saved: &[super::SessionInfo],
+    workspace: u64,
+    superseded: &std::collections::HashSet<String>,
+) -> Vec<PhoneSession> {
     let mut out: Vec<PhoneSession> = chats
         .iter()
         .filter(|c| c.workspace == workspace)
@@ -314,7 +323,7 @@ fn sessions_of(chats: &[Chat], saved: &[super::SessionInfo], workspace: u64) -> 
         })
         .collect();
     for info in saved {
-        if out.iter().any(|s| s.id == info.session_id) {
+        if out.iter().any(|s| s.id == info.session_id) || superseded.contains(&info.session_id) {
             continue;
         }
         out.push(PhoneSession {
@@ -366,12 +375,19 @@ pub fn projects_for_phone(cx: &mut App) -> PhoneProjects {
                 .workspaces
                 .list()
                 .iter()
-                .map(|w| PhoneProject {
-                    id: w.id,
-                    name: w.name.clone(),
-                    root: w.main().cloned(),
-                    sessions: sessions_of(&view.chats, view.history.get(&w.id).map(Vec::as_slice).unwrap_or_default(), w.id),
-                    from_disk: !view.history.contains_key(&w.id),
+                .map(|w| {
+                    let saved = view.history.get(&w.id).map(Vec::as_slice).unwrap_or_default();
+                    let superseded = super::transfer::superseded_with(|next| {
+                        view.chats.iter().any(|c| c.workspace == w.id && first_session(c) == Some(next))
+                            || saved.iter().any(|s| s.session_id == next)
+                    });
+                    PhoneProject {
+                        id: w.id,
+                        name: w.name.clone(),
+                        root: w.main().cloned(),
+                        sessions: sessions_of_filtered(&view.chats, saved, w.id, &superseded),
+                        from_disk: !view.history.contains_key(&w.id),
+                    }
                 })
                 .collect();
             let mut agents = vec![claude];
@@ -976,6 +992,10 @@ mod tests {
         let ids: Vec<_> = sessions.iter().map(|s| (s.id.as_str(), s.open, s.updated_ms)).collect();
         assert_eq!(ids, vec![("bbb", false, Some(1_800_000_000_000)), ("aaa", true, Some(1_700_000_000_000))]);
         assert_eq!((sessions[1].title.as_str(), sessions[1].busy), ("Abierta", true));
+
+        let superseded = std::collections::HashSet::from(["bbb".to_string()]);
+        let filtered = sessions_of_filtered(&[], &[saved("aaa", 10.0), saved("bbb", 20.0)], 1, &superseded);
+        assert_eq!(filtered.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["aaa"]);
     }
 
     #[test]

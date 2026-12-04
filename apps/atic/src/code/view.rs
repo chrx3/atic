@@ -2516,11 +2516,12 @@ impl CodeView {
         use gpui_m3::{Carousel, CarouselItem, Icon, Shape, ShapeName};
         let scheme = gpui_m3::Theme::of(cx).clone();
         let workspace = self.workspaces.active_id();
+        let superseded = self.superseded_sessions();
         let mut recents: Vec<SessionInfo> = workspace
             .and_then(|id| self.history.get(&id))
             .into_iter()
             .flatten()
-            .filter(|info| !self.is_settled(&info.session_id) && self.marks.subagent_parent(&info.session_id).is_none())
+            .filter(|info| !superseded.contains(&info.session_id) && !self.is_settled(&info.session_id) && self.marks.subagent_parent(&info.session_id).is_none())
             .cloned()
             .collect();
         recents.sort_by(|a, b| b.modified.unwrap_or(0.).total_cmp(&a.modified.unwrap_or(0.)));

@@ -270,6 +270,42 @@ impl Marks {
         had
     }
 
+    /// Copia marcador, orden y mensajes marcados desde `from` a `to` al continuar
+    /// en el mismo chat, sin copiar «hecha» ni «pospuesta».
+    pub fn carry_over(&mut self, from: &str, to: &str) {
+        if from.is_empty() || to.is_empty() || from == to {
+            return;
+        }
+        let mut changed = false;
+        if let Some(at) = self.bookmarks.iter().position(|s| s == from) {
+            if !self.is_bookmarked(to) {
+                self.bookmarks.insert(at, to.to_string());
+                changed = true;
+            }
+            let before = self.settled.len();
+            self.settled.retain(|s| s != to);
+            changed |= self.settled.len() != before;
+        }
+        if let Some(at) = self.order.iter().position(|s| s == from) {
+            if !self.order.iter().any(|s| s == to) {
+                self.order.insert(at, to.to_string());
+                changed = true;
+            }
+        }
+        if let Some(flags) = self.flags.get(from).cloned() {
+            let list = self.flags.entry(to.to_string()).or_default();
+            for id in flags {
+                if !list.contains(&id) {
+                    list.push(id);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
     /// Lo de una conversación eliminada.
     pub fn forget(&mut self, session: &str) {
         let had = self.flags.remove(session).is_some();
@@ -682,5 +718,35 @@ mod tests {
         assert_eq!(marks.flag_count("s1"), 0);
         assert!(marks.toggle_bookmark("s2"));
         assert!(!marks.toggle_bookmark("s2"));
+    }
+
+    #[test]
+    fn hereda_marcador_orden_y_flags_al_traspasar_sin_copiar_hecha_ni_pospuesta() {
+        let mut marks = Marks::in_memory();
+        marks.toggle_bookmark("prev");
+        marks.set_active_order(&["prev".into(), "otra".into()]);
+        marks.toggle_flag("prev", "user:a:1");
+        marks.settle("prev");
+        // Volver a fijar tras settle para probar ambas listas (en la práctica son excluyentes,
+        // pero verificamos que `carry_over` no copie settled aunque exista ni snoozed).
+        marks.bookmarks.push("prev".into());
+        marks.snooze("prev", 9999, 100);
+        // Además `next` estaba marcada como hecha antes (caso defensivo): debe destrabarse.
+        marks.settled.push("next".into());
+
+        marks.carry_over("prev", "next");
+
+        assert!(marks.is_bookmarked("next"));
+        assert!(!marks.is_settled("next"));
+        assert!(!marks.is_snoozed("next", 100));
+        assert_eq!(marks.pinned(), &["next".to_string(), "prev".to_string()]);
+        assert_eq!(marks.order(), &["next".to_string(), "prev".to_string(), "otra".to_string()]);
+        assert!(marks.is_flagged("next", "user:a:1"));
+        assert!(marks.is_flagged("prev", "user:a:1"), "conserva las de la sesión previa");
+
+        // Idempotente si se vuelve a llamar.
+        marks.carry_over("prev", "next");
+        assert_eq!(marks.pinned(), &["next".to_string(), "prev".to_string()]);
+        assert_eq!(marks.order(), &["next".to_string(), "prev".to_string(), "otra".to_string()]);
     }
 }

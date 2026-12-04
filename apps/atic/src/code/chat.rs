@@ -1890,14 +1890,38 @@ impl Chat {
         self.items
             .iter()
             .filter_map(|item| match item {
-                Item::Transfer(mark) => Some(mark.to_record(
-                    self.acp.map(str::to_string),
-                    Some(self.cwd.to_string_lossy().to_string()),
-                    self.listed_session().map(str::to_string),
-                )),
+                Item::Transfer(mark) => {
+                    let prev_agent = (!mark.from_provider.is_empty() && mark.from_provider != "claude")
+                        .then(|| mark.from_provider.clone());
+                    Some(mark.to_record(
+                        prev_agent,
+                        Some(self.cwd.to_string_lossy().to_string()),
+                        self.listed_session().map(str::to_string),
+                    ))
+                }
                 _ => None,
             })
             .collect()
+    }
+
+    /// Las sesiones anteriores por las que pasó este chat antes de la actual.
+    pub fn transfer_prev_sessions(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().filter_map(|item| match item {
+            Item::Transfer(mark) => mark.prev_session.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        })
+    }
+
+    /// La sesión inmediatamente anterior a un traspaso en curso o ya hecho.
+    pub fn last_transfer_prev(&self) -> Option<&str> {
+        self.transfer_prev_sessions().last()
+    }
+
+    /// Marca el título actual para guardarlo en la nueva sesión de Claude si no es el de fábrica.
+    pub fn mark_rename_pending(&mut self) {
+        if !is_default_title(&self.title) {
+            self.rename_pending = true;
+        }
     }
 
     /// El contexto traspasado pendiente (el primer `Transfer` sin mandar): lo
@@ -2049,12 +2073,14 @@ impl Chat {
     }
 
     /// El título que hay que guardar en la sesión tras el primer mensaje después de
-    /// `/clear` (una vez).
+    /// `/clear` o de un traspaso (una vez, cuando ya existe `session_id`).
     pub fn take_rename(&mut self) -> Option<(String, String)> {
-        if !std::mem::take(&mut self.rename_pending) {
+        if !self.rename_pending {
             return None;
         }
-        Some((self.session_id.clone()?, self.title.clone()))
+        let session_id = self.session_id.clone()?;
+        self.rename_pending = false;
+        Some((session_id, self.title.clone()))
     }
 
     /// Hay un mensaje escrito aquí que Claude Code todavía no toma (no llegó su eco): puede
@@ -4246,5 +4272,47 @@ mod tests {
         assert!(chat.last_user_text().is_none());
         let snapshot = chat.snapshot_for_transfer("Claude");
         assert!(snapshot.turns.is_empty());
+    }
+
+    #[test]
+    fn transfer_records_conserva_el_agente_previo_de_cada_salto() {
+        let mut chat = chat();
+        chat.acp = Some("agy");
+        chat.acp_session = Some("s2".into());
+        let mut primera = marca(1, "ctx1");
+        primera.from_provider = "claude".into();
+        primera.to_provider = "codex".into();
+        primera.prev_session = Some("s0".into());
+        let mut segunda = marca(2, "ctx2");
+        segunda.from_provider = "codex".into();
+        segunda.to_provider = "agy".into();
+        segunda.prev_session = Some("s1".into());
+        chat.items.push(Item::Transfer(primera));
+        chat.items.push(Item::Transfer(segunda));
+
+        let records = chat.transfer_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].prev_agent, None);
+        assert_eq!(records[0].new_session.as_deref(), Some("s2"));
+        assert_eq!(records[1].prev_agent.as_deref(), Some("codex"));
+        assert_eq!(records[1].new_session.as_deref(), Some("s2"));
+        assert_eq!(chat.transfer_prev_sessions().collect::<Vec<_>>(), vec!["s0", "s1"]);
+        assert_eq!(chat.last_transfer_prev(), Some("s1"));
+    }
+
+    #[test]
+    fn take_rename_espera_a_que_llegue_el_session_id() {
+        let mut chat = chat();
+        chat.title = "Título heredado".into();
+        chat.mark_rename_pending();
+        assert_eq!(chat.take_rename(), None, "sin session_id no se consume el pendiente");
+        chat.apply("session", &json!({ "sessionId": "s-nueva" }));
+        assert_eq!(chat.take_rename(), Some(("s-nueva".to_string(), "Título heredado".to_string())));
+        assert_eq!(chat.take_rename(), None, "se entrega una sola vez");
+
+        let mut defecto = chat;
+        defecto.title = "Nueva conversación".into();
+        defecto.mark_rename_pending();
+        assert_eq!(defecto.take_rename(), None);
     }
 }

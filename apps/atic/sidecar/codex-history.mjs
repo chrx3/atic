@@ -15,11 +15,24 @@ const injected = (text) => {
   return !t || t.startsWith("<") || t.startsWith("# AGENTS.md instructions");
 };
 
+/** El contexto oculto de un traspaso entre proveedores (ver `code/transfer.rs`). */
+const TRANSFER_BLOCK = /<atic-transfer>[\s\S]*?<\/atic-transfer>/g;
+const hasTransfer = (text) => text.includes("<atic-transfer>");
+
+/** Lo que el usuario escribió en una parte del mensaje, sin el contexto oculto del traspaso. */
+const typed = (text) => {
+  const t = hasTransfer(text) ? text.replace(TRANSFER_BLOCK, "").trim() : text;
+  return injected(t) ? null : t;
+};
+
 /** El texto que escribió el usuario en un mensaje del rollout, o `null` si no es suyo. */
 function userText(payload) {
-  const parts = (payload.content ?? []).filter((c) => c?.type === "input_text" && typeof c.text === "string" && !injected(c.text));
-  return parts.length ? parts.map((c) => c.text).join("\n\n") : null;
+  const parts = (payload.content ?? []).filter((c) => c?.type === "input_text" && typeof c.text === "string").map((c) => typed(c.text)).filter(Boolean);
+  return parts.length ? parts.join("\n\n") : null;
 }
+
+/** El mensaje trae el contexto de un traspaso (aunque el usuario aún no haya escrito nada). */
+const carriesTransfer = (payload) => (payload.content ?? []).some((c) => c?.type === "input_text" && typeof c.text === "string" && hasTransfer(c.text));
 
 function assistantText(payload) {
   const parts = (payload.content ?? []).filter((c) => c?.type === "output_text" && typeof c.text === "string" && c.text.trim());
@@ -64,9 +77,13 @@ async function rolloutFiles(root) {
 // Lo leído de cada rollout, mientras no cambie: la lista se pide cada vez que se abre un espacio.
 const summaries = new Map(); // ruta → { mtime, info }
 
+/** Con qué se lista una sesión traspasada a la que el usuario aún no le escribió nada. */
+const TRANSFER_TITLE = "Conversación traspasada";
+
 /** La cabecera y el primer mensaje del usuario de un rollout. */
 async function summarize(file) {
   let meta = null;
+  let transferred = false;
   for await (const r of records(file)) {
     if (r.type === "session_meta") {
       meta = r.payload ?? {};
@@ -77,9 +94,11 @@ async function summarize(file) {
     if (r.type === "response_item" && p?.type === "message" && p.role === "user") {
       const text = userText(p);
       if (text) return { meta, firstPrompt: text };
+      if (carriesTransfer(p)) transferred = true;
     }
   }
-  return meta ? { meta, firstPrompt: null } : null;
+  // Solo el contexto del traspaso: la sesión ya existe y puede tener un nombre guardado.
+  return meta ? { meta, firstPrompt: transferred ? TRANSFER_TITLE : null } : null;
 }
 
 const samePath = (a, b) => String(a ?? "").replace(/[\\/]+$/, "") === String(b ?? "").replace(/[\\/]+$/, "");

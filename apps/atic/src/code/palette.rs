@@ -154,7 +154,8 @@ impl CodeView {
                 let name = tab.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tab.path.display().to_string());
                 commands.push((Command::new("file", tf("pill.code.palette.openFile", &[("name", &name)])).hint(t("pill.code.palette.tab")), PaletteAct::Tab(tab.path.clone())));
             }
-            for info in self.history.get(&workspace).into_iter().flatten().take(30) {
+            let superseded = self.superseded_sessions();
+            for info in self.history.get(&workspace).into_iter().flatten().filter(|info| !superseded.contains(&info.session_id)).take(30) {
                 commands.push((Command::new("spark", info.title.clone()).hint(t("pill.code.palette.conversation")), PaletteAct::Session(workspace, info.clone())));
             }
         } else if cfg!(target_os = "macos") {

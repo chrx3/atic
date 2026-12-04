@@ -46,6 +46,28 @@ test("lista solo las de Atic en la carpeta, con el primer mensaje del usuario", 
   assert.equal((await listCodexSessions({ dir: "/repo", limit: 1, root })).length, 1);
 });
 
+test("un traspaso con solo el contexto oculto no saca la sesión de la lista", async () => {
+  const root = mkdtempSync(join(tmpdir(), "atic-codex-"));
+  const context = "<atic-transfer>\nresumen de la conversación anterior\n</atic-transfer>";
+  rollout(root, "t1", { records: [msg("user", "input_text", context)], when: 2000 });
+  rollout(root, "t2", { records: [msg("user", "input_text", `${context}\n\nsigue con los tests`)], when: 3000 });
+  rollout(root, "t3", { records: [msg("user", "input_text", context), msg("user", "input_text", "ahora el parser")], when: 4000 });
+
+  const list = await listCodexSessions({ dir: "/repo", limit: 40, root });
+  assert.deepEqual(
+    list.map((s) => [s.sessionId, s.firstPrompt]),
+    [
+      ["t3", "ahora el parser"],
+      ["t2", "sigue con los tests"],
+      ["t1", "Conversación traspasada"],
+    ],
+  );
+  // El historial no muestra el contexto oculto, pero sí lo que escribió el usuario junto a él.
+  const messages = await codexSessionMessages({ sessionId: "t2", root });
+  assert.deepEqual(messages.map((m) => m.message.content[0].text), ["sigue con los tests"]);
+  assert.deepEqual(await codexSessionMessages({ sessionId: "t1", root }), []);
+});
+
 test("los mensajes salen con la forma de los de Claude, sin lo inyectado", async () => {
   const root = mkdtempSync(join(tmpdir(), "atic-codex-"));
   rollout(root, "a1", {

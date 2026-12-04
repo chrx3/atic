@@ -2233,7 +2233,9 @@ impl CodeView {
                 // La sesión ya tiene id: queda anotada con su cuenta para retomarla igual.
                 if let Some(session) = session_now {
                     self.configs.set_session_account(&session, account.as_deref());
-                    self.sync_tag(&key);
+                    if !self.note_transfer_session(&key) {
+                        self.sync_tag(&key);
+                    }
                 }
                 let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
                     return;
@@ -2279,6 +2281,15 @@ impl CodeView {
                         // Terminar un turno cuenta como uso: el cierre por tiempo
                         // corre desde aquí, no desde que se le escribió.
                         chat.used_at = std::time::Instant::now();
+                    }
+                    let rename = self.chats.iter_mut().find(|c| c.key == key).and_then(|chat| chat.take_rename().map(|r| (chat.workspace, r)));
+                    if let Some((rename_ws, (session_id, title))) = rename {
+                        if let Some(dir) = self.workspace_dir(rename_ws) {
+                            let config_dir = self.config_dir_for_key(&key);
+                            self.request("renameSession", json!({ "sessionId": session_id, "title": title, "dir": dir, "configDir": config_dir }), cx, move |view, _, cx| {
+                                view.load_history_for(rename_ws, cx);
+                            });
+                        }
                     }
                     self.load_history_for(workspace, cx);
                     self.refresh_context(&key, cx);
@@ -2656,17 +2667,15 @@ impl CodeView {
             if let Some(tag) = session.get("tag").filter(|t| !t.is_null()) {
                 delegate::adopt_token(&key, tag);
                 delegations.push((key.clone(), tag.clone(), None));
-                // La cadena del traspaso, si la hay: las sesiones previas se
-                // rehidratan delante de lo actual (`rehydrate_chain`).
-                let records = transfer::records_from_tag(tag);
-                if !records.is_empty() {
-                    self.rehydrate_chain(&key, records, cx);
-                }
             }
         }
         self.adopt_agents(hello, &mut delegations);
         for (key, tag, last) in delegations {
             self.restore_delegation(&key, &tag, last.as_ref(), cx);
+            let records = transfer::records_from_tag(&tag);
+            if !records.is_empty() {
+                self.rehydrate_chain(&key, records, cx);
+            }
         }
     }
 
@@ -2904,17 +2913,24 @@ impl CodeView {
         accounts::env_for_chat(provider, chat.account.as_deref(), project.as_deref(), &self.configs.accounts)
     }
 
+    /// La carpeta de una cuenta extra de `provider` (`None` es la de siempre).
+    fn account_dir_for(&self, provider: accounts::AccountProvider, id: &str) -> Option<PathBuf> {
+        if id.is_empty() || id == "default" {
+            return None;
+        }
+        if let Some(dir) = self.configs.accounts.iter().find(|a| a.provider == provider && a.id == id).and_then(|a| a.dir.clone()) {
+            return Some(dir);
+        }
+        accounts::account_dir(provider, id)
+    }
+
     /// La carpeta de configuración de Claude del chat `key`, si usa una cuenta extra.
     pub(super) fn config_dir_for_key(&self, key: &str) -> Option<PathBuf> {
         let chat = self.chats.iter().find(|c| c.key == key)?;
         if chat.acp.is_some() {
             return None;
         }
-        let id = chat.account.as_deref().filter(|s| !s.is_empty() && *s != "default")?;
-        if let Some(dir) = self.configs.accounts.iter().find(|a| a.provider == accounts::AccountProvider::Claude && a.id == id).and_then(|a| a.dir.clone()) {
-            return Some(dir);
-        }
-        accounts::account_dir(accounts::AccountProvider::Claude, id)
+        self.account_dir_for(accounts::AccountProvider::Claude, chat.account.as_deref()?)
     }
 
     /// La carpeta de Codex del chat `key`, si usa una cuenta extra (`None` es la de siempre).
@@ -2923,11 +2939,7 @@ impl CodeView {
         if !matches!(chat.acp, Some("codex")) {
             return None;
         }
-        let id = chat.account.as_deref().filter(|s| !s.is_empty() && *s != "default")?;
-        if let Some(dir) = self.configs.accounts.iter().find(|a| a.provider == accounts::AccountProvider::Codex && a.id == id).and_then(|a| a.dir.clone()) {
-            return Some(dir);
-        }
-        accounts::account_dir(accounts::AccountProvider::Codex, id)
+        self.account_dir_for(accounts::AccountProvider::Codex, chat.account.as_deref()?)
     }
 
     /// La conversación visible es un chat suelto.
@@ -3838,8 +3850,16 @@ impl CodeView {
         let rest = records[1..].to_vec();
         let session = record.prev_session.clone().unwrap_or_default();
         let dir = record.prev_cwd.clone().map(PathBuf::from).unwrap_or_else(|| head.cwd.clone());
-        let agent = record.prev_agent.as_deref().and_then(|cli| (cli != "claude").then(|| acp::agent(cli)).flatten().map(|a| a.cli));
-        let params = json!({ "sessionId": session, "dir": dir, "agent": agent, "key": key.clone() });
+        let origin = (!record.from_provider.is_empty()).then_some(record.from_provider.as_str()).or(record.prev_agent.as_deref());
+        let agent = origin.and_then(|cli| (cli != "claude").then(|| acp::agent(cli)).flatten().map(|a| a.cli));
+        // Claude y Codex las lee el sidecar en la carpeta de la cuenta con que se abrió la
+        // sesión previa, no la del chat actual: sin `key`, `request` no pone la de este chat.
+        let account = self.configs.account_for_session(&session).unwrap_or_default().to_string();
+        let params = match agent {
+            None => json!({ "sessionId": session, "dir": dir, "agent": agent, "configDir": self.account_dir_for(accounts::AccountProvider::Claude, &account) }),
+            Some("codex") => json!({ "sessionId": session, "dir": dir, "agent": agent, "codexHome": self.account_dir_for(accounts::AccountProvider::Codex, &account) }),
+            Some(_) => json!({ "sessionId": session, "dir": dir, "agent": agent, "key": key.clone() }),
+        };
         let next_key = key.clone();
         self.request("sessionMessages", params, cx, move |view, reply, cx| {
             let mut head = head;
@@ -3893,16 +3913,17 @@ impl CodeView {
     /// «Abrir» en el separador de un traspaso: la sesión anterior en su propio
     /// chat, para seguirla o revisarla (la continuada sigue en este).
     fn open_prev_session(&mut self, key: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((workspace, session, title)) = self.chats.iter().find(|c| c.key == key).and_then(|chat| match chat.items.get(index) {
+        let Some((workspace, session, title, agent)) = self.chats.iter().find(|c| c.key == key).and_then(|chat| match chat.items.get(index) {
             Some(chat::Item::Transfer(mark)) => mark.prev_session.clone().map(|session| {
                 let title = mark.prev_account.clone().unwrap_or_else(|| crate::i18n::t("pill.code.transfer.prevFallback").to_string());
-                (chat.workspace, session, title)
+                let agent = (mark.from_provider != "claude").then(|| acp::agent(&mark.from_provider)).flatten().map(|a| a.cli);
+                (chat.workspace, session, title, agent)
             }),
             _ => None,
         }) else {
             return;
         };
-        let info = SessionInfo { session_id: session, title, modified: None, branch: None, agent: None };
+        let info = SessionInfo { session_id: session, title, modified: None, branch: None, agent };
         self.open_session(workspace, info, window, cx);
     }
 
@@ -4284,7 +4305,7 @@ impl CodeView {
                     view.sync_chat_settings(&key, cx);
                     // La sesión nueva ya se sabe: la cadena del traspaso se guarda
                     // bajo ella (además del tag) para rehidratarla al reabrir.
-                    view.note_transfer_session(&key);
+                    let _ = view.note_transfer_session(&key);
                     // Un subagente ACP recién tiene sesión: queda anotado bajo su madre.
                     view.note_subagents();
                     view.note_subagents();
@@ -4891,6 +4912,9 @@ impl CodeView {
             chat.want_effort = dest.want_effort;
             chat.account = dest.account;
             chat.used_at = std::time::Instant::now();
+            if dest.acp.is_none() {
+                chat.mark_rename_pending();
+            }
         }
         // La cadena se guarda bajo la sesión previa (y bajo la nueva cuando se
         // sepa, en `note_transfer_session`): así se rehidrata al reabrir.
@@ -4909,18 +4933,39 @@ impl CodeView {
     }
 
     /// La sesión nueva ya se sabe (al abrir): la cadena del traspaso se guarda
-    /// bajo ella para rehidratarla al reabrir, y el tag lleva lo mismo.
-    fn note_transfer_session(&mut self, key: &str) {
-        let (session, records) = match self.chats.iter().find(|c| c.key == key) {
-            Some(chat) => (chat.listed_session().map(str::to_string), chat.transfer_records()),
-            None => return,
+    /// bajo ella para rehidratarla al reabrir, hereda sus marcas/carpeta y el
+    /// tag lleva lo mismo. Devuelve `true` si guardó y sincronizó el tag.
+    fn note_transfer_session(&mut self, key: &str) -> bool {
+        let (session, records, acp, cwd, title) = match self.chats.iter().find(|c| c.key == key) {
+            Some(chat) => (
+                chat.listed_session().map(str::to_string),
+                chat.transfer_records(),
+                chat.acp,
+                chat.cwd.clone(),
+                chat.title.clone(),
+            ),
+            None => return false,
         };
         if records.is_empty() {
-            return;
+            return false;
         }
-        let prev = records.iter().filter_map(|r| r.prev_session.clone()).next();
+        let prev = records.iter().rev().filter_map(|r| r.prev_session.clone()).find(|s| !s.is_empty());
         transfer::save_chain(session.as_deref(), prev.as_deref(), &records);
+        if let Some(new_id) = session.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(prev_id) = prev.as_deref().filter(|s| *s != new_id) {
+                self.marks.carry_over(prev_id, new_id);
+                if self.configs.group_of_session(new_id).is_none() {
+                    if let Some(folder) = self.configs.group_of_session(prev_id) {
+                        self.configs.move_session_to_group(new_id, Some(folder));
+                    }
+                }
+            }
+            if acp == Some("codex") && !chat::is_default_title(&title) {
+                acp_sessions::rename(new_id, "codex", &cwd, &title);
+            }
+        }
         self.sync_tag(key);
+        true
     }
 
     // --- Migrar a otro proveedor/modelo (paso 4) -------------------------------
