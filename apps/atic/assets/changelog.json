@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.7.12",
+      "date": "2026-12-04",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Usa varias cuentas por proveedor (Claude, Codex, Antigravity): elige con cuál parte cada chat, sigue con otra cuando se te acabe el cupo y mira el uso de cada una",
+          "en": "Use several accounts per provider (Claude, Codex, Antigravity): pick which one each chat starts with, continue with another when you run out of quota and see each one's usage"
+        },
+        {
+          "kind": "new",
+          "es": "Cambia de proveedor desde el menú de modelo: la conversación sigue en el mismo chat con su contexto",
+          "en": "Switch provider from the model menu: the conversation continues in the same chat with its context"
+        },
+        {
+          "kind": "improved",
+          "es": "La letra de Ahora suena busca en más fuentes y prefiere la sincronizada palabra por palabra, sin títulos ni notas en chino que se colaban; y el vistazo trae un botón para apagarla",
+          "en": "Now Playing lyrics search more sources and prefer word-synced ones, without stray titles or Chinese notes; and the peek has a button to turn them off"
+        },
+        {
+          "kind": "fixed",
+          "es": "En Mac, Ahora suena muestra la música que suena aunque tengas un video en pausa en el navegador",
+          "en": "On Mac, Now Playing shows the music that is playing even with a paused video in your browser"
+        },
+        {
+          "kind": "fixed",
+          "es": "Los chats de Claude ya no se quedan en «Not logged in» después de que termina un subagente, y Atic ya no renueva las sesiones de Claude, Antigravity ni Grok por su cuenta",
+          "en": "Claude chats no longer get stuck on “Not logged in” after a subagent finishes, and Atic no longer renews Claude, Antigravity or Grok sessions on its own"
+        },
+        {
+          "kind": "improved",
+          "es": "Desde el celular puedes buscar archivos del proyecto, usar combinaciones de teclas en el PC y ver sus apps en una grilla con íconos",
+          "en": "From your phone you can search project files, use key combos on the PC and see its apps in a grid with icons"
+        }
+      ]
+    },
+    {
       "version": "0.7.11",
       "date": "2026-12-02",
       "items": [
