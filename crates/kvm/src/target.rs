@@ -2,6 +2,7 @@
 //! cruza de vuelta el borde por el que entró.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use crate::keys;
 use crate::layout::{Screens, Side};
@@ -13,8 +14,17 @@ fn trace_top() -> bool {
     *ON.get_or_init(|| std::env::var_os("ATIC_KVM_TRACE").is_some())
 }
 
+/// Cada cuánto se vuelven a leer las pantallas mientras el cursor está aquí.
+const SCREENS_EVERY: Duration = Duration::from_secs(1);
+
 pub struct Target {
     screens: Screens,
+    /// Cuándo se leyeron `screens`. Al volver de la suspensión (o al conectar o quitar un
+    /// monitor) cambian con el cursor aquí: con las viejas, el borde por el que entró podía
+    /// quedar en una pantalla que ya no está y el cursor no volvía nunca.
+    screens_at: Option<Instant>,
+    /// Lee las pantallas de este equipo; cambia en los tests.
+    read_screens: fn() -> Screens,
     /// Por dónde entró el cursor; `None` mientras el cursor está en el otro.
     entered: Option<Side>,
     keys: HashSet<u16>,
@@ -35,6 +45,8 @@ impl Target {
         let mac = |os| os == Os::Macos;
         Self {
             screens: Screens::default(),
+            screens_at: None,
+            read_screens: crate::sys::screens,
             entered: None,
             keys: HashSet::new(),
             buttons: HashSet::new(),
@@ -55,7 +67,8 @@ impl Target {
                 return Some(Msg::Back { along });
             }
             Msg::Enter { side, along } => {
-                self.screens = crate::sys::screens();
+                self.screens = (self.read_screens)();
+                self.screens_at = Some(Instant::now());
                 if let Some((x, y)) = self.screens.entry(side, along) {
                     crate::sys::move_to(x, y, 0.0, 0.0);
                 }
@@ -66,6 +79,7 @@ impl Target {
             }
             Msg::Move { dx, dy } => {
                 let side = self.entered?;
+                self.refresh_screens();
                 let (dx, dy) = (dx as f64, dy as f64);
                 let (x, y) = crate::sys::cursor();
                 if side.outward(dx, dy) > 0.0 {
@@ -131,6 +145,19 @@ impl Target {
         None
     }
 
+    fn refresh_screens(&mut self) {
+        if self.screens_at.is_some_and(|at| at.elapsed() < SCREENS_EVERY) {
+            return;
+        }
+        self.screens_at = Some(Instant::now());
+        let screens = (self.read_screens)();
+        // Una lectura vacía (el sistema reconfigurando las pantallas) no borra las que había.
+        if !screens.is_empty() && screens != self.screens {
+            tracing::info!(antes = ?self.screens, ahora = ?screens, "kvm: cambiaron las pantallas con el cursor aquí");
+            self.screens = screens;
+        }
+    }
+
     /// Si un arrastre con el botón apretado llegó al borde de vuelta (y a qué altura):
     /// el servicio mira si trae archivos, los manda y devuelve el cursor. Una sola vez.
     pub fn take_edge_drag(&mut self) -> Option<f64> {
@@ -158,6 +185,34 @@ mod tests {
     fn target() -> Target {
         // El mismo sistema en los dos lados: las teclas no se cambian.
         Target::new(Os::current())
+    }
+
+    /// Entró por la izquierda, donde había un monitor externo a la izquierda del de la
+    /// laptop. Al volver de la suspensión el externo ya no está: con las pantallas viejas,
+    /// el borde de la laptop no era borde (al lado «había» otra pantalla) y el cursor no
+    /// volvía nunca.
+    #[test]
+    fn si_cambian_las_pantallas_el_cursor_igual_vuelve_por_el_borde() {
+        use crate::layout::Rect;
+        let mut t = target();
+        // El cursor de los tests está en (0, 0): el borde izquierdo de la laptop.
+        t.screens = Screens(vec![Rect { x: -1920.0, y: 0.0, w: 1920.0, h: 1080.0 }, Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }]);
+        t.entered = Some(Side::Left);
+        t.read_screens = || Screens(vec![Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }]);
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+        assert!(t.entered.is_none());
+    }
+
+    #[test]
+    fn una_lectura_vacia_no_borra_las_pantallas() {
+        use crate::layout::Rect;
+        let mut t = target();
+        let laptop = Screens(vec![Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }]);
+        t.screens = laptop.clone();
+        t.entered = Some(Side::Left);
+        t.read_screens = Screens::default;
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+        assert_eq!(t.screens, laptop);
     }
 
     #[test]
