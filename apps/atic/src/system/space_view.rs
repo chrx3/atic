@@ -60,6 +60,13 @@ pub(super) struct SpaceView {
     downloads: Option<bool>,
     /// Lo que había en la Papelera al empezar, más lo movido.
     trash: u64,
+    /// Lo que no se pudo mover a la Papelera (con el disco lleno, todo): se ofrece
+    /// borrarlo de una vez, con un segundo clic para confirmar.
+    failed: Vec<(std::path::PathBuf, u64)>,
+    confirm_delete: bool,
+    deleting: bool,
+    /// Lo borrado sin pasar por la Papelera.
+    deleted: u64,
     /// Fracciones del disco, animadas: lo marcado y la Papelera.
     chosen: Tween,
     trashed: Tween,
@@ -140,6 +147,10 @@ impl SystemPanel {
             phase: Phase::Choosing,
             downloads: None,
             trash: 0,
+            failed: Vec::new(),
+            confirm_delete: false,
+            deleting: false,
+            deleted: 0,
             chosen: bar_tween(),
             trashed: bar_tween(),
         });
@@ -294,12 +305,14 @@ impl SystemPanel {
             for error in &errors {
                 eprintln!("sistema: liberar espacio: {error}");
             }
-            let gone: Vec<std::path::PathBuf> = progress.lock().map(|p| p.moved_paths.clone()).unwrap_or_default();
+            let (gone, failed) = progress.lock().map(|p| (p.moved_paths.clone(), p.failed.clone())).unwrap_or_default();
             let _ = this.update(cx, |panel, cx| {
                 if let Some(view) = panel.space.as_mut() {
                     view.phase = Phase::Moved(moved, errors.len());
                     view.moving = None;
                     view.trash += moved;
+                    view.failed = failed;
+                    view.confirm_delete = false;
                     // Lo movido ya no está donde estaba: fuera de la lista (lo que quedó por
                     // haberse detenido o por un error, sigue).
                     for group in &mut view.groups {
@@ -307,6 +320,53 @@ impl SystemPanel {
                     }
                     view.groups.retain(|g| !g.items.is_empty());
                 }
+                panel.retarget_bar();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Borra lo que no se pudo mover a la Papelera. El primer clic solo pide confirmar:
+    /// esto no se puede deshacer.
+    fn delete_failed(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.space.as_mut() else {
+            return;
+        };
+        if view.failed.is_empty() || view.deleting {
+            return;
+        }
+        if !view.confirm_delete {
+            view.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        view.confirm_delete = false;
+        view.deleting = true;
+        let picked = std::mem::take(&mut view.failed);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let progress = Arc::new(Mutex::new(space::Progress::default()));
+            let work = progress.clone();
+            let (deleted, errors) = cx.background_spawn(async move { space::delete_with(&picked, &work) }).await;
+            for error in &errors {
+                eprintln!("sistema: liberar espacio: borrar: {error}");
+            }
+            let (gone, failed) = progress.lock().map(|p| (p.moved_paths.clone(), p.failed.clone())).unwrap_or_default();
+            let _ = this.update(cx, |panel, cx| {
+                if let Some(view) = panel.space.as_mut() {
+                    view.deleting = false;
+                    view.deleted += deleted;
+                    if let Phase::Moved(moved, _) = view.phase {
+                        view.phase = Phase::Moved(moved, failed.len());
+                    }
+                    view.failed = failed;
+                    for group in &mut view.groups {
+                        group.items.retain(|i| !gone.contains(&i.path));
+                    }
+                    view.groups.retain(|g| !g.items.is_empty());
+                }
+                panel.refresh(cx);
                 panel.retarget_bar();
                 cx.notify();
             });
@@ -390,7 +450,7 @@ impl SystemPanel {
         let now = Instant::now();
         let disk = self.disk();
         let c = &self.colors;
-        let (text, muted, faint, ink, fill, track) = (c.text, c.muted, c.faint, c.ink, c.fill, c.track);
+        let (text, muted, faint, ink, fill, track, danger) = (c.text, c.muted, c.faint, c.ink, c.fill, c.track, c.danger);
         // El velo del hover: blanco sobre la piel de Atic; en M3, el texto del
         // esquema (que también se ve sobre un esquema claro).
         let (veil, m3): (Hsla, _) = (c.m3.map_or(gpui::white(), |s| s.on_surface), c.m3);
@@ -756,6 +816,15 @@ impl SystemPanel {
                 if failed > 0 {
                     note = format!("{note} {}", crate::i18n::tf("pill.system.space.failedSome", &[("n", &failed)]));
                 }
+                if view.deleted > 0 {
+                    note = format!("{note} {}", crate::i18n::tf("pill.system.space.deleted", &[("size", &bytes(view.deleted))]));
+                }
+                let can_delete = !view.failed.is_empty() && !view.deleting;
+                let delete_label = if view.confirm_delete {
+                    crate::i18n::t("pill.system.space.deleteConfirm")
+                } else {
+                    crate::i18n::t("pill.system.space.deleteFailed")
+                };
                 div()
                     .h(px(FOOTER_H))
                     .flex()
@@ -770,6 +839,16 @@ impl SystemPanel {
                         false,
                         cx.listener(|panel, _: &ClickEvent, _, cx| panel.close_space(cx)),
                     ))
+                    .when(can_delete, |el| {
+                        el.child(proc_action(
+                            "space-delete".into(),
+                            delete_label,
+                            danger,
+                            ink,
+                            view.confirm_delete,
+                            cx.listener(|panel, _: &ClickEvent, _, cx| panel.delete_failed(cx)),
+                        ))
+                    })
                     .when(view.trash >= 1 << 20, |el| {
                         el.child(proc_action(
                             "space-empty".into(),

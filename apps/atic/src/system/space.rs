@@ -584,6 +584,9 @@ pub struct Progress {
     /// Lo movido hasta ahora (bytes) y desde dónde.
     pub moved: u64,
     pub moved_paths: Vec<PathBuf>,
+    /// Lo que no se pudo mover (o borrar), con su tamaño: con el disco lleno la Papelera
+    /// falla y se ofrece borrarlo sin pasar por ella.
+    pub failed: Vec<(PathBuf, u64)>,
     /// Se pidió detener: el que se está moviendo termina; los demás quedan.
     pub cancel: bool,
 }
@@ -597,13 +600,34 @@ pub fn trash(items: &[(PathBuf, u64)]) -> (u64, Vec<String>) {
 /// Manda a la Papelera de a uno, contando en `progress`. Devuelve lo que se movió (bytes)
 /// y los errores.
 pub fn trash_with(items: &[(PathBuf, u64)], progress: &Mutex<Progress>) -> (u64, Vec<String>) {
+    each_with(items, progress, trash_one)
+}
+
+/// Borra de una vez, sin pasar por la Papelera: lo que queda cuando el disco está tan
+/// lleno que ni moverlo a la Papelera se puede (borrar no necesita espacio). Solo
+/// rutas que salieron del escaneo.
+pub fn delete_with(items: &[(PathBuf, u64)], progress: &Mutex<Progress>) -> (u64, Vec<String>) {
+    each_with(items, progress, delete_one)
+}
+
+fn delete_one(path: &Path) -> Result<(), String> {
+    let result = std::fs::symlink_metadata(path)
+        .and_then(|meta| if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn each_with(items: &[(PathBuf, u64)], progress: &Mutex<Progress>, one: impl Fn(&Path) -> Result<(), String>) -> (u64, Vec<String>) {
     let mut moved = 0;
     let mut errors = Vec::new();
     for (path, size) in items {
         if progress.lock().map(|p| p.cancel).unwrap_or(false) {
             break;
         }
-        let result = trash_one(path);
+        let result = one(path);
         let mut state = progress.lock().unwrap_or_else(|e| e.into_inner());
         state.done += 1;
         match result {
@@ -612,7 +636,10 @@ pub fn trash_with(items: &[(PathBuf, u64)], progress: &Mutex<Progress>) -> (u64,
                 state.moved = moved;
                 state.moved_paths.push(path.clone());
             }
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
+            Err(error) => {
+                state.failed.push((path.clone(), *size));
+                errors.push(format!("{}: {error}", path.display()));
+            }
         }
     }
     (moved, errors)
@@ -628,17 +655,25 @@ fn trash_one(path: &Path) -> Result<(), String> {
         let text = NSString::from_str(&path.to_string_lossy());
         let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*text];
         let manager: Retained<AnyObject> = msg_send![class!(NSFileManager), defaultManager];
+        let mut error: *mut AnyObject = std::ptr::null_mut();
         let ok: Bool = msg_send![
             &manager,
             trashItemAtURL: &*url,
             resultingItemURL: std::ptr::null_mut::<*mut AnyObject>(),
-            error: std::ptr::null_mut::<*mut AnyObject>()
+            error: &mut error
         ];
         if ok.as_bool() {
-            Ok(())
-        } else {
-            Err(crate::i18n::t("pill.system.space.trashFailed").to_string())
+            return Ok(());
         }
+        // El motivo de verdad (con el disco lleno: «not enough space»), para el registro.
+        let reason = if error.is_null() {
+            String::new()
+        } else {
+            let text: Option<Retained<NSString>> = msg_send![&*error, localizedDescription];
+            let code: isize = msg_send![&*error, code];
+            format!(" ({}, {code})", text.map(|t| t.to_string()).unwrap_or_default())
+        };
+        Err(format!("{}{reason}", crate::i18n::t("pill.system.space.trashFailed")))
     })
 }
 
@@ -720,6 +755,30 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(moved, 14);
         assert!(!file.exists());
+    }
+
+    /// Con el disco lleno la Papelera falla: lo que no se movió queda en `failed` y
+    /// se puede borrar de una vez, carpetas y archivos.
+    #[test]
+    fn borra_sin_papelera_lo_que_fallo() {
+        let dir = std::env::temp_dir().join(format!("atic-space-delete-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/x"), b"x").unwrap();
+        std::fs::write(dir.join("f.dmg"), b"y").unwrap();
+        let items = vec![(dir.join("target"), 10), (dir.join("f.dmg"), 5), (dir.join("ya-no-esta"), 1)];
+        let progress = Mutex::new(Progress::default());
+        let failing = each_with(&items[..1], &progress, |_| Err("sin espacio".into()));
+        assert_eq!(failing.0, 0);
+        let failed = progress.lock().unwrap().failed.clone();
+        assert_eq!(failed, vec![(dir.join("target"), 10)]);
+        let progress = Mutex::new(Progress::default());
+        let (deleted, errors) = delete_with(&items, &progress);
+        let gone = !dir.join("target").exists() && !dir.join("f.dmg").exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(deleted, 16);
+        assert!(gone);
+        assert!(progress.lock().unwrap().failed.is_empty());
     }
 
     #[test]
