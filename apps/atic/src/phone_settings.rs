@@ -5,12 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{div, img, prelude::*, px, App, ClickEvent, Context, Entity, RenderImage, SharedString, Window};
+use gpui::{div, img, prelude::*, px, App, ClickEvent, Context, Entity, RenderImage, SharedString, Subscription, Window};
 
+use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
 use crate::meetings::settings::{button, card, heading, row, switch};
 use crate::phone::{self, Status};
-use crate::settings::{hsla, AMBER, MUTED};
+use crate::settings::{hsla, AMBER, MUTED, TEXT};
+use crate::text_input::{self, TextInput};
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
 pub struct PhonePane {
@@ -19,6 +21,9 @@ pub struct PhonePane {
     qr: Option<Arc<RenderImage>>,
     busy: bool,
     error: Option<SharedString>,
+    /// Filtra la grilla de apps por nombre o paquete.
+    search: Entity<TextInput>,
+    _search_changed: Subscription,
 }
 
 pub fn phone_pane(cx: &mut App) -> Entity<PhonePane> {
@@ -42,8 +47,111 @@ pub fn phone_pane(cx: &mut App) -> Entity<PhonePane> {
             }
         })
         .detach();
-        PhonePane { status: phone::status(), qr: None, busy: false, error: None }
+        let search = cx.new(|cx| TextInput::new(t("pill.phone.appsSearch"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
+        let _search_changed = cx.subscribe(&search, |_, _, _: &text_input::Changed, cx| cx.notify());
+        PhonePane { status: phone::status(), qr: None, busy: false, error: None, search, _search_changed }
     })
+}
+
+/// Ancho y alto de cada baldosa de la grilla de apps: el ícono y dos líneas de nombre.
+const APP_TILE_W: f32 = 92.;
+const APP_TILE_H: f32 = 96.;
+const APP_ICON: f32 = 32.;
+
+/// ¿La app calza con lo buscado? Por nombre o paquete, sin mayúsculas.
+fn app_matches(query: &str, package: &str, name: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || name.to_lowercase().contains(&query) || package.to_lowercase().contains(&query)
+}
+
+/// Una app del celular en la grilla: su ícono y su nombre. Encendida (sus avisos se ven
+/// aquí) va sobre el contenedor secundario con una marca; apagada, en gris y tenue.
+fn app_tile(
+    index: usize,
+    package: String,
+    name: String,
+    shown: bool,
+    icon: Option<std::path::PathBuf>,
+    cx: &mut Context<PhonePane>,
+) -> gpui::AnyElement {
+    let scheme = gpui_m3::Theme::of(cx).clone();
+    let tip: SharedString = tf(if shown { "pill.phone.appTipShown" } else { "pill.phone.appTipHidden" }, &[("package", &package)]).into();
+    let initial: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
+    let toggle = cx.listener(move |pane, _: &ClickEvent, _, cx| {
+        if let Err(error) = phone::set_app_muted(&package, shown) {
+            pane.error = Some(error.into());
+        }
+        pane.status = phone::status();
+        cx.notify();
+    });
+    // Encendida: el contenedor secundario lleno. Apagada: solo su contorno, para que
+    // la grilla se lea ordenada aunque estén todas apagadas.
+    let (fill, ink, edge) = if shown {
+        (scheme.secondary_container, scheme.on_secondary_container, scheme.secondary_container)
+    } else {
+        (scheme.surface_container_low.opacity(0.), scheme.on_surface_variant, scheme.outline_variant)
+    };
+    // El ícono que mandó el celular; si todavía no llega ninguno, la inicial en un cuadro.
+    let glyph = match icon {
+        Some(path) => img(path)
+            .size(px(APP_ICON))
+            .rounded(gpui_m3::corner::S)
+            .grayscale(!shown)
+            .opacity(if shown { 1. } else { 0.45 })
+            .into_any_element(),
+        None => div()
+            .size(px(APP_ICON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(gpui_m3::corner::S)
+            .bg(if shown { scheme.primary } else { scheme.surface_container_highest })
+            .text_color(if shown { scheme.on_primary } else { scheme.on_surface_variant })
+            .type_style(type_scale::TITLE_MEDIUM)
+            .child(initial)
+            .into_any_element(),
+    };
+    div()
+        .id(("phone-app", index))
+        .relative()
+        .w(px(APP_TILE_W))
+        .h(px(APP_TILE_H))
+        .px(px(6.))
+        .pt(px(14.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.))
+        .border_1()
+        .border_color(edge)
+        .cursor_pointer()
+        .tooltip(crate::hover::tip_text(tip))
+        .on_click(toggle)
+        .child(glyph)
+        // El nombre en hasta dos líneas: cortado al centro se perdía el principio.
+        .child(div().w_full().text_center().line_clamp(2).type_style(type_scale::LABEL_SMALL).text_color(ink).child(name))
+        // La marca de encendida: el color solo no basta para saber el estado.
+        .when(shown, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(5.))
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(scheme.primary)
+                    .child(gpui::svg().path("icons/check.svg").size(px(11.)).text_color(scheme.on_primary)),
+            )
+        })
+        // La capa de estado de M3 y el radio que se cuadra al apretar.
+        .fx_cx(("phone-app-fx", index), move |el, h, window, cx| {
+            let radius = crate::hover::m3_press_radius(h, 12., 6., window, cx);
+            el.rounded(px(radius)).bg(crate::hover::m3_layer(fill, ink, h))
+        })
+        .into_any_element()
 }
 
 impl PhonePane {
@@ -269,31 +377,77 @@ impl Render for PhonePane {
                             ),
                         )),
                 );
-            // Qué apps del celular muestran sus avisos aquí (las que ya mandaron alguno).
+            // Qué apps del celular muestran sus avisos aquí (las que ya mandaron alguno): una
+            // grilla de íconos que se prenden y apagan con un clic.
             if !status.apps.is_empty() {
-                let mut apps = card();
-                for (index, (package, name, shown)) in status.apps.iter().cloned().enumerate() {
-                    let toggle_package = package.clone();
-                    apps = apps.child(row(
-                        name,
-                        package,
-                        button(
-                            SharedString::from(format!("phone-app-{index}")),
-                            if shown { t("pill.phone.appHide") } else { t("pill.phone.appShow") },
+                let query = self.search.read(cx).text().to_string();
+                let found: Vec<_> = status.apps.iter().enumerate().filter(|(_, (package, name, _, _))| app_matches(&query, package, name)).collect();
+                let all_shown = found.iter().all(|(_, (_, _, shown, _))| *shown);
+                let packages: Vec<String> = found.iter().map(|(_, (package, _, _, _))| package.clone()).collect();
+                let shown_count = status.apps.iter().filter(|(_, _, shown, _)| *shown).count();
+                let scheme = gpui_m3::Theme::of(cx).clone();
+                // Arriba: buscar, cuántas se muestran y prender o apagar todas las que se ven.
+                let toolbar = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(40.))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded_full()
+                            .bg(crate::theme::expressive().map_or(scheme.surface_container_highest, |t| crate::settings::on_tile_bg(&t)))
+                            .text_color(scheme.on_surface)
+                            .type_style(type_scale::BODY_MEDIUM)
+                            .child(gpui::svg().path("icons/search.svg").size(px(16.)).flex_none().text_color(scheme.on_surface_variant))
+                            .child(div().flex_1().min_w_0().child(self.search.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .type_style(type_scale::LABEL_MEDIUM)
+                            .text_color(scheme.on_surface_variant)
+                            .child(tf("pill.phone.appsCount", &[("shown", &shown_count), ("total", &status.apps.len())])),
+                    )
+                    .when(!packages.is_empty(), |el| {
+                        el.child(button(
+                            "phone-apps-all".into(),
+                            if all_shown { t("pill.phone.appsHideAll") } else { t("pill.phone.appsShowAll") },
                             cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                if let Err(error) = phone::set_app_muted(&toggle_package, shown) {
-                                    pane.error = Some(error.into());
+                                for package in &packages {
+                                    if let Err(error) = phone::set_app_muted(package, all_shown) {
+                                        pane.error = Some(error.into());
+                                    }
                                 }
                                 pane.status = phone::status();
                                 cx.notify();
                             }),
-                        ),
-                    ));
-                }
+                        ))
+                    });
+                let grid = if found.is_empty() {
+                    div()
+                        .py(px(24.))
+                        .flex()
+                        .justify_center()
+                        .type_style(type_scale::BODY_MEDIUM)
+                        .text_color(scheme.on_surface_variant)
+                        .child(tf("pill.phone.appsNone", &[("query", &query.trim())]))
+                } else {
+                    let tiles: Vec<_> = found
+                        .into_iter()
+                        .map(|(index, (package, name, shown, icon))| app_tile(index, package.clone(), name.clone(), *shown, icon.clone(), cx))
+                        .collect();
+                    div().flex().flex_wrap().gap(px(8.)).children(tiles)
+                };
                 body = body
                     .child(heading(t("pill.phone.apps")))
-                    .child(div().px(px(4.)).pb(px(8.)).type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(t("pill.phone.appsHint")))
-                    .child(apps);
+                    .child(div().px(px(16.)).pb(px(8.)).type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(t("pill.phone.appsHint")))
+                    .child(crate::settings::card().child(div().flex().flex_col().gap(px(16.)).child(toolbar).child(grid)));
             }
         }
 
@@ -306,5 +460,19 @@ impl Render for PhonePane {
                     div().pt(px(8.)).px(px(4.)).type_style(type_scale::BODY_MEDIUM).text_color(color).child(error)
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod app_search_tests {
+    use super::app_matches;
+
+    #[test]
+    fn busca_por_nombre_o_paquete_sin_mayusculas() {
+        assert!(app_matches("", "com.whatsapp", "WhatsApp"));
+        assert!(app_matches("  whats ", "com.whatsapp", "WhatsApp"));
+        assert!(app_matches("SCOTIA", "cl.scotiabank.go", "App Scotia"));
+        assert!(app_matches("veritran", "net.veritran.becl.prod", "BancoEstado"));
+        assert!(!app_matches("discord", "com.whatsapp", "WhatsApp"));
     }
 }

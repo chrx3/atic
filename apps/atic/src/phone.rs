@@ -343,8 +343,9 @@ pub struct Status {
     /// Ese celular ya estaba vinculado (la app se reinstaló): con qué nombre.
     /// Al aceptarlo reemplaza a ese, no se suma otro.
     pub pending_replaces: Option<String>,
-    /// Las apps del celular de las que llegaron avisos: paquete, nombre y si se muestran aquí.
-    pub apps: Vec<(String, String, bool)>,
+    /// Las apps del celular de las que llegaron avisos: paquete, nombre, si se muestran
+    /// aquí y su ícono guardado (`app_icon_path`), si llegó alguno.
+    pub apps: Vec<(String, String, bool, Option<PathBuf>)>,
     /// Los celulares conectados a los que se les puede pedir la pantalla (`request_screen`).
     pub can_screen: Vec<String>,
     /// Bajar archivos de los proyectos desde el celular.
@@ -483,12 +484,15 @@ pub fn status() -> Status {
             .cloned()
             .collect()
     });
-    let mut apps: Vec<(String, String, bool)> = devices
+    let mut apps: Vec<(String, String, bool, Option<PathBuf>)> = devices
         .known_apps
         .iter()
-        .map(|(package, name)| (package.clone(), name.clone(), !devices.muted_apps.contains(package)))
+        .map(|(package, name)| {
+            let icon = app_icon_path(package).filter(|path| path.is_file());
+            (package.clone(), name.clone(), !devices.muted_apps.contains(package), icon)
+        })
         .collect();
-    apps.sort_by_key(|(_, name, _)| name.to_lowercase());
+    apps.sort_by_key(|(_, name, _, _)| name.to_lowercase());
     let pending_install = guard.as_ref().and_then(|r| r.pending_install.clone());
     let pending_replaces = pending_install
         .and_then(|install| devices.devices.iter().find(|d| d.install.as_deref() == Some(install.as_str())).map(Device::shown_name));
@@ -878,6 +882,28 @@ fn notice_allowed(package: &str, name: &str) -> bool {
     !devices.muted_apps.iter().any(|muted| muted == package)
 }
 
+/// Dónde se guarda el ícono de una app del celular (el PNG de 64 px que trae cada aviso),
+/// para mostrarlo en Ajustes aunque sus avisos estén ocultos. `None` si el paquete no
+/// parece un nombre de paquete de Android.
+fn app_icon_path(package: &str) -> Option<PathBuf> {
+    let valid = !package.is_empty()
+        && !package.starts_with('.')
+        && package.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    valid.then(|| data_file("phone-apps").map(|dir| dir.join(format!("{package}.png"))))?
+}
+
+/// Guarda el ícono de la app si cambió (por su tamaño: no se reescribe con cada aviso).
+fn save_app_icon(package: &str, png: &[u8]) {
+    let Some(path) = app_icon_path(package) else { return };
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == png.len() as u64) {
+        return;
+    }
+    let saved = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| atic_core::write_atomic(&path, png));
+    if let Err(error) = saved {
+        tracing::warn!(%error, "celular: no se pudo guardar el ícono de la app");
+    }
+}
+
 /// Muestra u oculta aquí los avisos de una app del celular. Al ocultarla, sus
 /// avisos que ya estaban en la bandeja se quitan.
 pub fn set_app_muted(package: &str, muted: bool) -> Result<(), String> {
@@ -898,6 +924,9 @@ pub fn set_app_muted(package: &str, muted: bool) -> Result<(), String> {
 async fn handle_request(device: String, request: PhoneRequest) {
     match request {
         PhoneRequest::Notice(notice) => {
+            if let Some(png) = notice.icon.as_deref() {
+                save_app_icon(&notice.app, png);
+            }
             if !notice_allowed(&notice.app, &notice.app_name) {
                 return;
             }
@@ -2553,6 +2582,15 @@ pub fn qr_image(ticket: &str) -> Option<Arc<gpui::RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_icono_de_una_app_solo_se_guarda_con_un_paquete_valido() {
+        let path = app_icon_path("com.whatsapp").expect("paquete válido");
+        assert!(path.ends_with("phone-apps/com.whatsapp.png"));
+        for bad in ["", "..", "../x", "a/b", "a\\b", ".oculto"] {
+            assert!(app_icon_path(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn buscar_por_nombre_da_la_ruta_desde_la_carpeta() {

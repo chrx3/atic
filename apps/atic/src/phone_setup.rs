@@ -667,7 +667,7 @@ impl Render for PhoneSetup {
             // --- De qué apps llegan avisos -----------------------------------
             if !status.apps.is_empty() {
                 body = body.child(header(t("pill.phone.apps"), Some(div().small_text(10.).text_color(c.faint).child(t("pill.phoneSetup.appsHint")).into_any_element()), c));
-                let chips = status.apps.iter().cloned().enumerate().map(|(index, (package, name, shown))| {
+                let chips = status.apps.iter().cloned().enumerate().map(|(index, (package, name, shown, _))| {
                     div()
                         .id(("phone-setup-app", index))
                         .h(px(26.))
