@@ -49,6 +49,8 @@ pub struct WindowsWindowState {
     pub hovered: bool,
 
     pub renderer: DirectXRenderer,
+    pub needs_force_render: bool,
+    pub atlas_missed_last_frame: bool,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
@@ -136,6 +138,8 @@ impl WindowsWindowState {
             system_key_handled,
             hovered,
             renderer,
+            needs_force_render: false,
+            atlas_missed_last_frame: false,
             click_state,
             current_cursor,
             nc_button_pressed,
@@ -842,7 +846,15 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        let mut state = self.0.state.borrow_mut();
+        state.renderer.draw(scene).log_err();
+        let missed = state.renderer.take_atlas_miss();
+        let state = &mut *state;
+        record_atlas_miss(
+            missed,
+            &mut state.atlas_missed_last_frame,
+            &mut state.needs_force_render,
+        );
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1358,9 +1370,27 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
     }
 }
 
+/// Atic: si un cuadro omitió sprites porque sus texturas ya no estaban en el atlas,
+/// agenda un solo redibujo completo (`needs_force_render`) para volver a subirlas,
+/// evitando entrar en bucle si el siguiente cuadro vuelve a fallar.
+fn record_atlas_miss(
+    missed: bool,
+    missed_last_frame: &mut bool,
+    needs_force_render: &mut bool,
+) {
+    if missed {
+        if !*missed_last_frame {
+            *missed_last_frame = true;
+            *needs_force_render = true;
+        }
+    } else {
+        *missed_last_frame = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
+    use super::{ClickState, record_atlas_miss};
     use crate::{DevicePixels, MouseButton, point};
     use std::time::Duration;
 
@@ -1409,5 +1439,32 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    #[test]
+    fn test_record_atlas_miss_recovers_once_without_looping() {
+        let mut missed_last_frame = false;
+        let mut needs_force_render = false;
+
+        // 1. Primer miss: marca ambos flags para recuperar en el siguiente cuadro.
+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
+        assert!(missed_last_frame);
+        assert!(needs_force_render);
+
+        // 2. Segundo miss consecutivo tras consumir `needs_force_render`: no cicla.
+        needs_force_render = false;
+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
+        assert!(missed_last_frame);
+        assert!(!needs_force_render);
+
+        // 3. Cuadro sano: limpia `missed_last_frame`.
+        record_atlas_miss(false, &mut missed_last_frame, &mut needs_force_render);
+        assert!(!missed_last_frame);
+        assert!(!needs_force_render);
+
+        // 4. Nuevo miss posterior: vuelve a activar `needs_force_render`.
+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
+        assert!(missed_last_frame);
+        assert!(needs_force_render);
     }
 }

@@ -1197,18 +1197,37 @@ impl WindowsWindowInner {
         let devices = lparam.0 as *const DirectXDevices;
         let devices = unsafe { &*devices };
         lock.renderer.handle_device_lost(&devices);
+        // Atic: la próxima pintura debe rehacer las vistas cacheadas (incluso si la
+        // ventana estaba minimizada cuando llegó WM_GPUI_FORCE_UPDATE_WINDOW).
+        lock.needs_force_render = true;
+        lock.atlas_missed_last_frame = false;
         Some(0)
     }
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        let mut state = self.state.borrow_mut();
+        if force_render {
+            state.needs_force_render = true;
+        }
+        let mut request_frame = state.callbacks.request_frame.take()?;
+        let force_render = std::mem::take(&mut state.needs_force_render);
+        drop(state);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
         });
-        self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
+        let needs_another_frame = {
+            let mut state = self.state.borrow_mut();
+            state.callbacks.request_frame = Some(request_frame);
+            state.needs_force_render
+        };
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        if needs_another_frame {
+            unsafe {
+                let _ = RedrawWindow(Some(handle), None, None, RDW_INVALIDATE);
+            }
+        }
         Some(0)
     }
 

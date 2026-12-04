@@ -1,6 +1,6 @@
 # GPUI parcheado
 
-`vendor/gpui` es `gpui` 0.2.2 de crates.io con once cambios. Lo usa toda
+`vendor/gpui` es `gpui` 0.2.2 de crates.io con doce cambios. Lo usa toda
 la pill (y `../gpui-m3`) por el `[patch.crates-io]` de `Cargo.toml`.
 
 El diff exacto contra el original está en `vendor/gpui.patch`.
@@ -96,6 +96,21 @@ El diff exacto contra el original está en `vendor/gpui.patch`.
    `windowDidChangeScreen` que podía no llegar: la pill seguía viva, pero en
    pantalla quedaba un cuadro viejo (la tira «pegada» abierta). Ahora sigue la
    pantalla principal (`NSScreen::mainScreen`).
+
+12. **`src/window.rs`, `src/platform/windows/directx_renderer.rs`,
+    `src/platform/windows/window.rs` y `src/platform/windows/events.rs`,
+    recuperación del atlas tras `device_lost`.** Al perder el dispositivo
+    DirectX (`WM_GPUI_GPU_DEVICE_LOST`), el atlas de texturas queda vacío y el
+    redibujo forzado (`WM_GPUI_FORCE_UPDATE_WINDOW`) llamaba a `window.draw`
+    sin `refreshing = true`: las vistas cacheadas (`AnyView::cached`, como las
+    secciones de Atic Code) repetían sprites con `AtlasTextureId` ya liberados
+    y la ventana quedaba sin texto ni íconos SVG hasta mover el mouse (además,
+    si la ventana estaba minimizada o en `app_busy`, se perdía el
+    `force_render`). Ahora `force_render` sobrevive a `app_busy` y activa
+    `window.refreshing = true`, Windows conserva `needs_force_render` mientras
+    la ventana esté minimizada y, si `DirectXRenderer` omite un lote por
+    textura ausente del atlas, agenda un único redibujo completo para
+    re-subirla sin entrar en bucle.
 
 ## Qué se sacó (sin cambio de código)
 

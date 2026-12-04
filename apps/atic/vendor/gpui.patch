@@ -1,6 +1,84 @@
-diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_renderer.rs
---- a/src/platform/mac/metal_renderer.rs	2026-10-19 01:11:23
-+++ b/src/platform/mac/metal_renderer.rs	2026-10-19 01:11:23
+diff -ru --strip-trailing-cr a/src/app.rs b/src/app.rs
+--- a/src/app.rs	2026-12-04 11:31:36
++++ b/src/app.rs	2026-12-04 11:31:36
+@@ -795,13 +795,17 @@
+         &mut self,
+         callback: impl FnOnce(&mut App) -> R,
+     ) -> (R, FxHashSet<EntityId>) {
+-        let accessed_entities_start = self.entities.accessed_entities.borrow().clone();
++        // Atic: collect into an empty set and merge it back afterwards. Diffing against the
++        // set from before missed every entity the frame had already read (the parent view, for
++        // one), so a cached view did not know it depended on them.
++        let outer = mem::take(&mut *self.entities.accessed_entities.borrow_mut());
+         let result = callback(self);
+-        let accessed_entities_end = self.entities.accessed_entities.borrow().clone();
+-        let entities_accessed_in_callback = accessed_entities_end
+-            .difference(&accessed_entities_start)
+-            .copied()
+-            .collect::<FxHashSet<EntityId>>();
++        let entities_accessed_in_callback =
++            mem::replace(&mut *self.entities.accessed_entities.borrow_mut(), outer);
++        self.entities
++            .accessed_entities
++            .borrow_mut()
++            .extend(entities_accessed_in_callback.iter().copied());
+         (result, entities_accessed_in_callback)
+     }
+ 
+diff -ru --strip-trailing-cr a/src/color.rs b/src/color.rs
+--- a/src/color.rs	2026-12-04 11:31:36
++++ b/src/color.rs	2026-12-04 11:31:36
+@@ -10,14 +10,25 @@
+     hash::{Hash, Hasher},
+ };
+ 
++/// Atic: lets a dev build swap colors live (`0xRRGGBB` in, `0xRRGGBB` out)
++/// for every `rgb`/`rgba`. Unset in release.
++static RGB_HOOK: std::sync::OnceLock<fn(u32) -> u32> = std::sync::OnceLock::new();
++
++/// Atic: installs the hook used by [`rgb`] and [`rgba`]. Only the first call counts.
++pub fn set_rgb_hook(hook: fn(u32) -> u32) {
++    let _ = RGB_HOOK.set(hook);
++}
++
+ /// Convert an RGB hex color code number to a color type
+ pub fn rgb(hex: u32) -> Rgba {
++    let hex = RGB_HOOK.get().map_or(hex, |hook| hook(hex & 0xffffff));
+     let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
+     Rgba { r, g, b, a: 1.0 }
+ }
+ 
+ /// Convert an RGBA hex color code number to [`Rgba`]
+ pub fn rgba(hex: u32) -> Rgba {
++    let hex = RGB_HOOK.get().map_or(hex, |hook| hook(hex >> 8) << 8 | hex & 0xff);
+     let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
+     Rgba { r, g, b, a }
+ }
+diff -ru --strip-trailing-cr a/src/platform/mac/metal_atlas.rs b/src/platform/mac/metal_atlas.rs
+--- a/src/platform/mac/metal_atlas.rs	2026-12-04 11:31:36
++++ b/src/platform/mac/metal_atlas.rs	2026-12-04 11:31:36
+@@ -22,8 +22,16 @@
+         }))
+     }
+ 
+-    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> metal::Texture {
+-        self.0.lock().texture(id).metal_texture.clone()
++    /// `None` si la textura ya se soltó (`remove`) y un cuadro armado antes
++    /// todavía la nombra: ese sprite se salta en vez de botar la app.
++    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> Option<metal::Texture> {
++        let lock = self.0.lock();
++        let textures = match id.kind {
++            AtlasTextureKind::Monochrome => &lock.monochrome_textures,
++            AtlasTextureKind::Polychrome => &lock.polychrome_textures,
++        };
++        let texture = textures.textures.get(id.index as usize)?.as_ref()?;
++        Some(texture.metal_texture.clone())
+     }
+ }
+ 
+diff -ru --strip-trailing-cr a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_renderer.rs
+--- a/src/platform/mac/metal_renderer.rs	2026-12-04 11:31:36
++++ b/src/platform/mac/metal_renderer.rs	2026-12-04 11:31:36
 @@ -25,7 +25,13 @@
  use objc::{self, msg_send, sel, sel_impl};
  use parking_lot::Mutex;
@@ -68,7 +146,7 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
          }
      }
  
-@@ -296,23 +325,68 @@
+@@ -296,23 +325,69 @@
      }
  
      pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -104,10 +182,11 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
 +            return;
 +        }
 +        self.crop = target;
-+        // Atic: a drawable as big as the screen (a capture, the board) is
-+        // ~20 MB on Retina: two are enough there; small ones keep three.
-+        self.layer
-+            .set_maximum_drawable_count(if 2 * area(target) > area(full) { 2 } else { 3 });
++        // Atic: always three drawables, even as big as the screen (~20 MB
++        // each on Retina). With two, activating the app right after another
++        // one hides (the flip, the board from the notch) held both for a
++        // second: `nextDrawable` timed out, the animation was skipped and the
++        // last frame stayed on screen.
          unsafe {
 -            let _: () = msg_send![
 -                self.layer(),
@@ -149,7 +228,7 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
      fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
          // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
          // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
-@@ -334,7 +408,11 @@
+@@ -334,7 +409,11 @@
          if self.path_sample_count > 1 {
              let mut msaa_descriptor = texture_descriptor;
              msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
@@ -162,7 +241,7 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
              msaa_descriptor.set_sample_count(self.path_sample_count as _);
              self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
          } else {
-@@ -351,12 +429,13 @@
+@@ -351,12 +430,13 @@
      }
  
      pub fn draw(&mut self, scene: &Scene) {
@@ -181,7 +260,29 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
          let drawable = if let Some(drawable) = layer.next_drawable() {
              drawable
          } else {
-@@ -1288,6 +1367,71 @@
+@@ -931,7 +1011,9 @@
+             return false;
+         }
+ 
+-        let texture = self.sprite_atlas.metal_texture(texture_id);
++        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
++            return true;
++        };
+         let texture_size = size(
+             DevicePixels(texture.width() as i32),
+             DevicePixels(texture.height() as i32),
+@@ -996,7 +1078,9 @@
+         }
+         align_offset(instance_offset);
+ 
+-        let texture = self.sprite_atlas.metal_texture(texture_id);
++        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
++            return true;
++        };
+         let texture_size = size(
+             DevicePixels(texture.width() as i32),
+             DevicePixels(texture.height() as i32),
+@@ -1288,6 +1372,71 @@
      device
          .new_render_pipeline_state(&descriptor)
          .expect("could not create render pipeline state")
@@ -253,20 +354,132 @@ diff --color -ru a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_r
  }
  
  // Align to multiples of 256 make Metal happy.
-diff --color -ru a/src/platform/mac/window.rs b/src/platform/mac/window.rs
---- a/src/platform/mac/window.rs	2026-10-19 01:11:23
-+++ b/src/platform/mac/window.rs	2026-10-19 01:11:23
-@@ -306,6 +306,10 @@
-         decl.add_method(
-             sel!(windowWillExitFullScreen:),
+diff -ru --strip-trailing-cr a/src/platform/mac/platform.rs b/src/platform/mac/platform.rs
+--- a/src/platform/mac/platform.rs	2026-12-04 11:31:36
++++ b/src/platform/mac/platform.rs	2026-12-04 11:31:36
+@@ -970,6 +970,13 @@
+                 return;
+             }
+ 
++            // Atic: en la franja del borde de una ventana redimensionable el cursor es de
++            // AppKit (el de redimensionar). GPUI lo fija en cada cuadro y lo pisaba con el
++            // suyo (Arrow casi siempre): el cursor parpadeaba entre los dos.
++            if mouse_in_window_resize_edge() {
++                return;
++            }
++
+             let new_cursor: id = match style {
+                 CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
+                 CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
+@@ -1326,6 +1333,73 @@
+     }
+ }
+ 
++/// Atic: cuánto entra en la ventana la franja donde AppKit redimensiona desde un borde, y
++/// cuánto de cada borde ocupa una esquina (ahí la zona de AppKit es más ancha).
++const RESIZE_EDGE: f64 = 4.;
++const RESIZE_CORNER: f64 = 10.;
++
++/// Atic: ¿está el mouse en la franja del borde de una ventana de esta app que se puede
++/// redimensionar (y no está en pantalla completa)? Ahí el cursor lo pone AppKit. Decide la
++/// ventana de más arriba bajo el mouse, sin contar las que dejan pasar el mouse (la de la
++/// pill cubre la pantalla así); la de la pill no es redimensionable: no la toca.
++fn mouse_in_window_resize_edge() -> bool {
++    use cocoa::foundation::{NSPoint, NSRect};
++    const RESIZABLE: NSUInteger = 1 << 3;
++    const FULL_SCREEN: NSUInteger = 1 << 14;
++    unsafe {
++        let point: NSPoint = msg_send![class!(NSEvent), mouseLocation];
++        let app = NSApplication::sharedApplication(nil);
++        // Las ventanas de esta app en pantalla, de adelante hacia atrás.
++        let numbers: id = msg_send![class!(NSWindow), windowNumbersWithOptions: 0 as NSUInteger];
++        if numbers == nil {
++            return false;
++        }
++        for at in 0..numbers.count() {
++            let number: NSInteger = msg_send![numbers.objectAtIndex(at), integerValue];
++            let window: id = msg_send![app, windowWithWindowNumber: number];
++            if window == nil {
++                continue;
++            }
++            let ignores: BOOL = msg_send![window, ignoresMouseEvents];
++            if ignores == YES {
++                continue;
++            }
++            let frame: NSRect = msg_send![window, frame];
++            let rect = (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
++            if !in_rect(around(rect), (point.x, point.y)) {
++                continue;
++            }
++            let mask: NSUInteger = msg_send![window, styleMask];
++            return mask & RESIZABLE != 0 && mask & FULL_SCREEN == 0 && in_resize_edge(rect, (point.x, point.y));
++        }
++        false
++    }
++}
++
++/// Atic: ¿cae `point` dentro de `frame` (x, y, ancho, alto)?
++fn in_rect(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
++    let (x, y, width, height) = frame;
++    point.0 >= x && point.0 <= x + width && point.1 >= y && point.1 <= y + height
++}
++
++/// Atic: `frame` con la franja de AppKit, que también sale unos px por fuera del borde.
++fn around(frame: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
++    let (x, y, width, height) = frame;
++    (x - RESIZE_EDGE, y - RESIZE_EDGE, width + 2. * RESIZE_EDGE, height + 2. * RESIZE_EDGE)
++}
++
++/// Atic: ¿cae `point` en la franja del borde de `frame` (por dentro o por fuera), o en el
++/// cuadrado de una esquina?
++fn in_resize_edge(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
++    if !in_rect(around(frame), point) {
++        return false;
++    }
++    let (x, y, width, height) = frame;
++    let horizontal = (point.0 - x).min(x + width - point.0);
++    let vertical = (point.1 - y).min(y + height - point.1);
++    horizontal <= RESIZE_EDGE || vertical <= RESIZE_EDGE || (horizontal <= RESIZE_CORNER && vertical <= RESIZE_CORNER)
++}
++
+ fn try_clipboard_image(pasteboard: id, format: ImageFormat) -> Option<ClipboardItem> {
+     let mut ut_type: UTType = format.into();
+ 
+@@ -1699,6 +1773,20 @@
+             platform.read_from_clipboard(),
+             Some(ClipboardItem::new_string(text_from_other_app.to_string()))
+         );
++    }
++
++    #[test]
++    fn atic_franja_de_redimension_del_borde() {
++        // Una ventana de 800×600 en (100, 100), en coordenadas de pantalla de AppKit.
++        let frame = (100., 100., 800., 600.);
++        assert!(!in_resize_edge(frame, (500., 400.)), "el centro es de GPUI");
++        assert!(in_resize_edge(frame, (102., 400.)), "a 2 px del borde izquierdo");
++        assert!(in_resize_edge(frame, (500., 698.)), "a 2 px del borde de arriba");
++        assert!(in_resize_edge(frame, (898., 400.)), "a 2 px del borde derecho");
++        assert!(in_resize_edge(frame, (97., 400.)), "un poco por fuera también es de AppKit");
++        assert!(!in_resize_edge(frame, (108., 400.)), "a 8 px de un solo borde ya es de GPUI");
++        assert!(in_resize_edge(frame, (108., 108.)), "en la esquina la franja es más ancha");
++        assert!(!in_resize_edge(frame, (50., 400.)), "lejos de la ventana");
+     }
+ 
+     fn build_platform() -> MacPlatform {
+diff -ru --strip-trailing-cr a/src/platform/mac/window.rs b/src/platform/mac/window.rs
+--- a/src/platform/mac/window.rs	2026-12-04 11:31:36
++++ b/src/platform/mac/window.rs	2026-12-04 11:31:36
+@@ -308,6 +308,10 @@
              window_will_exit_fullscreen as extern "C" fn(&Object, Sel, id),
-+        );
-+        decl.add_method(
-+            sel!(windowDidExitFullScreen:),
-+            window_did_exit_fullscreen as extern "C" fn(&Object, Sel, id),
          );
          decl.add_method(
++            sel!(windowDidExitFullScreen:),
++            window_did_exit_fullscreen as extern "C" fn(&Object, Sel, id),
++        );
++        decl.add_method(
              sel!(windowDidMove:),
+             window_did_move as extern "C" fn(&Object, Sel, id),
+         );
 @@ -449,11 +453,40 @@
                  let mut close_button_frame: CGRect = msg_send![close_button, frame];
                  let mut min_button_frame: CGRect = msg_send![min_button, frame];
@@ -352,8 +565,8 @@ diff --color -ru a/src/platform/mac/window.rs b/src/platform/mac/window.rs
 +        return NO;
 +    }
      handle_key_event(this, native_event, true)
-+}
-+
+ }
+ 
 +/// Atic: el primer respondedor de la ventana es otra vista (no la de GPUI ni la ventana).
 +unsafe fn native_focus_elsewhere(this: &Object) -> bool {
 +    unsafe {
@@ -369,8 +582,8 @@ diff --color -ru a/src/platform/mac/window.rs b/src/platform/mac/window.rs
 +        let is_view: BOOL = msg_send![responder, isKindOfClass: class!(NSView)];
 +        is_view == YES
 +    }
- }
- 
++}
++
 +/// Atic: un clic en la vista de GPUI le devuelve el foco del teclado si no lo tiene:
 +/// lo tenía otra vista nativa (una vista web), o quedó en la ventana misma (al quitar
 +/// una vista web que lo tenía). Si no, el teclado seguía yendo a la página o a nadie.
@@ -422,28 +635,585 @@ diff --color -ru a/src/platform/mac/window.rs b/src/platform/mac/window.rs
      // in theory, we're not supposed to invoke this method manually but it balances out
      // the spurious `becomeKeyWindow` event and helps us work around that bug.
      if selector == sel!(windowDidBecomeKey:) && !is_active {
--        unsafe {
--            let _: () = msg_send![lock.native_window, resignKeyWindow];
--            return;
 +        // Atic: `resignKeyWindow` re-enters this handler synchronously with
 +        // `windowDidResignKey:`; release the state lock first or the main
 +        // thread deadlocks on the same (non-reentrant) mutex.
 +        let native_window = lock.native_window;
 +        drop(lock);
-+        unsafe {
+         unsafe {
+-            let _: () = msg_send![lock.native_window, resignKeyWindow];
+-            return;
 +            let _: () = msg_send![native_window, resignKeyWindow];
          }
 +        return;
      }
  
      let executor = lock.executor.clone();
-diff --color -ru a/src/window.rs b/src/window.rs
---- a/src/window.rs	2026-10-19 01:11:23
-+++ b/src/window.rs	2026-10-19 01:11:23
-@@ -1023,6 +1023,16 @@
+diff -ru --strip-trailing-cr a/src/platform/windows/directx_atlas.rs b/src/platform/windows/directx_atlas.rs
+--- a/src/platform/windows/directx_atlas.rs	2026-12-04 11:31:36
++++ b/src/platform/windows/directx_atlas.rs	2026-12-04 11:31:36
+@@ -47,10 +47,10 @@
+     pub(crate) fn get_texture_view(
+         &self,
+         id: AtlasTextureId,
+-    ) -> [Option<ID3D11ShaderResourceView>; 1] {
++    ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
+         let lock = self.0.lock();
+-        let tex = lock.texture(id);
+-        tex.view.clone()
++        let tex = lock.texture(id)?;
++        Some(tex.view.clone())
+     }
+ 
+     pub(crate) fn handle_device_lost(
+@@ -85,7 +85,9 @@
+             let tile = lock
+                 .allocate(size, key.texture_kind())
+                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+-            let texture = lock.texture(tile.texture_id);
++            let texture = lock
++                .texture(tile.texture_id)
++                .ok_or_else(|| anyhow::anyhow!("atlas texture missing after allocate"))?;
+             texture.upload(&lock.device_context, tile.bounds, &bytes);
+             lock.tiles_by_key.insert(key.clone(), tile.clone());
+             Ok(Some(tile))
+@@ -233,12 +235,14 @@
+         }
+     }
+ 
+-    fn texture(&self, id: AtlasTextureId) -> &DirectXAtlasTexture {
++    /// `None` si la textura ya se liberó (o el dispositivo se perdió) mientras
++    /// la escena todavía la nombraba.
++    fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
+         let textures = match id.kind {
+             crate::AtlasTextureKind::Monochrome => &self.monochrome_textures,
+             crate::AtlasTextureKind::Polychrome => &self.polychrome_textures,
+         };
+-        textures[id.index as usize].as_ref().unwrap()
++        textures.textures.get(id.index as usize)?.as_ref()
+     }
+ }
+ 
+diff -ru --strip-trailing-cr a/src/platform/windows/directx_renderer.rs b/src/platform/windows/directx_renderer.rs
+--- a/src/platform/windows/directx_renderer.rs	2026-12-04 11:31:36
++++ b/src/platform/windows/directx_renderer.rs	2026-12-04 11:31:36
+@@ -1,6 +1,7 @@
+ use std::{
+     mem::ManuallyDrop,
+     sync::{Arc, OnceLock},
++    time::{Duration, Instant},
+ };
+ 
+ use ::util::ResultExt;
+@@ -30,6 +31,8 @@
+ const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+ // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
+ const PATH_MULTISAMPLE_COUNT: u32 = 4;
++/// How long the path textures stay alive without paths.
++const PATH_TEXTURES_IDLE: Duration = Duration::from_secs(5);
+ 
+ pub(crate) struct FontInfo {
+     pub gamma_ratios: [f32; 4],
+@@ -45,6 +48,7 @@
+     pipelines: DirectXRenderPipelines,
+     direct_composition: Option<DirectComposition>,
+     font_info: &'static FontInfo,
++    atlas_miss: bool,
+ }
+ 
+ /// Direct3D objects
+@@ -63,11 +67,11 @@
+     render_target: ManuallyDrop<ID3D11Texture2D>,
+     render_target_view: [Option<ID3D11RenderTargetView>; 1],
+ 
+-    // Path intermediate textures (with MSAA)
+-    path_intermediate_texture: ID3D11Texture2D,
+-    path_intermediate_srv: [Option<ID3D11ShaderResourceView>; 1],
+-    path_intermediate_msaa_texture: ID3D11Texture2D,
+-    path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
++    // Path intermediate textures (with MSAA): created on the first path and
++    // released after PATH_TEXTURES_IDLE without paths. At window size, they
++    // weigh five times the back buffer.
++    path_textures: Option<PathTextures>,
++    paths_drawn_at: Instant,
+ 
+     // Cached window size and viewport
+     width: u32,
+@@ -75,6 +79,27 @@
+     viewport: [D3D11_VIEWPORT; 1],
+ }
+ 
++struct PathTextures {
++    texture: ID3D11Texture2D,
++    srv: [Option<ID3D11ShaderResourceView>; 1],
++    msaa_texture: ID3D11Texture2D,
++    msaa_view: [Option<ID3D11RenderTargetView>; 1],
++}
++
++impl PathTextures {
++    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
++        let (texture, srv) = create_path_intermediate_texture(device, width, height)?;
++        let (msaa_texture, msaa_view) =
++            create_path_intermediate_msaa_texture_and_view(device, width, height)?;
++        Ok(Self {
++            texture,
++            srv,
++            msaa_texture,
++            msaa_view,
++        })
++    }
++}
++
+ struct DirectXRenderPipelines {
+     shadow_pipeline: PipelineState<Shadow>,
+     quad_pipeline: PipelineState<Quad>,
+@@ -164,6 +189,7 @@
+             pipelines,
+             direct_composition,
+             font_info: Self::get_font_info(),
++            atlas_miss: false,
+         })
+     }
+ 
+@@ -171,6 +197,10 @@
+         self.atlas.clone()
+     }
+ 
++    pub(crate) fn take_atlas_miss(&mut self) -> bool {
++        std::mem::take(&mut self.atlas_miss)
++    }
++
+     fn pre_draw(&self) -> Result<()> {
+         update_buffer(
+             &self.devices.device_context,
+@@ -274,6 +304,7 @@
+         self.globals = globals;
+         self.pipelines = pipelines;
+         self.direct_composition = direct_composition;
++        self.atlas_miss = false;
+ 
+         unsafe {
+             self.devices
+@@ -284,6 +315,7 @@
+     }
+ 
+     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
++        self.atlas_miss = false;
+         self.pre_draw()?;
+         for batch in scene.batches() {
+             match batch {
+@@ -312,6 +344,12 @@
+                     scene.polychrome_sprites.len(),
+                     scene.surfaces.len(),))?;
+         }
++        if scene.paths.is_empty()
++            && self.resources.path_textures.is_some()
++            && self.resources.paths_drawn_at.elapsed() > PATH_TEXTURES_IDLE
++        {
++            self.resources.path_textures = None;
++        }
+         self.present()
+     }
+ 
+@@ -400,18 +438,25 @@
+             return Ok(());
+         }
+ 
++        if self.resources.path_textures.is_none() {
++            self.resources.path_textures = Some(PathTextures::new(
++                &self.devices.device,
++                self.resources.width,
++                self.resources.height,
++            )?);
++        }
++        self.resources.paths_drawn_at = Instant::now();
++        let textures = self.resources.path_textures.as_ref().unwrap();
++
+         // Clear intermediate MSAA texture
+         unsafe {
+-            self.devices.device_context.ClearRenderTargetView(
+-                self.resources.path_intermediate_msaa_view[0]
+-                    .as_ref()
+-                    .unwrap(),
+-                &[0.0; 4],
+-            );
++            self.devices
++                .device_context
++                .ClearRenderTargetView(textures.msaa_view[0].as_ref().unwrap(), &[0.0; 4]);
+             // Set intermediate MSAA texture as render target
+             self.devices
+                 .device_context
+-                .OMSetRenderTargets(Some(&self.resources.path_intermediate_msaa_view), None);
++                .OMSetRenderTargets(Some(&textures.msaa_view), None);
+         }
+ 
+         // Collect all vertices and sprites for a single draw call
+@@ -443,9 +488,9 @@
+         // Resolve MSAA to non-MSAA intermediate texture
+         unsafe {
+             self.devices.device_context.ResolveSubresource(
+-                &self.resources.path_intermediate_texture,
++                &textures.texture,
+                 0,
+-                &self.resources.path_intermediate_msaa_texture,
++                &textures.msaa_texture,
+                 0,
+                 RENDER_TARGET_FORMAT,
+             );
+@@ -492,9 +537,12 @@
+         )?;
+ 
+         // Draw the sprites with the path texture
++        let Some(textures) = self.resources.path_textures.as_ref() else {
++            return Ok(());
++        };
+         self.pipelines.path_sprite_pipeline.draw_with_texture(
+             &self.devices.device_context,
+-            &self.resources.path_intermediate_srv,
++            &textures.srv,
+             &self.resources.viewport,
+             &self.globals.global_params_buffer,
+             &self.globals.sampler,
+@@ -534,7 +582,11 @@
+             &self.devices.device_context,
+             sprites,
+         )?;
+-        let texture_view = self.atlas.get_texture_view(texture_id);
++        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
++            log::warn!("atlas: textura monocroma liberada, se omite el lote");
++            self.atlas_miss = true;
++            return Ok(());
++        };
+         self.pipelines.mono_sprites.draw_with_texture(
+             &self.devices.device_context,
+             &texture_view,
+@@ -558,7 +610,11 @@
+             &self.devices.device_context,
+             sprites,
+         )?;
+-        let texture_view = self.atlas.get_texture_view(texture_id);
++        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
++            log::warn!("atlas: textura policroma liberada, se omite el lote");
++            self.atlas_miss = true;
++            return Ok(());
++        };
+         self.pipelines.poly_sprites.draw_with_texture(
+             &self.devices.device_context,
+             &texture_view,
+@@ -671,25 +727,16 @@
+             )?
+         };
+ 
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &swap_chain, width, height)?;
++        let (render_target, render_target_view, viewport) =
++            create_resources(devices, &swap_chain, width, height)?;
+         set_rasterizer_state(&devices.device, &devices.device_context)?;
+ 
+         Ok(ManuallyDrop::new(Self {
+             swap_chain,
+             render_target,
+             render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            path_intermediate_srv,
++            path_textures: None,
++            paths_drawn_at: Instant::now(),
+             viewport,
+             width,
+             height,
+@@ -703,21 +750,12 @@
+         width: u32,
+         height: u32,
+     ) -> Result<()> {
+-        let (
+-            render_target,
+-            render_target_view,
+-            path_intermediate_texture,
+-            path_intermediate_srv,
+-            path_intermediate_msaa_texture,
+-            path_intermediate_msaa_view,
+-            viewport,
+-        ) = create_resources(devices, &self.swap_chain, width, height)?;
++        let (render_target, render_target_view, viewport) =
++            create_resources(devices, &self.swap_chain, width, height)?;
+         self.render_target = render_target;
+         self.render_target_view = render_target_view;
+-        self.path_intermediate_texture = path_intermediate_texture;
+-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
+-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
+-        self.path_intermediate_srv = path_intermediate_srv;
++        // Recreated at the new size with the next path.
++        self.path_textures = None;
+         self.viewport = viewport;
+         Ok(())
+     }
+@@ -790,7 +828,9 @@
+ impl DirectComposition {
+     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+         let comp_device = get_comp_device(dxgi_device)?;
+-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
++        // Bajo las ventanas hijas: la vista previa de la pill (WebView2) es una, y
++        // con `true` el lienzo la tapaba entera.
++        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+ 
+         Ok(Self {
+@@ -1084,28 +1124,12 @@
+ ) -> Result<(
+     ManuallyDrop<ID3D11Texture2D>,
+     [Option<ID3D11RenderTargetView>; 1],
+-    ID3D11Texture2D,
+-    [Option<ID3D11ShaderResourceView>; 1],
+-    ID3D11Texture2D,
+-    [Option<ID3D11RenderTargetView>; 1],
+     [D3D11_VIEWPORT; 1],
+ )> {
+     let (render_target, render_target_view) =
+         create_render_target_and_its_view(swap_chain, &devices.device)?;
+-    let (path_intermediate_texture, path_intermediate_srv) =
+-        create_path_intermediate_texture(&devices.device, width, height)?;
+-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
+-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
+     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+-    Ok((
+-        render_target,
+-        render_target_view,
+-        path_intermediate_texture,
+-        path_intermediate_srv,
+-        path_intermediate_msaa_texture,
+-        path_intermediate_msaa_view,
+-        viewport,
+-    ))
++    Ok((render_target, render_target_view, viewport))
+ }
+ 
+ #[inline]
+@@ -1386,7 +1410,9 @@
+     Ok(())
+ }
+ 
+-const BUFFER_COUNT: usize = 3;
++// Two, not three: the pill's window covers the whole screen and every buffer
++// is a texture of that size.
++const BUFFER_COUNT: usize = 2;
+ 
+ pub(crate) mod shader_resources {
+     use anyhow::Result;
+diff -ru --strip-trailing-cr a/src/platform/windows/events.rs b/src/platform/windows/events.rs
+--- a/src/platform/windows/events.rs	2026-12-04 11:31:36
++++ b/src/platform/windows/events.rs	2026-12-04 11:31:36
+@@ -448,7 +448,15 @@
+         button: MouseButton,
+         lparam: LPARAM,
+     ) -> Option<isize> {
+-        unsafe { SetCapture(handle) };
++        unsafe {
++            // Un clic en GPUI le devuelve el teclado a la ventana si lo tenía una hija
++            // (la vista previa de la pill, WebView2): si no, se seguía escribiendo ahí.
++            let focus = GetFocus();
++            if !focus.is_invalid() && focus != handle && IsChild(handle, focus).as_bool() {
++                SetFocus(Some(handle)).log_err();
++            }
++            SetCapture(handle)
++        };
+         let mut lock = self.state.borrow_mut();
+         let Some(mut func) = lock.callbacks.input.take() else {
+             return Some(1);
+@@ -1189,18 +1197,37 @@
+         let devices = lparam.0 as *const DirectXDevices;
+         let devices = unsafe { &*devices };
+         lock.renderer.handle_device_lost(&devices);
++        // Atic: la próxima pintura debe rehacer las vistas cacheadas (incluso si la
++        // ventana estaba minimizada cuando llegó WM_GPUI_FORCE_UPDATE_WINDOW).
++        lock.needs_force_render = true;
++        lock.atlas_missed_last_frame = false;
+         Some(0)
+     }
+ 
+     #[inline]
+     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+-        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
++        let mut state = self.state.borrow_mut();
++        if force_render {
++            state.needs_force_render = true;
++        }
++        let mut request_frame = state.callbacks.request_frame.take()?;
++        let force_render = std::mem::take(&mut state.needs_force_render);
++        drop(state);
+         request_frame(RequestFrameOptions {
+             require_presentation: false,
+             force_render,
+         });
+-        self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
++        let needs_another_frame = {
++            let mut state = self.state.borrow_mut();
++            state.callbacks.request_frame = Some(request_frame);
++            state.needs_force_render
++        };
+         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
++        if needs_another_frame {
++            unsafe {
++                let _ = RedrawWindow(Some(handle), None, None, RDW_INVALIDATE);
++            }
++        }
+         Some(0)
+     }
+ 
+diff -ru --strip-trailing-cr a/src/platform/windows/window.rs b/src/platform/windows/window.rs
+--- a/src/platform/windows/window.rs	2026-12-04 11:31:36
++++ b/src/platform/windows/window.rs	2026-12-04 11:31:36
+@@ -49,6 +49,8 @@
+     pub hovered: bool,
+ 
+     pub renderer: DirectXRenderer,
++    pub needs_force_render: bool,
++    pub atlas_missed_last_frame: bool,
+ 
+     pub click_state: ClickState,
+     pub current_cursor: Option<HCURSOR>,
+@@ -136,6 +138,8 @@
+             system_key_handled,
+             hovered,
+             renderer,
++            needs_force_render: false,
++            atlas_missed_last_frame: false,
+             click_state,
+             current_cursor,
+             nc_button_pressed,
+@@ -842,7 +846,15 @@
+     }
+ 
+     fn draw(&self, scene: &Scene) {
+-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
++        let mut state = self.0.state.borrow_mut();
++        state.renderer.draw(scene).log_err();
++        let missed = state.renderer.take_atlas_miss();
++        let state = &mut *state;
++        record_atlas_miss(
++            missed,
++            &mut state.atlas_missed_last_frame,
++            &mut state.needs_force_render,
++        );
+     }
+ 
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+@@ -1358,9 +1370,27 @@
+     }
+ }
+ 
++/// Atic: si un cuadro omitió sprites porque sus texturas ya no estaban en el atlas,
++/// agenda un solo redibujo completo (`needs_force_render`) para volver a subirlas,
++/// evitando entrar en bucle si el siguiente cuadro vuelve a fallar.
++fn record_atlas_miss(
++    missed: bool,
++    missed_last_frame: &mut bool,
++    needs_force_render: &mut bool,
++) {
++    if missed {
++        if !*missed_last_frame {
++            *missed_last_frame = true;
++            *needs_force_render = true;
++        }
++    } else {
++        *missed_last_frame = false;
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::ClickState;
++    use super::{ClickState, record_atlas_miss};
+     use crate::{DevicePixels, MouseButton, point};
+     use std::time::Duration;
+ 
+@@ -1409,5 +1439,32 @@
+             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
+             1
+         );
++    }
++
++    #[test]
++    fn test_record_atlas_miss_recovers_once_without_looping() {
++        let mut missed_last_frame = false;
++        let mut needs_force_render = false;
++
++        // 1. Primer miss: marca ambos flags para recuperar en el siguiente cuadro.
++        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
++        assert!(missed_last_frame);
++        assert!(needs_force_render);
++
++        // 2. Segundo miss consecutivo tras consumir `needs_force_render`: no cicla.
++        needs_force_render = false;
++        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
++        assert!(missed_last_frame);
++        assert!(!needs_force_render);
++
++        // 3. Cuadro sano: limpia `missed_last_frame`.
++        record_atlas_miss(false, &mut missed_last_frame, &mut needs_force_render);
++        assert!(!missed_last_frame);
++        assert!(!needs_force_render);
++
++        // 4. Nuevo miss posterior: vuelve a activar `needs_force_render`.
++        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
++        assert!(missed_last_frame);
++        assert!(needs_force_render);
+     }
+ }
+diff -ru --strip-trailing-cr a/src/view.rs b/src/view.rs
+--- a/src/view.rs	2026-12-04 11:31:36
++++ b/src/view.rs	2026-12-04 11:31:36
+@@ -210,6 +210,9 @@
+                         && element_state.cache_key.content_mask == content_mask
+                         && element_state.cache_key.text_style == text_style
+                         && !window.dirty_views.contains(&self.entity_id())
++                        && element_state
++                            .accessed_entities
++                            .is_disjoint(&window.notified_entities)
+                         && !window.refreshing
+                     {
+                         let prepaint_start = window.prepaint_index();
+diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
+--- a/src/window.rs	2026-12-04 11:31:36
++++ b/src/window.rs	2026-12-04 11:31:36
+@@ -706,6 +706,7 @@
+     accessed_element_states_index: usize,
+     tab_handle_index: usize,
+     line_layout_index: LineLayoutIndex,
++    window_control_hitboxes_index: usize,
+ }
+ 
+ impl Frame {
+@@ -848,6 +849,9 @@
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+     pub(crate) dirty_views: FxHashSet<EntityId>,
++    /// Atic: every entity notified since the last frame (views and models). A cached view
++    /// that read any of them while rendering is drawn again (see `AnyView::prepaint`).
++    pub(crate) notified_entities: FxHashSet<EntityId>,
+     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
+     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
+     default_prevented: bool,
+@@ -1022,7 +1026,25 @@
+             let needs_present = needs_present.clone();
              let next_frame_callbacks = next_frame_callbacks.clone();
              let last_input_timestamp = last_input_timestamp.clone();
++            let force_render_pending = Cell::new(false);
              move |request_frame_options| {
++                // Atic: a forced render (e.g. after DirectX device lost) must survive
++                // an `app_busy` skip and bypass cached views so glyphs and sprites get
++                // re-uploaded to the fresh atlas.
++                if request_frame_options.force_render {
++                    force_render_pending.set(true);
++                }
 +                // Atic: AppKit asks for a frame synchronously (`windowDidBecomeKey:`,
 +                // `displayLayer:`) also when another window changes inside an update,
 +                // e.g. closing one makes the next one key. The App is borrowed then:
@@ -454,10 +1224,26 @@ diff --color -ru a/src/window.rs b/src/window.rs
 +                if app_busy(&cx) {
 +                    return;
 +                }
++                let force_render = force_render_pending.replace(false);
                  let next_frame_callbacks = next_frame_callbacks.take();
                  if !next_frame_callbacks.is_empty() {
                      handle
-@@ -1067,33 +1077,23 @@
+@@ -1041,10 +1063,13 @@
+                     || (active.get()
+                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+ 
+-                if invalidator.is_dirty() || request_frame_options.force_render {
++                if invalidator.is_dirty() || force_render {
+                     measure("frame duration", || {
+                         handle
+                             .update(&mut cx, |_, window, cx| {
++                                if force_render {
++                                    window.refreshing = true;
++                                }
+                                 let arena_clear_needed = window.draw(cx);
+                                 window.present();
+                                 // drop the arena elements after present to reduce latency
+@@ -1067,33 +1092,23 @@
          }));
          platform_window.on_resize(Box::new({
              let mut cx = cx.to_async();
@@ -499,7 +1285,7 @@ diff --color -ru a/src/window.rs b/src/window.rs
                          window.active.set(active);
                          window.modifiers = window.platform_window.modifiers();
                          window.capslock = window.platform_window.capslock();
-@@ -1106,19 +1106,16 @@
+@@ -1106,19 +1121,16 @@
                          window.refresh();
  
                          SystemWindowTabController::update_last_active(cx, window.handle.id);
@@ -524,7 +1310,80 @@ diff --color -ru a/src/window.rs b/src/window.rs
              }
          }));
          platform_window.on_input({
-@@ -5099,5 +5096,33 @@
+@@ -1231,6 +1243,7 @@
+             next_tooltip_id: TooltipId::default(),
+             tooltip_bounds: None,
+             dirty_views: FxHashSet::default(),
++            notified_entities: FxHashSet::default(),
+             focus_listeners: SubscriberSet::new(),
+             focus_lost_listeners: SubscriberSet::new(),
+             default_prevented: true,
+@@ -1270,8 +1283,11 @@
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+-pub(crate) struct DispatchEventResult {
++/// Lo que pasó con un evento despachado a mano ([`Window::dispatch_event`]).
++pub struct DispatchEventResult {
++    /// Nadie detuvo la propagación.
+     pub propagate: bool,
++    /// Alguien pidió que no se haga lo de siempre.
+     pub default_prevented: bool,
+ }
+ 
+@@ -1997,6 +2013,8 @@
+ 
+     fn invalidate_entities(&mut self) {
+         let mut views = self.invalidator.take_views();
++        self.notified_entities.clear();
++        self.notified_entities.extend(views.iter().copied());
+         for entity in views.drain() {
+             self.mark_view_dirty(entity);
+         }
+@@ -2287,6 +2305,7 @@
+             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+             line_layout_index: self.text_system.layout_index(),
++            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
+         }
+     }
+ 
+@@ -2319,6 +2338,14 @@
+             &self.rendered_frame.tab_stops.insertion_history
+                 [range.start.tab_handle_index..range.end.tab_handle_index],
+         );
++        // Atic: the window control areas (title bar drag, caption buttons) of a cached view
++        // must survive the reuse too, or they vanish on every frame the view is not redrawn.
++        self.next_frame.window_control_hitboxes.extend(
++            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
++                ..range.end.window_control_hitboxes_index]
++                .iter()
++                .cloned(),
++        );
+ 
+         self.text_system
+             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+@@ -2430,7 +2457,9 @@
+         result
+     }
+ 
+-    pub(crate) fn with_element_opacity<R>(
++    /// Multiply the opacity of everything painted inside `f` by `opacity`. This method should
++    /// only be called as part of element drawing.
++    pub fn with_element_opacity<R>(
+         &mut self,
+         opacity: Option<f32>,
+         f: impl FnOnce(&mut Self) -> R,
+@@ -2542,7 +2571,7 @@
+     /// Obtain the current element opacity. This method should only be called during the
+     /// prepaint phase of element drawing.
+     #[inline]
+-    pub(crate) fn element_opacity(&self) -> f32 {
++    pub fn element_opacity(&self) -> f32 {
+         self.invalidator.debug_assert_paint_or_prepaint();
+         self.element_opacity
+     }
+@@ -5099,5 +5128,33 @@
          border_widths: (1.).into(),
          border_color: border_color.into(),
          border_style,
@@ -558,413 +1417,3 @@ diff --color -ru a/src/window.rs b/src/window.rs
 +        handle.update(cx, |_, window, cx| f(window, cx)).log_err();
      }
  }
-diff -ru --strip-trailing-cr a/src/platform/windows/directx_renderer.rs b/src/platform/windows/directx_renderer.rs
---- a/src/platform/windows/directx_renderer.rs	2026-10-28 11:20:02.045362100 -0300
-+++ b/src/platform/windows/directx_renderer.rs	2026-10-28 11:20:02.105820500 -0300
-@@ -1,6 +1,7 @@
- use std::{
-     mem::ManuallyDrop,
-     sync::{Arc, OnceLock},
-+    time::{Duration, Instant},
- };
- 
- use ::util::ResultExt;
-@@ -30,6 +31,8 @@
- const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
- // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
- const PATH_MULTISAMPLE_COUNT: u32 = 4;
-+/// How long the path textures stay alive without paths.
-+const PATH_TEXTURES_IDLE: Duration = Duration::from_secs(5);
- 
- pub(crate) struct FontInfo {
-     pub gamma_ratios: [f32; 4],
-@@ -63,11 +66,11 @@
-     render_target: ManuallyDrop<ID3D11Texture2D>,
-     render_target_view: [Option<ID3D11RenderTargetView>; 1],
- 
--    // Path intermediate textures (with MSAA)
--    path_intermediate_texture: ID3D11Texture2D,
--    path_intermediate_srv: [Option<ID3D11ShaderResourceView>; 1],
--    path_intermediate_msaa_texture: ID3D11Texture2D,
--    path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
-+    // Path intermediate textures (with MSAA): created on the first path and
-+    // released after PATH_TEXTURES_IDLE without paths. At window size, they
-+    // weigh five times the back buffer.
-+    path_textures: Option<PathTextures>,
-+    paths_drawn_at: Instant,
- 
-     // Cached window size and viewport
-     width: u32,
-@@ -75,6 +78,27 @@
-     viewport: [D3D11_VIEWPORT; 1],
- }
- 
-+struct PathTextures {
-+    texture: ID3D11Texture2D,
-+    srv: [Option<ID3D11ShaderResourceView>; 1],
-+    msaa_texture: ID3D11Texture2D,
-+    msaa_view: [Option<ID3D11RenderTargetView>; 1],
-+}
-+
-+impl PathTextures {
-+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-+        let (texture, srv) = create_path_intermediate_texture(device, width, height)?;
-+        let (msaa_texture, msaa_view) =
-+            create_path_intermediate_msaa_texture_and_view(device, width, height)?;
-+        Ok(Self {
-+            texture,
-+            srv,
-+            msaa_texture,
-+            msaa_view,
-+        })
-+    }
-+}
-+
- struct DirectXRenderPipelines {
-     shadow_pipeline: PipelineState<Shadow>,
-     quad_pipeline: PipelineState<Quad>,
-@@ -312,6 +336,12 @@
-                     scene.polychrome_sprites.len(),
-                     scene.surfaces.len(),))?;
-         }
-+        if scene.paths.is_empty()
-+            && self.resources.path_textures.is_some()
-+            && self.resources.paths_drawn_at.elapsed() > PATH_TEXTURES_IDLE
-+        {
-+            self.resources.path_textures = None;
-+        }
-         self.present()
-     }
- 
-@@ -400,18 +430,25 @@
-             return Ok(());
-         }
- 
-+        if self.resources.path_textures.is_none() {
-+            self.resources.path_textures = Some(PathTextures::new(
-+                &self.devices.device,
-+                self.resources.width,
-+                self.resources.height,
-+            )?);
-+        }
-+        self.resources.paths_drawn_at = Instant::now();
-+        let textures = self.resources.path_textures.as_ref().unwrap();
-+
-         // Clear intermediate MSAA texture
-         unsafe {
--            self.devices.device_context.ClearRenderTargetView(
--                self.resources.path_intermediate_msaa_view[0]
--                    .as_ref()
--                    .unwrap(),
--                &[0.0; 4],
--            );
-+            self.devices
-+                .device_context
-+                .ClearRenderTargetView(textures.msaa_view[0].as_ref().unwrap(), &[0.0; 4]);
-             // Set intermediate MSAA texture as render target
-             self.devices
-                 .device_context
--                .OMSetRenderTargets(Some(&self.resources.path_intermediate_msaa_view), None);
-+                .OMSetRenderTargets(Some(&textures.msaa_view), None);
-         }
- 
-         // Collect all vertices and sprites for a single draw call
-@@ -443,9 +480,9 @@
-         // Resolve MSAA to non-MSAA intermediate texture
-         unsafe {
-             self.devices.device_context.ResolveSubresource(
--                &self.resources.path_intermediate_texture,
-+                &textures.texture,
-                 0,
--                &self.resources.path_intermediate_msaa_texture,
-+                &textures.msaa_texture,
-                 0,
-                 RENDER_TARGET_FORMAT,
-             );
-@@ -492,9 +529,12 @@
-         )?;
- 
-         // Draw the sprites with the path texture
-+        let Some(textures) = self.resources.path_textures.as_ref() else {
-+            return Ok(());
-+        };
-         self.pipelines.path_sprite_pipeline.draw_with_texture(
-             &self.devices.device_context,
--            &self.resources.path_intermediate_srv,
-+            &textures.srv,
-             &self.resources.viewport,
-             &self.globals.global_params_buffer,
-             &self.globals.sampler,
-@@ -671,25 +711,16 @@
-             )?
-         };
- 
--        let (
--            render_target,
--            render_target_view,
--            path_intermediate_texture,
--            path_intermediate_srv,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            viewport,
--        ) = create_resources(devices, &swap_chain, width, height)?;
-+        let (render_target, render_target_view, viewport) =
-+            create_resources(devices, &swap_chain, width, height)?;
-         set_rasterizer_state(&devices.device, &devices.device_context)?;
- 
-         Ok(ManuallyDrop::new(Self {
-             swap_chain,
-             render_target,
-             render_target_view,
--            path_intermediate_texture,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            path_intermediate_srv,
-+            path_textures: None,
-+            paths_drawn_at: Instant::now(),
-             viewport,
-             width,
-             height,
-@@ -703,21 +734,12 @@
-         width: u32,
-         height: u32,
-     ) -> Result<()> {
--        let (
--            render_target,
--            render_target_view,
--            path_intermediate_texture,
--            path_intermediate_srv,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            viewport,
--        ) = create_resources(devices, &self.swap_chain, width, height)?;
-+        let (render_target, render_target_view, viewport) =
-+            create_resources(devices, &self.swap_chain, width, height)?;
-         self.render_target = render_target;
-         self.render_target_view = render_target_view;
--        self.path_intermediate_texture = path_intermediate_texture;
--        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
--        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
--        self.path_intermediate_srv = path_intermediate_srv;
-+        // Recreated at the new size with the next path.
-+        self.path_textures = None;
-         self.viewport = viewport;
-         Ok(())
-     }
-@@ -790,7 +812,9 @@
- impl DirectComposition {
-     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-         let comp_device = get_comp_device(dxgi_device)?;
--        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
-+        // Bajo las ventanas hijas: la vista previa de la pill (WebView2) es una, y
-+        // con `true` el lienzo la tapaba entera.
-+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-         let comp_visual = unsafe { comp_device.CreateVisual() }?;
- 
-         Ok(Self {
-@@ -1084,28 +1108,12 @@
- ) -> Result<(
-     ManuallyDrop<ID3D11Texture2D>,
-     [Option<ID3D11RenderTargetView>; 1],
--    ID3D11Texture2D,
--    [Option<ID3D11ShaderResourceView>; 1],
--    ID3D11Texture2D,
--    [Option<ID3D11RenderTargetView>; 1],
-     [D3D11_VIEWPORT; 1],
- )> {
-     let (render_target, render_target_view) =
-         create_render_target_and_its_view(swap_chain, &devices.device)?;
--    let (path_intermediate_texture, path_intermediate_srv) =
--        create_path_intermediate_texture(&devices.device, width, height)?;
--    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
--        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
-     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
--    Ok((
--        render_target,
--        render_target_view,
--        path_intermediate_texture,
--        path_intermediate_srv,
--        path_intermediate_msaa_texture,
--        path_intermediate_msaa_view,
--        viewport,
--    ))
-+    Ok((render_target, render_target_view, viewport))
- }
- 
- #[inline]
-@@ -1386,7 +1394,9 @@
-     Ok(())
- }
- 
--const BUFFER_COUNT: usize = 3;
-+// Two, not three: the pill's window covers the whole screen and every buffer
-+// is a texture of that size.
-+const BUFFER_COUNT: usize = 2;
- 
- pub(crate) mod shader_resources {
-     use anyhow::Result;
-diff -ru --strip-trailing-cr a/src/color.rs b/src/color.rs
---- a/src/color.rs	2026-10-22 18:49:41.018811000 -0300
-+++ b/src/color.rs	2026-10-22 18:49:41.057996700 -0300
-@@ -10,14 +10,25 @@
-     hash::{Hash, Hasher},
- };
- 
-+/// Atic: lets a dev build swap colors live (`0xRRGGBB` in, `0xRRGGBB` out)
-+/// for every `rgb`/`rgba`. Unset in release.
-+static RGB_HOOK: std::sync::OnceLock<fn(u32) -> u32> = std::sync::OnceLock::new();
-+
-+/// Atic: installs the hook used by [`rgb`] and [`rgba`]. Only the first call counts.
-+pub fn set_rgb_hook(hook: fn(u32) -> u32) {
-+    let _ = RGB_HOOK.set(hook);
-+}
-+
- /// Convert an RGB hex color code number to a color type
- pub fn rgb(hex: u32) -> Rgba {
-+    let hex = RGB_HOOK.get().map_or(hex, |hook| hook(hex & 0xffffff));
-     let [_, r, g, b] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
-     Rgba { r, g, b, a: 1.0 }
- }
- 
- /// Convert an RGBA hex color code number to [`Rgba`]
- pub fn rgba(hex: u32) -> Rgba {
-+    let hex = RGB_HOOK.get().map_or(hex, |hook| hook(hex >> 8) << 8 | hex & 0xff);
-     let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
-     Rgba { r, g, b, a }
- }
-diff -ru --strip-trailing-cr a/src/platform/windows/events.rs b/src/platform/windows/events.rs
---- a/src/platform/windows/events.rs	2026-10-28 11:20:02.192240100 -0300
-+++ b/src/platform/windows/events.rs	2026-10-28 11:20:02.256517200 -0300
-@@ -448,7 +448,15 @@
-         button: MouseButton,
-         lparam: LPARAM,
-     ) -> Option<isize> {
--        unsafe { SetCapture(handle) };
-+        unsafe {
-+            // Un clic en GPUI le devuelve el teclado a la ventana si lo tenía una hija
-+            // (la vista previa de la pill, WebView2): si no, se seguía escribiendo ahí.
-+            let focus = GetFocus();
-+            if !focus.is_invalid() && focus != handle && IsChild(handle, focus).as_bool() {
-+                SetFocus(Some(handle)).log_err();
-+            }
-+            SetCapture(handle)
-+        };
-         let mut lock = self.state.borrow_mut();
-         let Some(mut func) = lock.callbacks.input.take() else {
-             return Some(1);
-diff -ru a/src/platform/mac/platform.rs b/src/platform/mac/platform.rs
---- a/src/platform/mac/platform.rs	2026-11-14 08:13:55
-+++ b/src/platform/mac/platform.rs	2026-11-14 08:13:55
-@@ -970,6 +970,13 @@
-                 return;
-             }
- 
-+            // Atic: en la franja del borde de una ventana redimensionable el cursor es de
-+            // AppKit (el de redimensionar). GPUI lo fija en cada cuadro y lo pisaba con el
-+            // suyo (Arrow casi siempre): el cursor parpadeaba entre los dos.
-+            if mouse_in_window_resize_edge() {
-+                return;
-+            }
-+
-             let new_cursor: id = match style {
-                 CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
-                 CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
-@@ -1322,10 +1329,77 @@
-             state
-                 .pasteboard
-                 .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut());
-+        }
-+    }
-+}
-+
-+/// Atic: cuánto entra en la ventana la franja donde AppKit redimensiona desde un borde, y
-+/// cuánto de cada borde ocupa una esquina (ahí la zona de AppKit es más ancha).
-+const RESIZE_EDGE: f64 = 4.;
-+const RESIZE_CORNER: f64 = 10.;
-+
-+/// Atic: ¿está el mouse en la franja del borde de una ventana de esta app que se puede
-+/// redimensionar (y no está en pantalla completa)? Ahí el cursor lo pone AppKit. Decide la
-+/// ventana de más arriba bajo el mouse, sin contar las que dejan pasar el mouse (la de la
-+/// pill cubre la pantalla así); la de la pill no es redimensionable: no la toca.
-+fn mouse_in_window_resize_edge() -> bool {
-+    use cocoa::foundation::{NSPoint, NSRect};
-+    const RESIZABLE: NSUInteger = 1 << 3;
-+    const FULL_SCREEN: NSUInteger = 1 << 14;
-+    unsafe {
-+        let point: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-+        let app = NSApplication::sharedApplication(nil);
-+        // Las ventanas de esta app en pantalla, de adelante hacia atrás.
-+        let numbers: id = msg_send![class!(NSWindow), windowNumbersWithOptions: 0 as NSUInteger];
-+        if numbers == nil {
-+            return false;
-+        }
-+        for at in 0..numbers.count() {
-+            let number: NSInteger = msg_send![numbers.objectAtIndex(at), integerValue];
-+            let window: id = msg_send![app, windowWithWindowNumber: number];
-+            if window == nil {
-+                continue;
-+            }
-+            let ignores: BOOL = msg_send![window, ignoresMouseEvents];
-+            if ignores == YES {
-+                continue;
-+            }
-+            let frame: NSRect = msg_send![window, frame];
-+            let rect = (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
-+            if !in_rect(around(rect), (point.x, point.y)) {
-+                continue;
-+            }
-+            let mask: NSUInteger = msg_send![window, styleMask];
-+            return mask & RESIZABLE != 0 && mask & FULL_SCREEN == 0 && in_resize_edge(rect, (point.x, point.y));
-         }
-+        false
-     }
- }
- 
-+/// Atic: ¿cae `point` dentro de `frame` (x, y, ancho, alto)?
-+fn in_rect(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
-+    let (x, y, width, height) = frame;
-+    point.0 >= x && point.0 <= x + width && point.1 >= y && point.1 <= y + height
-+}
-+
-+/// Atic: `frame` con la franja de AppKit, que también sale unos px por fuera del borde.
-+fn around(frame: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-+    let (x, y, width, height) = frame;
-+    (x - RESIZE_EDGE, y - RESIZE_EDGE, width + 2. * RESIZE_EDGE, height + 2. * RESIZE_EDGE)
-+}
-+
-+/// Atic: ¿cae `point` en la franja del borde de `frame` (por dentro o por fuera), o en el
-+/// cuadrado de una esquina?
-+fn in_resize_edge(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
-+    if !in_rect(around(frame), point) {
-+        return false;
-+    }
-+    let (x, y, width, height) = frame;
-+    let horizontal = (point.0 - x).min(x + width - point.0);
-+    let vertical = (point.1 - y).min(y + height - point.1);
-+    horizontal <= RESIZE_EDGE || vertical <= RESIZE_EDGE || (horizontal <= RESIZE_CORNER && vertical <= RESIZE_CORNER)
-+}
-+
- fn try_clipboard_image(pasteboard: id, format: ImageFormat) -> Option<ClipboardItem> {
-     let mut ut_type: UTType = format.into();
- 
-@@ -1701,6 +1775,20 @@
-         );
-     }
- 
-+    #[test]
-+    fn atic_franja_de_redimension_del_borde() {
-+        // Una ventana de 800×600 en (100, 100), en coordenadas de pantalla de AppKit.
-+        let frame = (100., 100., 800., 600.);
-+        assert!(!in_resize_edge(frame, (500., 400.)), "el centro es de GPUI");
-+        assert!(in_resize_edge(frame, (102., 400.)), "a 2 px del borde izquierdo");
-+        assert!(in_resize_edge(frame, (500., 698.)), "a 2 px del borde de arriba");
-+        assert!(in_resize_edge(frame, (898., 400.)), "a 2 px del borde derecho");
-+        assert!(in_resize_edge(frame, (97., 400.)), "un poco por fuera también es de AppKit");
-+        assert!(!in_resize_edge(frame, (108., 400.)), "a 8 px de un solo borde ya es de GPUI");
-+        assert!(in_resize_edge(frame, (108., 108.)), "en la esquina la franja es más ancha");
-+        assert!(!in_resize_edge(frame, (50., 400.)), "lejos de la ventana");
-+    }
-+
-     fn build_platform() -> MacPlatform {
-         let platform = MacPlatform::new(false);
-         platform.0.lock().pasteboard = unsafe { NSPasteboard::pasteboardWithUniqueName(nil) };

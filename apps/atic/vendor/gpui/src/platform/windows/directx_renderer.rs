@@ -48,6 +48,7 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    atlas_miss: bool,
 }
 
 /// Direct3D objects
@@ -188,11 +189,16 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            atlas_miss: false,
         })
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    pub(crate) fn take_atlas_miss(&mut self) -> bool {
+        std::mem::take(&mut self.atlas_miss)
     }
 
     fn pre_draw(&self) -> Result<()> {
@@ -298,6 +304,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.atlas_miss = false;
 
         unsafe {
             self.devices
@@ -308,6 +315,7 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
+        self.atlas_miss = false;
         self.pre_draw()?;
         for batch in scene.batches() {
             match batch {
@@ -576,6 +584,7 @@ impl DirectXRenderer {
         )?;
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             log::warn!("atlas: textura monocroma liberada, se omite el lote");
+            self.atlas_miss = true;
             return Ok(());
         };
         self.pipelines.mono_sprites.draw_with_texture(
@@ -603,6 +612,7 @@ impl DirectXRenderer {
         )?;
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             log::warn!("atlas: textura policroma liberada, se omite el lote");
+            self.atlas_miss = true;
             return Ok(());
         };
         self.pipelines.poly_sprites.draw_with_texture(

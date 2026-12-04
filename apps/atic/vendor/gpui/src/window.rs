@@ -1026,7 +1026,14 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let force_render_pending = Cell::new(false);
             move |request_frame_options| {
+                // Atic: a forced render (e.g. after DirectX device lost) must survive
+                // an `app_busy` skip and bypass cached views so glyphs and sprites get
+                // re-uploaded to the fresh atlas.
+                if request_frame_options.force_render {
+                    force_render_pending.set(true);
+                }
                 // Atic: AppKit asks for a frame synchronously (`windowDidBecomeKey:`,
                 // `displayLayer:`) also when another window changes inside an update,
                 // e.g. closing one makes the next one key. The App is borrowed then:
@@ -1037,6 +1044,7 @@ impl Window {
                 if app_busy(&cx) {
                     return;
                 }
+                let force_render = force_render_pending.replace(false);
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
                     handle
@@ -1055,10 +1063,13 @@ impl Window {
                     || (active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
-                if invalidator.is_dirty() || request_frame_options.force_render {
+                if invalidator.is_dirty() || force_render {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
+                                if force_render {
+                                    window.refreshing = true;
+                                }
                                 let arena_clear_needed = window.draw(cx);
                                 window.present();
                                 // drop the arena elements after present to reduce latency
