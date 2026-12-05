@@ -26,15 +26,15 @@ name: Release
 #   abrir la pill) en una carpeta aparte y corre la pill instalada con
 #   PILL_SELFTEST=arranque.
 # - listo: la compuerta antes de la clave: todo pasó (tests en verde u
-#   omitidos por ci-previo) y, con un tag, avisa que publicar espera la
-#   aprobación del environment «release».
+#   omitidos por ci-previo) y, con un tag, deja un resumen con el enlace.
 # - publicar: comprueba que los archivos son los mismos que pasaron el Verify
 #   (sha256), los firma para el updater (atic-sign), verifica cada .sig contra
 #   la clave pública de la app, arma latest.json con las tres plataformas
 #   (conservando las que ya tenga el release) y, solo con un tag, sube todo a
 #   un borrador y lo PUBLICA ya completo (la .app, el .dmg, el instalador, sus
 #   firmas y latest.json): desde ahí el updater lo ve en releases/latest.
-#   El freno es la aprobación del environment «release», antes de firmar.
+#   Sin aprobación manual: el freno son la compuerta «listo» (builds, Verify
+#   y tests en verde) y que la clave solo llega con un tag v* (o main).
 #
 # Disparadores:
 # - Tag vX.Y.Z (git push origin vX.Y.Z): todo lo anterior y el borrador,
@@ -617,9 +617,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Con un tag, publicar queda esperando la aprobación del environment
-      # «release»: que se vea en la corrida (y en el correo o la app de GitHub
-      # del revisor, que avisa sola de los deployments pendientes).
+      # Con un tag, publicar sigue solo: que se vea en la corrida.
       - name: Aviso
         env:
           PUBLISH: ${{ needs.resolver.outputs.publish }}
@@ -630,13 +628,11 @@ jobs:
           tests="pasaron en esta corrida"
           if [[ "$TESTS" == skipped ]]; then tests="ya pasaron en el CI de main"; fi
           if [[ "$PUBLISH" == true ]]; then
-            echo "::notice title=Falta aprobar $TAG::Builds y Verify en verde; los tests $tests. Firmar y publicar espera la aprobación del environment «release»: $url"
+            echo "::notice title=Publicando $TAG::Builds y Verify en verde; los tests $tests. Firmar y publicar sigue solo: $url"
             {
-              echo "### $TAG espera tu aprobación"
+              echo "### Publicando $TAG"
               echo
-              echo "Builds y Verify en verde; los tests $tests. **Firmar y publicar** espera la aprobación del environment \`release\`."
-              echo
-              echo "Apruébalo en [la corrida]($url) → *Review deployments*."
+              echo "Builds y Verify en verde; los tests $tests. **Firmar y publicar** sigue solo."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Corrida de prueba: builds y Verify en verde; los tests $tests. Publicar firma con una clave de prueba, sin aprobación." >> "$GITHUB_STEP_SUMMARY"
@@ -651,8 +647,8 @@ jobs:
     if: ${{ !cancelled() && needs.resolver.result == 'success' && needs.listo.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # La clave del updater solo vive en el environment «release» (revisor y
-    # solo tags v* y main). Las corridas de prueba no lo usan: firman con una
+    # La clave del updater solo vive en el environment «release» (solo tags
+    # v* y main, sin revisor). Las corridas de prueba no lo usan: firman con una
     # clave creada aquí mismo.
     environment: ${{ needs.resolver.outputs.publish == 'true' && 'release' || '' }}
     permissions:

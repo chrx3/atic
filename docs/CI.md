@@ -100,21 +100,21 @@ compuerta antes de la clave.
 | macos-universal | `macos-26` | Baja los dos `bins-macos-*`, firma con «Atic Dev» (`.p12` de los secrets), `build-pill-mac.sh` con `ATIC_MAC_BINS_IN` (sin compilar: `lipo -create`, el agente, la `.app` y la firma), `package-mac.sh` (`.app.tar.gz` y `.dmg`). **Verify**: desempaqueta el `.tar.gz`, `codesign --verify --deep --strict`, `hdiutil verify`, comprueba que el `.app` trae `Resources/sidecar/agent.mjs`, `MacOS/atic-mcp` y `MacOS/atic-apple`, que los tres binarios son universales (`lipo -verify_arch arm64 x86_64`), corre `scripts/selftest.sh` y anota el sha256 de lo verificado |
 | macos-intel | `macos-15-intel` | **Verify** del mismo `.app.tar.gz` en un Mac Intel de verdad (la pill pide macOS 13 o más nuevo). Hace checkout solo de `scripts/`, así la autoprueba no puede usar el `agent.mjs` del repo |
 | windows | `windows-latest` | `win-env.ps1` y `build-installer.ps1` (NSIS en la versión fijada, por Chocolatey). **Verify**: instala en silencio (`/S /NORUN /D=…`; `/NORUN` no abre la pill) en una carpeta aparte esperando solo al instalador (5 min como mucho), comprueba los archivos, corre `scripts/selftest.ps1` con la pill instalada y anota el sha256 del instalador |
-| listo | ubuntu | La compuerta: preflight, `macos-universal`, `macos-intel` y `windows` en verde, y `tests` en verde u omitido **solo** si lo omitió ci-previo con `ok=true`. Con un tag deja un `::notice::` y un resumen con el enlace a la corrida: publicar queda esperando la aprobación del environment `release` (GitHub además avisa al revisor por correo o en su app) |
+| listo | ubuntu | La compuerta: preflight, `macos-universal`, `macos-intel` y `windows` en verde, y `tests` en verde u omitido **solo** si lo omitió ci-previo con `ok=true`. Con un tag deja un `::notice::` y un resumen con el enlace a la corrida; publicar sigue solo |
 | publicar | ubuntu; environment `release` solo con un tag | Comprueba que los archivos son los del Verify (sha256), compila `atic-sign` antes de que la clave toque el disco, firma para el updater el `.app.tar.gz` (`darwin`) y el instalador (`windows-x86_64`), verifica cada `.sig` (`atic-sign --verify`) contra la clave pública de la app (`PUBKEY` de `updater.rs`), arma `latest.json` con `darwin-aarch64`, `darwin-x86_64` y `windows-x86_64`, y con un tag sube todo a un borrador y lo **publica** ya completo (como *latest*) |
 
 Lo que conserva de `release-macos.yml` y de los commits `1237d65` y `6634ffb`:
 
 - **Firma estable obligatoria**: sin el `.p12` el job de macOS se detiene antes
   de compilar; nunca firma ad-hoc (invalidaría los permisos al actualizar).
-- **Freno antes de publicar**: el release sale publicado, así que el freno es
-  la aprobación del environment `release`, que se pide antes de firmar. Los
+- **Freno antes de publicar**: el release sale publicado sin aprobación
+  manual (desde 0.7.12); el freno es la compuerta `listo`: builds, Verify y
+  tests en verde antes de que la clave toque el job. Los
   archivos se suben a un borrador y se publica al final, con todo adentro; si
   algo falla antes, queda el borrador y un re-run lo retoma.
   Si el release del tag ya está publicado, el preflight falla antes de
   compilar; si alguien lo publica mientras se compila, publicar falla sin
-  tocarlo (los archivos quedan en el artefacto `atic-release`). El environment
-  `release` pide la aprobación de su revisor antes de firmar.
+  tocarlo (los archivos quedan en el artefacto `atic-release`).
 - **La clave del updater solo con un tag**: vive en el environment `release`
   (solo tags `v*` y `main`). *Run workflow* no entra a ese environment: firma
   con una clave de prueba creada en el job (`atic-sign --nueva-clave`), que
@@ -151,7 +151,7 @@ una vez con las tres plataformas, sin fusionar entre dos máquinas.
   git tag v0.6.2 && git push origin v0.6.2
   ```
 
-  Tras aprobar el environment `release`, queda publicado en Releases (como
+  Cuando todo pasa, queda publicado solo en Releases (como
   *latest*) con `Atic.app.tar.gz` y su `.sig`, el `.dmg`,
   `Atic_<versión>_x64-setup.exe` y su `.sig`, y `latest.json`.
 - **Probar sin release**: Actions → *Release* → *Run workflow*. Hace todo
@@ -167,8 +167,8 @@ una vez con las tres plataformas, sin fusionar entre dos máquinas.
   - si el workflow llega antes que la publicación del script, publica el
     release con su propio `latest.json`; el script después sube encima
     (`--clobber`) y fusiona con `scripts/updater-manifest.mjs`. Revisa el
-    release antes de darlo por bueno, o cancela el run en Actions (antes de
-    aprobar el environment `release`).
+    release antes de darlo por bueno, o cancela el run en Actions antes de
+    que llegue a «Firmar y publicar».
 
   Para que el workflow publique, sube solo el tag
   (`git push origin vX.Y.Z`) y no corras los scripts con `-Publish`.
@@ -190,8 +190,8 @@ una vez con las tres plataformas, sin fusionar entre dos máquinas.
 | `SELFTEST_OMITE_WINDOWS` | `ventana`: en el runner de Windows de GitHub la ventana de GPUI no termina de abrir y la autoprueba vencía su plazo de 120 s (se comprueba el resto) |
 | `SELFTEST_OMITE_INTEL` | Opcional. Lo que no hace la autoprueba en el Mac Intel; `ventana` si ese runner no tiene Metal (gpui termina el proceso al abrir la ventana) |
 
-La clave del updater solo entra al job `publicar` de un tag, con la
-aprobación del revisor; el certificado de Mac, solo al job `macos-universal`
+La clave del updater solo entra al job `publicar` de un tag (o de `main`);
+el certificado de Mac, solo al job `macos-universal`
 (los `macos-bin` compilan sin él). Cómo
 exportar el `.p12`: [`MACOS.md` §4](MACOS.md#4-release-desde-github-actions).
 
@@ -202,7 +202,7 @@ falla o faltan los secrets, solo avisa.
 ### Configurar en GitHub (una vez)
 
 1. **Environment `release`** (Settings → Environments → *New environment*):
-   revisor requerido `chrx3`; *Deployment branches and tags* → *Selected
+   sin revisor (publica solo); *Deployment branches and tags* → *Selected
    branches and tags* → la rama `main` y los tags `v*`.
 
    ```bash
