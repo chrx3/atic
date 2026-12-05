@@ -804,7 +804,9 @@ jobs:
   web:
     name: Redesplegar chrsx3.com
     needs: [resolver, publicar]
-    if: ${{ needs.resolver.outputs.publish == 'true' && needs.publicar.result == 'success' }}
+    # `!cancelled()` por lo mismo que en «publicar»: sin una función de estado,
+    # GitHub agrega `success()` y salta el job si los tests quedaron omitidos.
+    if: ${{ !cancelled() && needs.resolver.outputs.publish == 'true' && needs.publicar.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
