@@ -197,7 +197,8 @@ exportar el `.p12`: [`MACOS.md` §4](MACOS.md#4-release-desde-github-actions).
 
 Tras publicar un tag, el job `web` pide a Coolify que reconstruya chrsx3.com,
 cuyos botones de descarga se fijan al compilar. No bloquea el release: si
-falla o faltan los secrets, solo avisa.
+falla o faltan los secrets, solo avisa. Para pedirlo a mano: Actions →
+*Redesplegar web* → *Run workflow* (`web.yml`).
 
 ### Configurar en GitHub (una vez)
 

@@ -1,0 +1,31 @@
+name: Redesplegar web
+
+# A mano (Actions → Redesplegar web → Run workflow): pide a Coolify que
+# reconstruya chrsx3.com, cuyos botones de descarga se fijan al compilar. Lo
+# mismo que el job «web» de release.yml, para cuando ese no corrió.
+# Ver docs/CI.md.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  web:
+    name: Redesplegar chrsx3.com
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      WEB_DEPLOY_URL: ${{ secrets.WEB_DEPLOY_URL }}
+      WEB_DEPLOY_TOKEN: ${{ secrets.WEB_DEPLOY_TOKEN }}
+    steps:
+      - name: Llamar al deploy de Coolify
+        run: |
+          if [[ -z "$WEB_DEPLOY_URL" || -z "$WEB_DEPLOY_TOKEN" ]]; then
+            echo "::error::Faltan los secrets WEB_DEPLOY_URL / WEB_DEPLOY_TOKEN."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 60 -X POST \
+            -H "Authorization: Bearer $WEB_DEPLOY_TOKEN" \
+            "$WEB_DEPLOY_URL" > /dev/null
+          echo "chrsx3.com: deploy pedido." >> "$GITHUB_STEP_SUMMARY"
