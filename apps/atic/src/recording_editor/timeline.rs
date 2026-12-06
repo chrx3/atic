@@ -408,6 +408,8 @@ pub struct TimelineData<'a> {
     /// El ancho con que se dibujó la última vez (para la escala de la vista);
     /// 0 si todavía no se sabe.
     pub width: f32,
+    /// El segundo bajo el mouse (sin arrastrar): una línea fantasma con su hora.
+    pub hover: Option<f64>,
     pub labels: Labels,
 }
 
@@ -758,6 +760,32 @@ pub fn render(data: &TimelineData, pal: &Ed) -> Div {
                     .child(div().absolute().left(px(-0.5)).top_0().bottom_0().w(px(1.)).bg(pal.text.opacity(SNAP_GUIDE_ALPHA * alpha)))
                     .child(div().absolute().left(px(-SNAP_NOTCH / 2.0)).top(px(-SNAP_NOTCH / 2.0)).size(px(SNAP_NOTCH)).rounded_full().bg(pal.text.opacity(SNAP_GUIDE_ALPHA * alpha))),
             );
+        }
+    }
+
+    // La línea fantasma del mouse: tenue, con su hora; se aparta del cabezal para no encimarse.
+    if let Some(t) = data.hover {
+        let gx = x_of(t);
+        if gx >= -1.0 && gx <= tw + 1.0 && (gx - x_of(data.now)).abs() > 1.5 {
+            area = area.child(div().absolute().left(px(gx)).top(px(RULER_H - 6.)).bottom_0().w_0().child(div().absolute().left(px(-0.5)).top_0().bottom_0().w(px(1.)).bg(pal.text.opacity(0.28))));
+            if !near_head(gx, x_of(data.now)) && gx >= 24.0 && gx <= tw - 24.0 {
+                area = area.child(
+                    div().absolute().left(px(gx)).top(px(3.)).child(
+                        div().ml(px(-24.)).w(px(48.)).flex().justify_center().child(
+                            div()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(pal.control)
+                                .font_family(pal.mono)
+                                .text_size(px(10.))
+                                .text_color(pal.sub)
+                                .whitespace_nowrap()
+                                .text_center()
+                                .child(stamp(t, true)),
+                        ),
+                    ),
+                );
+            }
         }
     }
 

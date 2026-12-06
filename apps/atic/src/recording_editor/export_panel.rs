@@ -241,6 +241,39 @@ fn switch_format(settings: &mut ExportSettings, stash: &mut Option<(Option<u32>,
     settings.format = to;
 }
 
+/// Los ajustes de un clic del principio del diálogo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportPreset {
+    Mp4Hd,
+    OriginalMax,
+    GifLight,
+    Vertical,
+}
+
+impl ExportPreset {
+    const ALL: [ExportPreset; 4] = [ExportPreset::Mp4Hd, ExportPreset::OriginalMax, ExportPreset::GifLight, ExportPreset::Vertical];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mp4Hd => t("pill.editor.exportPresetMp4"),
+            Self::OriginalMax => t("pill.editor.exportPresetOriginal"),
+            Self::GifLight => t("pill.editor.exportPresetGif"),
+            Self::Vertical => t("pill.editor.exportPresetVertical"),
+        }
+    }
+
+    /// Los ajustes que deja este preajuste; el códec se conserva.
+    fn settings(self, current: ExportSettings) -> ExportSettings {
+        let base = ExportSettings { codec: current.codec, ..current };
+        match self {
+            Self::Mp4Hd => ExportSettings { format: Format::Mp4, aspect: Aspect::Source, height: Some(1080), quality: Quality::High, fps: 60, ..base },
+            Self::OriginalMax => ExportSettings { format: Format::Mp4, aspect: Aspect::Source, height: None, quality: Quality::Max, fps: 60, ..base },
+            Self::GifLight => ExportSettings { format: Format::Gif, aspect: Aspect::Source, height: Some(640), fps: 15, ..base },
+            Self::Vertical => ExportSettings { format: Format::Mp4, aspect: Aspect::Vertical, height: Some(1080), quality: Quality::High, fps: 60, ..base },
+        }
+    }
+}
+
 /// El alto que deja el ancho dentro de `max_width` con la proporción `ratio` (par).
 fn gif_stage_height(max_width: u32, (rw, rh): (u32, u32)) -> u32 {
     let h = max_width as u64 * rh.max(1) as u64 / rw.max(1) as u64;
@@ -826,6 +859,14 @@ impl RecordingEditor {
         self.changed_keyed("export", cx);
     }
 
+    fn export_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
+        self.project.export = preset.settings(self.project.export);
+        self.export_ui.stash = None;
+        self.export_ui.confirm = None;
+        self.export_default_name(cx);
+        self.changed_keyed("export", cx);
+    }
+
     fn export_format(&mut self, to: Format, cx: &mut Context<Self>) {
         let mut settings = self.project.export;
         switch_format(&mut settings, &mut self.export_ui.stash, to);
@@ -1110,6 +1151,14 @@ impl RecordingEditor {
 
         rows.push(opt_row(
             pal,
+            t("pill.editor.exportPresets"),
+            ExportPreset::ALL
+                .into_iter()
+                .map(|preset| self.chip(pal, format!("export-preset-{preset:?}").into(), preset.label().into(), preset.settings(s) == s, move |view, _, cx| view.export_preset(preset, cx), cx))
+                .collect(),
+        ));
+        rows.push(opt_row(
+            pal,
             t("pill.editor.exportFormat"),
             [(Format::Mp4, "MP4"), (Format::Gif, "GIF")]
                 .into_iter()
@@ -1355,7 +1404,7 @@ impl RecordingEditor {
 
     fn export_done_body(&self, pal: &Ed, path: &Path, bytes: u64, cx: &mut Context<Self>) -> AnyElement {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (reveal, open, copy) = (path.to_path_buf(), path.to_path_buf(), path.to_path_buf());
+        let (reveal, open, copy, phone) = (path.to_path_buf(), path.to_path_buf(), path.to_path_buf(), path.to_path_buf());
         div()
             .flex_none()
             .px(px(18.))
@@ -1396,7 +1445,12 @@ impl RecordingEditor {
                     .child(self.button(pal, "export-open", "icons/external-link.svg", Some(t("pill.editor.exportOpen")), t("pill.editor.exportOpenFileTip"), move |_, _, _| {
                         let _ = crate::paths::open(&open);
                     }, cx))
-                    .child(self.button(pal, "export-copy", "icons/copy.svg", Some(t("pill.editor.exportCopy")), t(os("pill.editor.exportCopyTip", "pill.editor.exportCopyTipWin")), move |view, _, cx| view.export_copy(&copy, cx), cx)),
+                    .child(self.button(pal, "export-copy", "icons/copy.svg", Some(t("pill.editor.exportCopy")), t(os("pill.editor.exportCopyTip", "pill.editor.exportCopyTipWin")), move |view, _, cx| view.export_copy(&copy, cx), cx))
+                    .when(crate::phone::can_send_files(), |row| {
+                        row.child(self.button(pal, "export-phone", "icons/smartphone.svg", Some(t("pill.editor.exportSendPhone")), t("pill.editor.exportSendPhoneTip"), move |_, _, _| {
+                            crate::phone::send_file(phone.clone());
+                        }, cx))
+                    }),
             )
             .children(self.export_ui.note.clone().map(|note| div().text_size(px(T_SMALL)).text_color(pal.sub).child(note)))
             .into_any_element()
@@ -1489,6 +1543,23 @@ mod tests {
 
     fn settings(format: Format) -> ExportSettings {
         ExportSettings { format, ..ExportSettings::default() }
+    }
+
+    #[test]
+    fn los_preajustes_dejan_lo_pedido_y_se_reconocen() {
+        let base = ExportSettings { codec: Codec::Hevc, aspect: Aspect::Square, ..ExportSettings::default() };
+        let hd = ExportPreset::Mp4Hd.settings(base);
+        assert_eq!((hd.format, hd.aspect, hd.height, hd.quality, hd.fps, hd.codec), (Format::Mp4, Aspect::Source, Some(1080), Quality::High, 60, Codec::Hevc));
+        let original = ExportPreset::OriginalMax.settings(base);
+        assert_eq!((original.height, original.quality), (None, Quality::Max));
+        let gif = ExportPreset::GifLight.settings(base);
+        assert_eq!((gif.format, gif.height, gif.fps), (Format::Gif, Some(640), 15));
+        assert!(GIF_WIDTHS.contains(&640) && GIF_FPS.contains(&15));
+        let vertical = ExportPreset::Vertical.settings(base);
+        assert_eq!((vertical.aspect, vertical.height), (Aspect::Vertical, Some(1080)));
+        // Solo el que se aplicó queda marcado.
+        let marked: Vec<_> = ExportPreset::ALL.into_iter().filter(|p| p.settings(hd) == hd).collect();
+        assert_eq!(marked, vec![ExportPreset::Mp4Hd]);
     }
 
     #[test]

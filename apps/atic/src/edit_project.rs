@@ -36,8 +36,10 @@ const RATE: f64 = 60.0;
 const MIN_ZOOM: f64 = 0.3;
 /// Dos zooms automáticos separados por menos que esto se juntan en uno que sigue al cursor.
 const MERGE_GAP: f64 = 4.0;
-/// Desde qué separación (partes del video) entre los clics de un grupo se acerca menos.
-const WIDE_SPREAD: f64 = 0.45;
+/// Hasta qué dispersión (partes del video) una actividad cuenta como concentrada.
+const TIGHT_SPREAD: f64 = 0.15;
+/// Desde qué dispersión se considera navegación amplia y se acerca menos.
+const WIDE_SPREAD: f64 = 0.38;
 /// Un tramo de velocidad más corto que esto no se agrega.
 const MIN_SPEED: f64 = 0.1;
 /// Los zooms automáticos más largos que esto se parten donde no pasa nada…
@@ -1242,11 +1244,10 @@ impl Project {
         // Un clic suelto no merece un zoom si hay acciones de verdad (varios clics o escritura);
         // si el clip solo tiene clics sueltos, se quedan para no dejar el video vacío.
         let has_real = click_groups.iter().any(|(_, _, n)| *n >= 2) || !typing_groups.is_empty();
-        // Un grupo muy abierto (clics lejos entre sí) se acerca menos para no perder contexto.
-        let wide_scale = 1.0 + (scale - 1.0) * 0.65;
-        let spread_of = |a: f64, b: f64| -> f64 {
+        // La profundidad se adapta a lo mostrado: ver `adaptive_scale`.
+        let spread_of = |times_ms: &[u32], a: f64, b: f64| -> f64 {
             let Some(track) = track else { return 0.0 };
-            let points: Vec<(f64, f64)> = clicks_ms
+            let points: Vec<(f64, f64)> = times_ms
                 .iter()
                 .map(|ms| *ms as f64 / 1000.0)
                 .filter(|t| *t >= a && *t <= b)
@@ -1265,10 +1266,12 @@ impl Project {
             .into_iter()
             .filter(|(_, _, n)| !has_real || *n >= 2)
             .filter(|(a, b, _)| !inside_manual(*a, *b))
-            .map(|(a, b, _)| (a - 0.6, b + 1.8, if spread_of(a, b) > WIDE_SPREAD { wide_scale } else { scale }))
+            .map(|(a, b, _)| (a - 0.6, b + 1.8, adaptive_scale(scale, spread_of(clicks_ms, a, b), false)))
             .collect();
         // Escribir: una racha de verdad (no un atajo suelto).
-        moments.extend(typing_groups.into_iter().map(|(a, b, _)| (a - 0.3, b + 1.0, scale)));
+        moments.extend(
+            typing_groups.into_iter().map(|(a, b, _)| (a - 0.3, b + 1.0, adaptive_scale(scale, spread_of(keys_ms, a, b), true))),
+        );
         moments.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (first, last, scale) in moments {
             let start = (first - ramp).max(0.0);
@@ -1605,6 +1608,23 @@ pub struct Motion {
     click: ClickKind,
     press_shrink: bool,
     has_cursor: bool,
+}
+
+/// La escala de un zoom automático según qué tan dispersa fue la actividad: escribir
+/// en una zona chica se acerca más para que el texto se lea; navegar por toda la
+/// pantalla se acerca menos para no perder contexto.
+fn adaptive_scale(depth: f64, spread: f64, typing: bool) -> f64 {
+    if spread < TIGHT_SPREAD {
+        if typing {
+            (depth * 1.15).clamp(1.2, 3.0)
+        } else {
+            depth
+        }
+    } else if spread <= WIDE_SPREAD {
+        1.0 + (depth - 1.0) * 0.8
+    } else {
+        1.0 + (depth - 1.0) * 0.55
+    }
 }
 
 /// La posición cruda del registro en `t`, interpolada.
@@ -2586,6 +2606,40 @@ mod tests {
         let mut project = Project { zooms: vec![auto(1.0, 10.0), manual(2.0, 9.5)], ..Default::default() };
         project.tidy(20.0);
         assert_eq!(project.zooms, vec![manual(2.0, 9.5)]);
+    }
+
+    #[test]
+    fn la_escala_automatica_se_adapta_a_lo_mostrado() {
+        let depth = 2.0;
+        let typing = adaptive_scale(depth, 0.05, true);
+        let precise = adaptive_scale(depth, 0.05, false);
+        let medium = adaptive_scale(depth, 0.25, false);
+        let wide = adaptive_scale(depth, 0.6, false);
+        assert!(typing > precise && precise > medium && medium > wide, "{typing} {precise} {medium} {wide}");
+        assert!(near(precise, depth) && near(typing, 2.3) && near(wide, 1.55));
+        // Nunca pasa de 3 ni baja de 1,2 al escribir.
+        assert!(near(adaptive_scale(3.0, 0.0, true), 3.0));
+        assert!(near(adaptive_scale(1.0, 0.0, true), 1.2));
+    }
+
+    #[test]
+    fn el_autofocus_usa_mas_zoom_al_escribir_que_al_navegar() {
+        let keys: Vec<u32> = (0..8).map(|i| 2000 + i * 200).collect();
+        let still = still_track(&[], &keys, 10000);
+        let mut typed = Project::default();
+        typed.autofocus_track(&still, 10.0);
+        let mut wide_samples = vec![Sample(0, 0.05, 0.05, false)];
+        for (i, x) in [0.05f32, 0.95, 0.05, 0.95].iter().enumerate() {
+            let t = 2000 + i as u32 * 600;
+            wide_samples.push(Sample(t, *x, *x, true));
+            wide_samples.push(Sample(t + 100, *x, *x, false));
+        }
+        wide_samples.push(Sample(10000, 0.5, 0.5, false));
+        let wide_track = Track { version: 1, region: [0, 0, 100, 100], samples: wide_samples, cursor_hidden: false, keys: Vec::new(), carets: Vec::new(), shapes: Vec::new() };
+        let mut browsed = Project::default();
+        browsed.autofocus_track(&wide_track, 10.0);
+        assert!(!typed.zooms.is_empty() && !browsed.zooms.is_empty());
+        assert!(typed.zooms[0].scale > browsed.zooms[0].scale, "{:?} {:?}", typed.zooms, browsed.zooms);
     }
 
     #[test]

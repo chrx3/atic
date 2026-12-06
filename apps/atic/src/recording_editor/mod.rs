@@ -133,6 +133,10 @@ const PULSE_LEN: Duration = Duration::from_millis(600);
 const PULSE_SPREAD: f32 = 7.0;
 /// Fuera de un tramo con velocidad, el reproductor va a 1× y con su volumen.
 const NORMAL_RATE: f64 = 1.0;
+/// Las velocidades de la vista previa, en el orden en que las recorre el botón y J / L.
+const PREVIEW_RATES: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
+/// Un bloque se parte en el cabezal solo si quedan al menos tanto a cada lado.
+const SPLIT_MARGIN: f64 = MIN_LEN;
 /// Al elegir una velocidad o un difuminado, el cabezal va a esta distancia de su inicio (o a su mitad).
 const INSIDE_LEAD: f64 = 0.5;
 /// Desde este ancho de la vista previa, las herramientas de abajo llevan su nombre.
@@ -358,6 +362,12 @@ pub struct RecordingEditor {
     kbd_nav: bool,
     /// La hoja de atajos («?») está abierta.
     help_open: bool,
+    /// Se ve el cuadro original, sin fondo, marco ni zooms («Antes / Después»).
+    raw_view: bool,
+    /// La velocidad de la vista previa (`PREVIEW_RATES`); no toca las velocidades del proyecto.
+    preview_rate: f64,
+    /// El segundo bajo el mouse en la línea de tiempo (la línea fantasma).
+    hover_t: Option<f64>,
     /// Cuándo se guardó el proyecto por última vez (el «Guardado» de arriba).
     saved_at: Option<Instant>,
     /// El último clic sobre la vista previa (cuándo y si quedó sonando): su eco, un ícono de reproducir o pausar.
@@ -539,6 +549,23 @@ fn playback_at(spans: &[(f64, f64, f64)], t: f64) -> (f64, bool) {
     spans.iter().find(|(a, b, _)| t >= *a && t < *b).map_or((NORMAL_RATE, false), |&(_, _, rate)| (rate, true))
 }
 
+/// La velocidad de vista previa siguiente (`dir` > 0) o anterior; se queda en los extremos.
+fn rate_step(current: f64, dir: i32) -> f64 {
+    let at = PREVIEW_RATES.iter().position(|r| (r - current).abs() < 1e-9).unwrap_or(1) as i32;
+    PREVIEW_RATES[(at + dir.signum()).clamp(0, PREVIEW_RATES.len() as i32 - 1) as usize]
+}
+
+/// La velocidad siguiente al pulsar el botón: da la vuelta al llegar a la última.
+fn rate_cycle(current: f64) -> f64 {
+    let at = PREVIEW_RATES.iter().position(|r| (r - current).abs() < 1e-9).unwrap_or(1);
+    PREVIEW_RATES[(at + 1) % PREVIEW_RATES.len()]
+}
+
+/// ¿Se puede partir un bloque `(a, b)` en `at` dejando `SPLIT_MARGIN` a cada lado?
+fn can_split((a, b): (f64, f64), at: f64) -> bool {
+    at - a >= SPLIT_MARGIN && b - at >= SPLIT_MARGIN
+}
+
 /// El ícono del eco de un clic sobre la vista previa: su lado (px).
 const ECHO_SIZE: f32 = 44.0;
 
@@ -714,6 +741,9 @@ impl RecordingEditor {
             echo: None,
             zoom_last: Cell::new(1.0),
             help_open: false,
+            raw_view: false,
+            preview_rate: NORMAL_RATE,
+            hover_t: None,
             saved_at: None,
             levels_silent: false,
             agent,
@@ -904,6 +934,88 @@ impl RecordingEditor {
         self.changed(cx);
         self.born = Some((Item::Cut(i), Instant::now()));
         self.select(Some(Item::Cut(i)), window, cx);
+    }
+
+    /// Parte en dos, en el cabezal, el bloque elegido (o, si no hay uno que sirva, el primero que
+    /// cubre el cabezal: zoom, velocidad, difuminado o texto). Cada mitad conserva todo lo del
+    /// original y queda elegida la segunda.
+    fn split_at_playhead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.now();
+        let fits = |view: &Self, item: Item| view.span(item).is_some_and(|span| can_split(span, at));
+        let candidates = [self.selected, self.under_playhead()];
+        let Some(item) = candidates.into_iter().flatten().filter(|item| !matches!(item, Item::Cut(_))).find(|item| fits(self, *item)) else {
+            self.say(t("pill.editor.splitNone"), false, cx);
+            return;
+        };
+        let second = match item {
+            Item::Zoom(i) => {
+                let mut tail = self.project.zooms[i].clone();
+                (self.project.zooms[i].end, tail.start) = (at, at);
+                self.project.zooms.insert(i + 1, tail);
+                Item::Zoom(i + 1)
+            }
+            Item::Speed(i) => {
+                let mut tail = self.project.speeds[i].clone();
+                (self.project.speeds[i].end, tail.start) = (at, at);
+                self.project.speeds.insert(i + 1, tail);
+                Item::Speed(i + 1)
+            }
+            Item::Blur(i) => {
+                let mut tail = self.project.blurs[i].clone();
+                (self.project.blurs[i].end, tail.start) = (at, at);
+                self.project.blurs.insert(i + 1, tail);
+                Item::Blur(i + 1)
+            }
+            Item::Text(i) => {
+                let mut tail = self.project.texts[i].clone();
+                (self.project.texts[i].end, tail.start) = (at, at);
+                self.project.texts.insert(i + 1, tail);
+                Item::Text(i + 1)
+            }
+            Item::Cut(_) => return,
+        };
+        self.changed(cx);
+        self.select(Some(second), window, cx);
+    }
+
+    /// El primer bloque (zoom, velocidad, difuminado o texto) que cubre el cabezal.
+    fn under_playhead(&self) -> Option<Item> {
+        let at = self.now();
+        let covers = |a: f64, b: f64| a <= at && at < b;
+        let p = &self.project;
+        p.zooms.iter().position(|z| covers(z.start, z.end)).map(Item::Zoom)
+            .or_else(|| p.speeds.iter().position(|s| covers(s.start, s.end)).map(Item::Speed))
+            .or_else(|| p.blurs.iter().position(|b| covers(b.start, b.end)).map(Item::Blur))
+            .or_else(|| p.texts.iter().position(|x| covers(x.start, x.end)).map(Item::Text))
+    }
+
+    fn set_preview_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
+        self.preview_rate = rate;
+        self.sync_playback();
+        cx.notify();
+    }
+
+    /// J: con la vista previa acelerada, baja un paso; si no, retrocede 1 s.
+    fn key_back(&mut self, cx: &mut Context<Self>) {
+        if self.player.playing() && self.preview_rate > NORMAL_RATE {
+            self.set_preview_rate(rate_step(self.preview_rate, -1), cx);
+        } else {
+            self.seek(self.now() - 1.0, cx);
+        }
+    }
+
+    /// L: en pausa reproduce; sonando, sube un paso la velocidad de la vista previa.
+    fn key_forward(&mut self, cx: &mut Context<Self>) {
+        if self.player.playing() {
+            self.set_preview_rate(rate_step(self.preview_rate, 1), cx);
+        } else {
+            self.toggle_play(cx);
+        }
+    }
+
+    fn toggle_raw_view(&mut self, cx: &mut Context<Self>) {
+        self.raw_view = !self.raw_view;
+        cx.notify();
     }
 
     fn add_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1153,6 +1265,18 @@ impl RecordingEditor {
         let width = f32::from(bounds.size.width);
         let local = f32::from(x) - f32::from(bounds.origin.x);
         Some((timeline::time_at(local, self.view, self.duration, width), 1.0 / timeline::px_per_sec(self.view, width)))
+    }
+
+    /// El segundo bajo el puntero si está sobre el área de tiempo de la línea (no sobre los nombres ni los botones de zoom).
+    fn hover_time(&self, position: gpui::Point<Pixels>) -> Option<f64> {
+        let bounds = self.lanes.get()?;
+        let x = f32::from(position.x) - f32::from(bounds.origin.x);
+        let y = f32::from(position.y) - f32::from(bounds.origin.y);
+        let width = f32::from(bounds.size.width);
+        if x < timeline::GUTTER_W || timeline::on_view_buttons(x, y, width) {
+            return None;
+        }
+        self.time_at(position.x).map(|(t, _)| t.clamp(0.0, self.duration))
     }
 
     /// Qué hay bajo el puntero al apretar.
@@ -1510,7 +1634,12 @@ impl RecordingEditor {
             "right" => self.seek(self.now() + if shift { 5.0 } else { 1.0 }, cx),
             "home" => self.seek(self.project.trim(self.duration).0, cx),
             "end" => self.seek(self.project.trim(self.duration).1, cx),
+            "s" if shift => self.split_at_playhead(window, cx),
             "s" => self.add_cut(window, cx),
+            "k" => self.toggle_play(cx),
+            "j" => self.key_back(cx),
+            "l" => self.key_forward(cx),
+            "\\" => self.toggle_raw_view(cx),
             "z" => self.add_zoom(window, cx),
             "t" => self.add_text(window, cx),
             "v" => self.add_speed(window, cx),
@@ -1630,7 +1759,8 @@ impl RecordingEditor {
     /// El reproductor a su ritmo: dentro de un tramo con velocidad, a esa velocidad y sin audio
     /// (lo exportado queda mudo ahí); fuera, normal. Solo habla con el reproductor si cambia.
     fn sync_playback(&mut self) {
-        let wanted = if self.player.playing() { playback_at(&self.spans, self.now()) } else { (NORMAL_RATE, false) };
+        let (rate, mute) = if self.player.playing() { playback_at(&self.spans, self.now()) } else { (NORMAL_RATE, false) };
+        let wanted = ((rate * self.preview_rate).min(16.0), mute);
         if wanted != self.playback {
             self.player.set_rate(wanted.0);
             self.player.set_volume(if wanted.1 { 0.0 } else { 1.0 });
@@ -1916,6 +2046,42 @@ impl RecordingEditor {
                         .child(svg().path("icons/play.svg").size(px(11.)).text_color(gpui::white()))
                         .child(t("pill.editor.previewBadge")),
                 );
+            return div()
+                .id("editor-stage")
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .rounded(px(pal.r_panel))
+                .bg(stage_bg)
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(|view, _: &MouseDownEvent, _, cx| view.toggle_play(cx)))
+                .child(canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
+                .children(frame.and_then(|frame| pic::raw_el(&frame)).map(|el| el.absolute().left(px(ox)).top(px(oy)).w(px(ow)).h(px(oh))))
+                .child(badge)
+                .into_any_element();
+        }
+        // «Antes / Después»: el cuadro tal cual se grabó, sin fondo, marco ni zooms.
+        let raw_t = self.fluid.toggle("stage-raw", self.raw_view, fluid::OVERLAY_IN, fluid::OVERLAY_OUT);
+        if self.raw_view {
+            let frame = self.player.frame();
+            let (pw, ph) = self.player.size();
+            let (ox, oy, ow, oh) = area.map(|area| fit(area, pw as f32 / ph.max(1) as f32, 18.0)).unwrap_or((0.0, 0.0, 0.0, 0.0));
+            let slot = self.stage.clone();
+            let badge = div().absolute().top(px(10.)).left_0().right_0().flex().justify_center().opacity(raw_t).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(gpui::black().opacity(0.6))
+                    .text_size(px(T_BODY))
+                    .text_color(gpui::white())
+                    .child(svg().path("icons/columns-2.svg").size(px(11.)).text_color(gpui::white()))
+                    .child(t("pill.editor.rawBadge")),
+            );
             return div()
                 .id("editor-stage")
                 .flex_1()
@@ -2294,6 +2460,18 @@ impl RecordingEditor {
                 el.bg(accent.opacity(0.92 + 0.08 * h.t - 0.1 * h.press))
                     .child(svg().path(if playing { "icons/pause.svg" } else { "icons/play.svg" }).size(px(17. - 1.5 * h.press)).text_color(on))
             });
+        let rate_label = match self.preview_rate {
+            r if r < 0.75 => t("pill.editor.rate05"),
+            r if r < 1.25 => t("pill.editor.rate1"),
+            r if r < 1.75 => t("pill.editor.rate15"),
+            _ => t("pill.editor.rate2"),
+        };
+        let extras = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(self.button_keyed(pal, "editor-rate", "icons/timer.svg", Some(rate_label), None, t("pill.editor.rateTip"), |view, _, cx| view.set_preview_rate(rate_cycle(view.preview_rate), cx), cx))
+            .child(self.button_keyed(pal, "editor-before-after", "icons/columns-2.svg", named(t("pill.editor.beforeAfter")), key("\\"), t("pill.editor.beforeAfterTip"), |view, _, cx| view.toggle_raw_view(cx), cx));
         let center = div()
             .flex()
             .items_center()
@@ -2319,7 +2497,7 @@ impl RecordingEditor {
             .items_center()
             .child(div().flex_1().flex().child(tools))
             .child(center)
-            .child(div().flex_1().flex().justify_end().child(time))
+            .child(div().flex_1().flex().justify_end().items_center().gap(px(10.)).child(extras).child(time))
     }
 }
 
@@ -2533,6 +2711,7 @@ impl Render for RecordingEditor {
             snap: snap_shown,
             range: range_shown,
             width: self.lanes.get().map_or(0.0, |b| f32::from(b.size.width)),
+            hover: self.hover_t.filter(|_| self.grab.is_none()),
             labels: timeline::Labels {
                 video: t("pill.editor.laneVideo").into(),
                 audio: t("pill.editor.laneAudio").into(),
@@ -2550,6 +2729,18 @@ impl Render for RecordingEditor {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| view.press(event, window, cx)))
             .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, _, cx| view.wheel(event, cx)))
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                let next = if event.pressed_button.is_some() { None } else { view.hover_time(event.position) };
+                if next != view.hover_t {
+                    view.hover_t = next;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if !*hovered && view.hover_t.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(canvas(move |bounds, _, _| lanes_slot.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
             .child(self.view_buttons(&pal, cx));
         let timeline_panel = crate::coach::anchor("editor.timeline", pal.panel(div(), pal.r_panel).flex_none().px(px(8.)).pt(px(8.)).child(lanes));
@@ -2638,6 +2829,27 @@ impl Drop for RecordingEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_velocidad_de_la_vista_previa_sube_baja_y_da_la_vuelta() {
+        assert_eq!(rate_step(1.0, 1), 1.5);
+        assert_eq!(rate_step(2.0, 1), 2.0);
+        assert_eq!(rate_step(0.5, -1), 0.5);
+        assert_eq!(rate_step(1.5, -1), 1.0);
+        assert_eq!(rate_cycle(0.5), 1.0);
+        assert_eq!(rate_cycle(2.0), 0.5);
+        // Un valor raro se trata como 1×.
+        assert_eq!(rate_cycle(3.0), 1.5);
+    }
+
+    #[test]
+    fn un_bloque_solo_se_parte_con_margen_a_los_dos_lados() {
+        assert!(can_split((1.0, 5.0), 3.0));
+        assert!(!can_split((1.0, 5.0), 1.1));
+        assert!(!can_split((1.0, 5.0), 4.9));
+        assert!(!can_split((1.0, 5.0), 0.5));
+        assert!(can_split((1.0, 1.6), 1.3));
+    }
     use crate::edit_project::{Aspect, ExportSettings, Zoom};
 
     fn framed() -> Look {
