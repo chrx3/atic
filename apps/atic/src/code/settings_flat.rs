@@ -143,7 +143,7 @@ impl CodeView {
         } else {
             match self.settings_tab {
                 0 => self.claude_tab_flat(cx),
-                1 => self.appearance_tab_flat(cx),
+                super::settings_search::APPEARANCE_TAB => self.appearance_tab_flat(cx),
                 super::settings_search::AGENTS_TAB => self.agents_tab(cx),
                 _ => self.shortcuts_tab(cx),
             }

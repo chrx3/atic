@@ -20,13 +20,12 @@ use crate::i18n::{t as tr, tf};
 use super::CodeView;
 
 /// Icono y clave del título de cada pestaña (se traduce al dibujarla).
-/// El orden es el de `settings_search` (`GENERAL_TAB`, `CLAUDE_TAB`…).
-const TABS: [(&str, &str); 6] = [
+/// El orden es el de `settings_search` (`GENERAL_TAB`, `AGENTS_TAB`…).
+const TABS: [(&str, &str); 5] = [
     ("gear", "pill.code.settingsM3.tabGeneral"),
-    ("spark", "pill.code.settingsM3.tabClaude"),
+    ("plug", "pill.code.settingsM3.tabAgents"),
     ("palette", "pill.code.settingsM3.tabAppearance"),
     ("command", "pill.code.settingsM3.tabShortcuts"),
-    ("plug", "pill.code.settingsM3.tabAgents"),
     ("smartphone", "pill.code.settingsM3.tabPhone"),
 ];
 
@@ -208,10 +207,9 @@ impl CodeView {
         let content = if searching {
             self.settings_results(&query, true, cx)
         } else {
-            use super::settings_search::{AGENTS_TAB, APPEARANCE_TAB, CLAUDE_TAB, GENERAL_TAB, PHONE_TAB};
+            use super::settings_search::{AGENTS_TAB, APPEARANCE_TAB, GENERAL_TAB, PHONE_TAB};
             match self.settings_tab {
                 GENERAL_TAB => self.general_tab(cx),
-                CLAUDE_TAB => self.claude_tab(cx),
                 APPEARANCE_TAB => self.appearance_tab(cx),
                 AGENTS_TAB => self.agents_tab(cx),
                 PHONE_TAB => self.phone_tab(cx),
@@ -273,155 +271,6 @@ impl CodeView {
                 cx.notify();
             }))
             .child(div().size_full().flex().child(nav).child(body))
-            .into_any_element()
-    }
-
-    fn claude_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = t();
-        let scheme = *gpui_m3::Theme::of(cx);
-        let info = self.claude_info.clone().unwrap_or_default();
-        let outdated = is_outdated(&info);
-        let (bg, fg, mark) =
-            if outdated { (scheme.tertiary_container, scheme.on_tertiary_container, scheme.tertiary) } else { (scheme.primary_container, scheme.on_primary_container, scheme.primary) };
-        let (health, status) = claude_health(&info);
-        let status_color = health.color(&t);
-        // Compacta: lo que más se mira en esta pestaña no es la versión.
-        let mut shape = Shape::new(ShapeName::Sunny).size(px(40.)).color(mark).child(gpui_m3::Icon::new("spark").size(px(17.)).color(scheme.on_primary));
-        if self.updating_claude {
-            shape = shape.breathe(ShapeName::Cookie9, 1.6);
-        }
-        let action: AnyElement = if self.updating_claude {
-            div().h(px(48.)).flex().items_center().gap(px(8.)).font_weight(FontWeight::BOLD).child(LoadingIndicator::new().size(px(28.))).child(tr("pill.code.settingsM3.updating")).into_any_element()
-        } else if outdated {
-            Button::new("claude-update", tf("pill.code.settingsM3.updateTo", &[("version", &info.latest.clone().unwrap_or_default())]))
-                .filled()
-                .icon("up")
-                .size(ButtonSize::Medium)
-                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.update_claude(cx)))
-                .into_any_element()
-        } else {
-            Button::new("claude-check", tr("pill.code.settingsM3.checkUpdate"))
-                .tonal()
-                .icon("refresh")
-                .size(ButtonSize::Medium)
-                .disabled(info.version.is_none())
-                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.check_claude(cx)))
-                .into_any_element()
-        };
-        let hero = div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .pl(px(14.))
-            .pr(px(16.))
-            .py(px(12.))
-            .rounded(px(28.))
-            .bg(bg)
-            .text_color(fg)
-            .child(shape)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).opacity(0.8).child("Claude Code"))
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::EXTRA_BOLD).line_height(px(26.)).child(info.version.clone().unwrap_or_else(|| "—".into())))
-                    .child(
-                        div().flex().min_w(px(0.)).child(
-                            div()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .mt(px(4.))
-                                .pl(px(9.))
-                                .pr(px(12.))
-                                .py(px(4.))
-                                .rounded_full()
-                                .bg(status_color.opacity(0.12))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(status_color)
-                                .child(div().size(px(7.)).flex_none().rounded_full().bg(status_color))
-                                .child(div().min_w(px(0.)).truncate().child(status)),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.))
-                    .child(action)
-                    .child(
-                        Button::new("claude-recheck", if info.checking { tr("pill.code.settingsM3.checking") } else { tr("pill.code.settingsM3.recheck") })
-                            .text()
-                            .size(ButtonSize::Small)
-                            .disabled(info.checking || self.updating_claude)
-                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.check_claude(cx))),
-                    ),
-            );
-        let mono = |text: String| div().font_family(gpui_m3::theme::MONO_FONT_FAMILY).text_size(px(12.)).font_weight(FontWeight::BOLD).child(text);
-        let path = info.path.clone().map(|p| short_home(&p)).unwrap_or_else(|| "—".into());
-        let install = ListGroup::new()
-            .title(tr("pill.code.settingsM3.install"))
-            .row(tr("pill.code.settingsM3.installedVersion"), mono(info.version.clone().unwrap_or_else(|| "—".into())))
-            .row(tr("pill.code.settingsM3.latestVersion"), mono(info.latest.clone().unwrap_or_else(|| "—".into())))
-            .row(tr("pill.code.settingsM3.executable"), div().id("claude-path").max_w(px(280.)).truncate().tooltip(crate::hover::tip_text(SharedString::from(info.target.clone().or(info.path.clone()).unwrap_or_default()))).child(mono(path)));
-        let mut column = div().flex().flex_col().gap(px(16.)).child(hero);
-        if !self.update_log.is_empty() || self.update_result.is_some() {
-            let mut group = div().flex().flex_col().gap(px(8.));
-            if let Some((ok, text)) = &self.update_result {
-                group = group.child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .text_color(if *ok { t.ok } else { t.bad })
-                        .child(gpui_m3::Icon::new(if *ok { "check" } else { "x" }).size(px(15.)).color(if *ok { t.ok } else { t.bad }))
-                        .child(div().flex_1().min_w(px(0.)).child(text.clone())),
-                );
-            }
-            if !self.update_log.is_empty() {
-                group = group.child(
-                    div()
-                        .id("update-log")
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .p(px(10.))
-                        .rounded(px(12.))
-                        .bg(t.editor)
-                        .font_family(gpui_m3::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
-                        .child(self.update_log.clone()),
-                );
-            }
-            column = column.child(group);
-        }
-        column = column.child(install);
-        if let Some((email, plan, organization)) = &self.account {
-            let mut account = ListGroup::new().title(tr("pill.code.settingsM3.account"));
-            if let Some(email) = email {
-                account = account.row(tr("pill.code.settingsM3.signedIn"), div().max_w(px(280.)).truncate().font_weight(FontWeight::BOLD).child(email.clone()));
-            }
-            if let Some(plan) = plan {
-                account = account.row(tr("pill.code.settingsM3.plan"), div().font_weight(FontWeight::BOLD).child(plan_label(plan)));
-            }
-            if let Some(organization) = organization {
-                account = account.row(tr("pill.code.settingsM3.organization"), div().max_w(px(280.)).truncate().font_weight(FontWeight::BOLD).child(organization.clone()));
-            }
-            column = column.child(account);
-        }
-        // Lo que de verdad se configura de Claude: los valores del proyecto abierto.
-        column = column.child(self.project_defaults_m3(cx));
-        column
-            .child(div().px(px(6.)).text_size(px(12.5)).line_height(px(19.)).text_color(t.muted).child(
-                tr("pill.code.settingsM3.sameClaude"),
-            ))
             .into_any_element()
     }
 
@@ -717,6 +566,25 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_model_mode(model_modes[index], cx));
             })
         };
+        let bypass_default = {
+            let view = view.clone();
+            gpui_m3::Switch::new("bypass-by-default-switch", self.configs.bypass_by_default).on_toggle(move |on, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_bypass_by_default(on, cx));
+            })
+        };
+        let mut permissions = ListGroup::new()
+            .title(tr("pill.code.settingsFlat.permissions"))
+            .custom_row(gpui_m3::SettingRow::new("bypass-by-default-row", tr("pill.code.settingsM3.bypassByDefault")).description(tr("pill.code.settingsM3.bypassByDefaultDesc")).control(bypass_default));
+        if self.configs.bypass_by_default {
+            permissions = permissions.custom_row(
+                div()
+                    .px(px(6.))
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(gpui_m3::Theme::of(cx).warning)
+                    .child(tr("pill.code.settingsM3.autonomyWarn")),
+            );
+        }
         let delegation = ListGroup::new()
             .title(tr("pill.code.settingsM3.delegationTitle"))
             .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
@@ -725,7 +593,7 @@ impl CodeView {
                 gpui_m3::SettingRow::new("model-mode-row", tr("pill.code.settingsM3.modelPrefs.mode")).description(tr("pill.code.settingsM3.modelPrefs.modeDesc")),
                 model_mode,
             ));
-        div().flex().flex_col().gap(px(16.)).child(delegation).child(self.model_prefs_section(cx))
+        div().flex().flex_col().gap(px(16.)).child(permissions).child(delegation).child(self.model_prefs_section(cx))
     }
 
     /// «Modelos de los subagentes»: lo que el modo elegido muestra. Con el orquestador, una
@@ -948,7 +816,7 @@ impl CodeView {
     /// Los valores de Claude del proyecto abierto (los de las conversaciones nuevas y de las
     /// que no eligieron otros): modelo, permisos, esfuerzo, razonamiento, modo rápido,
     /// cambiar de modelo al marcar y Remote Control.
-    fn project_defaults_m3(&self, cx: &mut Context<Self>) -> ListGroup {
+    pub(super) fn project_defaults_m3(&self, cx: &mut Context<Self>) -> ListGroup {
         use super::config;
         let Some(name) = self.workspaces.active().map(|w| w.name.clone()) else {
             return ListGroup::new()
@@ -1000,12 +868,6 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_config(|c| set(c, on), cx));
             })
         };
-        let bypass_default = {
-            let view = view.clone();
-            gpui_m3::Switch::new("bypass-by-default-switch", self.configs.bypass_by_default).on_toggle(move |on, _, cx| {
-                let _ = view.update(cx, |view, cx| view.set_bypass_by_default(on, cx));
-            })
-        };
         let group = ListGroup::new()
             .title(tf("pill.code.settingsM3.projectDefaultsFor", &[("name", &name)]))
             .custom_row(stacked(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")), models))
@@ -1013,7 +875,6 @@ impl CodeView {
                 gpui_m3::SettingRow::new("default-mode-row", tr("pill.code.settingsFlat.permissions")).description(tr("pill.code.settingsSearch.permissionsDesc")),
                 modes,
             ))
-            .custom_row(gpui_m3::SettingRow::new("bypass-by-default-row", tr("pill.code.settingsM3.bypassByDefault")).description(tr("pill.code.settingsM3.bypassByDefaultDesc")).control(bypass_default))
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("default-effort-row", tr("pill.code.settingsSearch.effort")).description(tr("pill.code.settingsSearch.effortDesc")),
                 efforts,

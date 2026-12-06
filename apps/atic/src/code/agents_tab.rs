@@ -1067,6 +1067,8 @@ impl CodeView {
         }
         // Las herramientas de Atic en las consolas de un CLI.
         list = list.child(div().mt(px(16.)).child(self.delegation_sections(cx)));
+        // Lo propio de Claude: los valores del proyecto abierto (modelo, permisos, esfuerzo…).
+        list = list.child(div().mt(px(16.)).child(self.project_defaults_m3(cx)));
         // Los diálogos de cuentas se dibujan en la raíz de la ventana (view.rs): los Ajustes ya
         // son un diálogo diferido y GPUI no admite uno diferido dentro de otro (se caía).
         list.into_any_element()
