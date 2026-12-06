@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, FontWeight, SharedString, Window, WindowBounds, WindowKind,
-    WindowOptions,
+    actions, div, prelude::*, px, size, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
+    SharedString, Window, WindowBounds, WindowKind, WindowOptions,
 };
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
@@ -149,6 +149,297 @@ pub fn open(paths: Vec<PathBuf>, attach: AttachFn, cx: &mut App) {
     }
 }
 
+
+actions!(drop_panel, [Dismiss]);
+
+const KEY_CONTEXT: &str = "DropPanel";
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(KEY_CONTEXT))]);
+}
+
+pub enum DropPanelEvent {
+    Close,
+}
+
+enum Mode {
+    /// Archivos encima del notch, sin soltar: «suelta aquí».
+    Hover { count: usize },
+    /// Ya soltados: lo que se puede hacer con ellos.
+    Options,
+}
+
+/// El contenido del notch para archivos: primero la invitación a soltar y, al soltar, las
+/// opciones en el mismo lugar (la pill solo cambia de alto).
+pub struct DropPanel {
+    focus: FocusHandle,
+    mode: Mode,
+    paths: Vec<PathBuf>,
+    actions: Vec<DropAction>,
+    targets: Vec<TargetFormat>,
+    attach: Option<AttachFn>,
+    pub width: f32,
+    pub max_height: Option<f32>,
+}
+
+impl EventEmitter<DropPanelEvent> for DropPanel {}
+
+impl Focusable for DropPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+const HEAD_H: f32 = 44.0;
+const ACTION_H: f32 = 40.0;
+const GAP: f32 = 8.0;
+const PAD: f32 = 16.0;
+const HOVER_BODY_H: f32 = 92.0;
+
+impl DropPanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            mode: Mode::Hover { count: 0 },
+            paths: Vec::new(),
+            actions: Vec::new(),
+            targets: Vec::new(),
+            attach: None,
+            width: crate::CUSTOMIZE_W,
+            max_height: None,
+        }
+    }
+
+    /// Archivos encima del notch: muestra la invitación a soltar.
+    pub fn show_hover(&mut self, count: usize, cx: &mut Context<Self>) {
+        if !matches!(self.mode, Mode::Hover { count: shown } if shown == count) {
+            self.mode = Mode::Hover { count };
+            cx.notify();
+        }
+    }
+
+    pub fn is_hover(&self) -> bool {
+        matches!(self.mode, Mode::Hover { .. })
+    }
+
+    /// Archivos soltados: arma las acciones y los formatos. Devuelve si hay algo que mostrar.
+    pub fn show_options(&mut self, paths: Vec<PathBuf>, attach: AttachFn, cx: &mut Context<Self>) -> bool {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let peers: Vec<(String, String)> =
+            crate::computers::status().peers.into_iter().filter(|p| p.connected).map(|p| (p.id, p.name)).collect();
+        self.actions = actions_for(&paths, crate::phone::can_send_files(), &peers);
+        self.targets = convert::available_targets(&paths);
+        self.paths = paths;
+        self.attach = Some(attach);
+        self.mode = Mode::Options;
+        cx.notify();
+        true
+    }
+
+    fn per_line(&self, chip_w: f32) -> usize {
+        (((self.width - PAD * 2.0 + GAP) / (chip_w + GAP)).floor() as usize).max(1)
+    }
+
+    pub fn desired_height(&self) -> f32 {
+        let body = match self.mode {
+            Mode::Hover { .. } => HOVER_BODY_H,
+            Mode::Options => {
+                let action_lines = self.actions.len().div_ceil(self.per_line(150.0)).max(1) as f32;
+                let mut h = HEAD_H + action_lines * (ACTION_H + GAP);
+                if !self.targets.is_empty() {
+                    let lines = self.targets.len().div_ceil(self.per_line(64.0)).max(1) as f32;
+                    h += 22.0 + lines * (32.0 + GAP);
+                }
+                h + PAD
+            }
+        };
+        (crate::clipboard::BAND_H + body).min(self.max_height.unwrap_or(f32::MAX))
+    }
+
+    fn title(&self) -> SharedString {
+        match self.paths.as_slice() {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
+            many => tf("pill.drop.files", &[("count", &many.len())]).into(),
+        }
+    }
+
+    fn file_icon(&self) -> &'static str {
+        match self.paths.as_slice() {
+            [one] if has_ext(one, &VIDEO) => "icons/video.svg",
+            [one] if has_ext(one, &IMAGE) => "icons/image.svg",
+            _ => "icons/file.svg",
+        }
+    }
+
+    fn hover_card(&self, count: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = gpui_m3::Theme::of(cx);
+        let subtitle: SharedString = if count > 1 {
+            tf("pill.drop.hoverCount", &[("count", &count)]).into()
+        } else {
+            t("pill.drop.hoverHint").into()
+        };
+        div()
+            .size_full()
+            .px(px(PAD))
+            .pb(px(PAD * 0.75))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(20.))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.7))
+                    .bg(theme.secondary_container.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(48.))
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(gpui::svg().path("icons/download.svg").size(px(24.)).text_color(theme.on_primary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.on_secondary_container)
+                                    .type_style(type_scale::TITLE_MEDIUM)
+                                    .child(t("pill.drop.hoverTitle")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme.on_secondary_container.opacity(0.75))
+                                    .type_style(type_scale::BODY_SMALL)
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn options(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = gpui_m3::Theme::of(cx);
+        let head = div()
+            .h(px(HEAD_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(32.))
+                    .rounded_full()
+                    .bg(theme.secondary_container)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(gpui::svg().path(self.file_icon()).size(px(18.)).text_color(theme.on_secondary_container)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.on_surface)
+                    .type_style(type_scale::TITLE_MEDIUM)
+                    .child(self.title()),
+            )
+            .child(
+                gpui_m3::Button::new("drop-close", "")
+                    .icon("icons/x.svg")
+                    .text()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DropPanelEvent::Close))),
+            );
+
+        let chips = self.actions.iter().enumerate().map(|(index, action)| {
+            let (action, paths, attach) = (action.clone(), self.paths.clone(), self.attach.clone());
+            gpui_m3::Chip::new(("drop-action", index), action.label())
+                .icon(action.icon())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(attach) = &attach {
+                        run(&action, paths.clone(), attach, cx);
+                    }
+                    cx.emit(DropPanelEvent::Close);
+                }))
+        });
+
+        let convert_row = (!self.targets.is_empty()).then(|| {
+            let chips = self.targets.iter().enumerate().map(|(index, target)| {
+                let (target, paths) = (*target, self.paths.clone());
+                gpui_m3::Chip::new(("drop-convert", index), target.label())
+                    .size(gpui_m3::ChipSize::Small)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        convert::convert_in_background(paths.clone(), target);
+                        cx.emit(DropPanelEvent::Close);
+                    }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(GAP))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.on_surface_variant)
+                        .type_style(type_scale::LABEL_LARGE)
+                        .child(t("pill.drop.convertTo")),
+                )
+                .child(div().flex().flex_wrap().gap(px(GAP)).children(chips))
+        });
+
+        div()
+            .size_full()
+            .px(px(PAD))
+            .pb(px(PAD))
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .child(head)
+            .child(div().flex().flex_wrap().gap(px(GAP)).children(chips))
+            .children(convert_row)
+            .into_any_element()
+    }
+}
+
+impl Render for DropPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.mode {
+            Mode::Hover { count } => self.hover_card(count, cx),
+            Mode::Options => self.options(cx),
+        };
+        div()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(DropPanelEvent::Close)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(crate::theme::font())
+            .child(div().h(px(crate::clipboard::BAND_H)).flex_none())
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
 pub struct DropSheet {
     paths: Vec<PathBuf>,
     actions: Vec<DropAction>,
@@ -264,7 +555,7 @@ mod tests {
     #[test]
     fn un_video_se_edita_y_se_adjunta() {
         let actions = actions_for(&paths(&["/a/clip.MP4"]), false, &[]);
-        assert_eq!(actions, [DropAction::EditVideo, DropAction::AttachToCode]);
+        assert_eq!(actions, [DropAction::EditVideo, DropAction::Transcribe, DropAction::AttachToCode]);
     }
 
     #[test]
