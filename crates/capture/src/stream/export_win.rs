@@ -227,6 +227,7 @@ fn export_inner(source: &Path, out: &Path, job: Export) -> Result<(), String> {
         texts: job.texts.clone(),
         cursor_px: job.cursor_px,
         look: job.look,
+        fill: options.fill,
     })?;
 
     let _ = std::fs::remove_file(out);
@@ -397,7 +398,7 @@ mod tests {
                 cursor_px: 24.0,
                 frame: Some(super::super::types::FrameSpec { backdrop: super::super::types::Backdrop::Gradient([0.2, 0.3, 0.9], [0.9, 0.3, 0.5]), padding: 0.06, radius: 0.025, shadow: 0.5 }),
                 look: Default::default(),
-                options: ExportOptions { codec, quality: Quality::Standard, max_height: Some(720), fps: 30, aspect: None },
+                options: ExportOptions { codec, quality: Quality::Standard, max_height: Some(720), fps: 30, aspect: None, fill: false },
                 decor: Box::new(|_, _| Default::default()),
                 progress: Box::new(move |p| *seen.lock().unwrap() = p),
                 cancel: Arc::new(AtomicBool::new(false)),

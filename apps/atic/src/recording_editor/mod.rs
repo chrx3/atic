@@ -475,11 +475,14 @@ impl Canvas {
 }
 
 /// El cuadro de `out` píxeles (el que da `export_panel::render_dims`) con el video de
-/// `source` dentro, con el margen del marco; sin marco, margen 0 (y el resto, negro).
-fn canvas_of(out: (u32, u32), source: (u32, u32), look: Look) -> Canvas {
+/// `source` dentro, con el margen del marco; sin marco, margen 0 (y el resto, negro). Con
+/// `fill`, el video llena el cuadro en vez de entrar entero.
+fn canvas_of(out: (u32, u32), source: (u32, u32), look: Look, fill: bool) -> Canvas {
     let (ow, oh) = (out.0.max(2) as f64, out.1.max(2) as f64);
     let margin = if look.framed() { frame_margin(look.padding, ow, oh) } else { 0.0 };
-    let [x, y, w, h] = content_rect((ow, oh), (source.0 as f64, source.1 as f64), margin);
+    // Llenar: el rectángulo del video toma la proporción del cuadro (el video va recortado).
+    let basis = if fill { (ow, oh) } else { (source.0 as f64, source.1 as f64) };
+    let [x, y, w, h] = content_rect((ow, oh), basis, margin);
     Canvas {
         out: (ow as u32, oh as u32),
         video: [(x / ow) as f32, ((oh - y - h) / oh) as f32, (w / ow) as f32, (h / oh) as f32],
@@ -638,7 +641,7 @@ impl RecordingEditor {
             tracing::warn!(%error, "editor: el proyecto estaba dañado");
             Notice { text: t("pill.editor.projectCorrupt").to_string(), error: true, at: Instant::now(), action: None }
         });
-        let motion = Arc::new(Motion::new(&project, track.as_ref(), duration));
+        let motion = Arc::new(Motion::with_view(&project, track.as_ref(), duration, scene::fill_view(&project, player.size())));
         let spans = project.speed_spans(duration);
         let history = History::new(&project);
         let text_field = cx.new(|cx| TextInput::new(t("pill.editor.textPlaceholder"), pal.text, pal.sub, pal.accent, cx));
@@ -782,8 +785,10 @@ impl RecordingEditor {
     /// `camera`: si hay que recalcular la cámara y las velocidades (lo caro).
     fn refresh_with(&mut self, camera: bool, cx: &mut Context<Self>) {
         self.close_preview();
-        if camera {
-            self.motion = Arc::new(Motion::new(&self.project, self.track.as_ref(), self.duration));
+        // Llenar, la proporción o el margen cambian cuánto ancho se ve: la cámara se rehace.
+        let view = scene::fill_view(&self.project, self.player.size());
+        if camera || (self.motion.view() - view).abs() > 1e-9 {
+            self.motion = Arc::new(Motion::with_view(&self.project, self.track.as_ref(), self.duration, view));
             self.spans = self.project.speed_spans(self.duration);
         }
         match self.project.save(&self.path) {
@@ -1434,12 +1439,14 @@ impl RecordingEditor {
         }
     }
 
-    /// El recuadro del zoom `i` en el video entero (0–1): su centro y su lado.
-    /// Siguiendo al mouse, donde lo tiene la cámara en ese momento.
-    fn aim_rect(&self, i: usize) -> Option<(f64, f64, f64)> {
+    /// El recuadro del zoom `i` en el video entero (0–1): su centro, su ancho y su alto (con
+    /// «Llenar» el ancho es más angosto: es lo que de verdad se ve). Siguiendo al mouse, donde
+    /// lo tiene la cámara en ese momento.
+    fn aim_rect(&self, i: usize) -> Option<(f64, f64, f64, f64)> {
         let z = self.project.zooms.get(i)?;
-        let size = 1.0 / z.scale.max(1.0);
-        let half = size / 2.0;
+        let h = 1.0 / z.scale.max(1.0);
+        let w = h * self.motion.view();
+        let (half_w, half_h) = (w / 2.0, h / 2.0);
         let (x, y) = match z.focus {
             Focus::At(x, y) => (x, y),
             Focus::Auto => {
@@ -1447,7 +1454,7 @@ impl RecordingEditor {
                 (x + w / 2.0, y + h / 2.0)
             }
         };
-        Some((x.clamp(half, 1.0 - half), y.clamp(half, 1.0 - half), size))
+        Some((x.clamp(half_w, 1.0 - half_w), y.clamp(half_h, 1.0 - half_h), w, h))
     }
 
     /// Un punto de la ventana en el video entero (0–1).
@@ -1460,16 +1467,16 @@ impl RecordingEditor {
     }
 
     fn aim_press(&mut self, i: usize, p: gpui::Point<Pixels>, cx: &mut Context<Self>) {
-        let (Some((x, y)), Some((ax, ay, size))) = (self.stage_point(p), self.aim_rect(i)) else { return };
-        let half = size / 2.0;
+        let (Some((x, y)), Some((ax, ay, w, h))) = (self.stage_point(p), self.aim_rect(i)) else { return };
+        let (half_w, half_h) = (w / 2.0, h / 2.0);
         let (_, _, vw, vh) = self.video_rect;
         // La esquina de abajo a la derecha (con un blanco de unos 14 puntos).
-        if ((x - ax - half) as f32 * vw).abs() < CORNER_HIT && ((y - ay - half) as f32 * vh).abs() < CORNER_HIT {
+        if ((x - ax - half_w) as f32 * vw).abs() < CORNER_HIT && ((y - ay - half_h) as f32 * vh).abs() < CORNER_HIT {
             self.grab = Some(Grab::AimSize(i));
             return;
         }
         // Adentro se toma donde se apretó; afuera, el recuadro salta ahí.
-        let inside = (x - ax).abs() <= half && (y - ay).abs() <= half;
+        let inside = (x - ax).abs() <= half_w && (y - ay).abs() <= half_h;
         let (dx, dy) = if inside { (x - ax, y - ay) } else { (0.0, 0.0) };
         self.grab = Some(Grab::Aim(i, dx, dy));
         self.aim_to(p, cx);
@@ -1477,19 +1484,21 @@ impl RecordingEditor {
 
     fn aim_to(&mut self, p: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let Some((x, y)) = self.stage_point(p) else { return };
+        let view = self.motion.view();
         match self.grab {
             Some(Grab::Aim(i, dx, dy)) => {
                 if let Some(z) = self.project.zooms.get_mut(i) {
-                    let half = 0.5 / z.scale.max(1.0);
-                    z.focus = Focus::At((x - dx).clamp(half, 1.0 - half), (y - dy).clamp(half, 1.0 - half));
+                    let half_h = 0.5 / z.scale.max(1.0);
+                    let half_w = half_h * view;
+                    z.focus = Focus::At((x - dx).clamp(half_w, 1.0 - half_w), (y - dy).clamp(half_h, 1.0 - half_h));
                     z.auto = false;
                 }
             }
             Some(Grab::AimSize(i)) => {
-                let Some((ax, ay, _)) = self.aim_rect(i) else { return };
+                let Some((ax, ay, _, _)) = self.aim_rect(i) else { return };
                 if let Some(z) = self.project.zooms.get_mut(i) {
-                    // Desde el centro: el lado es el doble de lo más lejos del mouse.
-                    let half = (x - ax).abs().max((y - ay).abs()).max(0.01);
+                    // Desde el centro: el alto es el doble de lo más lejos del mouse (el ancho, en su proporción).
+                    let half = ((x - ax).abs() / view).max((y - ay).abs()).max(0.01);
                     z.scale = ((0.5 / half).clamp(1.1, 4.0) * 20.0).round() / 20.0;
                     z.focus = Focus::At(ax, ay);
                     z.auto = false;
@@ -2104,19 +2113,21 @@ impl RecordingEditor {
         let slot = self.stage.clone();
         let video_size = self.player.size();
         let look = self.project.look;
+        // Apuntando, el cuadro va entero (sin recortar): ahí se ve el video completo.
+        let full_view = aim.is_some() || blur_aim.is_some();
+        let fill = self.project.export.filling() && !full_view;
         // El cuadro de salida con la proporción elegida, centrado en el escenario.
         let full_out = export_panel::render_dims(&self.project.export, video_size);
-        let (ox, oy, ow, oh) = area.map(|area| fit(area, canvas_of(full_out, video_size, look).aspect(), 18.0)).unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let (ox, oy, ow, oh) = area.map(|area| fit(area, canvas_of(full_out, video_size, look, fill).aspect(), 18.0)).unwrap_or((0.0, 0.0, 0.0, 0.0));
         // Lo que suena o se arrastra se compone a la escala que aguanta el equipo; quieto, entero.
         let interactive = self.player.playing() || self.grab.is_some();
         let scale = if interactive { self.compose.scale() } else { 1.0 };
         let out = scene::preview_dims(full_out, (ow * self.scale, oh * self.scale), scale);
         // El video dentro del cuadro, entero y centrado, con el margen del marco: lo mismo que al exportar.
-        let frame_of = canvas_of(out, video_size, look);
+        let frame_of = canvas_of(out, video_size, look, fill);
         let [fx, fy, fw, fh] = frame_of.video;
         let (vx, vy, vw, vh) = (ox + fx * ow, oy + fy * oh, fw * ow, fh * oh);
         self.video_rect = (vx, vy, vw, vh);
-        let full_view = aim.is_some() || blur_aim.is_some();
         // La superficie: lo compuesto; si no se puede componer, el cuadro tal cual. Sin cuadro
         // todavía (o sin medir el escenario), el fondo oscuro del cuadro de salida.
         let picture = match (&frame, area.is_some()) {
@@ -2161,8 +2172,8 @@ impl RecordingEditor {
         // El recuadro del zoom: lo de afuera en sombra, el borde con el acento, la
         // escala y la esquina que la cambia.
         let aim_overlay: Vec<gpui::AnyElement> = match aim {
-            Some((i, (ax, ay, size))) => {
-                let (l, top, w, h) = (((ax - size / 2.0) as f32) * vw, ((ay - size / 2.0) as f32) * vh, size as f32 * vw, size as f32 * vh);
+            Some((i, (ax, ay, aw, ah))) => {
+                let (l, top, w, h) = (((ax - aw / 2.0) as f32) * vw, ((ay - ah / 2.0) as f32) * vh, aw as f32 * vw, ah as f32 * vh);
                 let shade = gpui::black().opacity(0.5);
                 let scale = self.project.zooms.get(i).map_or(2.0, |z| z.scale);
                 vec![
@@ -2896,7 +2907,7 @@ mod tests {
     #[test]
     fn video_16_9_en_cuadro_16_9_con_marco() {
         // margen 0,08 × 1080 = 86,4; ancho 1747,2 → 1747; alto 982,8 → 983; x = ⌊86,5⌋; y (abajo) = ⌊48,5⌋ = 48.
-        let c = canvas_of((1920, 1080), (1920, 1080), framed());
+        let c = canvas_of((1920, 1080), (1920, 1080), framed(), false);
         assert_eq!(c.out, (1920, 1080));
         assert_rect(video_px(c), [86.0, 49.0, 1747.0, 983.0]);
     }
@@ -2904,36 +2915,47 @@ mod tests {
     #[test]
     fn video_ancho_en_cuadro_cuadrado() {
         // Limita el ancho: 1080 − 172,8 = 907,2 → 907; alto 510,3 → 510; centrado a lo alto.
-        let c = canvas_of((1080, 1080), (1920, 1080), framed());
+        let c = canvas_of((1080, 1080), (1920, 1080), framed(), false);
         assert_rect(video_px(c), [86.0, 285.0, 907.0, 510.0]);
     }
 
     #[test]
     fn video_ancho_en_cuadro_vertical() {
         // margen 0,08 × 606 = 48,48; ancho 509,04 → 509; alto 286,3 → 286.
-        let c = canvas_of((606, 1080), (1920, 1080), framed());
+        let c = canvas_of((606, 1080), (1920, 1080), framed(), false);
         assert_rect(video_px(c), [48.0, 397.0, 509.0, 286.0]);
+    }
+
+    #[test]
+    fn llenar_el_video_ocupa_el_alto_del_cuadro_vertical() {
+        // Ajustar: una franja; llenar: el rectángulo tiene la proporción del cuadro (menos el margen).
+        let fit = video_px(canvas_of((606, 1080), (1920, 1080), unframed(), false));
+        let fill = video_px(canvas_of((606, 1080), (1920, 1080), unframed(), true));
+        assert_rect(fit, [0.0, 370.0, 606.0, 341.0]);
+        assert_rect(fill, [0.0, 0.0, 606.0, 1080.0]);
+        let framed_fill = video_px(canvas_of((606, 1080), (1920, 1080), framed(), true));
+        assert!(framed_fill[3] > 900.0 && framed_fill[3] < 1080.0, "{framed_fill:?}");
     }
 
     #[test]
     fn video_ancho_en_cuadro_4_5() {
         // margen 0,08 × 864 = 69,12; ancho 725,76 → 726; alto 408,24 → 408.
-        let c = canvas_of((864, 1080), (1920, 1080), framed());
+        let c = canvas_of((864, 1080), (1920, 1080), framed(), false);
         assert_rect(video_px(c), [69.0, 336.0, 726.0, 408.0]);
     }
 
     #[test]
     fn video_vertical_en_cuadro_ancho() {
         // Limita el alto: 1920 − 307,2 = 1612,8 → 1613; ancho 907,2 → 907.
-        let c = canvas_of((3412, 1920), (1080, 1920), framed());
+        let c = canvas_of((3412, 1920), (1080, 1920), framed(), false);
         assert_rect(video_px(c), [1252.0, 154.0, 907.0, 1613.0]);
     }
 
     #[test]
     fn sin_marco_el_margen_es_cero() {
         // Con la proporción del original llena el cuadro; con otra entra entero y centrado.
-        assert_rect(video_px(canvas_of((1920, 1080), (1920, 1080), unframed())), [0.0, 0.0, 1920.0, 1080.0]);
-        assert_rect(video_px(canvas_of((3412, 1920), (1080, 1920), unframed())), [1166.0, 0.0, 1080.0, 1920.0]);
+        assert_rect(video_px(canvas_of((1920, 1080), (1920, 1080), unframed(), false)), [0.0, 0.0, 1920.0, 1080.0]);
+        assert_rect(video_px(canvas_of((3412, 1920), (1080, 1920), unframed(), false)), [1166.0, 0.0, 1080.0, 1920.0]);
     }
 
     #[test]

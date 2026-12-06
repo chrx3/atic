@@ -66,6 +66,18 @@ pub(super) struct SceneInputs<'a> {
     pub src: (u32, u32),
 }
 
+/// La parte del ancho del video que se ve sin zoom: 1 salvo con «Llenar», que recorta los lados
+/// para que el video llene el rectángulo del cuadro (con el margen del marco).
+pub(super) fn fill_view(project: &Project, src: (u32, u32)) -> f64 {
+    if !project.export.filling() || src.0 == 0 || src.1 == 0 {
+        return 1.0;
+    }
+    let out = super::export_panel::render_dims(&project.export, src);
+    let look = project.look.clamped();
+    let margin = if look.framed() { super::frame_margin(look.padding, out.0 as f64, out.1 as f64) } else { 0.0 };
+    cap::fill_view_width(out, src, margin)
+}
+
 /// El alto del cursor en píxeles del original: 0 si no hay registro del mouse.
 pub(super) fn cursor_px_of(track: Option<&Track>, src_w: u32, size: f64) -> f64 {
     track.map_or(0.0, |track| crate::screen_recording::cursor_px(track, src_w as f64, size))
@@ -113,6 +125,7 @@ impl SceneInputs<'_> {
             texts: self.project.texts.iter().map(text_spec).collect(),
             cursor_px: self.cursor_px,
             look: self.look_spec(),
+            fill: self.project.export.filling(),
         }
     }
 
@@ -344,7 +357,10 @@ impl RecordingEditor {
                 decor.crop = [0.0, 0.0, 1.0, 1.0];
                 decor.blur = None;
             }
-            (inputs.scene_for(out), decor)
+            let mut scene = inputs.scene_for(out);
+            // El cuadro entero no se recorta: el video entra tal cual.
+            scene.fill = scene.fill && !full;
+            (scene, decor)
         };
         let compose = &mut self.compose;
         let key = ShotKey { frame: pic::key_of(frame), scene: debug_hash(&scene), decor: debug_hash(&decor) };

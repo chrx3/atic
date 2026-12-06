@@ -201,6 +201,9 @@ pub struct Scene {
     /// El alto de la flecha en píxeles del original (sin zoom).
     pub cursor_px: f64,
     pub look: LookSpec,
+    /// «Llenar»: el rectángulo del video toma la proporción del cuadro de salida (y no la del
+    /// original); quien arma el `crop` recorta el video a esa proporción.
+    pub fill: bool,
 }
 
 /// Qué se ve en el segundo `src` del original, que en el exportado es `out`.
@@ -235,11 +238,13 @@ pub struct ExportOptions {
     /// La proporción del cuadro de salida (ancho, alto); `None`: la del original. Si es
     /// otra, el video entra entero dentro del cuadro (con el margen del marco) sobre el fondo.
     pub aspect: Option<(u32, u32)>,
+    /// «Llenar»: con otra proporción, el video llena el cuadro (recortado) en vez de entrar entero.
+    pub fill: bool,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { codec: Codec::H264, quality: Quality::Standard, max_height: None, fps: 60, aspect: None }
+        Self { codec: Codec::H264, quality: Quality::Standard, max_height: None, fps: 60, aspect: None, fill: false }
     }
 }
 
@@ -312,6 +317,25 @@ pub(crate) fn content_rect((out_w, out_h): (f64, f64), (src_w, src_h): (f64, f64
     let w = w.round().clamp(2.0, out_w);
     let h = h.round().clamp(2.0, out_h);
     [((out_w - w) / 2.0).floor(), ((out_h - h) / 2.0).floor(), w, h]
+}
+
+/// Las medidas con las que se reparte el cuadro: las del video, o las del cuadro de salida
+/// con «Llenar» (el video recortado llena el rectángulo).
+pub(crate) fn content_basis(scene: &Scene) -> (f64, f64) {
+    if scene.fill {
+        (scene.out.0 as f64, scene.out.1 as f64)
+    } else {
+        scene.src
+    }
+}
+
+/// La parte del ancho del video que se ve sin zoom con «Llenar» (0–1): la que da al
+/// rectángulo del video la proporción de `out` con el margen del marco. 1 si no recorta.
+pub fn fill_view_width((out_w, out_h): (u32, u32), (src_w, src_h): (u32, u32), margin: f64) -> f64 {
+    let (ow, oh) = (out_w.max(2) as f64, out_h.max(2) as f64);
+    let [_, _, w, h] = content_rect((ow, oh), (ow, oh), margin);
+    let (sw, sh) = (src_w.max(1) as f64, src_h.max(1) as f64);
+    (w / h * sh / sw).clamp(0.05, 1.0)
 }
 
 /// Un número de aspecto dentro de `[lo, hi]`; si no es finito, `default`.
@@ -515,5 +539,43 @@ pub(crate) fn keep_at(pieces: &[Piece], src: f64, last_out: f64, at: f64, fps: f
         keep_frame(last_out, at, fps)
     } else {
         at > last_out
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+
+    #[test]
+    fn llenar_recorta_el_video_a_la_proporcion_del_cuadro() {
+        // 16:9 en 9:16 sin margen: se ve (9/16)/(16/9) del ancho.
+        let view = fill_view_width((1080, 1920), (1920, 1080), 0.0);
+        assert!((view - (9.0 / 16.0) * (9.0 / 16.0)).abs() < 1e-3, "{view}");
+        // El recorte (view × 1080 de alto) tiene la proporción 9:16 del cuadro.
+        let aspect = view * 1920.0 / 1080.0;
+        assert!((aspect - 9.0 / 16.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn llenar_no_recorta_si_la_proporcion_es_la_del_video() {
+        assert!((fill_view_width((1920, 1080), (1920, 1080), 0.0) - 1.0).abs() < 1e-9);
+        // Un cuadro más ancho que el video: no se pasa de 1 (el video entero).
+        assert_eq!(fill_view_width((2000, 1000), (1000, 1000), 0.0), 1.0);
+    }
+
+    #[test]
+    fn el_margen_del_marco_se_respeta_al_llenar() {
+        let scene = |fill| Scene {
+            src: (1920.0, 1080.0),
+            out: (606, 1080),
+            frame: None,
+            texts: vec![],
+            cursor_px: 30.0,
+            look: LookSpec::default(),
+            fill,
+        };
+        // Ajustar: el comportamiento de siempre (franja horizontal); llenar: ocupa el alto menos el margen.
+        assert_eq!(content_rect((606.0, 1080.0), content_basis(&scene(false)), 0.0), [0.0, 369.0, 606.0, 341.0]);
+        assert_eq!(content_rect((606.0, 1080.0), content_basis(&scene(true)), 30.0), [30.0, 53.0, 546.0, 973.0]);
     }
 }
