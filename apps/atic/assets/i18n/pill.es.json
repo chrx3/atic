@@ -946,6 +946,7 @@
  "pill.code.chat.nounCommand": "Comando",
  "pill.code.chat.nounTask": "Tarea",
  "pill.code.chat.queuedLost": "{pending} mensaje(s) en cola no se enviaron.",
+ "pill.code.chat.steerStopped": "Detuve el turno para enviar tu mensaje",
  "pill.code.chat.sessionClosed": "La sesión se cerró: {error}",
  "pill.code.chat.stopped": "Detenido.",
  "pill.code.chat.toFirstToken": " · empezó a responder en {s} s",

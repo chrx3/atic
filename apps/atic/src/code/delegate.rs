@@ -3389,7 +3389,8 @@ impl CodeView {
     fn wake_parent(&mut self, parent: &str, message: String, cx: &mut Context<Self>) {
         let turn_known = self.acp.codex_turn(parent).is_some();
         let action = self.chats.iter().find(|c| c.key == parent).map(|chat| {
-            if chat.busy && !chat.can_steer(turn_known) {
+            // El aviso de un hijo nunca corta el turno del padre: con `CancelResend` va a la cola.
+            if chat.busy && chat.steer_mode(turn_known) != super::chat::SteerMode::Native {
                 0
             } else if chat.busy && chat.acp == Some("codex") {
                 1

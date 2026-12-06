@@ -983,6 +983,17 @@ pub fn stream_fades(list: &[(usize, std::time::Instant)], len: usize, now: std::
         .collect()
 }
 
+/// Cómo entra un mensaje al turno en curso de una conversación.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerMode {
+    /// El agente lo acepta dentro del turno (Claude, Codex con turno conocido).
+    Native,
+    /// No lo acepta: se detiene el turno y el mensaje sale al llegar el resultado.
+    CancelResend,
+    /// No se puede dirigir: va a la cola.
+    None,
+}
+
 pub struct Chat {
     /// La clave de la sesión en el sidecar.
     pub key: String,
@@ -1646,11 +1657,35 @@ impl Chat {
         }
     }
 
-    /// ¿Se puede mandar un mensaje dentro del turno en curso? En Claude, con la sesión
-    /// abierta; en Codex, con un turno activo cuyo id se conoce (entra con `turn/steer`).
-    /// Los demás agentes ACP no aceptan mensajes a mitad de un turno.
+    /// Cómo se dirige un mensaje al turno en curso. En Claude, con la sesión abierta; en
+    /// Codex, con un turno activo cuyo id se conoce (entra con `turn/steer`). Los demás
+    /// agentes ACP no aceptan mensajes a mitad de un turno: se detiene el turno y el
+    /// mensaje sale al llegar el resultado (`CancelResend`).
+    pub fn steer_mode(&self, codex_turn: bool) -> SteerMode {
+        if !self.live {
+            return SteerMode::None;
+        }
+        match self.acp {
+            None => SteerMode::Native,
+            Some("codex") if codex_turn => SteerMode::Native,
+            Some("codex") => SteerMode::None,
+            Some(_) => SteerMode::CancelResend,
+        }
+    }
+
+    /// ¿Hay alguna forma de dirigir un mensaje al turno en curso?
     pub fn can_steer(&self, codex_turn: bool) -> bool {
-        self.live && (self.acp.is_none() || (self.acp == Some("codex") && codex_turn))
+        self.steer_mode(codex_turn) != SteerMode::None
+    }
+
+    /// Dirige con `CancelResend`: el mensaje pasa al frente de la cola y el resultado de
+    /// la interrupción lo despacha. El llamador dispara `interrupt`.
+    pub fn cancel_and_resend(&mut self, text: String, images: Vec<Value>, thumbs: Vec<Arc<gpui::Image>>) {
+        let id = self.enqueue(text, images, thumbs);
+        self.send_first_after_stop(id);
+        // El resultado se mostrará como «Detenido.», no como un error.
+        self.interrupted = true;
+        self.notice(t("pill.code.chat.steerStopped"), false);
     }
 
     /// Encola un mensaje para mandarlo apenas termine el turno en curso.
@@ -3790,24 +3825,45 @@ mod tests {
     }
 
     #[test]
-    fn dirigir_solo_con_claude_o_con_turno_de_codex() {
+    fn modo_de_dirigir_segun_el_proveedor() {
         let mut claude = chat();
         claude.live = true;
-        assert!(claude.can_steer(false), "Claude dirige con la sesión abierta");
+        assert_eq!(claude.steer_mode(false), SteerMode::Native, "Claude dirige con la sesión abierta");
         claude.live = false;
+        assert_eq!(claude.steer_mode(false), SteerMode::None);
         assert!(!claude.can_steer(false));
         let mut codex = chat();
         codex.live = true;
         codex.acp = Some("codex");
-        assert!(codex.can_steer(true), "Codex dirige con turno conocido");
-        assert!(!codex.can_steer(false), "Codex sin turno va a la cola");
+        assert_eq!(codex.steer_mode(true), SteerMode::Native, "Codex dirige con turno conocido");
+        assert_eq!(codex.steer_mode(false), SteerMode::None, "Codex sin turno va a la cola");
         codex.live = false;
-        assert!(!codex.can_steer(true));
-        let mut otro = chat();
-        otro.live = true;
-        otro.acp = Some("opencode");
-        assert!(!otro.can_steer(false), "los demás agentes ACP siguen como hoy");
-        assert!(!otro.can_steer(true));
+        assert_eq!(codex.steer_mode(true), SteerMode::None);
+        for cli in ["agy", "opencode", "cursor", "grok"] {
+            let mut otro = chat();
+            otro.live = true;
+            otro.acp = Some(cli);
+            assert_eq!(otro.steer_mode(false), SteerMode::CancelResend, "{cli} detiene y reenvía");
+            assert_eq!(otro.steer_mode(true), SteerMode::CancelResend);
+            assert!(otro.can_steer(false));
+            otro.live = false;
+            assert_eq!(otro.steer_mode(false), SteerMode::None, "{cli} inactivo");
+        }
+    }
+
+    #[test]
+    fn detener_y_reenviar_pone_el_mensaje_al_frente() {
+        let mut chat = chat();
+        chat.live = true;
+        chat.busy = true;
+        chat.acp = Some("opencode");
+        chat.enqueue("uno".into(), Vec::new(), Vec::new());
+        chat.cancel_and_resend("dos".into(), Vec::new(), Vec::new());
+        assert!(chat.interrupted);
+        assert_eq!(chat.queued[0].text, "dos");
+        chat.busy = false;
+        assert_eq!(chat.next_queued(true).map(|m| m.text), Some("dos".to_string()));
+        assert_eq!(chat.queued.len(), 1, "el que ya estaba en cola espera su turno");
     }
 
     #[test]
