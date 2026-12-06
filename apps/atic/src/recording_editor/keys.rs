@@ -71,17 +71,20 @@ pub(super) struct Shortcut {
     pub label: &'static str,
 }
 
-/// Todos los atajos del editor, en el orden en que se muestran.
-pub(super) const SHORTCUTS: [Shortcut; 19] = [
+/// Todos los atajos del editor («S» corta un tramo; «⇧S» parte en el cabezal el bloque elegido o el que lo cubre), en el orden en que se muestran.
+pub(super) const SHORTCUTS: [Shortcut; 22] = [
     Shortcut { keys: &["space"], label: "pill.editor.keys.play" },
     Shortcut { keys: &["←", "→"], label: "pill.editor.keys.seek" },
     Shortcut { keys: &["Home", "End"], label: "pill.editor.keys.ends" },
     Shortcut { keys: &["S"], label: "pill.editor.keys.cut" },
+    Shortcut { keys: &["⇧", "S"], label: "pill.editor.keys.split" },
     Shortcut { keys: &["Z"], label: "pill.editor.keys.zoom" },
     Shortcut { keys: &["T"], label: "pill.editor.keys.text" },
     Shortcut { keys: &["V"], label: "pill.editor.keys.speed" },
     Shortcut { keys: &["B"], label: "pill.editor.keys.blur" },
     Shortcut { keys: &["A"], label: "pill.editor.keys.auto" },
+    Shortcut { keys: &["J", "K", "L"], label: "pill.editor.keys.transport" },
+    Shortcut { keys: &["\\"], label: "pill.editor.keys.beforeAfter" },
     Shortcut { keys: &["[", "]"], label: "pill.editor.keys.jump" },
     Shortcut { keys: &["+", "−", "0"], label: "pill.editor.keys.view" },
     Shortcut { keys: &["⌫"], label: "pill.editor.keys.delete" },

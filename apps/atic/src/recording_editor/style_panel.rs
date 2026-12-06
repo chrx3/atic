@@ -30,7 +30,7 @@ use super::palette::{over, Ed, RING_W, T_BODY, T_CONTROL, T_SMALL};
 use super::timeline::Lane;
 use super::{backdrop_fill, hex, Item, Preview, RecordingEditor, Tone, BUTTON, SIDEBAR_W};
 use crate::edit_project::{
-    Backdrop, CameraOpts, CameraStyle, ClickKind, CursorOpts, CursorStyle, Ease, Focus, Follow, Look, MotionOpts, Project, TextAt, ZoomSpeed, BACKDROPS,
+    Aspect, Backdrop, CameraOpts, CameraStyle, ClickKind, CursorOpts, CursorStyle, Ease, Focus, Follow, Look, MotionOpts, Project, TextAt, ZoomSpeed, BACKDROPS,
 };
 use crate::hover::{mix, HoverExt};
 use crate::i18n::t;
@@ -1557,7 +1557,22 @@ impl RecordingEditor {
         } else {
             vec![note(pal, t("pill.editor.side.frameOff"))]
         };
-        panel(vec![Self::page(pal, t("pill.editor.background"), back), Self::section(pal, t("pill.editor.side.frame"), frame)])
+        // La proporción del cuadro, la misma que «Formato» al exportar: se ve en vivo sobre el escenario.
+        let aspects: Vec<(Aspect, SharedString)> = Aspect::ALL
+            .into_iter()
+            .map(|a| {
+                let name: SharedString = match a {
+                    Aspect::Source => t("pill.editor.exportOriginal").into(),
+                    Aspect::Wide => "16:9".into(),
+                    Aspect::Vertical => "9:16".into(),
+                    Aspect::Square => "1:1".into(),
+                    Aspect::Portrait => "4:5".into(),
+                };
+                (a, name)
+            })
+            .collect();
+        let aspect = self.side_pick(pal, "editor-aspect", "", 3, &aspects, |a| self.project.export.aspect == a, |view, a| view.project.export.aspect = a, Some("export"), cx);
+        panel(vec![Self::page(pal, t("pill.editor.background"), back), Self::section(pal, t("pill.editor.side.frame"), frame), Self::section(pal, t("pill.editor.exportAspect"), vec![aspect])])
     }
 
     /// Las imágenes de fondo: una grilla con «Subir imagen», la imagen propia (si hay) y los fondos que
