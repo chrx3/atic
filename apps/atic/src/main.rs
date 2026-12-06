@@ -88,6 +88,8 @@ mod local_stt;
 mod meetings;
 mod meter;
 mod notch_chat;
+mod convert;
+mod drop_tools;
 mod secrets;
 mod selftest;
 mod screen_audio;
@@ -445,6 +447,8 @@ const GLANCE_AFTER: Duration = Duration::from_secs(6);
 /// A cuántos px de la pill el sondeo vuelve a ir rápido: a 50 ms por vuelta,
 /// un cursor rápido recorre menos que esto antes de llegar.
 const CALM_DISTANCE: f32 = 160.0;
+/// Cuánto se estira, al arrastrar un archivo, lo que recibe el soltado alrededor de la pill.
+const DROP_MARGIN: f32 = 12.0;
 /// "Aplastón" al acoplarse: el grosor baja a 86 % al 38 % del tramo.
 const SEAT_MS: f32 = 125.0;
 const SEAT_DEPTH: f32 = 0.14;
@@ -2802,6 +2806,37 @@ impl Pill {
             Some(notch) => geometry::under_notch(&rect, &notch),
             None => rect,
         }
+    }
+
+    /// Soltar archivos sobre la pill o el notch abre la hoja de `drop_tools`. Va debajo
+    /// de los vistazos: si uno recibe el archivo (un equipo, el chat), este no lo ve.
+    fn drop_zone(&self, now: Instant, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let rect = match (self.panel_shape(now), self.shape(now)) {
+            (Some(panel), _) => panel.rect,
+            (None, PillShape::Tab { rect, .. }) => rect,
+            (None, PillShape::Disc { center }) => Rect::centered(center, DISC_R * 2.0, DISC_R * 2.0),
+        };
+        let glow = gpui_m3::Theme::of(cx).primary.opacity(0.2);
+        Some(
+            div()
+                .id("pill-drop-zone")
+                .absolute()
+                .left(px(rect.x - DROP_MARGIN))
+                .top(px(rect.y - DROP_MARGIN))
+                .w(px(rect.w + DROP_MARGIN * 2.0))
+                .h(px(rect.h + DROP_MARGIN * 2.0))
+                .rounded(px(24.))
+                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(glow))
+                .on_drop(cx.listener(|pill, paths: &gpui::ExternalPaths, _, cx| {
+                    let agents = pill.agents.downgrade();
+                    let attach: drop_tools::AttachFn = std::rc::Rc::new(move |files, cx| {
+                        let _ = agents.update(cx, |panel, cx| panel.chat_attach(files, cx));
+                    });
+                    let files = paths.paths().to_vec();
+                    cx.defer(move |cx| drop_tools::open(files, attach, cx));
+                }))
+                .into_any_element(),
+        )
     }
 
     fn over_pill(&self, p: (f32, f32), now: Instant, margin: f32) -> bool {
@@ -5444,6 +5479,8 @@ impl Pill {
             })
             || cursor.is_some_and(|c| {
                 self.over_pill(c, now, 6.0)
+                    // Arrastrando un archivo hacia la pill: la ventana tiene que recibirlo.
+                    || (win::left_button_down() && self.over_pill(c, now, DROP_MARGIN))
                     || (self.wheel_target_open && self.wheel_near(c, now))
                     || (self.panel_open && self.over_panel(c, now, 6.0))
                     // El cartel del tour, para que su «Saltar tutorial» se pueda tocar.
@@ -7571,6 +7608,7 @@ impl Render for Pill {
                     .absolute()
                     .inset_0()
             }))
+            .children(self.drop_zone(now, cx))
             .children(peek_content)
             .children(tray_content)
             .children(self.hang_element(now))

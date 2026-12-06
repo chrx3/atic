@@ -279,6 +279,31 @@ pub fn show_meeting(id: String, cx: &mut App) {
     });
 }
 
+/// ¿Es un audio que Reuniones sabe transcribir?
+pub fn is_audio_file(path: &std::path::Path) -> bool {
+    import::is_audio(path)
+}
+
+/// Abre Reuniones (o la trae al frente) e importa estos audios, que se transcriben
+/// según lo configurado.
+pub fn import_audio(files: Vec<std::path::PathBuf>, cx: &mut App) {
+    let existing = cx.windows().into_iter().find_map(|w| w.downcast::<MeetingsView>());
+    let handle = match existing {
+        Some(handle) => handle,
+        None => match open_window(cx) {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error, "reuniones: no se pudo abrir para importar");
+                return;
+            }
+        },
+    };
+    let _ = handle.update(cx, |view, window, cx| {
+        crate::win::bring_to_front(window);
+        view.import_files(files, cx);
+    });
+}
+
 pub fn open_window(cx: &mut App) -> anyhow::Result<WindowHandle<MeetingsView>> {
     let options = gpui::WindowOptions {
         titlebar: Some(chrome::titlebar(t("pill.meetings.windowTitle"), TOP_H)),

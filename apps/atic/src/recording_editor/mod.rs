@@ -167,6 +167,13 @@ pub fn open(path: PathBuf, cx: &mut App) {
         }
         Err(error) => {
             tracing::warn!(%error, path = %source.display(), "editor: no se pudo abrir el video");
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::platform::tray_icon::notify(
+                crate::i18n::t("pill.editor.openFailedTitle"),
+                &crate::i18n::tf("pill.editor.openFailedBody", &[("name", &name)]),
+                true,
+                None,
+            );
             return;
         }
     };
