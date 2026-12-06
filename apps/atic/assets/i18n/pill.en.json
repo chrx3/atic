@@ -2402,7 +2402,7 @@
  "pill.meetings.import.importAudio": "Import audio…",
  "pill.meetings.import.importFailed": "Couldn't import “{name}”: {error}",
  "pill.meetings.import.importing": "Importing…",
- "pill.meetings.import.kinds": "wav, mp3, m4a, ogg or flac",
+ "pill.meetings.import.kinds": "opus, ogg, mp3, m4a, wav, aac, flac, webm, mp4…",
  "pill.meetings.import.mkdirFailed": "Couldn't create the folder: {error}",
  "pill.meetings.import.notAudio": "“{name}” isn't audio ({kinds}).",
  "pill.meetings.import.notAudioTitle": "That isn't audio",
