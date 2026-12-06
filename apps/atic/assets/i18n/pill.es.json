@@ -3780,6 +3780,8 @@
  "pill.editor.hintText": "para agregar un texto",
  "pill.editor.hintZoom": "para acercar desde el cabezal",
  "pill.editor.keys.auto": "Zoom automático",
+ "pill.editor.keys.jump": "Saltar al zoom o corte anterior o siguiente",
+ "pill.editor.keys.duplicate": "Duplicar el zoom",
  "pill.editor.keys.blur": "Difuminar una zona",
  "pill.editor.keys.cut": "Cortar un tramo",
  "pill.editor.keys.delete": "Quitar lo elegido",

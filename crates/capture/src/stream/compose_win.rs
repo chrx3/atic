@@ -410,7 +410,7 @@ impl Composer {
             // El video, con desenfoque de movimiento si la cámara se movió lo bastante.
             let plan = decor.blur.and_then(|blur| blur_plan(look.blur_amount, (cw, ch), blur));
             match plan {
-                Some(plan) => self.draw_blurred(frame, &source_rect, (cw, ch), plan.pan, plan.zoom, &content, target)?,
+                Some(plan) => self.draw_blurred(frame, &source_rect, (cw, ch), plan.pan, plan.zoom, decor.blur_focus, &content, target)?,
                 None => self.ctx.DrawBitmap(frame, Some(&content), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&source_rect), None),
             }
 
@@ -473,6 +473,7 @@ impl Composer {
         (cw, ch): (f64, f64),
         pan: Option<(f64, f64)>,
         zoom: Option<f64>,
+        focus: (f64, f64),
         content: &D2D_RECT_F,
         target: &ID2D1Bitmap1,
     ) -> Result<(), String> {
@@ -537,14 +538,15 @@ impl Composer {
             self.ctx.SetTarget(target);
             const COPIES: usize = 8;
             // Cuánto cambia la escala para correr `amount` píxeles en la esquina (el punto más lejos del centro).
-            let corner = 0.5 * (cw * cw + ch * ch).sqrt().max(1.0);
+            let (fx, fy) = (focus.0.clamp(0.0, 1.0), focus.1.clamp(0.0, 1.0));
+            let corner = ((fx.max(1.0 - fx) * cw).powi(2) + (fy.max(1.0 - fy) * ch).powi(2)).sqrt().max(1.0);
             let spread = (amount / corner).clamp(0.0, 0.2);
-            let (mid_x, mid_y) = (((content.left + content.right) / 2.0) as f64, ((content.top + content.bottom) / 2.0) as f64);
+            let (mid_x, mid_y) = (content.left as f64 + fx * cw, content.top as f64 + fy * ch);
             for i in 0..COPIES {
                 // De la más grande a la más chica: la primera cubre el rectángulo entero.
                 let t = i as f64 / (COPIES - 1) as f64;
                 let k = 1.0 + spread * (0.5 - t);
-                let dest = rect(mid_x - cw / 2.0 * k, mid_y - ch / 2.0 * k, mid_x + cw / 2.0 * k, mid_y + ch / 2.0 * k);
+                let dest = rect(mid_x - fx * cw * k, mid_y - fy * ch * k, mid_x + (1.0 - fx) * cw * k, mid_y + (1.0 - fy) * ch * k);
                 self.ctx.DrawBitmap(&base, Some(&dest), 1.0 / (i as f32 + 1.0), D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             }
         }
@@ -868,6 +870,7 @@ mod tests {
             texts: vec![(0, 1.0)],
             ripples: vec![(0.5, 0.45, 0.3)],
             blur: None,
+            blur_focus: (0.5, 0.5),
             redactions: vec![Redaction { rect: [0.6, 0.1, 0.25, 0.12], pixelate: false, alpha: 1.0 }, Redaction { rect: [0.3, 0.42, 0.3, 0.12], pixelate: true, alpha: 1.0 }],
         };
         for (name, framed, zoom) in [("marco", true, false), ("zoom", true, true), ("sin-marco", false, false)] {

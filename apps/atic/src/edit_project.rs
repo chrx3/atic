@@ -34,6 +34,10 @@ const TYPING_HOLD: f64 = 1.0;
 const RATE: f64 = 60.0;
 /// Un zoom más corto que esto no vale la pena (ni a mano ni de pedazo sobrante).
 const MIN_ZOOM: f64 = 0.3;
+/// Dos zooms automáticos separados por menos que esto se juntan en uno que sigue al cursor.
+const MERGE_GAP: f64 = 4.0;
+/// Desde qué separación (partes del video) entre los clics de un grupo se acerca menos.
+const WIDE_SPREAD: f64 = 0.45;
 /// Un tramo de velocidad más corto que esto no se agrega.
 const MIN_SPEED: f64 = 0.1;
 /// Los zooms automáticos más largos que esto se parten donde no pasa nada…
@@ -202,7 +206,7 @@ impl Follow {
     pub fn dead_zone(self) -> f64 {
         match self {
             Self::Centered => 0.04,
-            Self::Balanced => 0.25,
+            Self::Balanced => 0.18,
             Self::Free => 0.45,
         }
     }
@@ -211,7 +215,7 @@ impl Follow {
     pub fn guard(self) -> f64 {
         match self {
             Self::Centered => 0.38,
-            Self::Balanced => 0.70,
+            Self::Balanced => 0.55,
             Self::Free => 0.85,
         }
     }
@@ -1059,7 +1063,7 @@ impl Project {
     /// Ordena los zooms y los deja limpios, para llamarla tras cualquier cambio:
     ///
     /// - los recorta a `0..duration` y quita los que quedan sin largo;
-    /// - **junta** los automáticos separados por menos de 2 rampas (si no, la cámara
+    /// - **junta** los automáticos separados por menos de `MERGE_GAP` (si no, la cámara
     ///   saldría a 1× y volvería a entrar: «respira»); se queda acercada y sigue al
     ///   cursor. Se queda con la escala mayor;
     /// - quita los manuales idénticos (mismo tramo ±0,05 s, misma escala y foco);
@@ -1096,7 +1100,7 @@ impl Project {
         let mut merged: Vec<Zoom> = Vec::new();
         for z in autos {
             match merged.last_mut() {
-                Some(prev) if z.start - prev.end < ramp * 2.0 => {
+                Some(prev) if z.start - prev.end < MERGE_GAP => {
                     prev.end = prev.end.max(z.end);
                     prev.scale = prev.scale.max(z.scale);
                 }
@@ -1166,6 +1170,35 @@ impl Project {
         self.zooms.iter().position(|z| !z.auto && z.start == start && z.end == end && z.scale == scale)
     }
 
+    /// Duplica el zoom `index` justo a continuación (mismo largo, escala y foco), a mano. Sin
+    /// pisar al siguiente ni pasar de `duration`; `None` si lo que cabe dura menos de `MIN_ZOOM`.
+    /// Devuelve el índice del nuevo con los zooms ya ordenados por inicio.
+    pub fn duplicate_zoom(&mut self, index: usize, duration: f64) -> Option<usize> {
+        let source = self.zooms.get(index)?.clone();
+        let start = source.end;
+        let mut end = (start + (source.end - source.start)).min(duration);
+        if let Some(next) = self.zooms.iter().map(|z| z.start).filter(|s| *s >= start).min_by(f64::total_cmp) {
+            end = end.min(next);
+        }
+        if !(end - start >= MIN_ZOOM) {
+            return None;
+        }
+        self.zooms.push(Zoom { start, end, auto: false, ..source });
+        self.zooms.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.zooms.iter().position(|z| !z.auto && z.start == start && z.end == end)
+    }
+
+    /// El inicio de zoom o corte más cercano antes (`forward` falso) o después de `from`, a más de
+    /// 0,05 s de distancia, para saltar el cabezal.
+    pub fn neighbor_marker(&self, from: f64, forward: bool) -> Option<f64> {
+        let marks = self.zooms.iter().map(|z| z.start).chain(self.cuts.iter().map(|c| c.0));
+        if forward {
+            marks.filter(|m| *m > from + 0.05).min_by(f64::total_cmp)
+        } else {
+            marks.filter(|m| *m < from - 0.05).max_by(f64::total_cmp)
+        }
+    }
+
     /// Los zooms del autofocus: uno por cada grupo de clics y cada racha de
     /// escritura, siguiendo al mouse (o al texto, mientras se escribe). Reemplaza a
     /// los automáticos de antes y respeta los que se hicieron a mano. Los que quedan
@@ -1178,9 +1211,9 @@ impl Project {
     /// Lo mismo que `autofocus`, leyendo los clics y las teclas del registro, y
     /// además **parte** los zooms automáticos largos: uno de más de 12 s se corta
     /// donde el mouse estuvo quieto, sin clics ni teclas, más de 2,5 s (elige el hueco
-    /// que deja los pedazos más parejos). El corte deja un hueco centrado de 2 rampas
-    /// más 0,01 s: así `tidy` no vuelve a juntar los pedazos (junta solo si la
-    /// separación es menor a 2 rampas). Cada pedazo dura al menos 2 rampas.
+    /// que deja los pedazos más parejos). El corte deja un hueco centrado de `MERGE_GAP`
+    /// más 0,01 s (y solo se corta donde hay al menos ese silencio): así `tidy` no vuelve a juntar
+    /// los pedazos. Cada pedazo dura al menos 2 rampas.
     pub fn autofocus_track(&mut self, track: &Track, duration: f64) {
         self.autofocus_with(&track.clicks(), &track.keys, duration, Some(track));
     }
@@ -1203,16 +1236,41 @@ impl Project {
             }
             groups
         };
-        let mut moments: Vec<(f64, f64)> = group(clicks_ms, CLICK_GAP).into_iter().map(|(a, b, _)| (a - 0.4, b + 1.2)).collect();
+        let click_groups = group(clicks_ms, CLICK_GAP);
+        let typing_groups: Vec<(f64, f64, usize)> =
+            group(keys_ms, TYPING_GAP).into_iter().filter(|(a, b, n)| *n >= TYPING_MIN_KEYS && b - a >= 0.6).collect();
+        // Un clic suelto no merece un zoom si hay acciones de verdad (varios clics o escritura);
+        // si el clip solo tiene clics sueltos, se quedan para no dejar el video vacío.
+        let has_real = click_groups.iter().any(|(_, _, n)| *n >= 2) || !typing_groups.is_empty();
+        // Un grupo muy abierto (clics lejos entre sí) se acerca menos para no perder contexto.
+        let wide_scale = 1.0 + (scale - 1.0) * 0.65;
+        let spread_of = |a: f64, b: f64| -> f64 {
+            let Some(track) = track else { return 0.0 };
+            let points: Vec<(f64, f64)> = clicks_ms
+                .iter()
+                .map(|ms| *ms as f64 / 1000.0)
+                .filter(|t| *t >= a && *t <= b)
+                .filter_map(|t| raw_cursor(track, t))
+                .collect();
+            let mut worst = 0.0f64;
+            for (i, p) in points.iter().enumerate() {
+                for q in &points[i + 1..] {
+                    worst = worst.max(((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt());
+                }
+            }
+            worst
+        };
+        let inside_manual = |a: f64, b: f64| self.zooms.iter().any(|z| z.start <= a && b <= z.end);
+        let mut moments: Vec<(f64, f64, f64)> = click_groups
+            .into_iter()
+            .filter(|(_, _, n)| !has_real || *n >= 2)
+            .filter(|(a, b, _)| !inside_manual(*a, *b))
+            .map(|(a, b, _)| (a - 0.6, b + 1.8, if spread_of(a, b) > WIDE_SPREAD { wide_scale } else { scale }))
+            .collect();
         // Escribir: una racha de verdad (no un atajo suelto).
-        moments.extend(
-            group(keys_ms, TYPING_GAP)
-                .into_iter()
-                .filter(|(a, b, n)| *n >= TYPING_MIN_KEYS && b - a >= 0.6)
-                .map(|(a, b, _)| (a - 0.3, b + 1.0)),
-        );
+        moments.extend(typing_groups.into_iter().map(|(a, b, _)| (a - 0.3, b + 1.0, scale)));
         moments.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (first, last) in moments {
+        for (first, last, scale) in moments {
             let start = (first - ramp).max(0.0);
             let end = (last + ramp).min(duration);
             if end - start < ramp * 2.0 {
@@ -1272,6 +1330,11 @@ impl Project {
         self.speeds.push(Speed { start, end, rate });
         self.speeds.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.speeds.iter().position(|s| s.start == start && s.end == end && s.rate == rate)
+    }
+
+    /// La velocidad del video en el segundo `t` del original (1 si no hay un tramo ahí).
+    pub fn speed_at(&self, t: f64) -> f64 {
+        self.speeds.iter().find(|s| s.start <= t && t < s.end).map_or(1.0, |s| s.rate)
     }
 
     /// Los tramos con velocidad `(inicio, fin, rate)` recortados a lo que queda tras
@@ -1410,7 +1473,8 @@ fn split_at_idle(a: f64, b: f64, events: &[f64], ramp: f64) -> Vec<(f64, f64)> {
     if b - a <= LONG_ZOOM {
         return vec![(a, b)];
     }
-    let hole = ramp * 2.0 + 0.01;
+    // El hueco sobrepasa `MERGE_GAP`: así `tidy` no vuelve a juntar los pedazos.
+    let hole = (ramp * 2.0).max(MERGE_GAP) + 0.01;
     let first = events.partition_point(|e| *e <= a);
     let last = events.partition_point(|e| *e < b);
     let mut edges = vec![a];
@@ -1421,7 +1485,7 @@ fn split_at_idle(a: f64, b: f64, events: &[f64], ramp: f64) -> Vec<(f64, f64)> {
     for w in edges.windows(2) {
         let mid = (w[0] + w[1]) / 2.0;
         // Un hueco de verdad, y que los dos pedazos duren al menos 2 rampas.
-        if w[1] - w[0] > IDLE_SPLIT && mid - hole / 2.0 - a >= ramp * 2.0 && b - (mid + hole / 2.0) >= ramp * 2.0 && best.map_or(true, |m| (mid - middle).abs() < (m - middle).abs()) {
+        if w[1] - w[0] > IDLE_SPLIT.max(hole) && mid - hole / 2.0 - a >= ramp * 2.0 && b - (mid + hole / 2.0) >= ramp * 2.0 && best.map_or(true, |m| (mid - middle).abs() < (m - middle).abs()) {
             best = Some(mid);
         }
     }
@@ -1459,7 +1523,7 @@ fn zoom_at(zooms: &[Zoom], t: f64, camera: &CameraOpts) -> (f64, f64, Option<Foc
 
 /// El ancho (s) de la campana que suaviza la cámara con el suavizado en 1,0: hacia los
 /// dos lados, así no llega tarde y no tiembla.
-const CAMERA_SIGMA: f64 = 0.22;
+const CAMERA_SIGMA: f64 = 0.28;
 /// La corrección de la banda de guarda se aparta del cero con una curvatura que cuesta
 /// `(GUARD_LEN · RATE)⁴`: el largo (s) con que se ensancha un empujón.
 const GUARD_LEN: f64 = 0.12;
@@ -1888,15 +1952,57 @@ impl Motion {
             .collect()
     }
 
-    /// Cuánto se movió la cámara entre el cuadro anterior y `t`: el corrimiento de lo
-    /// que se ve (en partes del ancho y el alto de la vista) y cuánto cambió el zoom
-    /// (el ancho visto antes sobre el de ahora). Para el desenfoque de movimiento.
-    pub fn camera_motion(&self, t: f64) -> (f64, f64, f64) {
-        let [x1, y1, w1, h1] = self.crop(t);
-        let [x0, y0, w0, h0] = self.crop(t - 1.0 / RATE);
+    /// Cuánto se movió la cámara durante el obturador del cuadro en `t`: el corrimiento de lo
+    /// que se ve (en partes del ancho y el alto de la vista) y cuánto cambió el zoom (el ancho
+    /// visto antes sobre el de después). Se mide centrado, entre `t - h` y `t + h`, con
+    /// `h = 0,25 · rate / fps` (un obturador de ~180°): `fps` son los cuadros por segundo de
+    /// la salida y `rate` la velocidad del video en ese instante. Para el desenfoque de movimiento.
+    pub fn camera_motion(&self, t: f64, fps: f64, rate: f64) -> (f64, f64, f64) {
+        let [x0, y0, w0, h0, x1, y1, w1, h1] = self.shutter(t, fps, rate);
         let (cx1, cy1) = (x1 + w1 / 2.0, y1 + h1 / 2.0);
         let (cx0, cy0) = (x0 + w0 / 2.0, y0 + h0 / 2.0);
-        ((cx1 - cx0) / w1, (cy1 - cy0) / h1, w0 / w1)
+        let (w, h) = ((w0 + w1) / 2.0, (h0 + h1) / 2.0);
+        ((cx1 - cx0) / w, (cy1 - cy0) / h, w0 / w1)
+    }
+
+    /// El punto de la vista (0–1 desde arriba a la izquierda) desde donde se abre o se cierra
+    /// el zoom durante el obturador: el que no se mueve entre el crop de antes y el de después.
+    /// Sin cambio de zoom, el centro.
+    pub fn camera_zoom_focus(&self, t: f64, fps: f64, rate: f64) -> (f64, f64) {
+        let [x0, y0, w0, h0, x1, y1, w1, h1] = self.shutter(t, fps, rate);
+        let fixed = |a0: f64, a1: f64, s0: f64, s1: f64| {
+            if (s1 - s0).abs() < 1e-9 {
+                return 0.5;
+            }
+            let p = (a0 * s1 - a1 * s0) / (s1 - s0);
+            ((p - a1) / s1).clamp(0.0, 1.0)
+        };
+        (fixed(x0, x1, w0, w1), fixed(y0, y1, h0, h1))
+    }
+
+    /// Los dos crops (`x, y, ancho, alto`) que abren y cierran el obturador en `t`.
+    fn shutter(&self, t: f64, fps: f64, rate: f64) -> [f64; 8] {
+        let fps = if fps.is_finite() && fps > 0.0 { fps } else { RATE };
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let half = 0.25 * rate / fps;
+        let [x0, y0, w0, h0] = self.crop_smooth(t - half);
+        let [x1, y1, w1, h1] = self.crop_smooth(t + half);
+        [x0, y0, w0, h0, x1, y1, w1, h1]
+    }
+
+    /// Como `crop`, pero interpolando entre cuadros de la cámara: el obturador dura menos que un
+    /// cuadro de la cámara (60 por segundo) y sin interpolar no mediría movimiento.
+    fn crop_smooth(&self, t: f64) -> [f64; 4] {
+        let last = self.camera.len().saturating_sub(1);
+        let pos = (t.max(0.0) * RATE).min(last as f64);
+        let (i, frac) = (pos.floor() as usize, pos.fract());
+        let (Some(&(ax, ay, asc)), Some(&(bx, by, bsc))) = (self.camera.get(i), self.camera.get((i + 1).min(last))) else {
+            return [0.0, 0.0, 1.0, 1.0];
+        };
+        let (cx, cy, scale) = (ax + (bx - ax) * frac, ay + (by - ay) * frac, asc + (bsc - asc) * frac);
+        let size = 1.0 / scale.max(1.0);
+        let half = size / 2.0;
+        [cx.clamp(half, 1.0 - half) - half, cy.clamp(half, 1.0 - half) - half, size, size]
     }
 
     /// El tamaño del cursor en `t` (1: normal; un poco menos al hacer clic si el
@@ -2058,12 +2164,74 @@ mod tests {
     #[test]
     fn los_clics_juntos_hacen_un_solo_zoom() {
         let mut project = Project::default();
-        project.autofocus(&[2000, 2800, 3500, 9000], &[], 20.0);
+        project.autofocus(&[2000, 2800, 3500, 12000, 12800], &[], 20.0);
         assert_eq!(project.zooms.len(), 2);
         assert!(project.zooms[0].start < 2.0 && project.zooms[0].end > 3.5);
         // Rehacerlo no duplica.
-        project.autofocus(&[2000, 2800, 3500, 9000], &[], 20.0);
+        project.autofocus(&[2000, 2800, 3500, 12000, 12800], &[], 20.0);
         assert_eq!(project.zooms.len(), 2);
+    }
+
+    #[test]
+    fn un_clic_suelto_se_descarta_si_hay_grupos_de_verdad() {
+        let mut project = Project::default();
+        project.autofocus(&[2000, 2800, 3500, 12000], &[], 20.0);
+        assert_eq!(project.zooms.len(), 1);
+        assert!(project.zooms[0].end < 8.0);
+        // Con solo clics sueltos, se quedan.
+        let mut alone = Project::default();
+        alone.autofocus(&[3000, 12000], &[], 20.0);
+        assert_eq!(alone.zooms.len(), 2);
+    }
+
+    #[test]
+    fn las_acciones_cercanas_quedan_bajo_un_solo_zoom() {
+        let mut project = Project::default();
+        // Dos grupos separados por ~3 s: antes «respiraba» entre los dos.
+        project.autofocus(&[2000, 2800, 7000, 7800], &[], 20.0);
+        assert_eq!(project.zooms.len(), 1);
+    }
+
+    #[test]
+    fn el_obturador_se_mide_centrado_y_crece_con_la_velocidad() {
+        let project = Project { zooms: vec![Zoom { start: 1.0, end: 4.0, scale: 2.0, focus: Focus::At(0.8, 0.5), auto: false }], ..Default::default() };
+        let motion = Motion::new(&project, None, 6.0);
+        // A mitad de la entrada hay movimiento hacia los dos lados del instante.
+        let t = 1.0 + project.camera_opts.ramp_secs() / 2.0;
+        let (dx, _, ratio) = motion.camera_motion(t, 60.0, 1.0);
+        assert!(dx > 0.0 && ratio > 1.0);
+        // Al doble de velocidad el obturador abarca más y el movimiento medido es mayor.
+        let (dx2, _, ratio2) = motion.camera_motion(t, 60.0, 2.0);
+        assert!(dx2 > dx && ratio2 > ratio);
+        // Quieta, no hay movimiento y el foco es el centro.
+        let (qx, qy, qr) = motion.camera_motion(0.2, 60.0, 1.0);
+        assert!(qx.abs() < 1e-9 && qy.abs() < 1e-9 && (qr - 1.0).abs() < 1e-9);
+        assert_eq!(motion.camera_zoom_focus(0.2, 60.0, 1.0), (0.5, 0.5));
+        let (fx, fy) = motion.camera_zoom_focus(t, 60.0, 1.0);
+        assert!((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy));
+    }
+
+    #[test]
+    fn duplicar_un_zoom_va_a_continuacion_y_cabe() {
+        let mut project = Project::default();
+        project.zooms.push(Zoom { start: 1.0, end: 3.0, scale: 2.0, focus: Focus::At(0.2, 0.2), auto: false });
+        let i = project.duplicate_zoom(0, 20.0).unwrap();
+        assert_eq!(project.zooms[i].start, 3.0);
+        assert_eq!(project.zooms[i].end, 5.0);
+        assert_eq!(project.zooms[i].focus, Focus::At(0.2, 0.2));
+        // Al final del video no cabe.
+        assert!(project.duplicate_zoom(i, 5.1).is_none());
+    }
+
+    #[test]
+    fn los_saltos_van_al_zoom_o_corte_mas_cercano() {
+        let mut project = Project::default();
+        project.zooms.push(Zoom { start: 2.0, end: 3.0, scale: 2.0, focus: Focus::Auto, auto: false });
+        project.cuts.push((6.0, 7.0));
+        assert_eq!(project.neighbor_marker(0.0, true), Some(2.0));
+        assert_eq!(project.neighbor_marker(2.0, true), Some(6.0));
+        assert_eq!(project.neighbor_marker(6.0, false), Some(2.0));
+        assert_eq!(project.neighbor_marker(2.0, false), None);
     }
 
     #[test]
@@ -2167,7 +2335,7 @@ mod tests {
             frame: None,
             options: Default::default(),
             look: Default::default(),
-            decor: Box::new(move |src, _| atic_capture::stream::Decor { crop: motion.crop(src), blur: Some(motion.camera_motion(src)), ..Default::default() }),
+            decor: Box::new(move |src, _| atic_capture::stream::Decor { crop: motion.crop(src), blur: Some(motion.camera_motion(src, 30.0, 1.0)), blur_focus: motion.camera_zoom_focus(src, 30.0, 1.0), ..Default::default() }),
             progress: Box::new(|_| {}),
             cancel: Default::default(),
         }).unwrap();
@@ -2362,18 +2530,18 @@ mod tests {
 
     #[test]
     fn tidy_junta_los_automaticos_cercanos_y_deja_los_lejanos() {
-        // Separados por 1 s (< 2 rampas = 1,6 s): la cámara se queda acercada.
+        // Separados por 1 s (< `MERGE_GAP`): la cámara se queda acercada.
         let mut project = Project { zooms: vec![auto(5.0, 9.0), auto(1.0, 4.0)], ..Default::default() };
         project.tidy(20.0);
         assert_eq!(project.zooms, vec![auto(1.0, 9.0)]);
-        // Separados por 2 s: salen y vuelven a entrar.
-        let mut project = Project { zooms: vec![auto(1.0, 4.0), auto(6.0, 9.0)], ..Default::default() };
-        project.tidy(20.0);
-        assert_eq!(project.zooms, vec![auto(1.0, 4.0), auto(6.0, 9.0)]);
-        // Con la velocidad lenta (rampa 1,2 s) esos 2 s ya son «cerca» (< 2,4 s).
-        let mut project = Project { zooms: vec![auto(1.0, 4.0), auto(6.0, 9.0)], camera_opts: CameraOpts { speed: ZoomSpeed::Slow, ..Default::default() }, ..Default::default() };
+        // Separados por 3 s: tampoco respira, sigue siendo un solo zoom.
+        let mut project = Project { zooms: vec![auto(1.0, 4.0), auto(7.0, 9.0)], ..Default::default() };
         project.tidy(20.0);
         assert_eq!(project.zooms, vec![auto(1.0, 9.0)]);
+        // Separados por 5 s: salen y vuelven a entrar.
+        let mut project = Project { zooms: vec![auto(1.0, 4.0), auto(9.0, 12.0)], ..Default::default() };
+        project.tidy(20.0);
+        assert_eq!(project.zooms, vec![auto(1.0, 4.0), auto(9.0, 12.0)]);
     }
 
     #[test]
@@ -2422,14 +2590,14 @@ mod tests {
 
     #[test]
     fn el_autofocus_ya_no_hace_respirar_la_camara() {
-        // Clics a 4 s: los zooms (0,8–4,0 y 4,8–8,0) quedan a 0,8 s: uno solo.
+        // Clics a 4 s: los zooms (0,6–4,6 y 4,6–8,6 con la rampa) se tocan: uno solo.
         let mut project = Project::default();
         project.autofocus(&[2000, 6000], &[], 20.0);
         assert_eq!(project.zooms.len(), 1);
-        assert!(near(project.zooms[0].start, 0.8) && near(project.zooms[0].end, 8.0));
-        // A 5 s quedan a 1,8 s (>= 1,6): son dos.
+        assert!(near(project.zooms[0].start, 0.6) && near(project.zooms[0].end, 8.6));
+        // A 10 s quedan a 6 s (>= `MERGE_GAP`): son dos.
         let mut project = Project::default();
-        project.autofocus(&[2000, 7000], &[], 20.0);
+        project.autofocus(&[2000, 12000], &[], 20.0);
         assert_eq!(project.zooms.len(), 2);
     }
 
@@ -2463,22 +2631,22 @@ mod tests {
 
     #[test]
     fn un_zoom_automatico_largo_se_parte_donde_el_mouse_esta_quieto() {
-        // Clics cada 4 s con el mouse quieto: un solo zoom de 0,8 a 20 s (19,2 s).
-        let track = still_track(&[2000, 6000, 10000, 14000, 18000], &[], 25000);
+        // Clics cada 6 s con el mouse quieto: un solo zoom largo, que se parte en los silencios.
+        let track = still_track(&[2000, 8000, 14000, 20000, 26000], &[], 32000);
         let mut project = Project::default();
-        project.autofocus_track(&track, 25.0);
-        // El hueco que más parejo lo deja es el de 10–14 s: se corta en 12 s, con
-        // 1,61 s libres (2 rampas + 0,01) centrados.
-        assert_eq!(project.zooms.len(), 2, "{:?}", project.zooms);
+        project.autofocus_track(&track, 32.0);
+        assert!(project.zooms.len() >= 2, "{:?}", project.zooms);
         assert!(project.zooms.iter().all(|z| z.auto));
-        assert!(near(project.zooms[0].start, 0.8) && near(project.zooms[0].end, 11.195));
-        assert!(near(project.zooms[1].start, 12.805) && near(project.zooms[1].end, 20.0));
-        // `tidy` no vuelve a juntarlos.
-        project.tidy(25.0);
-        assert_eq!(project.zooms.len(), 2);
+        // Los huecos pasan de `MERGE_GAP`, así que `tidy` no vuelve a juntarlos.
+        for pair in project.zooms.windows(2) {
+            assert!(pair[1].start - pair[0].end > MERGE_GAP, "{:?}", project.zooms);
+        }
+        let before = project.zooms.clone();
+        project.tidy(32.0);
+        assert_eq!(project.zooms, before);
         // Rehacerlo da lo mismo.
-        project.autofocus_track(&track, 25.0);
-        assert_eq!(project.zooms.len(), 2);
+        project.autofocus_track(&track, 32.0);
+        assert_eq!(project.zooms, before);
     }
 
     #[test]

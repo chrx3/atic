@@ -72,7 +72,7 @@ pub(super) struct Shortcut {
 }
 
 /// Todos los atajos del editor, en el orden en que se muestran.
-pub(super) const SHORTCUTS: [Shortcut; 17] = [
+pub(super) const SHORTCUTS: [Shortcut; 19] = [
     Shortcut { keys: &["space"], label: "pill.editor.keys.play" },
     Shortcut { keys: &["←", "→"], label: "pill.editor.keys.seek" },
     Shortcut { keys: &["Home", "End"], label: "pill.editor.keys.ends" },
@@ -82,10 +82,12 @@ pub(super) const SHORTCUTS: [Shortcut; 17] = [
     Shortcut { keys: &["V"], label: "pill.editor.keys.speed" },
     Shortcut { keys: &["B"], label: "pill.editor.keys.blur" },
     Shortcut { keys: &["A"], label: "pill.editor.keys.auto" },
+    Shortcut { keys: &["[", "]"], label: "pill.editor.keys.jump" },
     Shortcut { keys: &["+", "−", "0"], label: "pill.editor.keys.view" },
     Shortcut { keys: &["⌫"], label: "pill.editor.keys.delete" },
     Shortcut { keys: &["Esc"], label: "pill.editor.keys.escape" },
     Shortcut { keys: &["⌘", "Z"], label: "pill.editor.keys.undo" },
+    Shortcut { keys: &["⌘", "D"], label: "pill.editor.keys.duplicate" },
     Shortcut { keys: &["⇧", "⌘", "Z"], label: "pill.editor.keys.redo" },
     Shortcut { keys: &["⌘", "E"], label: "pill.editor.keys.export" },
     Shortcut { keys: &["Tab"], label: "pill.editor.keys.tab" },
