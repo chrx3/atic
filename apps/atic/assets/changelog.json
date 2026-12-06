@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.7.13",
+      "date": "2026-12-06",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Arrastra cualquier archivo al notch para enviarlo al teléfono, editar videos, transcribir audios o convertir formatos (JPG, PNG, PDF, MP3, WAV, MP4, GIF y más)",
+          "en": "Drag any file onto the notch to send it to your phone, edit videos, transcribe audio or convert formats (JPG, PNG, PDF, MP3, WAV, MP4, GIF and more)"
+        },
+        {
+          "kind": "improved",
+          "es": "El editor de video trae encuadre Llenar para 9:16 con seguimiento del cursor, motion blur real, zooms automáticos adaptativos, partir bloques (⇧S), presets de exportación, J/K/L, Antes/Después (\\) y abrir cualquier video del disco",
+          "en": "The video editor adds Fill framing for 9:16 with cursor tracking, real motion blur, adaptive auto-zooms, split blocks (⇧S), export presets, J/K/L, Before/After (\\) and opening any video from disk"
+        },
+        {
+          "kind": "new",
+          "es": "En Ajustes → Agentes puedes activar «Conversaciones nuevas sin pedir permisos» para todos los proveedores (Claude, Codex, Antigravity, OpenCode, Cursor y Grok), y ya no hay una pestaña aparte solo para Claude",
+          "en": "In Settings → Agents you can enable “New conversations without asking for permissions” for all providers (Claude, Codex, Antigravity, OpenCode, Cursor and Grok), and Claude settings now live inside Agents"
+        },
+        {
+          "kind": "new",
+          "es": "Dirigir mientras el agente responde (Steer) ahora funciona también en Antigravity, OpenCode, Cursor y Grok",
+          "en": "Steering while the agent replies now also works in Antigravity, OpenCode, Cursor and Grok"
+        },
+        {
+          "kind": "improved",
+          "es": "Reuniones ahora importa notas de voz de WhatsApp (.opus y .ogg Opus) además de AAC, AMR, WebM y audio de videos",
+          "en": "Meetings now imports WhatsApp voice notes (.opus and .ogg Opus) as well as AAC, AMR, WebM and video audio"
+        },
+        {
+          "kind": "fixed",
+          "es": "Enviar archivos al celular corre en paralelo entre dispositivos conectados y actualiza el aviso al terminar o fallar, en vez de quedarse en «Enviando al teléfono…»",
+          "en": "Sending files to your phone now runs in parallel across connected devices and updates the status when done or failed, instead of staying on “Sending to the phone…”"
+        }
+      ]
+    },
+    {
       "version": "0.7.12",
       "date": "2026-12-04",
       "items": [
