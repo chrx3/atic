@@ -2087,10 +2087,12 @@ impl Pill {
             [
                 ("peek-folder-captures", "icons/folder.svg", crate::i18n::t("pill.peeks.folderCaptures"), captures),
                 ("peek-folder-recordings", "icons/video.svg", crate::i18n::t("pill.peeks.folderRecordings"), crate::screen_recording::recordings_dir()),
+                ("peek-open-video", "icons/play.svg", crate::i18n::t("pill.peeks.openVideo"), Some(PathBuf::new())),
             ]
             .into_iter()
             .filter_map(|(id, icon, label, dir)| {
                 let dir = dir?;
+                let open_video = id == "peek-open-video";
                 let (faint, text, m3) = (c.faint, c.text, c.m3.is_some());
                 // Con el carrusel a la derecha del pie no caben los nombres: van
                 // solo los íconos, en botones redondos (antes se montaban sobre
@@ -2111,6 +2113,10 @@ impl Pill {
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
+                            if open_video {
+                                pick_video(cx);
+                                return;
+                            }
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = crate::paths::reveal(&dir);
                         })
@@ -6495,4 +6501,23 @@ mod tests {
     fn codigos_de_color() {
         assert_eq!(rgb_text(0x1a2b3c), "rgb(26, 43, 60)");
     }
+}
+
+/// «Abrir video…»: el selector de archivos y, lo elegido, al editor de video.
+fn pick_video(cx: &mut gpui::App) {
+    let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(crate::i18n::t("pill.peeks.openVideo").into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = picked.await else {
+            return;
+        };
+        if let Some(path) = paths.into_iter().next() {
+            cx.update(|cx| crate::recording_editor::open(path, cx));
+        }
+    })
+    .detach();
 }
