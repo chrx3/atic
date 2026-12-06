@@ -4519,18 +4519,30 @@ impl CodeView {
         // (su burbuja llega con el eco); si no entra, cae a la cola sin perderse.
         let busy = self.chats.iter().any(|c| c.key == key && c.busy);
         if busy {
-            let steer = self.chats.iter().find(|c| c.key == key).is_some_and(|chat| {
+            let mode = self.chats.iter().find(|c| c.key == key).map_or(chat::SteerMode::None, |chat| {
                 let wants = self.configs.get(chat.workspace).follow_up_steer != alternate;
-                wants && chat.can_steer(self.acp.codex_turn(&chat.key).is_some())
-            });
-            if steer {
-                if self.chats.iter().any(|c| c.key == key && c.acp == Some("codex")) {
-                    self.dispatch_steer(key, text, images, thumbs, cx);
+                if wants {
+                    chat.steer_mode(self.acp.codex_turn(&chat.key).is_some())
                 } else {
-                    self.dispatch_message(key, text, images, thumbs, cx);
+                    chat::SteerMode::None
                 }
-            } else if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
-                chat.enqueue(text, images, thumbs);
+            });
+            match mode {
+                chat::SteerMode::Native if self.chats.iter().any(|c| c.key == key && c.acp == Some("codex")) => {
+                    self.dispatch_steer(key, text, images, thumbs, cx);
+                }
+                chat::SteerMode::Native => self.dispatch_message(key, text, images, thumbs, cx),
+                chat::SteerMode::CancelResend => {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+                        chat.cancel_and_resend(text, images, thumbs);
+                    }
+                    self.fire("interrupt", json!({ "key": key }), cx);
+                }
+                chat::SteerMode::None => {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+                        chat.enqueue(text, images, thumbs);
+                    }
+                }
             }
         } else {
             self.dispatch_message(key, text, images, thumbs, cx);
@@ -5582,20 +5594,23 @@ impl CodeView {
 
     /// «Dirigir» en un chip de la cola: el mensaje entra en el turno en curso, sin
     /// detenerlo. Sin turno, sale como cualquier mensaje. En Codex entra con
-    /// `turn/steer` (o sale solo al terminar, si ya no entra).
+    /// `turn/steer` (o sale solo al terminar, si ya no entra). Los demás agentes ACP
+    /// detienen el turno y lo mandan al llegar el resultado, como «Enviar ahora».
     fn steer_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(key) = self.active.clone() else {
             return;
         };
+        let mode = self.chats.iter().find(|c| c.key == key).map_or(chat::SteerMode::None, |chat| chat.steer_mode(self.acp.codex_turn(&key).is_some()));
+        if mode == chat::SteerMode::CancelResend {
+            self.send_queued_now(id, cx);
+            return;
+        }
         let removed = self.chats.iter_mut().find(|c| c.key == key).and_then(|chat| chat.remove_queued(id));
         let Some(message) = removed else {
             cx.notify();
             return;
         };
-        let codex = self.chats.iter().find(|c| c.key == key).is_some_and(|chat| {
-            chat.acp == Some("codex") && chat.can_steer(self.acp.codex_turn(&key).is_some())
-        });
-        if codex {
+        if mode == chat::SteerMode::Native && self.chats.iter().any(|c| c.key == key && c.acp == Some("codex")) {
             self.dispatch_steer(key, message.text, message.images, message.thumbs, cx);
         } else {
             self.dispatch_message(key, message.text, message.images, message.thumbs, cx);

@@ -826,14 +826,26 @@ impl CodeView {
             return false;
         };
         chat.unread = false;
-        // «Dirigir» desde el celular entra en el turno en curso, como Alt+Enter; donde no se
-        // puede (un agente ACP sin turno dirigible), queda en la cola.
-        if chat.busy && !(steer && chat.can_steer(turn_known)) {
-            chat.enqueue(text, images, thumbs);
-        } else if steer && chat.busy && chat.acp == Some("codex") {
-            self.dispatch_steer(key.to_string(), text, images, thumbs, cx);
-        } else {
+        // «Dirigir» desde el celular entra en el turno en curso, como Alt+Enter; un agente ACP
+        // sin entrada a mitad de turno lo detiene y manda el mensaje al llegar el resultado,
+        // y donde no se puede (Codex sin turno dirigible), queda en la cola.
+        let mode = if chat.busy && steer { chat.steer_mode(turn_known) } else { super::chat::SteerMode::None };
+        if !chat.busy {
             self.dispatch_message(key.to_string(), text, images, thumbs, cx);
+        } else {
+            match mode {
+                super::chat::SteerMode::Native if chat.acp == Some("codex") => {
+                    self.dispatch_steer(key.to_string(), text, images, thumbs, cx);
+                }
+                super::chat::SteerMode::Native => self.dispatch_message(key.to_string(), text, images, thumbs, cx),
+                super::chat::SteerMode::CancelResend => {
+                    chat.cancel_and_resend(text, images, thumbs);
+                    self.fire("interrupt", serde_json::json!({ "key": key }), cx);
+                }
+                super::chat::SteerMode::None => {
+                    chat.enqueue(text, images, thumbs);
+                }
+            }
         }
         cx.notify();
         true
