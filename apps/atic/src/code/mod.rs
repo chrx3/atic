@@ -3583,7 +3583,7 @@ impl CodeView {
     pub(crate) fn open_settings_at(&mut self, tab: &str, agent: Option<&str>, cx: &mut Context<Self>) {
         let index = match tab {
             "general" => settings_search::GENERAL_TAB,
-            "claude" => settings_search::CLAUDE_TAB,
+            "claude" => settings_search::AGENTS_TAB,
             "appearance" => settings_search::APPEARANCE_TAB,
             "shortcuts" => settings_search::SHORTCUTS_TAB,
             "agents" => settings_search::AGENTS_TAB,

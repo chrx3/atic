@@ -135,7 +135,7 @@ impl CodeView {
             (Command::new("import", t("pill.code.palette.importVscode")), PaletteAct::ImportVscode),
             (Command::new("history", t("pill.code.palette.history")), PaletteAct::History),
             (with_shortcut(Command::new("gear", t("pill.code.palette.settings")), &keys, "settings"), PaletteAct::Settings),
-            (Command::new("refresh", t("pill.code.palette.updateClaude")), PaletteAct::SettingsTab(super::settings_search::CLAUDE_TAB)),
+            (Command::new("refresh", t("pill.code.palette.updateClaude")), PaletteAct::SettingsTab(super::settings_search::AGENTS_TAB)),
             (with_shortcut(Command::new("command", t("pill.code.palette.shortcuts")), &keys, "show_shortcuts"), PaletteAct::SettingsTab(super::settings_search::SHORTCUTS_TAB)),
             (with_shortcut(Command::new("terminal", t("pill.code.palette.terminal")), &keys, "toggle_terminal_t"), PaletteAct::Terminal),
             (Command::new("smartphone", t("pill.code.palette.phone")), PaletteAct::SettingsTab(super::settings_search::PHONE_TAB)),

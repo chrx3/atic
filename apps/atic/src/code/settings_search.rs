@@ -18,17 +18,15 @@ use super::CodeView;
 
 /// Las pestañas de la Configuración, en el orden en que se muestran.
 pub const GENERAL_TAB: usize = 0;
-pub const CLAUDE_TAB: usize = 1;
+pub const AGENTS_TAB: usize = 1;
 pub const APPEARANCE_TAB: usize = 2;
 pub const SHORTCUTS_TAB: usize = shortcuts::TAB;
-pub const AGENTS_TAB: usize = 4;
-pub const PHONE_TAB: usize = 5;
-pub const TAB_TITLES: [&str; 6] = [
+pub const PHONE_TAB: usize = 4;
+pub const TAB_TITLES: [&str; 5] = [
     "pill.code.settingsSearch.tabGeneral",
-    "pill.code.settingsSearch.tabClaude",
+    "pill.code.settingsSearch.tabAgents",
     "pill.code.settingsSearch.tabAppearance",
     "pill.code.settingsSearch.tabShortcuts",
-    "pill.code.settingsSearch.tabAgents",
     "pill.code.settingsSearch.tabPhone",
 ];
 
@@ -66,22 +64,22 @@ const fn setting(tab: usize, section: &'static str, title: &'static str, desc: &
     Setting { tab, section, title, desc, keywords, flat_only }
 }
 
-/// Los ajustes de las pestañas «Claude» y «Apariencia».
-pub const SETTINGS: [Setting; 37] = [
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.executable", "pill.code.settingsSearch.executableDesc", "ruta path binario carpeta location folder binary", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.signedIn", "pill.code.settingsSearch.signedInDesc", "correo email login usuario mail sign in account", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.plan", "pill.code.settingsSearch.planDesc", "max pro team enterprise gratis suscripcion free subscription", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.organization", "pill.code.settingsSearch.organizationDesc", "empresa equipo company team org", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.model", "pill.code.settingsSearch.modelDesc", "opus sonnet haiku model", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.permissions", "pill.code.settingsSearch.permissionsDesc", "modo aprobar plan automatico mode approve auto ask", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.effort", "pill.code.settingsSearch.effortDesc", "effort bajo medio alto low medium high", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.reasoning", "pill.code.settingsSearch.reasoningDesc", "thinking pensar think reasoning", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.fastMode", "pill.code.actions.descFastMode", "rapido modo corto directo fast mode short direct", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.switchOnFlag", "pill.code.actions.descSwitchOnFlag", "cambiar modelo marcar mensaje flag flagged switch model", false),
-    setting(CLAUDE_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsM3.chipRemote", "pill.code.usage.rcOffTip", "remote control remoto movil app seguir follow", false),
+/// Los ajustes de las pestañas «Agentes», «General», «Apariencia» y «Teléfono».
+pub const SETTINGS: [Setting; 38] = [
+    setting(AGENTS_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.executable", "pill.code.settingsSearch.executableDesc", "ruta path binario carpeta location folder binary", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.signedIn", "pill.code.settingsSearch.signedInDesc", "correo email login usuario mail sign in account", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.plan", "pill.code.settingsSearch.planDesc", "max pro team enterprise gratis suscripcion free subscription", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.account", "pill.code.settingsSearch.organization", "pill.code.settingsSearch.organizationDesc", "empresa equipo company team org", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.model", "pill.code.settingsSearch.modelDesc", "opus sonnet haiku model", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.permissions", "pill.code.settingsSearch.permissionsDesc", "modo aprobar plan automatico mode approve auto ask", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.effort", "pill.code.settingsSearch.effortDesc", "effort bajo medio alto low medium high", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.reasoning", "pill.code.settingsSearch.reasoningDesc", "thinking pensar think reasoning", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.fastMode", "pill.code.actions.descFastMode", "rapido modo corto directo fast mode short direct", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.switchOnFlag", "pill.code.actions.descSwitchOnFlag", "cambiar modelo marcar mensaje flag flagged switch model", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsM3.chipRemote", "pill.code.usage.rcOffTip", "remote control remoto movil app seguir follow", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.scope", "pill.code.settingsSearch.scopeAllDesc", "alcance todos proyecto proyectos global scope all projects", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.compactIdle", "pill.code.settingsSearch.compactIdleDesc", "compactar compact inactiva inactivas idle cache ahorrar uso usage save beta", false),
     setting(GENERAL_TAB, "pill.code.settingsSearch.conversations", "pill.code.settingsSearch.autoCompact", "pill.code.settingsSearch.autoCompactDesc", "autocompactar compactar contexto limite umbral tokens lleno auto compact context threshold limit", false),
@@ -91,6 +89,7 @@ pub const SETTINGS: [Setting; 37] = [
     setting(APPEARANCE_TAB, "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidth", "pill.code.settingsSearch.chatWidthDesc", "ancho completo centrado columna lectura estrecho width full centered column reading narrow", false),
     setting(APPEARANCE_TAB, "pill.code.settingsSearch.accent", "pill.code.settingsSearch.accent", "pill.code.settingsSearch.accentDesc", "color paleta tono espacio palette hue space", false),
     setting(APPEARANCE_TAB, "pill.code.settingsM3.statusChips", "pill.code.settingsM3.statusChips", "pill.code.settingsM3.statusChipsDesc", "fila caja texto chips estado agentes uso rama duracion row box status chips", false),
+    setting(AGENTS_TAB, "pill.code.settingsFlat.permissions", "pill.code.settingsM3.bypassByDefault", "pill.code.settingsM3.bypassByDefaultDesc", "bypass permisos sin preguntar autonomo auto default todos agentes permissions skip ask", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.agents", "pill.code.settingsSearch.chatAgents", "pill.code.settingsSearch.chatAgentsDesc", "opencode cursor grok codex antigravity acp ocultar mostrar hide show", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.agents", "pill.code.settingsSearch.installAgents", "pill.code.settingsSearch.installAgentsDesc", "instalar actualizar update upgrade version cli install", false),
     setting(GENERAL_TAB, "pill.code.settingsM3.notifyTitle", "pill.code.settingsM3.notifyRow", "pill.code.settingsM3.notifyRowDesc", "aviso avisos notificacion sonido terminar termino notification sound done alert", false),
@@ -344,8 +343,8 @@ mod tests {
         assert_eq!(tabs, [APPEARANCE_TAB]);
         assert_eq!(ids(&found), ["Modo de color", "Color de acento"]);
         let versions = search("version", &none(), false);
-        assert_eq!(versions[0].tab, CLAUDE_TAB);
-        assert_eq!(versions[0].title, "Claude");
+        assert_eq!(versions[0].tab, AGENTS_TAB);
+        assert_eq!(versions[0].title, "Agentes");
         assert!(ids(&versions).contains(&"Versión instalada".to_string()));
         // Una búsqueda que toca varias pestañas sale en el orden de las pestañas.
         let mixed = search("tema", &none(), false);
@@ -354,7 +353,7 @@ mod tests {
         assert!(wide.iter().any(|s| s.tab == SHORTCUTS_TAB));
         assert!(wide.windows(2).all(|pair| pair[0].tab <= pair[1].tab));
         let both = search("claude", &none(), false);
-        assert!(both.iter().any(|s| s.tab == CLAUDE_TAB));
+        assert!(both.iter().any(|s| s.tab == AGENTS_TAB));
         assert!(both.windows(2).all(|pair| pair[0].tab <= pair[1].tab));
     }
 
@@ -362,7 +361,7 @@ mod tests {
     fn expressive_finds_the_project_defaults_too() {
         // Los valores del proyecto ya no son solo de Formal y Glass: Expressive los tiene en Claude.
         assert_eq!(ids(&search("razonamiento", &none(), true)), ["Razonamiento"]);
-        assert_eq!(search("razonamiento", &none(), true)[0].tab, CLAUDE_TAB);
+        assert_eq!(search("razonamiento", &none(), true)[0].tab, AGENTS_TAB);
         // Lo nuevo de General y Teléfono también se encuentra.
         assert!(search("notificacion", &none(), true).iter().any(|s| s.tab == GENERAL_TAB));
         assert!(search("celular", &none(), true).iter().any(|s| s.tab == PHONE_TAB));
