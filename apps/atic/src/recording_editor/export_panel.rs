@@ -269,7 +269,7 @@ impl ExportPreset {
             Self::Mp4Hd => ExportSettings { format: Format::Mp4, aspect: Aspect::Source, height: Some(1080), quality: Quality::High, fps: 60, ..base },
             Self::OriginalMax => ExportSettings { format: Format::Mp4, aspect: Aspect::Source, height: None, quality: Quality::Max, fps: 60, ..base },
             Self::GifLight => ExportSettings { format: Format::Gif, aspect: Aspect::Source, height: Some(640), fps: 15, ..base },
-            Self::Vertical => ExportSettings { format: Format::Mp4, aspect: Aspect::Vertical, height: Some(1080), quality: Quality::High, fps: 60, ..base },
+            Self::Vertical => ExportSettings { format: Format::Mp4, aspect: Aspect::Vertical, height: Some(1080), quality: Quality::High, fps: 60, fill: true, ..base },
         }
     }
 }
@@ -318,7 +318,7 @@ pub(super) fn render_dims(settings: &ExportSettings, source: (u32, u32)) -> (u32
 fn export_options(settings: &ExportSettings, source: (u32, u32), preview: bool) -> cap::ExportOptions {
     let aspect = aspect_option(settings, source);
     if preview {
-        return cap::ExportOptions { codec: cap_codec(settings.codec), quality: cap::Quality::Low, max_height: Some(PREVIEW_HEIGHT), fps: PREVIEW_FPS, aspect };
+        return cap::ExportOptions { codec: cap_codec(settings.codec), quality: cap::Quality::Low, max_height: Some(PREVIEW_HEIGHT), fps: PREVIEW_FPS, aspect, fill: settings.filling() };
     }
     match settings.format {
         Format::Mp4 => cap::ExportOptions {
@@ -327,6 +327,7 @@ fn export_options(settings: &ExportSettings, source: (u32, u32), preview: bool) 
             max_height: settings.height,
             fps: settings.fps,
             aspect,
+            fill: settings.filling(),
         },
         Format::Gif => cap::ExportOptions {
             codec: cap::Codec::H264,
@@ -334,6 +335,7 @@ fn export_options(settings: &ExportSettings, source: (u32, u32), preview: bool) 
             max_height: Some(gif_stage_height(gif_width(settings), settings.aspect.ratio(source))),
             fps: gif_fps(settings),
             aspect,
+            fill: settings.filling(),
         },
     }
 }
@@ -1166,6 +1168,17 @@ impl RecordingEditor {
                 .collect(),
         ));
         rows.push(opt_row(pal, t("pill.editor.exportAspect"), Aspect::ALL.into_iter().map(|a| self.aspect_chip(pal, a, source, s.aspect == a, cx)).collect()));
+        // Con otra proporción que la del original: entero o llenando el cuadro (recortado).
+        if s.aspect != Aspect::Source {
+            rows.push(opt_row(
+                pal,
+                t("pill.editor.exportFit"),
+                [(false, t("pill.editor.exportFitFit")), (true, t("pill.editor.exportFitFill"))]
+                    .into_iter()
+                    .map(|(fill, label)| self.chip(pal, format!("export-fit-{fill}").into(), label.into(), s.fill == fill, move |view, _, cx| view.export_set(cx, move |s| s.fill = fill), cx))
+                    .collect(),
+            ));
+        }
 
         match s.format {
             Format::Mp4 => {
@@ -1616,7 +1629,7 @@ mod tests {
 
     #[test]
     fn las_opciones_de_un_mp4_salen_de_los_ajustes() {
-        let s = ExportSettings { format: Format::Mp4, aspect: Aspect::Vertical, height: Some(720), quality: Quality::Max, codec: Codec::Hevc, fps: 30 };
+        let s = ExportSettings { format: Format::Mp4, aspect: Aspect::Vertical, height: Some(720), quality: Quality::Max, codec: Codec::Hevc, fps: 30, fill: false };
         let o = export_options(&s, (1920, 1080), false);
         assert_eq!((o.codec, o.quality, o.max_height, o.fps, o.aspect), (cap::Codec::Hevc, cap::Quality::Max, Some(720), 30, Some((9, 16))));
         // La proporción del original no se pide.
@@ -1626,14 +1639,14 @@ mod tests {
 
     #[test]
     fn la_vista_previa_es_chica_y_baja_pero_conserva_lo_demas() {
-        let s = ExportSettings { format: Format::Gif, aspect: Aspect::Square, height: Some(800), quality: Quality::Max, codec: Codec::Hevc, fps: 20 };
+        let s = ExportSettings { format: Format::Gif, aspect: Aspect::Square, height: Some(800), quality: Quality::Max, codec: Codec::Hevc, fps: 20, fill: false };
         let o = export_options(&s, (1920, 1080), true);
         assert_eq!((o.codec, o.quality, o.max_height, o.fps, o.aspect), (cap::Codec::Hevc, cap::Quality::Low, Some(540), 30, Some((1, 1))));
     }
 
     #[test]
     fn un_gif_exporta_primero_un_video_del_ancho_pedido() {
-        let s = ExportSettings { format: Format::Gif, aspect: Aspect::Source, height: Some(800), quality: Quality::Low, codec: Codec::Hevc, fps: 20 };
+        let s = ExportSettings { format: Format::Gif, aspect: Aspect::Source, height: Some(800), quality: Quality::Low, codec: Codec::Hevc, fps: 20, fill: false };
         let o = export_options(&s, (1920, 1080), false);
         assert_eq!((o.codec, o.quality, o.max_height, o.fps, o.aspect), (cap::Codec::H264, GIF_STAGE_QUALITY, Some(450), 20, None));
         // Valores fuera de la lista (un `.edit.json` viejo o a mano) caen a los de siempre.

@@ -54,7 +54,7 @@ mod analysis_win;
 /// sistemas (`types.rs`); cada uno trae su compositor y su exportador.
 mod types;
 pub use types::{
-    output_size, Backdrop, ClickKind, ClickSpec, Codec, CursorShape, CursorStyle, Decor, DecorFn, Export, ExportOptions, FrameSpec, LookSpec, Quality,
+    fill_view_width, output_size, Backdrop, ClickKind, ClickSpec, Codec, CursorShape, CursorStyle, Decor, DecorFn, Export, ExportOptions, FrameSpec, LookSpec, Quality,
     Redaction, Rgb, Scene, SpeedSpan, TextAt, TextSpec,
 };
 

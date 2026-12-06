@@ -38,7 +38,7 @@ use super::info_win::win;
 use super::player_win::HardwareFrame;
 use super::sprite;
 use super::types::{
-    blur_plan, click_draw, content_rect, frame_margin, shadow_params, Backdrop, ClickDraw, ClickKind, Decor, FrameSpec, Rgb, Scene, TextAt, TextSpec,
+    blur_plan, click_draw, content_basis, content_rect, frame_margin, shadow_params, Backdrop, ClickDraw, ClickKind, Decor, FrameSpec, Rgb, Scene, TextAt, TextSpec,
 };
 
 /// El color de las píldoras de los textos (como `PILL` de macOS).
@@ -195,7 +195,7 @@ impl Composer {
         if scene.out.0 < 2 || scene.out.1 < 2 || !valid(scene.src.0) || !valid(scene.src.1) {
             return Err(format!("escena inválida: video {:?}, cuadro {:?}", scene.src, scene.out));
         }
-        let same_geometry = self.base.is_some() && self.scene.as_ref().is_some_and(|old| old.src == scene.src && old.out == scene.out && old.frame == scene.frame);
+        let same_geometry = self.base.is_some() && self.scene.as_ref().is_some_and(|old| old.src == scene.src && old.out == scene.out && old.frame == scene.frame && old.fill == scene.fill);
         if self.target.as_ref().is_none_or(|t| t.size != scene.out) {
             let texture = make_texture(&self.gfx, scene.out)?;
             // SAFETY: mapa de bits de Direct2D sobre la superficie de la textura.
@@ -257,7 +257,7 @@ impl Composer {
         let (out_w, out_h) = (scene.out.0 as f64, scene.out.1 as f64);
         let margin = scene.frame.as_ref().map_or(0.0, |f| frame_margin(f.padding, out_w, out_h));
         // `content_rect` cuenta desde abajo (como Core Image): aquí se cuenta desde arriba.
-        let [x, y_up, w, h] = content_rect((out_w, out_h), scene.src, margin);
+        let [x, y_up, w, h] = content_rect((out_w, out_h), content_basis(scene), margin);
         self.rect = [x, out_h - y_up - h, w, h];
         self.radius = scene.frame.as_ref().map_or(0.0, |f| f.radius.clamp(0.0, 0.1) * out_h);
         // SAFETY: pinta en un mapa de bits propio.
@@ -810,6 +810,7 @@ mod tests {
                 texts: Vec::new(),
                 cursor_px: 32.0,
                 look: LookSpec::default(),
+                fill: false,
             })
             .expect("escena");
         let decor = Decor { cursor: Some((0.5, 0.5, 1.0)), ..Decor::default() };
@@ -861,6 +862,7 @@ mod tests {
             texts: vec![TextSpec::plain("Hola desde Windows", TextAt::Bottom), TextSpec { caption: true, boxed: false, ..TextSpec::plain("Un subtítulo largo que tiene que partirse en varias líneas porque no cabe", TextAt::Bottom) }],
             cursor_px: 32.0,
             look: LookSpec { cursor_style: CursorStyle::System, click: ClickSpec::default(), blur_amount: 1.0 },
+            fill: false,
         };
         let decor = |zoom: bool| Decor {
             crop: if zoom { [0.3, 0.25, 0.4, 0.4] } else { [0.0, 0.0, 1.0, 1.0] },

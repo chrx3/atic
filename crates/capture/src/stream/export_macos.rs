@@ -518,6 +518,7 @@ unsafe fn export_inner(source: &Path, out: &Path, job: Export) -> Result<(), Str
         texts: job.texts.clone(),
         cursor_px: job.cursor_px,
         look: job.look,
+        fill: options.fill,
     })?;
 
     let first = pieces[0].a;
@@ -726,7 +727,7 @@ impl Composer {
         }
         let (out_w, out_h) = (scene.out.0 as f64, scene.out.1 as f64);
         let same_geometry = self.stage.is_some()
-            && self.scene.as_ref().is_some_and(|old| old.src == scene.src && old.out == scene.out && old.frame == scene.frame);
+            && self.scene.as_ref().is_some_and(|old| old.src == scene.src && old.out == scene.out && old.frame == scene.frame && old.fill == scene.fill);
         let resized = self.scene.as_ref().is_none_or(|old| old.out != scene.out);
         let stage = if same_geometry {
             None
@@ -938,7 +939,7 @@ unsafe fn build_stage(scene: &Scene) -> Result<Stage, String> {
     let (out_w, out_h) = (scene.out.0 as f64, scene.out.1 as f64);
     // Dónde va el video en el cuadro: sin marco, sin margen.
     let margin = scene.frame.as_ref().map_or(0.0, |f| frame_margin(f.padding, out_w, out_h));
-    let rect = content_rect((out_w, out_h), scene.src, margin);
+    let rect = content_rect((out_w, out_h), content_basis(scene), margin);
     let frame_look = scene.frame.as_ref().map(|spec| frame_parts(spec, out_w, out_h, rect)).transpose()?;
     let background: Retained<AnyObject> = {
         let black: Retained<AnyObject> = unsafe { msg_send![class(c"CIColor")?, colorWithRed: 0.0f64, green: 0.0f64, blue: 0.0f64, alpha: 1.0f64] };
@@ -1636,7 +1637,7 @@ mod tests {
     }
 
     fn plain_scene() -> Scene {
-        Scene { src: (192.0, 64.0), out: (192, 64), frame: None, texts: vec![], cursor_px: 40.0, look: LookSpec::default() }
+        Scene { src: (192.0, 64.0), out: (192, 64), frame: None, texts: vec![], cursor_px: 40.0, look: LookSpec::default(), fill: false }
     }
 
 
@@ -1645,7 +1646,7 @@ mod tests {
     }
 
     fn scene_of(w: u32, h: u32) -> Scene {
-        Scene { src: (w as f64, h as f64), out: (w, h), frame: None, texts: vec![], cursor_px: 40.0, look: LookSpec::default() }
+        Scene { src: (w as f64, h as f64), out: (w, h), frame: None, texts: vec![], cursor_px: 40.0, look: LookSpec::default(), fill: false }
     }
 
     /// Un cuadro BGRA de `source` con `scene` y `decor`, como RGB de arriba abajo.
@@ -2161,6 +2162,7 @@ mod tests {
             texts: vec![TextSpec::plain("Hola desde Atic", TextAt::Top)],
             cursor_px: 44.0,
             look: LookSpec { cursor_style: CursorStyle::System, click: ClickSpec { kind: ClickKind::Ring, size: 1.5, color: [1.0, 0.85, 0.3] }, blur_amount: 1.0 },
+            fill: false,
         };
         let decor = Decor {
             crop: [0.2, 0.15, 0.6, 0.6],
@@ -2195,7 +2197,7 @@ mod tests {
         // Los estilos de cursor (flecha, mano y I-beam de cada uno) y los tipos de clic, recortados
         // alrededor del cursor, en una tira: `/tmp/atic-composer-estilos.png`.
         const TILE: usize = 140;
-        let plain = Scene { src: (src_w, src_h), out: (src_w as u32 & !1, src_h as u32 & !1), frame: None, texts: vec![], cursor_px: 44.0, look: LookSpec::default() };
+        let plain = Scene { src: (src_w, src_h), out: (src_w as u32 & !1, src_h as u32 & !1), frame: None, texts: vec![], cursor_px: 44.0, look: LookSpec::default(), fill: false };
         let mut tiles: Vec<Vec<[u8; 3]>> = Vec::new();
         let mut shoot = |look: LookSpec, shape: CursorShape, ripple: Option<f64>| {
             let mut composer = Composer::new().unwrap();

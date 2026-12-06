@@ -754,6 +754,9 @@ pub struct ExportSettings {
     pub quality: Quality,
     pub codec: Codec,
     pub fps: u32,
+    /// «Llenar»: con otra proporción que la del original, el video llena el cuadro (recortado,
+    /// siguiendo el foco) en vez de entrar entero. Con `Aspect::Source` no hace nada.
+    pub fill: bool,
 }
 
 impl Default for ExportSettings {
@@ -761,7 +764,14 @@ impl Default for ExportSettings {
         // 1080 de tope: un máster de 2880×1800 exportado a su propio alto pide ~18 Mbps
         // y no gana nada sobre el original (7,4). Nunca agranda una fuente menor, y
         // quien quiera el alto original lo elige en «Resolución».
-        Self { format: Format::Mp4, aspect: Aspect::Source, height: Some(1080), quality: Quality::Standard, codec: Codec::H264, fps: 60 }
+        Self { format: Format::Mp4, aspect: Aspect::Source, height: Some(1080), quality: Quality::Standard, codec: Codec::H264, fps: 60, fill: false }
+    }
+}
+
+impl ExportSettings {
+    /// ¿Se recorta el video para llenar el cuadro? Solo si la proporción es otra que la del original.
+    pub fn filling(&self) -> bool {
+        self.fill && self.aspect != Aspect::Source
     }
 }
 
@@ -1608,6 +1618,8 @@ pub struct Motion {
     click: ClickKind,
     press_shrink: bool,
     has_cursor: bool,
+    /// La parte del ancho del video que se ve sin zoom (1: todo; menos con «Llenar»).
+    view: f64,
 }
 
 /// La escala de un zoom automático según qué tan dispersa fue la actividad: escribir
@@ -1860,6 +1872,13 @@ impl Motion {
     ///    zona muerta y una guarda propias (`TYPING_DEAD`, `TYPING_GUARD`); el paso del
     ///    mouse al texto (y de vuelta) se reparte en `FOLLOW_BLEND` para no dar saltos.
     pub fn new(project: &Project, track: Option<&Track>, duration: f64) -> Self {
+        Self::with_view(project, track, duration, 1.0)
+    }
+
+    /// Como `new`, con `view`: la parte del ancho del video que se ve sin zoom (0–1). Con «Llenar» es
+    /// menos de 1 y la cámara también recorre el ancho, siguiendo al cursor aunque no haya zoom.
+    pub fn with_view(project: &Project, track: Option<&Track>, duration: f64, view: f64) -> Self {
+        let view = if view.is_finite() { view.clamp(0.05, 1.0) } else { 1.0 };
         let frames = (duration * RATE).ceil() as usize + 2;
         let dt = 1.0 / RATE;
         let (camera_opts, motion, cursor_opts) = (project.camera_opts.clamped(), project.motion.clamped(), project.cursor.clamped());
@@ -1912,6 +1931,7 @@ impl Motion {
         // 3. Hacia dónde mira la cámara en cada cuadro.
         let mut scales = Vec::with_capacity(frames);
         let (mut half, mut seen, mut room, mut guard) = (Vec::with_capacity(frames), Vec::with_capacity(frames), Vec::with_capacity(frames), Vec::with_capacity(frames));
+        let (mut half_x, mut seen_x) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         let (mut aim_x, mut aim_y) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
         for (i, &(_, _, w)) in followed.iter().enumerate() {
             let (scale, full, focus) = zoom_at(&project.zooms, i as f64 * dt, &camera_opts);
@@ -1924,13 +1944,15 @@ impl Motion {
             aim_y.push(ay);
             half.push(0.5 / full);
             seen.push(0.5 / scale);
+            half_x.push(view * 0.5 / full);
+            seen_x.push(view * 0.5 / scale);
             room.push(motion.follow.dead_zone() + (TYPING_DEAD - motion.follow.dead_zone()) * w);
             guard.push(motion.follow.guard() + (TYPING_GUARD - motion.follow.guard()) * w);
             scales.push(scale);
         }
         let sigma = CAMERA_SIGMA * motion.smoothing * motion.follow.sigma_scale() * RATE;
         let (point_x, point_y): (Vec<f64>, Vec<f64>) = followed.iter().map(|&(x, y, _)| (x, y)).unzip();
-        let cam_x = camera_axis(&point_x, &half, &seen, &room, &guard, &aim_x, sigma);
+        let cam_x = camera_axis(&point_x, &half_x, &seen_x, &room, &guard, &aim_x, sigma);
         let cam_y = camera_axis(&point_y, &half, &seen, &room, &guard, &aim_y, sigma);
         let camera = (0..frames).map(|i| (cam_x[i], cam_y[i], scales[i])).collect();
         let clicks = track
@@ -1957,6 +1979,7 @@ impl Motion {
             click: cursor_opts.click,
             press_shrink: cursor_opts.press_shrink,
             has_cursor: track.is_some_and(|t| !t.samples.is_empty()),
+            view,
         }
     }
 
@@ -2020,9 +2043,16 @@ impl Motion {
             return [0.0, 0.0, 1.0, 1.0];
         };
         let (cx, cy, scale) = (ax + (bx - ax) * frac, ay + (by - ay) * frac, asc + (bsc - asc) * frac);
-        let size = 1.0 / scale.max(1.0);
-        let half = size / 2.0;
-        [cx.clamp(half, 1.0 - half) - half, cy.clamp(half, 1.0 - half) - half, size, size]
+        self.window(cx, cy, scale)
+    }
+
+    /// Lo que se ve con la cámara en `(cx, cy)` y esa escala: x, y, ancho y alto (0–1). Con
+    /// «Llenar» el ancho es `view` veces el alto, para que tenga la proporción del cuadro.
+    fn window(&self, cx: f64, cy: f64, scale: f64) -> [f64; 4] {
+        let h = 1.0 / scale.max(1.0);
+        let w = self.view * h;
+        let (half_w, half_h) = (w / 2.0, h / 2.0);
+        [cx.clamp(half_w, 1.0 - half_w) - half_w, cy.clamp(half_h, 1.0 - half_h) - half_h, w, h]
     }
 
     /// El tamaño del cursor en `t` (1: normal; un poco menos al hacer clic si el
@@ -2053,11 +2083,12 @@ impl Motion {
         let Some(&(cx, cy, scale)) = self.camera.get(self.index(t)) else {
             return [0.0, 0.0, 1.0, 1.0];
         };
-        let size = 1.0 / scale.max(1.0);
-        let half = size / 2.0;
-        let x = cx.clamp(half, 1.0 - half) - half;
-        let y = cy.clamp(half, 1.0 - half) - half;
-        [x, y, size, size]
+        self.window(cx, cy, scale)
+    }
+
+    /// La parte del ancho del video que se ve sin zoom (1 salvo con «Llenar»).
+    pub fn view(&self) -> f64 {
+        self.view
     }
 
     /// Lo que sigue la cámara en `t`: x, y (0–1 del video) y cuánto es texto (0–1; con 0
@@ -2435,6 +2466,64 @@ mod tests {
         assert!(near(text.size, 1.0) && text.color == 0xffffff && text.boxed && text.bold && !text.caption);
         assert!(CursorOpts::default().hide_idle);
         assert_eq!(Project::default().camera, CameraStyle::Normal);
+    }
+
+    #[test]
+    fn los_proyectos_viejos_se_leen_ajustando_y_llenar_se_guarda() {
+        let old: Project = serde_json::from_str(r#"{ "export": { "aspect": "Vertical", "height": 720 } }"#).unwrap();
+        assert!(!old.export.fill && !old.export.filling());
+        let mut project = Project::default();
+        project.export.aspect = Aspect::Vertical;
+        project.export.fill = true;
+        assert!(project.export.filling());
+        let back: Project = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert!(back.export.fill);
+        // Con la proporción del original no hay nada que llenar.
+        project.export.aspect = Aspect::Source;
+        assert!(!project.export.filling());
+    }
+
+    #[test]
+    fn llenar_recorta_el_ancho_y_sigue_al_cursor_sin_zoom() {
+        // El cursor cruza el video de izquierda a derecha.
+        let samples = vec![Sample(0, 0.05, 0.5, false), Sample(3000, 0.05, 0.5, false), Sample(6000, 0.95, 0.5, false), Sample(9000, 0.95, 0.5, false)];
+        let track = Track { version: 1, region: [0, 0, 100, 100], samples, cursor_hidden: false, keys: Vec::new(), carets: Vec::new(), shapes: Vec::new() };
+        let project = Project::default();
+        // 16:9 en 9:16 sin margen: se ve (9/16)² del ancho.
+        let view = (9.0f64 / 16.0).powi(2);
+        let fill = Motion::with_view(&project, Some(&track), 9.0, view);
+        let fit = Motion::new(&project, Some(&track), 9.0);
+        for t in [0.0, 2.0, 4.5, 6.5, 8.9] {
+            let [x, y, w, h] = fill.crop(t);
+            assert!(near(w, view) && near(h, 1.0), "{t}: {w} × {h}");
+            assert!(x >= -1e-9 && x + w <= 1.0 + 1e-9 && y >= -1e-9 && y + h <= 1.0 + 1e-9);
+            // El recorte en píxeles de un 1920×1080 tiene la proporción 9:16 (sin deformar).
+            assert!(near(w * 1920.0 / (h * 1080.0), 9.0 / 16.0));
+            assert_eq!(fit.crop(t), [0.0, 0.0, 1.0, 1.0], "ajustar no cambia nada");
+        }
+        // Al principio mira la izquierda y al final la derecha.
+        let (start, end) = (fill.crop(0.5), fill.crop(8.5));
+        assert!(start[0] < 0.01, "{start:?}");
+        assert!(end[0] + end[2] > 0.99, "{end:?}");
+        // Y siempre deja el cursor adentro.
+        for t in [1.0, 4.0, 5.0, 5.5, 6.0] {
+            let [x, _, w, _] = fill.crop(t);
+            let (cx, _) = fill.cursor(t).unwrap();
+            assert!(cx >= x - 0.02 && cx <= x + w + 0.02, "{t}: cursor {cx:.2} fuera de {x:.2}..{:.2}", x + w);
+        }
+    }
+
+    #[test]
+    fn llenar_con_zoom_recorta_a_la_mitad_y_mantiene_la_proporcion() {
+        let project = Project { zooms: vec![Zoom { start: 1.0, end: 4.0, scale: 2.0, focus: Focus::At(0.5, 0.5), auto: false }], ..Default::default() };
+        let view = 0.3;
+        let motion = Motion::with_view(&project, None, 6.0, view);
+        let [x, y, w, h] = motion.crop(2.5);
+        assert!(near(w, view / 2.0) && near(h, 0.5), "{w} × {h}");
+        assert!(near(w / h, view));
+        assert!(near(x + w / 2.0, 0.5) && near(y + h / 2.0, 0.5));
+        // Sin zoom, el alto es el del video entero.
+        assert!(near(motion.crop(0.2)[3], 1.0));
     }
 
     #[test]

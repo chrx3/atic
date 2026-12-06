@@ -1572,7 +1572,13 @@ impl RecordingEditor {
             })
             .collect();
         let aspect = self.side_pick(pal, "editor-aspect", "", 3, &aspects, |a| self.project.export.aspect == a, |view, a| view.project.export.aspect = a, Some("export"), cx);
-        panel(vec![Self::page(pal, t("pill.editor.background"), back), Self::section(pal, t("pill.editor.side.frame"), frame), Self::section(pal, t("pill.editor.exportAspect"), vec![aspect])])
+        let mut aspect_rows = vec![aspect];
+        // Con otra proporción que la del original: el video entero o llenando el cuadro.
+        if self.project.export.aspect != Aspect::Source {
+            let fits: Vec<(bool, SharedString)> = vec![(false, t("pill.editor.exportFitFit").into()), (true, t("pill.editor.exportFitFill").into())];
+            aspect_rows.push(self.side_pick(pal, "editor-fit", "", 2, &fits, |f| self.project.export.fill == f, |view, f| view.project.export.fill = f, Some("export"), cx));
+        }
+        panel(vec![Self::page(pal, t("pill.editor.background"), back), Self::section(pal, t("pill.editor.side.frame"), frame), Self::section(pal, t("pill.editor.exportAspect"), aspect_rows)])
     }
 
     /// Las imágenes de fondo: una grilla con «Subir imagen», la imagen propia (si hay) y los fondos que
