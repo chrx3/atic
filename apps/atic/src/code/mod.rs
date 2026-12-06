@@ -3218,9 +3218,27 @@ impl CodeView {
         // El chat nuevo parte con un proveedor que tenga sesión y cuota, no
         // siempre con Claude (ver `config::default_provider`).
         self.apply_default_provider(cx);
+        self.apply_bypass_default(workspace);
         self.sync_draft(cx);
         self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    /// Con «Permisos sin preguntar por defecto» (Ajustes), lo que se prepara para una
+    /// conversación nueva parte en el modo que no pregunta: Claude en su modo del espacio y
+    /// cada agente ACP con modo conocido (Codex, Antigravity) en su borrador. Los demás
+    /// (OpenCode, Cursor, Grok) se marcan al abrir la sesión (`ensure_live`).
+    pub(super) fn apply_bypass_default(&mut self, workspace: u64) {
+        if !self.configs.bypass_by_default {
+            return;
+        }
+        self.configs.apply_bypass_default(workspace);
+        for (cli, draft) in self.acp_drafts.iter_mut() {
+            let offered: Vec<&str> = draft.modes.iter().map(|(id, _, _)| id.as_str()).collect();
+            if let Some(mode) = config::acp_bypass_mode(cli, &offered) {
+                Self::migrate_apply_acp_mode(draft, mode);
+            }
+        }
     }
 
     /// La sesión de `agy` según el llavero, con caché corta: leerlo en cada
@@ -4217,6 +4235,15 @@ impl CodeView {
         // Un agente ACP solo necesita la carpeta, cuál es y su sesión anterior.
         if let Some(cli) = chat.acp {
             let resume = chat.acp_session.clone();
+            // Una conversación nueva (no un subagente) parte sin preguntar si el usuario lo
+            // pidió; sin un modo así en el agente, Atic contesta «sí» a cada permiso.
+            if self.configs.bypass_by_default && chat.acp_session.is_none() && chat.delegation.is_none() {
+                let modes = if chat.acp_cfg.is_empty() { self.acp_drafts.get(cli).map(|d| &d.modes) } else { Some(&chat.acp_cfg.modes) };
+                let offered: Vec<&str> = modes.into_iter().flatten().map(|(id, _, _)| id.as_str()).collect();
+                if config::acp_bypass_mode(cli, &offered).is_none() {
+                    permissions::mark_allow_all(key);
+                }
+            }
             // Lo elegido (en la conversación o, antes del primer mensaje, en el borrador).
             // Al retomar una sesión manda lo que ella traía: el borrador del próximo chat la pisaba.
             let wanted = if !chat.acp_cfg.is_empty() {

@@ -470,12 +470,14 @@ pub fn capped_mode(requested: Option<&str>, parent: &str) -> String {
 }
 
 /// El modo de un agente ACP en términos de los de Claude, para usarlo de techo: solo el
-/// acceso total de Codex cuenta como no preguntar; lo que no se conoce pregunta.
+/// acceso total de Codex y el `auto` de Antigravity cuentan como no preguntar; lo que no se
+/// conoce pregunta.
 fn acp_mode_as_claude(cli: &str, mode: Option<&str>) -> &'static str {
     match (cli, mode) {
         ("codex", Some("full-access")) => "bypassPermissions",
         ("codex", Some("workspace-write")) => "acceptEdits",
-        ("agy", Some("accept-edits" | "auto")) => "acceptEdits",
+        ("agy", Some("auto")) => "bypassPermissions",
+        ("agy", Some("accept-edits")) => "acceptEdits",
         (_, Some("read-only" | "plan" | "ask")) => "plan",
         _ => "default",
     }
@@ -568,8 +570,8 @@ fn capped_acp_mode(cli: &str, wanted: Option<&str>, available: &[&str], ceiling:
     if cli == "agy" {
         if rank == 3 {
             // Igual que Codex: con un padre que no pregunta (o cuando el orquestador decide),
-            // sin modo explícito queda en `auto` en vez del borrador (`default` o `plan`).
-            return Some(wanted.unwrap_or("auto").to_string());
+            // sin modo explícito (o con el `default` que deja el borrador) queda en `auto`.
+            return Some(wanted.filter(|mode| *mode != "default").unwrap_or("auto").to_string());
         }
         if (1..=2).contains(&rank) {
             let agy_rank = |mode: &str| match mode {
@@ -4028,7 +4030,7 @@ mod tests {
         assert_eq!(acp_mode_as_claude("opencode", Some("build")), "default");
         assert_eq!(acp_mode_as_claude("opencode", Some("full-access")), "default");
         assert_eq!(acp_mode_as_claude("opencode", Some("plan")), "plan");
-        assert_eq!(acp_mode_as_claude("agy", Some("auto")), "acceptEdits");
+        assert_eq!(acp_mode_as_claude("agy", Some("auto")), "bypassPermissions");
         assert_eq!(acp_mode_as_claude("agy", Some("accept-edits")), "acceptEdits");
         assert_eq!(acp_mode_as_claude("agy", Some("default")), "default");
     }
@@ -4046,6 +4048,9 @@ mod tests {
         assert_eq!(agy(Some("auto"), "plan").as_deref(), Some("plan"));
         assert_eq!(agy(Some("auto"), "bypassPermissions").as_deref(), Some("auto"));
         assert_eq!(agy(None, "bypassPermissions").as_deref(), Some("auto"));
+        // El `default` del borrador no deja a un hijo de un padre que no pregunta pidiendo permisos.
+        assert_eq!(agy(Some("default"), "bypassPermissions").as_deref(), Some("auto"));
+        assert_eq!(agy(Some("accept-edits"), "bypassPermissions").as_deref(), Some("accept-edits"));
     }
 
     #[test]

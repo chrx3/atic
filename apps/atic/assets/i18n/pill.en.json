@@ -1288,6 +1288,8 @@
  "pill.code.settingsFlat.show": "Show",
  "pill.code.settingsM3.accent": "Accent color",
  "pill.code.settingsM3.autonomyWarn": "Autonomous, without asking: the agent edits and runs without telling you. Only in trusted projects, with everything in git.",
+ "pill.code.settingsM3.bypassByDefault": "New chats start without asking permission",
+ "pill.code.settingsM3.bypassByDefaultDesc": "Every new chat, with any agent (Claude, Codex, OpenCode, Cursor, Grok, Antigravity), starts without asking you for permission. You can change the mode in any chat at any time. Only for trusted projects, with everything in git",
  "pill.code.settingsM3.statusChips": "Row under the text box",
  "pill.code.settingsM3.chipAgents": "Agents",
  "pill.code.settingsM3.chipRemote": "Remote Control",

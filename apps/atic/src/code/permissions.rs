@@ -32,6 +32,15 @@ pub(super) fn allows_all(key: &str) -> bool {
     allows_all_list().iter().any(|allowed| allowed == key)
 }
 
+/// Pone `key` en «Permitir todo» sin tocar la sesión: lo usa una conversación nueva que parte
+/// sin preguntar (`Configs::bypass_by_default`) antes de abrirse.
+pub(super) fn mark_allow_all(key: &str) {
+    let mut list = allows_all_list();
+    if !list.iter().any(|allowed| allowed == key) {
+        list.push(key.to_string());
+    }
+}
+
 /// Saca de «Permitir todo» a `key` (o a todas) y devuelve las que estaban.
 fn take_allows_all(key: Option<&str>) -> Vec<String> {
     let mut list = allows_all_list();
