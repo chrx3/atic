@@ -724,6 +724,10 @@ pub struct Configs {
     /// solos; apagado, los permisos de un subagente son del usuario.
     #[serde(default)]
     pub orchestrator_decides: bool,
+    /// Las conversaciones nuevas, de cualquier proveedor, parten sin pedir permisos. Opt-in:
+    /// apagado, cada una parte con el modo que el usuario dejó elegido.
+    #[serde(default)]
+    pub bypass_by_default: bool,
     /// El agente de la última conversación que se empezó (`claude` o el CLI de uno ACP): una
     /// nueva parte con él, y no siempre con Claude.
     #[serde(default)]
@@ -752,6 +756,18 @@ pub struct Configs {
     /// para retomarla con la misma. Con tope (`SESSION_ACCOUNTS_CAP`).
     #[serde(default)]
     pub session_accounts: HashMap<String, String>,
+}
+
+/// El modo de un agente ACP que no pregunta nada, si Atic lo conoce y el agente lo ofrece:
+/// el acceso total de Codex y el `auto` de Antigravity. OpenCode, Cursor y Grok no tienen un
+/// modo así: para ellos Atic contesta «sí» a cada permiso (`permissions::allow_all`).
+pub fn acp_bypass_mode(cli: &str, offered: &[&str]) -> Option<&'static str> {
+    let mode = match cli {
+        "codex" => "full-access",
+        "agy" => "auto",
+        _ => return None,
+    };
+    offered.contains(&mode).then_some(mode)
 }
 
 /// Subagentes trabajando a la vez por conversación, mientras el usuario no elija otro tope.
@@ -1249,6 +1265,16 @@ impl Configs {
         }
     }
 
+    /// Una conversación nueva de Claude parte sin preguntar si el usuario lo pidió
+    /// (`bypass_by_default`). Cambiar el modo después sigue valiendo.
+    pub fn apply_bypass_default(&mut self, workspace: u64) {
+        let mut config = self.get(workspace);
+        if self.bypass_by_default && config.permission_mode != "bypassPermissions" {
+            config.permission_mode = "bypassPermissions".into();
+            self.set(workspace, config);
+        }
+    }
+
     /// Guarda lo elegido en un agente ACP (su `wanted`).
     pub fn set_acp_choices(&mut self, cli: &str, wanted: Value) {
         if self.acp_choices.get(cli) != Some(&wanted) {
@@ -1357,6 +1383,25 @@ mod tests {
         assert!(configs.conv_overridden(1));
         assert!(!configs.conv_overridden(2));
         assert_eq!(configs.get(2).auto_compact_tokens, 0);
+    }
+
+    #[test]
+    fn bypass_por_defecto_es_opt_in_y_cubre_a_todos_los_proveedores() {
+        let mut configs = Configs::default();
+        assert!(!configs.bypass_by_default);
+        configs.apply_bypass_default(1);
+        assert_eq!(configs.get(1).permission_mode, "default");
+        configs.bypass_by_default = true;
+        configs.apply_bypass_default(1);
+        assert_eq!(configs.get(1).permission_mode, "bypassPermissions");
+        let old: Configs = serde_json::from_str(r#"{ "by_workspace": {} }"#).unwrap();
+        assert!(!old.bypass_by_default);
+        assert_eq!(acp_bypass_mode("codex", &["read-only", "full-access"]), Some("full-access"));
+        assert_eq!(acp_bypass_mode("agy", &["default", "accept-edits", "auto"]), Some("auto"));
+        assert_eq!(acp_bypass_mode("agy", &["default"]), None);
+        for cli in ["opencode", "cursor", "grok"] {
+            assert_eq!(acp_bypass_mode(cli, &["build", "plan", "full-access", "auto"]), None);
+        }
     }
 
     #[test]

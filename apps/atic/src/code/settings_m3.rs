@@ -425,6 +425,16 @@ impl CodeView {
             .into_any_element()
     }
 
+    /// «Permisos sin preguntar por defecto»: las conversaciones nuevas parten sin pedir permisos.
+    pub(super) fn set_bypass_by_default(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.configs.bypass_by_default = on;
+        self.configs.save();
+        if let Some(workspace) = self.config_workspace() {
+            self.apply_bypass_default(workspace);
+        }
+        cx.notify();
+    }
+
     /// «El orquestador decide por sus subagentes»: lo cambian el interruptor y el aviso de
     /// las tarjetas de permiso de subagentes (`permissions.rs`).
     pub(super) fn set_orchestrator_decides(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -990,6 +1000,12 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_config(|c| set(c, on), cx));
             })
         };
+        let bypass_default = {
+            let view = view.clone();
+            gpui_m3::Switch::new("bypass-by-default-switch", self.configs.bypass_by_default).on_toggle(move |on, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_bypass_by_default(on, cx));
+            })
+        };
         let group = ListGroup::new()
             .title(tf("pill.code.settingsM3.projectDefaultsFor", &[("name", &name)]))
             .custom_row(stacked(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")), models))
@@ -997,6 +1013,7 @@ impl CodeView {
                 gpui_m3::SettingRow::new("default-mode-row", tr("pill.code.settingsFlat.permissions")).description(tr("pill.code.settingsSearch.permissionsDesc")),
                 modes,
             ))
+            .custom_row(gpui_m3::SettingRow::new("bypass-by-default-row", tr("pill.code.settingsM3.bypassByDefault")).description(tr("pill.code.settingsM3.bypassByDefaultDesc")).control(bypass_default))
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("default-effort-row", tr("pill.code.settingsSearch.effort")).description(tr("pill.code.settingsSearch.effortDesc")),
                 efforts,

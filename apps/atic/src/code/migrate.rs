@@ -758,7 +758,8 @@ fn origin_as_claude(origin_mode: Option<&str>, origin_allows_all: bool) -> &'sta
         Some("acceptEdits") => "acceptEdits",
         Some("full-access") => "bypassPermissions",
         Some("workspace-write") => "acceptEdits",
-        Some("accept-edits") | Some("auto") => "acceptEdits",
+        Some("auto") => "bypassPermissions",
+        Some("accept-edits") => "acceptEdits",
         Some("read-only") | Some("ask") => "plan",
         _ => "default",
     }

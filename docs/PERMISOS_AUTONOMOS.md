@@ -52,6 +52,20 @@ La UI muestra una advertencia corta al elegir Autónomo: en Ajustes
 (`project_defaults_m3` y `project_defaults_flat`) y el menú de permisos ya
 pedía confirmación para «Omitir permisos» en Expressive.
 
+### 2b. «Conversaciones nuevas sin pedir permisos» (opt-in)
+
+`Configs::bypass_by_default` (`code-claude.json`, apagado de fábrica), en Ajustes →
+valores del proyecto, junto a Permisos. Con él, al abrir una conversación nueva:
+
+- Claude: `bypassPermissions` (`Configs::apply_bypass_default`).
+- Codex: `full-access`; Antigravity (`agy`): `auto` (`config::acp_bypass_mode`).
+- OpenCode, Cursor, Grok: no tienen un modo así; Atic contesta «sí» a cada permiso
+  (`permissions::mark_allow_all`, el mismo mecanismo de «Permitir todo»).
+
+No afecta a subagentes (los rige el techo del padre) ni a sesiones retomadas; el
+modo se puede cambiar a mano en cada conversación. `agy` `auto` cuenta como
+`bypassPermissions` al delegar y migrar.
+
 ### 3. Seguridad que no se toca
 
 - El techo de permisos de un hijo no puede superar al de su padre

@@ -1288,6 +1288,8 @@
  "pill.code.settingsFlat.show": "Mostrar",
  "pill.code.settingsM3.accent": "Color de acento",
  "pill.code.settingsM3.autonomyWarn": "Autónomo, sin preguntar: el agente edita y ejecuta sin avisarte. Solo en proyectos de confianza, con todo en git.",
+ "pill.code.settingsM3.bypassByDefault": "Conversaciones nuevas sin pedir permisos",
+ "pill.code.settingsM3.bypassByDefaultDesc": "Todas las conversaciones nuevas, con cualquier agente (Claude, Codex, OpenCode, Cursor, Grok, Antigravity), parten sin pedirte permisos. Puedes cambiar el modo en una conversación cuando quieras. Solo en proyectos de confianza, con todo en git",
  "pill.code.settingsM3.statusChips": "Fila bajo la caja de texto",
  "pill.code.settingsM3.chipAgents": "Agentes",
  "pill.code.settingsM3.chipRemote": "Remote Control",
