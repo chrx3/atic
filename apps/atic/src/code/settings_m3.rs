@@ -9,8 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{div, prelude::*, px, svg, AnyElement, ClickEvent, Context, FontWeight, SharedString, Window};
 use gpui_m3::{
-    Button, ButtonSize, ColorSwatches, Dialog, HsvPicker, IconButton, ListGroup, LoadingIndicator, NavItem, Segment, SegmentedButtons, SelectCard, Shape,
-    ShapeName, Tone,
+    Button, ButtonSize, ColorSwatches, Dialog, HsvPicker, IconButton, ListGroup, NavItem, Segment, SegmentedButtons, SelectCard, Tone,
 };
 use serde_json::{json, Value};
 
