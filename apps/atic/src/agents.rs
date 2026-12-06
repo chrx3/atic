@@ -1876,6 +1876,9 @@ impl AgentsPanel {
                     let waiting = crate::agent_prompts::waiting();
                     panel.inbox.sync_prompts(&waiting, now_secs());
                     panel.inbox.sync_phone(&crate::phone::alerts(), now_secs());
+                    if let Some(result) = crate::phone::take_send_result() {
+                        panel.notice = Some(result.into());
+                    }
                     // Una versión nueva de Atic también avisa en la bandeja.
                     panel.inbox.sync_update(crate::updater::available().map(|u| u.version).as_deref(), now_secs());
                     crate::phone::set_agents(&sessions, &waiting, &links);

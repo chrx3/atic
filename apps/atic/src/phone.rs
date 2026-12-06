@@ -601,30 +601,58 @@ pub fn send_file(path: PathBuf) -> bool {
     };
     rt.spawn(async move {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        for device in devices {
-            let result = desktop.send_file(&device, &path, mime_of(&path).to_string(), FileKind::File, None).await;
-            let (title, body) = match &result {
-                Ok(()) => {
-                    remember_sent(&path);
-                    (crate::i18n::t("pill.phone.sentToPhone"), name.clone())
-                }
-                Err(error) => {
-                    // Que el celular no lo acepte, que pese demasiado o que nadie conteste
-                    // no es una falla del canal: el motivo va en el aviso y no se mandó nada.
-                    match error.downcast_ref::<atic_sync::SendRefused>() {
-                        Some(refused) => tracing::info!(equipo = %device, %refused, "celular: no recibió el archivo"),
-                        None => tracing::warn!(%error, "celular: no se pudo mandar el archivo"),
+        // Todos a la vez: un celular que no contesta no atrasa a los demás.
+        let attempts = devices.into_iter().map(|device| {
+            let desktop = desktop.clone();
+            let path = path.clone();
+            let name = name.clone();
+            async move {
+                let result = desktop.send_file(&device, &path, mime_of(&path).to_string(), FileKind::File, None).await;
+                let (title, body) = match &result {
+                    Ok(()) => {
+                        remember_sent(&path);
+                        (crate::i18n::t("pill.phone.sentToPhone"), name)
                     }
-                    (crate::i18n::t("pill.phone.sendFailed"), format!("{name}: {error}"))
-                }
-            };
-            #[cfg(any(windows, target_os = "macos"))]
-            crate::platform::tray_icon::notify(title, &body, false, None);
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let _ = (title, body);
-        }
+                    Err(error) => {
+                        // Que el celular no lo acepte, que pese demasiado o que nadie conteste
+                        // no es una falla del canal: el motivo va en el aviso y no se mandó nada.
+                        match error.downcast_ref::<atic_sync::SendRefused>() {
+                            Some(refused) => tracing::info!(equipo = %device, %refused, "celular: no recibió el archivo"),
+                            None => tracing::warn!(%error, "celular: no se pudo mandar el archivo"),
+                        }
+                        (crate::i18n::t("pill.phone.sendFailed"), format!("{name}: {error}"))
+                    }
+                };
+                #[cfg(any(windows, target_os = "macos"))]
+                crate::platform::tray_icon::notify(title, &body, false, None);
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let _ = (title, body);
+                result.map_err(|error| error.to_string())
+            }
+        });
+        let outcome = send_outcome(futures::future::join_all(attempts).await);
+        *SEND_RESULT.lock_or_recover() = Some(match outcome {
+            Ok(()) => crate::i18n::t("pill.phone.sentToPhone").to_string(),
+            Err(error) => format!("{}: {error}", crate::i18n::t("pill.phone.sendFailed")),
+        });
     });
     true
+}
+
+/// Cómo terminó el último envío, para que el panel reemplace «Enviando…» (`take_send_result`).
+static SEND_RESULT: Mutex<Option<String>> = Mutex::new(None);
+
+/// El aviso del último envío terminado, una sola vez.
+pub fn take_send_result() -> Option<String> {
+    SEND_RESULT.lock_or_recover().take()
+}
+
+/// Un envío vale si llegó a al menos un celular; si no, el primer error.
+fn send_outcome(results: Vec<Result<(), String>>) -> Result<(), String> {
+    if results.iter().any(Result::is_ok) {
+        return Ok(());
+    }
+    Err(results.into_iter().find_map(Result::err).unwrap_or_default())
 }
 
 /// El tipo del archivo por su extensión, para que el celular sepa con qué abrirlo.
@@ -2582,6 +2610,12 @@ pub fn qr_image(ticket: &str) -> Option<Arc<gpui::RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_envio_vale_si_llego_a_algun_celular() {
+        assert_eq!(send_outcome(vec![Err("sin respuesta".into()), Ok(())]), Ok(()));
+        assert_eq!(send_outcome(vec![Err("uno".into()), Err("dos".into())]), Err("uno".to_string()));
+    }
 
     #[test]
     fn el_icono_de_una_app_solo_se_guarda_con_un_paquete_valido() {
