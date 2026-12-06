@@ -911,11 +911,38 @@ impl RecordingEditor {
         // No duplica ni apila: si cae dentro de otro zoom empieza donde ese termina.
         match self.project.add_zoom(at, NEW_LEN, self.duration) {
             Some(i) => {
+                // Sin registro del mouse (un video externo) no hay cursor que seguir: el foco
+                // queda al centro y se puede arrastrar de inmediato.
+                if self.track.is_none() {
+                    if let Some(zoom) = self.project.zooms.get_mut(i) {
+                        zoom.focus = Focus::At(0.5, 0.5);
+                    }
+                }
                 self.changed(cx);
                 self.born = Some((Item::Zoom(i), Instant::now()));
                 self.select(Some(Item::Zoom(i)), window, cx);
             }
             None => self.say(t("pill.editor.noRoom"), false, cx),
+        }
+    }
+
+    /// Duplica el zoom elegido justo a continuación.
+    fn duplicate_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Item::Zoom(index)) = self.selected else { return };
+        match self.project.duplicate_zoom(index, self.duration) {
+            Some(i) => {
+                self.changed(cx);
+                self.born = Some((Item::Zoom(i), Instant::now()));
+                self.select(Some(Item::Zoom(i)), window, cx);
+            }
+            None => self.say(t("pill.editor.noRoom"), false, cx),
+        }
+    }
+
+    /// Lleva el cabezal al zoom o corte anterior o siguiente.
+    fn jump_marker(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(at) = self.project.neighbor_marker(self.now(), forward) {
+            self.seek(at, cx);
         }
     }
 
@@ -1470,6 +1497,7 @@ impl RecordingEditor {
                 "z" => self.undo(window, cx),
                 "y" => self.redo(window, cx),
                 "e" => self.open_export(cx),
+                "d" => self.duplicate_zoom(window, cx),
                 // El resto con ⌘ no es del editor.
                 _ => return,
             }
@@ -1488,6 +1516,8 @@ impl RecordingEditor {
             "v" => self.add_speed(window, cx),
             "b" => self.add_blur(window, cx),
             "a" => self.autofocus(window, cx),
+            "[" => self.jump_marker(false, cx),
+            "]" => self.jump_marker(true, cx),
             // La línea de tiempo: acercar, alejar y ajustar todo.
             "=" | "+" => self.zoom_step(timeline::ZOOM_STEP, cx),
             "-" => self.zoom_step(1.0 / timeline::ZOOM_STEP, cx),

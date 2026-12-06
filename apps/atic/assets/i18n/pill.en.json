@@ -3780,6 +3780,8 @@
  "pill.editor.hintText": "to add text",
  "pill.editor.hintZoom": "to zoom in from the playhead",
  "pill.editor.keys.auto": "Auto zoom",
+ "pill.editor.keys.jump": "Jump to the previous or next zoom or cut",
+ "pill.editor.keys.duplicate": "Duplicate the zoom",
  "pill.editor.keys.blur": "Blur an area",
  "pill.editor.keys.cut": "Cut a stretch",
  "pill.editor.keys.delete": "Delete the selection",

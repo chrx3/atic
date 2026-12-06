@@ -25,6 +25,9 @@ pub struct Decor {
     /// Desenfoque de movimiento: cuánto se corrió la vista en este cuadro (partes de
     /// su ancho y alto) y cuánto cambió el zoom (ancho de antes sobre el de ahora).
     pub blur: Option<(f64, f64, f64)>,
+    /// Desde dónde se abre o cierra el zoom del desenfoque (0–1 de la vista, desde arriba a la
+    /// izquierda). `(0.5, 0.5)`: el centro.
+    pub blur_focus: (f64, f64),
     /// Zonas tapadas (datos sensibles) visibles en este cuadro.
     pub redactions: Vec<Redaction>,
 }
@@ -39,6 +42,7 @@ impl Default for Decor {
             texts: Vec::new(),
             ripples: Vec::new(),
             blur: None,
+            blur_focus: (0.5, 0.5),
             redactions: Vec::new(),
         }
     }
@@ -319,6 +323,12 @@ pub(crate) fn normalized(value: f64, lo: f64, hi: f64, default: f64) -> f64 {
     }
 }
 
+/// 0 bajo `e0`, 1 sobre `e1` y suave entre los dos.
+pub(crate) fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Los filtros del desenfoque de movimiento de un cuadro.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BlurPlan {
@@ -339,12 +349,15 @@ pub(crate) fn blur_plan(amount: f64, (content_w, content_h): (f64, f64), (dx, dy
     let (mx, my) = (dx * content_w, dy * content_h);
     // Medido como en 1080p: en 4K el mismo movimiento lleva el doble de píxeles.
     let k = (content_h / 1080.0).max(0.5);
-    // Una fracción del recorrido de un cuadro (un obturador corto) y con tope:
-    // más se ve como un video borroso, no como movimiento.
-    let pan = ((mx * mx + my * my).sqrt() * 0.2 * amount).min(7.0 * k * amount);
-    let zoom = ((1.0 - ratio).abs() * content_w * 0.08 * amount).min(3.0 * k * amount);
-    let pan = (pan >= 1.5 * k).then(|| (pan, (-my).atan2(mx)));
-    let zoom = (zoom >= 1.0 * k).then_some(zoom);
+    // El desenfoque es simétrico, así que el radio es la mitad del recorrido del obturador
+    // (`dx`, `dy` ya vienen medidos en ese intervalo); con tope: más se ve como un video
+    // borroso, no como movimiento. Entra y sale con un `smoothstep` para que no titile.
+    let travel = (mx * mx + my * my).sqrt();
+    let pan = (travel * 0.5 * amount).min(16.0 * k * amount) * smoothstep(0.5 * k, 2.0 * k, travel * 0.5 * amount);
+    let zoom_raw = (1.0 - ratio).abs() * content_w * 0.08 * amount;
+    let zoom = zoom_raw.min(3.0 * k * amount) * smoothstep(0.5 * k, 2.0 * k, zoom_raw);
+    let pan = (pan > 0.05).then(|| (pan, (-my).atan2(mx)));
+    let zoom = (zoom > 0.05).then_some(zoom);
     (pan.is_some() || zoom.is_some()).then_some(BlurPlan { pan, zoom })
 }
 

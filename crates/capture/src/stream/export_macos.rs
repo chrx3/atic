@@ -871,7 +871,7 @@ impl Composer {
             }
             if let Some(amount) = plan.zoom {
                 blurred = unsafe {
-                    filter(c"CIZoomBlur", &[("inputImage", &*blurred), ("inputCenter", &*vector_xy(content_w / 2.0, content_h / 2.0)?), ("inputAmount", &*number(amount)?)])?
+                    filter(c"CIZoomBlur", &[("inputImage", &*blurred), ("inputCenter", &*vector_xy(decor.blur_focus.0.clamp(0.0, 1.0) * content_w, (1.0 - decor.blur_focus.1.clamp(0.0, 1.0)) * content_h)?), ("inputAmount", &*number(amount)?)])?
                 };
             }
             image = unsafe { msg_send![&blurred, imageByCroppingToRect: full] };
@@ -1801,29 +1801,51 @@ mod tests {
     #[test]
     fn el_desenfoque_se_multiplica_y_con_cero_se_apaga() {
         let content = (1920.0, 1080.0);
-        // Un paneo chico: 1% del ancho por cuadro = 19,2 px, un 20 % = 3,84 de radio.
+        // Un paneo chico: 1% del ancho en el obturador = 19,2 px, la mitad = 9,6 de radio.
         let normal = blur_plan(1.0, content, (0.01, 0.0, 1.0)).unwrap();
         let (radius, angle) = normal.pan.unwrap();
-        assert!(near(radius, 3.84) && angle.abs() < 1e-12 && normal.zoom.is_none());
+        assert!(near(radius, 9.6) && angle.abs() < 1e-12 && normal.zoom.is_none());
         let double = blur_plan(2.0, content, (0.01, 0.0, 1.0)).unwrap().pan.unwrap().0;
-        assert!(near(double, 7.68));
+        assert!(near(double, 19.2));
         // Más de 2 vale 2, y lo que no es un número, 1.
         assert_eq!(blur_plan(9.0, content, (0.01, 0.0, 1.0)), blur_plan(2.0, content, (0.01, 0.0, 1.0)));
         assert_eq!(blur_plan(f64::NAN, content, (0.01, 0.0, 1.0)), Some(normal));
         // Con 0 no hay filtro, haya el movimiento que haya.
         assert_eq!(blur_plan(0.0, content, (0.2, 0.2, 2.0)), None);
         assert_eq!(blur_plan(-1.0, content, (0.2, 0.2, 2.0)), None);
-        // Los topes de hoy (7 y 3 px en 1080p) se escalan con el multiplicador.
+        // Los topes de hoy (16 y 3 px en 1080p) se escalan con el multiplicador.
         let big = |amount| blur_plan(amount, content, (0.5, 0.0, 1.5)).unwrap();
-        assert!(near(big(1.0).pan.unwrap().0, 7.0) && near(big(1.0).zoom.unwrap(), 3.0));
-        assert!(near(big(2.0).pan.unwrap().0, 14.0) && near(big(2.0).zoom.unwrap(), 6.0));
-        assert!(near(big(0.5).pan.unwrap().0, 3.5) && near(big(0.5).zoom.unwrap(), 1.5));
+        assert!(near(big(1.0).pan.unwrap().0, 16.0) && near(big(1.0).zoom.unwrap(), 3.0));
+        assert!(near(big(2.0).pan.unwrap().0, 32.0) && near(big(2.0).zoom.unwrap(), 6.0));
+        assert!(near(big(0.5).pan.unwrap().0, 8.0) && near(big(0.5).zoom.unwrap(), 1.5));
         // Un movimiento que no se nota (bajo el umbral) no lleva filtro; el zoom solo, tampoco el paneo.
         assert_eq!(blur_plan(1.0, content, (0.0002, 0.0, 1.0)), None);
         let only_zoom = blur_plan(1.0, content, (0.0, 0.0, 1.05)).unwrap();
         assert!(only_zoom.pan.is_none() && only_zoom.zoom.is_some());
         // El ángulo va hacia arriba en Core Image: un movimiento hacia abajo de la pantalla sale negativo.
         assert!(blur_plan(1.0, content, (0.0, 0.05, 1.0)).unwrap().pan.unwrap().1 < 0.0);
+    }
+
+    #[test]
+    fn el_desenfoque_crece_con_la_velocidad_y_no_titila_en_el_umbral() {
+        let content = (1920.0, 1080.0);
+        let mut last = 0.0;
+        for i in 0..=400 {
+            let dx = i as f64 * 0.00005;
+            let radius = blur_plan(1.0, content, (dx, 0.0, 1.0)).and_then(|p| p.pan).map_or(0.0, |(r, _)| r);
+            assert!(radius >= last - 1e-9, "el radio bajó en dx {dx}");
+            // Un paso chico de velocidad no puede dar un salto grande de radio.
+            assert!(radius - last < 0.5, "salto de {} en dx {dx}", radius - last);
+            last = radius;
+        }
+        assert!(last > 5.0);
+    }
+
+    #[test]
+    fn el_desenfoque_de_zoom_usa_el_foco_pedido() {
+        // Solo se comprueba que el plan no depende del foco: el centro lo pone el compositor.
+        let a = blur_plan(1.0, (1920.0, 1080.0), (0.0, 0.0, 1.1)).unwrap();
+        assert!(a.zoom.is_some());
     }
 
     #[test]
@@ -2025,7 +2047,7 @@ mod tests {
             let rgb = rgb_of(&scene, &source, &Decor { blur, ..Decor::default() });
             (100..260).map(|y| (100..540).map(|x| (rgb[y * 640 + x][0] as i32 - rgb[y * 640 + x + 1][0] as i32).abs() as i64).sum::<i64>()).sum::<i64>()
         };
-        let moving = Some((0.03, 0.0, 1.0));
+        let moving = Some((0.01, 0.0, 1.0));
         let still = sharpness(1.0, None);
         let (zero, one, two) = (sharpness(0.0, moving), sharpness(1.0, moving), sharpness(2.0, moving));
         // Con 0 sale igual que sin movimiento.

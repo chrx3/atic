@@ -127,6 +127,8 @@ impl SceneInputs<'_> {
         };
         let click = self.project.cursor.click != ClickKind::None;
         let blur = self.project.motion.clamped().blur > 0.0;
+        let fps = self.project.export.fps as f64;
+        let rate = self.project.speed_at(src);
         cap::Decor {
             crop: motion.crop(src),
             cursor,
@@ -134,7 +136,8 @@ impl SceneInputs<'_> {
             cursor_alpha,
             texts: project.text_alpha(src),
             ripples: if click { motion.ripples(src) } else { Vec::new() },
-            blur: blur.then(|| motion.camera_motion(src)),
+            blur: blur.then(|| motion.camera_motion(src, fps, rate)),
+            blur_focus: if blur { motion.camera_zoom_focus(src, fps, rate) } else { (0.5, 0.5) },
             redactions: project
                 .blurs_at(src)
                 .into_iter()
