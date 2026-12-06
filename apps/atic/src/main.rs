@@ -370,6 +370,8 @@ pub(crate) enum NotchTool {
     Reuniones,
     /// El Pomodoro completo (`pomodoro_panel.rs`).
     Pomodoro,
+    /// Archivos arrastrados o soltados sobre el notch (`drop_tools::DropPanel`).
+    Drop,
 }
 
 /// La gota en camino hacia el notch o de vuelta a su lugar.
@@ -448,7 +450,7 @@ const GLANCE_AFTER: Duration = Duration::from_secs(6);
 /// un cursor rápido recorre menos que esto antes de llegar.
 const CALM_DISTANCE: f32 = 160.0;
 /// Cuánto se estira, al arrastrar un archivo, lo que recibe el soltado alrededor de la pill.
-const DROP_MARGIN: f32 = 12.0;
+const DROP_MARGIN: f32 = 20.0;
 /// "Aplastón" al acoplarse: el grosor baja a 86 % al 38 % del tramo.
 const SEAT_MS: f32 = 125.0;
 const SEAT_DEPTH: f32 = 0.14;
@@ -960,6 +962,8 @@ struct Pill {
     system: Entity<system::SystemPanel>,
     /// El editor de los niveles de la pill (`customize.rs`).
     customize: Entity<customize::CustomizePanel>,
+    /// Archivos sobre el notch: invitación a soltar y opciones (`drop_tools.rs`).
+    drop_panel: Entity<drop_tools::DropPanel>,
     /// Lo que suena (`media.rs`) y su panel.
     media: media::Media,
     media_panel: Entity<media::MediaPanel>,
@@ -1416,6 +1420,7 @@ impl Pill {
         let media_panel = cx.new(|cx| media::MediaPanel::new(media.clone(), backend.clone(), cx));
         let system = cx.new(|cx| system::SystemPanel::new(privacy.clone(), backend, cx));
         let customize = cx.new(customize::CustomizePanel::new);
+        let drop_panel = cx.new(drop_tools::DropPanel::new);
         let studio = meetings::studio(cx);
         let meetings_notch = cx.new(|cx| meetings::MeetingsNotch::new(studio.clone(), cx));
         let subscriptions = vec![
@@ -1440,6 +1445,9 @@ impl Pill {
                     pill.rec_clock = clock;
                     cx.notify();
                 }
+            }),
+            cx.subscribe(&drop_panel, |pill, _, event: &drop_tools::DropPanelEvent, cx| match event {
+                drop_tools::DropPanelEvent::Close => pill.close_panel(true, cx),
             }),
             cx.subscribe(&customize, |pill, _, event: &customize::CustomizeEvent, cx| match event {
                 customize::CustomizeEvent::Close => pill.close_panel(true, cx),
@@ -1660,6 +1668,7 @@ impl Pill {
             agents,
             system,
             customize,
+            drop_panel,
             media,
             media_panel,
             privacy,
@@ -2155,6 +2164,7 @@ impl Pill {
     fn tool_view(&self, tool: NotchTool, cx: &mut Context<Self>) -> gpui::AnyElement {
         match tool {
             NotchTool::Pomodoro => self.pomodoro_panel(cx),
+            NotchTool::Drop => self.drop_panel.clone().into_any_element(),
             NotchTool::Clipboard => self.panel.clone().into_any_element(),
             NotchTool::Textos => self.snippets.clone().into_any_element(),
             NotchTool::Apps => self.launcher.clone().into_any_element(),
@@ -2816,7 +2826,20 @@ impl Pill {
             (None, PillShape::Tab { rect, .. }) => rect,
             (None, PillShape::Disc { center }) => Rect::centered(center, DISC_R * 2.0, DISC_R * 2.0),
         };
-        let glow = gpui_m3::Theme::of(cx).primary.opacity(0.2);
+        let pill = cx.entity().downgrade();
+        let ear = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                // Los archivos se fueron sin soltarse: el notch vuelve a su lugar.
+                window.on_mouse_event(move |event: &gpui::FileDropEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && matches!(event, gpui::FileDropEvent::Exited) {
+                        let _ = pill.update(cx, |pill, cx| pill.drop_leave(window, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         Some(
             div()
                 .id("pill-drop-zone")
@@ -2826,17 +2849,64 @@ impl Pill {
                 .w(px(rect.w + DROP_MARGIN * 2.0))
                 .h(px(rect.h + DROP_MARGIN * 2.0))
                 .rounded(px(24.))
-                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(glow))
-                .on_drop(cx.listener(|pill, paths: &gpui::ExternalPaths, _, cx| {
-                    let agents = pill.agents.downgrade();
-                    let attach: drop_tools::AttachFn = std::rc::Rc::new(move |files, cx| {
-                        let _ = agents.update(cx, |panel, cx| panel.chat_attach(files, cx));
-                    });
-                    let files = paths.paths().to_vec();
-                    cx.defer(move |cx| drop_tools::open(files, attach, cx));
+                .on_drag_move::<gpui::ExternalPaths>(cx.listener(|pill, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, window, cx| {
+                    if event.bounds.contains(&event.event.position) {
+                        let count = event.drag(cx).paths().len();
+                        pill.drop_hover(count, window, cx);
+                    }
                 }))
+                .on_drop(cx.listener(|pill, paths: &gpui::ExternalPaths, window, cx| {
+                    pill.drop_files(paths.paths().to_vec(), window, cx);
+                }))
+                .child(ear)
                 .into_any_element(),
         )
+    }
+
+    /// Archivos arrastrados sobre la pill: el notch se abre con «suelta aquí». Solo si no hay
+    /// otra herramienta abierta (esa recibe el archivo cuando se suelta).
+    fn drop_hover(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.home, Home::Docked { .. }) {
+            return;
+        }
+        if self.panel_open && self.notch_tool == NotchTool::Drop {
+            if self.drop_panel.read(cx).is_hover() {
+                self.drop_panel.update(cx, |panel, cx| panel.show_hover(count, cx));
+            }
+            return;
+        }
+        if self.panel_open {
+            return;
+        }
+        self.drop_panel.update(cx, |panel, cx| panel.show_hover(count, cx));
+        self.open_notch(NotchTool::Drop, window, cx);
+    }
+
+    /// Los archivos salieron sin soltarse: cierra la invitación.
+    fn drop_leave(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel_open && self.notch_tool == NotchTool::Drop && self.drop_panel.read(cx).is_hover() {
+            self.close_panel(false, cx);
+        }
+    }
+
+    /// Archivos soltados: las opciones aparecen en el propio notch. Sin la pill acoplada a un
+    /// borde, queda la hoja en ventana de siempre.
+    fn drop_files(&mut self, files: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let agents = self.agents.downgrade();
+        let attach: drop_tools::AttachFn = std::rc::Rc::new(move |files, cx| {
+            let _ = agents.update(cx, |panel, cx| panel.chat_attach(files, cx));
+        });
+        if !matches!(self.home, Home::Docked { .. }) {
+            cx.defer(move |cx| drop_tools::open(files, attach, cx));
+            return;
+        }
+        let shown = self.drop_panel.update(cx, |panel, cx| panel.show_options(files, attach, cx));
+        if !shown {
+            self.drop_leave(window, cx);
+            return;
+        }
+        self.open_notch(NotchTool::Drop, window, cx);
+        cx.notify();
     }
 
     fn over_pill(&self, p: (f32, f32), now: Instant, margin: f32) -> bool {
@@ -3463,7 +3533,7 @@ impl Pill {
             window.focus(&self.tool_focus(tool, cx));
             return;
         }
-        let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar);
+        let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop);
         let pairs = self.panel_open
             && self.pair.is_none()
             && pairable(tool)
@@ -3499,7 +3569,7 @@ impl Pill {
             }),
             NotchTool::Sistema => self.system.update(cx, |panel, cx| panel.reset(cx)),
             NotchTool::Media => self.media_panel.update(cx, |panel, cx| panel.reset(cx)),
-            NotchTool::Personalizar | NotchTool::Pomodoro => {}
+            NotchTool::Personalizar | NotchTool::Pomodoro | NotchTool::Drop => {}
             NotchTool::Reuniones => self.meetings_notch.update(cx, |panel, cx| panel.reset(cx)),
         }
         self.sync_panel_limits(cx);
@@ -3552,6 +3622,7 @@ impl Pill {
             NotchTool::Media => self.media_panel.read(cx).desired_height(),
             NotchTool::Personalizar => self.customize.read(cx).desired_height(),
             NotchTool::Pomodoro => pomodoro_panel::height(),
+            NotchTool::Drop => self.drop_panel.read(cx).desired_height(),
             NotchTool::Reuniones => self.meetings_notch.read(cx).desired_height(cx),
         }
     }
@@ -3584,6 +3655,12 @@ impl Pill {
         if self.customize.read(cx).width != width {
             self.customize.update(cx, |panel, _| panel.width = width);
         }
+        if self.drop_panel.read(cx).width != width || self.drop_panel.read(cx).max_height != max {
+            self.drop_panel.update(cx, |panel, _| {
+                panel.width = width;
+                panel.max_height = max;
+            });
+        }
     }
 
     fn panel_pinned(&self, cx: &Context<Self>) -> bool {
@@ -3608,7 +3685,7 @@ impl Pill {
             NotchTool::Agentes | NotchTool::Celular => self.agents.read(cx).holds_open(cx),
             NotchTool::Sistema => self.system.read(cx).pinned,
             NotchTool::Media => self.media_panel.read(cx).pinned,
-            NotchTool::Personalizar | NotchTool::Pomodoro => false,
+            NotchTool::Personalizar | NotchTool::Pomodoro | NotchTool::Drop => false,
             NotchTool::Reuniones => self.meetings_notch.read(cx).pinned,
         }
     }
@@ -3680,6 +3757,7 @@ impl Pill {
             NotchTool::Media => self.media_panel.focus_handle(cx),
             NotchTool::Personalizar => self.customize.focus_handle(cx),
             NotchTool::Pomodoro => self.pomodoro_focus.clone(),
+            NotchTool::Drop => self.drop_panel.focus_handle(cx),
             NotchTool::Reuniones => self.meetings_notch.focus_handle(cx),
         }
     }
@@ -8348,6 +8426,7 @@ fn main() {
         snippets::bind_keys(cx);
         meetings::bind_keys(cx);
         customize::bind_keys(cx);
+        drop_tools::bind_keys(cx);
         // La barra de menús de macOS (salir de pantalla completa, copiar y pegar).
         app_menu::init(cx);
         app_menu::init_text_menu(cx);

@@ -1065,7 +1065,7 @@ impl crate::Pill {
             NotchTool::Celular => Some(crate::CELULAR_TOOL),
             NotchTool::Reuniones => Some(crate::REUNIONES_TOOL),
             NotchTool::Pomodoro => Some(crate::POMODORO_TOOL),
-            NotchTool::Apps | NotchTool::Personalizar => None,
+            NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop => None,
         }
     }
 
