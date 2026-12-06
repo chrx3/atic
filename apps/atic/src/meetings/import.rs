@@ -24,9 +24,12 @@ use crate::hover::{self, HoverExt};
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use crate::i18n::{t, tf};
 
-/// Lo que se acepta (lo que decodifica `atic-transcribe` con las funciones de
-/// symphonia que el prototipo enciende en su `Cargo.toml`).
-pub(super) const EXTENSIONS: [&str; 5] = ["wav", "mp3", "m4a", "ogg", "flac"];
+/// Lo que se acepta. Lo que symphonia no abre (Opus de WhatsApp, AAC suelto,
+/// AMR, WebM, video…) lo decodifica `ffmpeg` o, en macOS, `afconvert`.
+pub(super) const EXTENSIONS: [&str; 18] = [
+    "wav", "mp3", "m4a", "ogg", "opus", "flac", "aac", "webm", "amr", "aiff", "aif", "wma", "caf", "3gp",
+    "mp4", "mov", "m4v", "mkv",
+];
 fn kinds() -> &'static str {
     t("pill.meetings.import.kinds")
 }
@@ -56,6 +59,89 @@ fn file_name(path: &Path) -> String {
     path.file_name().and_then(|n| n.to_str()).unwrap_or(t("pill.meetings.import.theFile")).to_string()
 }
 
+/// Dónde puede estar `ffmpeg`: el `PATH` y los lugares típicos de macOS.
+fn ffmpeg_candidates() -> Vec<PathBuf> {
+    let mut list = vec![PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })];
+    if cfg!(target_os = "macos") {
+        list.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+        list.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+    }
+    list
+}
+
+/// Corre un convertidor hacia un WAV temporal. `Ok(true)` si dejó el WAV,
+/// `Ok(false)` si el programa no existe, `Err` si existe pero falló.
+fn run_converter(program: &Path, args: &[&std::ffi::OsStr]) -> Result<bool, String> {
+    match std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(true),
+        Ok(_) => Err(format!("{} no pudo leer el archivo", program.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("no se pudo ejecutar {}: {e}", program.display())),
+    }
+}
+
+/// Convierte `src` a un WAV intermedio con `ffmpeg` (o `afconvert` en macOS).
+fn external_to_wav(src: &Path, tmp: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    let mut failure = None;
+    let mut ffmpeg_found = false;
+    for program in ffmpeg_candidates() {
+        let full: [&OsStr; 13] = [
+            "-y".as_ref(), "-v".as_ref(), "error".as_ref(), "-i".as_ref(), src.as_os_str(), "-vn".as_ref(),
+            "-ac".as_ref(), "1".as_ref(), "-ar".as_ref(), "16000".as_ref(), "-f".as_ref(), "wav".as_ref(),
+            tmp.as_os_str(),
+        ];
+        match run_converter(&program, &full) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                ffmpeg_found = true;
+                failure = Some(e);
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let args: [&OsStr; 8] = [
+            "-f".as_ref(), "WAVE".as_ref(), "-d".as_ref(), "LEI16@16000".as_ref(), "-c".as_ref(), "1".as_ref(),
+            src.as_os_str(), tmp.as_os_str(),
+        ];
+        match run_converter(Path::new("/usr/bin/afconvert"), &args) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => failure = failure.or(Some(e)),
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    match failure {
+        Some(e) if ffmpeg_found => Err(format!("el formato no se pudo decodificar ({e})")),
+        Some(e) => Err(format!("el formato no se pudo decodificar ({e}); instala ffmpeg para más formatos")),
+        None => Err("este formato necesita ffmpeg y no está instalado; instálalo (por ejemplo con «brew install ffmpeg») e inténtalo de nuevo".into()),
+    }
+}
+
+/// Decodifica con symphonia y, si no puede, con un convertidor externo.
+/// Deja `mic.wav` mono 16 kHz y devuelve los segundos.
+fn convert_to_wav(src: &Path, dest_wav: &Path) -> Result<i64, String> {
+    let native = match atic_transcribe::import_audio_to_wav(src, dest_wav) {
+        Ok(secs) => return Ok(secs),
+        Err(e) => e.to_string(),
+    };
+    let tmp = dest_wav.with_extension("convert.wav");
+    let result = external_to_wav(src, &tmp)
+        .and_then(|()| atic_transcribe::import_audio_to_wav(&tmp, dest_wav).map_err(|e| e.to_string()));
+    let _ = std::fs::remove_file(&tmp);
+    result.map_err(|external| {
+        let _ = std::fs::remove_file(dest_wav);
+        format!("{external} (lector nativo: {native})")
+    })
+}
+
 /// Convierte `src` en una grabación nueva dentro de `recordings_dir` y la
 /// guarda en `db`. Si algo falla no queda ni la carpeta ni la fila.
 pub(super) fn import_into(src: &Path, recordings_dir: &Path, db: &Db) -> Result<Recording, String> {
@@ -79,7 +165,7 @@ pub(super) fn import_as(src: &Path, recordings_dir: &Path, db: &Db, title: Optio
         let _ = std::fs::remove_dir_all(&dir);
         error
     };
-    let secs = atic_transcribe::import_audio_to_wav(src, &dir.join("mic.wav"))
+    let secs = convert_to_wav(src, &dir.join("mic.wav"))
         .map_err(|e| undo(tf("pill.meetings.import.importFailed", &[("name", &name), ("error", &e)])))?;
     rec.duration_secs = secs.max(0);
     rec.mic_path = Some("mic.wav".into());
@@ -489,7 +575,10 @@ mod tests {
         assert!(is_audio(Path::new("a/Reunión.MP3")));
         assert!(is_audio(Path::new("x.flac")));
         assert!(is_audio(Path::new("x.m4a")));
-        assert!(!is_audio(Path::new("x.mp4")));
+        for ext in ["opus", "OGG", "aac", "webm", "amr", "aiff", "aif", "wma", "caf", "3gp", "mp4", "MOV", "m4v", "mkv"] {
+            assert!(is_audio(Path::new(&format!("nota.{ext}"))), "{ext}");
+        }
+        assert!(!is_audio(Path::new("x.png")));
         assert!(!is_audio(Path::new("notas.txt")));
         assert!(!is_audio(Path::new("sin_extension")));
     }
@@ -536,6 +625,51 @@ mod tests {
         assert!(db.list_recordings().unwrap().is_empty());
         let left = std::fs::read_dir(&recordings).map(|d| d.count()).unwrap_or(0);
         assert_eq!(left, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn have_ffmpeg() -> bool {
+        ffmpeg_candidates().iter().any(|p| {
+            std::process::Command::new(p)
+                .arg("-version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    #[test]
+    fn importa_un_ogg_opus_como_el_de_whatsapp() {
+        if !have_ffmpeg() {
+            eprintln!("sin ffmpeg: se omite");
+            return;
+        }
+        let dir = scratch("opus");
+        let wav = dir.join("tono.wav");
+        write_tone(&wav, 2);
+        let src = dir.join("PTT-voz.opus");
+        let made = ffmpeg_candidates().iter().any(|p| {
+            std::process::Command::new(p)
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&wav)
+                .args(["-c:a", "libopus", "-f", "ogg"])
+                .arg(&src)
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if !made {
+            eprintln!("ffmpeg sin libopus: se omite");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let recordings = dir.join("recordings");
+        let db = Db::open(&dir.join("atic.db3")).unwrap();
+        let rec = import_into(&src, &recordings, &db).unwrap();
+        assert_eq!(rec.duration_secs, 2);
+        let folder = recordings.join(&rec.id);
+        assert!(folder.join("mic.wav").is_file());
+        assert!(!folder.join("mic.convert.wav").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
