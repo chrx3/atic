@@ -9,6 +9,7 @@ use std::time::Duration;
 use gpui::{div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Context, Entity, Focusable, SharedString, Window};
 
 use crate::computers::{self, Notice, PairWindow, PeerRow, Status};
+use atic_kvm::invite::InviteCode;
 use crate::received_files::{self, ReceivedFile};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
@@ -92,8 +93,11 @@ impl ComputersPane {
         if id.is_empty() {
             return;
         }
+        // Un código corto puede fallar al resolverse (y tarda): el texto queda
+        // para corregirlo en vez de dictarlo de nuevo.
+        let keep = InviteCode::parse(&id).is_some();
         self.pair(id, None, cx);
-        if self.error.is_none() {
+        if self.error.is_none() && !keep {
             self.peer_id.update(cx, |input, cx| input.clear(cx));
         }
     }
@@ -399,6 +403,13 @@ impl ComputersPane {
         // El código corto para vincular desde otra red, mientras se espera.
         if let (PairWindow::Open { minutes }, Some(code)) = (&status.pair_window, &status.invite_code) {
             add = add.child(self.invite_code_block(code, *minutes));
+        }
+        // Puerta abierta pero código sin publicar todavía (se deriva y se
+        // publica en segundos): que se sepa que viene en camino.
+        if let PairWindow::Open { .. } = &status.pair_window {
+            if status.invite_code.is_none() {
+                add = add.child(row(t("pill.kvm.invitePreparing"), t("pill.kvm.invitePreparingHint"), div()));
+            }
         }
 
         // Lo que encontró la búsqueda.

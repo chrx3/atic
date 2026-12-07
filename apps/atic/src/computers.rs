@@ -263,6 +263,9 @@ struct Pairing {
 struct Resolving {
     code: String,
     task: Option<tokio::task::AbortHandle>,
+    /// La vuelta de `pair_gen` en que empezó: si algo la abortó y resolvió
+    /// igual, no arranca el vínculo.
+    gen: u64,
 }
 
 #[derive(Default)]
@@ -272,6 +275,9 @@ struct State {
     pairing: Option<Pairing>,
     /// Resolviendo un código corto en el directorio.
     resolving: Option<Resolving>,
+    /// Cuántas veces se empezó a vincular o a resolver: cada intento nuevo
+    /// invalida al anterior, aunque su tarea siga corriendo.
+    pair_gen: u64,
     searching: bool,
     nearby: Option<Vec<(String, String)>>,
     notice: Option<Notice>,
@@ -649,8 +655,9 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::Paired { id, name } => {
                 let mut state = STATE.lock_or_recover();
                 state.pair_code = None;
-                state.pairing = None;
-                state.resolving = None;
+                // La tarea que lo logró ya terminó; si queda otra (un código
+                // que resolvió tarde), se aborta para que no vincule sola.
+                abort_pairing_locked(&mut state);
                 if let Some(found) = state.nearby.as_mut() {
                     found.retain(|(other, _)| *other != id.to_string());
                 }
@@ -659,8 +666,7 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::PairFailed { reason } => {
                 let mut state = STATE.lock_or_recover();
                 state.pair_code = None;
-                state.pairing = None;
-                state.resolving = None;
+                abort_pairing_locked(&mut state);
                 state.notice = Some(Notice::Error(tf("pill.kvm.pairFailed", &[("reason", &reason)])));
             }
             Event::Connected { name, .. } => tracing::info!("computadores: «{name}» conectado"),
@@ -1028,12 +1034,15 @@ fn pair_with_invite(input: &str) -> Result<(), String> {
     let guard = RUNNING.lock_or_recover();
     let running = guard.as_ref().ok_or_else(|| t("pill.kvm.off").to_string())?;
     let (service, rt) = (running.service.clone(), running.rt.handle().clone());
-    {
+    let gen = {
         let mut state = STATE.lock_or_recover();
         abort_pairing_locked(&mut state);
         state.notice = None;
-        state.resolving = Some(Resolving { code: code.clone(), task: None });
-    }
+        state.pair_gen += 1;
+        let gen = state.pair_gen;
+        state.resolving = Some(Resolving { code: code.clone(), task: None, gen });
+        gen
+    };
     let task = {
         let (service, code) = (service, code.clone());
         rt.clone().spawn(async move {
@@ -1052,14 +1061,19 @@ fn pair_with_invite(input: &str) -> Result<(), String> {
                         state.notice = Some(Notice::Error(t("pill.kvm.ownIdError").to_string()));
                         return;
                     }
-                    start_pairing(service, rt, id, name);
+                    // Otro intento (o el usuario que canceló) invalidó este:
+                    // no se arranca el vínculo a escondidas.
+                    let ours = STATE.lock_or_recover().resolving.as_ref().is_some_and(|r| r.gen == gen);
+                    if ours {
+                        start_pairing(service, rt, id, name);
+                    }
                 }
             }
         })
     };
     // start_pairing ya limpió `resolving` si alcanzó a arrancar; si este
     // todavía es el mismo, guarda cómo abortarlo.
-    if let Some(resolving) = STATE.lock_or_recover().resolving.as_mut().filter(|r| r.code == code) {
+    if let Some(resolving) = STATE.lock_or_recover().resolving.as_mut().filter(|r| r.code == code && r.gen == gen) {
         resolving.task = Some(task.abort_handle());
     }
     Ok(())

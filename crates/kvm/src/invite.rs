@@ -2,8 +2,9 @@
 //! propio: se usa como directorio el pkarr de n0 que iroh ya usa
 //! (`Endpoint::builder(presets::N0)` en [`crate::link`]).
 //!
-//! - Quien espera el vínculo genera un código legible de ~45 bits, p. ej.
-//!   `K7Q-4MZ-9TP` (sin caracteres ambiguos: sin 0/O, 1/I/L).
+//! - Quien espera el vínculo genera un código legible de ~43 bits, p. ej.
+//!   `K7Q-4MX-9TP` (sin caracteres ambiguos: sin 0/O, 1/I/L, y sin S/Z/B/G
+//!   que se confunden con 5/2/8/6 al dictarlos).
 //! - Del código se deriva una `SecretKey` (el casillero) con una derivación
 //!   lenta (cientos de ms): probar códigos al azar no sirve. Esa llave NO es
 //!   la identidad del equipo, y el código nunca se publica ni se manda.
@@ -26,6 +27,14 @@ use crate::proto::clean_name;
 pub const INVITE_TTL: u32 = 300;
 /// Cada cuánto se republica mientras sigue abierto.
 pub const REPUBLISH_EVERY: Duration = Duration::from_secs(60);
+/// Si publicar falla, se reintenta con esta espera creciente (2, 5, 10 y de
+/// ahí 30 s): el código aparece en cuanto el directorio lo tiene, sin esperar
+/// el turno de 60 s.
+pub const PUBLISH_BACKOFF: [Duration; 4] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30)];
+/// Cuántas veces resuelve quien vincula antes de rendirse (el otro puede
+/// estar publicando todavía) y cuánto espera entre intentos.
+pub const RESOLVE_ATTEMPTS: u32 = 3;
+pub const RESOLVE_RETRY_WAIT: Duration = Duration::from_secs(2);
 /// Lo más que se espera al publicar o al borrar del directorio.
 pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Lo más que se espera al resolver un código (incluye la red).
@@ -36,17 +45,26 @@ pub const KDF_ROUNDS: usize = 5_000_000;
 const KDF_DOMAIN: &[u8] = b"atic-kvm-invite-v1";
 /// Lo que va firmado en el paquete, antes del id y el nombre.
 const PAYLOAD_V1: &str = "v1";
-/// Sin 0/O, 1/I/L: lo que se confunde al leerlo o dictarlo no vale.
-const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-/// 9 letras de 31 (~45 bits), en grupos de 3: `K7Q-4MZ-9TP`.
+/// Sin 0/O, 1/I/L, y sin las letras que se confunden con dígitos al
+/// dictarlas (S/5, Z/2, B/8, G/6): quedan 27. 9 letras dan 27^9 (~43 bits,
+/// de sobra sobre los ~40 que hacen falta para que no se adivine).
+const ALPHABET: &[u8] = b"ACDEFHJKMNPQRTUVWXY23456789";
+/// 9 letras de 27 (~43 bits), en grupos de 3: `K7Q-4MX-9TP`.
 pub const CODE_LEN: usize = 9;
 
 /// Un código corto ya normalizado (9 letras del alfabeto, sin guiones).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InviteCode(String);
 
+/// Redactado a propósito: el código solo vive en la pantalla, nunca en el registro.
+impl std::fmt::Debug for InviteCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InviteCode(..)")
+    }
+}
+
 impl InviteCode {
-    /// Uno nuevo, al azar (~45 bits, con `getrandom`).
+    /// Uno nuevo, al azar (~43 bits, con `getrandom`).
     pub fn generate() -> Result<Self> {
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).map_err(|e| anyhow!("{e}"))?;
@@ -70,7 +88,7 @@ impl InviteCode {
         String::from_utf8(clean).ok().map(Self)
     }
 
-    /// Para mostrarlo y dictarlo: `K7Q-4MZ-9TP`.
+    /// Para mostrarlo y dictarlo: `K7Q-4MX-9TP`.
     pub fn display(&self) -> String {
         // ASCII: los cortes caen en letras.
         format!("{}-{}-{}", &self.0[..3], &self.0[3..6], &self.0[6..9])
@@ -197,19 +215,24 @@ mod tests {
             assert_eq!(InviteCode::parse(&shown).unwrap(), code);
         }
         // Minúsculas, espacios y guiones dan lo mismo.
-        assert_eq!(InviteCode::parse("k7q-4mz-9tp").unwrap().normalized(), "K7Q4MZ9TP");
-        assert_eq!(InviteCode::parse("  k7q 4mz 9tp ").unwrap().normalized(), "K7Q4MZ9TP");
-        assert_eq!(InviteCode::parse("K7Q4MZ9TP").unwrap().normalized(), "K7Q4MZ9TP");
+        assert_eq!(InviteCode::parse("k7q-4mx-9tp").unwrap().normalized(), "K7Q4MX9TP");
+        assert_eq!(InviteCode::parse("  k7q 4mx 9tp ").unwrap().normalized(), "K7Q4MX9TP");
+        assert_eq!(InviteCode::parse("K7Q4MX9TP").unwrap().normalized(), "K7Q4MX9TP");
         // Lo que no tiene la forma no es un código (el id largo se distingue solo).
         assert!(InviteCode::parse("").is_none());
-        assert!(InviteCode::parse("K7Q-4MZ-9T").is_none());
-        assert!(InviteCode::parse("K7Q-4MZ-9TPP").is_none());
-        // Ambiguos y basura no valen.
-        assert!(InviteCode::parse("K70-4MZ-9TP").is_none());
-        assert!(InviteCode::parse("K7Q-4IZ-9TP").is_none());
-        assert!(InviteCode::parse("K7L-4MZ-9TP").is_none());
-        assert!(InviteCode::parse("K7Q-4MZ-9T!").is_none());
-        assert!(InviteCode::parse("K7Q-4MZ-9TX ").is_some());
+        assert!(InviteCode::parse("K7Q-4MX-9T").is_none());
+        assert!(InviteCode::parse("K7Q-4MX-9TPP").is_none());
+        // Ambiguos y basura no valen: ni 0/O/1/I/L ni las letras que se
+        // confunden con dígitos al dictarlas (S/5, Z/2, B/8, G/6).
+        assert!(InviteCode::parse("K70-4MX-9TP").is_none());
+        assert!(InviteCode::parse("K7Q-4IX-9TP").is_none());
+        assert!(InviteCode::parse("K7L-4MX-9TP").is_none());
+        assert!(InviteCode::parse("K7S-4MX-9TP").is_none());
+        assert!(InviteCode::parse("K7Q-4MZ-9TP").is_none());
+        assert!(InviteCode::parse("K7B-4MX-9TP").is_none());
+        assert!(InviteCode::parse("K7Q-4MG-9TP").is_none());
+        assert!(InviteCode::parse("K7Q-4MX-9T!").is_none());
+        assert!(InviteCode::parse("K7Q-4MX-9TX ").is_some());
         // Un id de endpoint no se confunde con un código.
         let id = SecretKey::generate().public();
         assert!(InviteCode::parse(&id.to_string()).is_none());
@@ -218,13 +241,13 @@ mod tests {
 
     #[test]
     fn la_derivacion_es_estable_y_distinta_por_codigo() {
-        let a = InviteCode::parse("K7Q-4MZ-9TP").unwrap();
+        let a = InviteCode::parse("K7Q-4MX-9TP").unwrap();
         // La normalización no cambia la llave.
-        for twin in ["k7q-4mz-9tp", "K7Q4MZ9TP", " k7q 4mz-9tp "] {
+        for twin in ["k7q-4mx-9tp", "K7Q4MX9TP", " k7q 4mx-9tp "] {
             assert_eq!(a.mailbox_key().to_bytes(), InviteCode::parse(twin).unwrap().mailbox_key().to_bytes());
         }
         // Códigos distintos, llaves distintas.
-        let b = InviteCode::parse("K7Q-4MZ-9TQ").unwrap();
+        let b = InviteCode::parse("K7Q-4MX-9TQ").unwrap();
         assert_ne!(a.mailbox_key().to_bytes(), b.mailbox_key().to_bytes());
         // La llave del casillero no es ninguna identidad conocida.
         let own = SecretKey::generate();
@@ -235,7 +258,7 @@ mod tests {
 
     #[test]
     fn el_paquete_lleva_el_id_y_el_nombre_y_se_rechaza_el_ajeno() {
-        let code = InviteCode::parse("K7Q-4MZ-9TP").unwrap();
+        let code = InviteCode::parse("K7Q-4MX-9TP").unwrap();
         let mailbox = code.mailbox_key();
         let id = SecretKey::generate().public();
         let packet = pack(&mailbox, &id, "Mac de Chris", INVITE_TTL).unwrap();
@@ -280,5 +303,23 @@ mod tests {
             tokio::time::timeout(RESOLVE_TIMEOUT, client.resolve(mailbox.public())).await.unwrap().unwrap();
         assert_eq!(unpack(&packet, &mailbox.public()).unwrap().0, id);
         unpublish(&client, &mailbox).await.unwrap();
+        // Borrado: ya no resuelve a quién vincular (o no resuelve nada).
+        let mut gone = false;
+        for _ in 0..RESOLVE_ATTEMPTS {
+            match tokio::time::timeout(RESOLVE_TIMEOUT, client.resolve(mailbox.public())).await {
+                Err(_) | Ok(Err(_)) => {
+                    gone = true;
+                    break;
+                }
+                Ok(Ok(packet)) => {
+                    if unpack(&packet, &mailbox.public()).is_err() {
+                        gone = true;
+                        break;
+                    }
+                    tokio::time::sleep(RESOLVE_RETRY_WAIT).await;
+                }
+            }
+        }
+        assert!(gone, "el directorio sigue resolviendo el código borrado");
     }
 }

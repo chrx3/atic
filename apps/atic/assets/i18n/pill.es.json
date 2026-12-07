@@ -3952,6 +3952,8 @@
  "pill.kvm.byIdHint": "Si la búsqueda no lo encuentra, pega aquí el id que muestra el otro en esta misma sección, o su código corto: el código sirve desde cualquier red.",
   "pill.kvm.inviteCodeTitle": "Código para vincular desde otra red",
   "pill.kvm.inviteCodeHint": "Escríbelo en el otro computador. Vence en {minutes} min.",
+  "pill.kvm.invitePreparing": "Preparando el código…",
+  "pill.kvm.invitePreparingHint": "En un momento aparece aquí para dictarlo.",
   "pill.kvm.resolving": "Buscando «{code}»…",
   "pill.kvm.resolvingHint": "Tarda unos segundos: deriva el código y pregunta en la red.",
   "pill.kvm.inviteNotFound": "No encontré ese código: revisa que el otro siga esperando el vínculo.",

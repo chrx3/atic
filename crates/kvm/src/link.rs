@@ -19,7 +19,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -164,8 +165,14 @@ pub struct Node {
     pairing: Mutex<PairGate>,
     /// El código corto vigente para vincular desde otra red, si se abrió el
     /// vínculo ([`Node::open_pairing`]): se olvida al cerrarse, vencerse o
-    /// vincularse. `key` llega cuando termina la derivación lenta.
+    /// vincularse. `key` llega cuando termina la derivación lenta y
+    /// `published` con la primera publicación en el directorio: el código no
+    /// se muestra antes (nadie lo resolvería todavía).
     invite: Mutex<Option<InviteState>>,
+    /// La generación del código vigente: cada `open_pairing` trae una nueva.
+    /// Todo lo que publica, olvida o resuelve lleva la suya, así un cierre y
+    /// una apertura desde hilos distintos no se pisan.
+    igen: AtomicU64,
     /// Para publicar y borrar la invitación en el directorio sin pedirle el
     /// runtime a quien llama.
     rt: tokio::runtime::Handle,
@@ -173,10 +180,14 @@ pub struct Node {
 
 /// El código corto que muestra quien espera el vínculo y su casillero.
 struct InviteState {
-    /// Para mostrarlo y dictarlo (`K7Q-4MZ-9TP`).
+    /// Para mostrarlo y dictarlo (`K7Q-4MX-9TP`).
     code: String,
     /// La llave derivada del código, lista para publicar.
     key: Option<SecretKey>,
+    /// La generación de `igen` con que se abrió.
+    gen: u64,
+    /// Ya salió publicado al menos una vez: recién ahí se muestra.
+    published: bool,
 }
 
 impl Node {
@@ -237,85 +248,152 @@ impl Node {
             .and_then(|b| serde_json::from_slice::<PeerFile>(&b).ok())
             .map(|f| f.peers)
             .unwrap_or_default();
-        Ok(Arc::new(Self { endpoint, found, _mdns: mdns, dir: dir.to_path_buf(), name, peers: Mutex::new(peers), pairing: Mutex::default(), invite: Mutex::new(None), rt: tokio::runtime::Handle::current() }))
+        Ok(Arc::new(Self { endpoint, found, _mdns: mdns, dir: dir.to_path_buf(), name, peers: Mutex::new(peers), pairing: Mutex::default(), invite: Mutex::new(None), igen: AtomicU64::new(0), rt: tokio::runtime::Handle::current() }))
     }
 
     fn gate(&self) -> std::sync::MutexGuard<'_, PairGate> {
         self.pairing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// La puerta y la invitación se tocan juntas y siempre en este orden
+    /// (primero la puerta): `open_pairing` corre en el hilo de la ventana o
+    /// en el de búsqueda y `close_pairing` en el de la ventana; si se cruzaran
+    /// a medias, un cierre podría llevarse el código que se acaba de abrir.
+    /// En el resto del archivo nunca se anidan al revés.
+    fn gate_and_invite(&self) -> (MutexGuard<'_, PairGate>, MutexGuard<'_, Option<InviteState>>) {
+        (self.pairing.lock().unwrap_or_else(|e| e.into_inner()), self.invite.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Abre el vínculo por `window`: mientras tanto se atiende a un equipo que
     /// pida vincularse. Lo llama la app cuando el usuario está vinculando.
     /// Además genera un código corto nuevo para vincular desde otra red
-    /// ([`Node::invite_code`]) y lo publica en el directorio; al cerrarse,
-    /// vencerse o vincularse, el código se olvida.
+    /// ([`Node::invite_code`]) y lo publica en el directorio; reemplaza al
+    /// anterior (que se despublica al tiro) y al cerrarse, vencerse o
+    /// vincularse, el código se olvida.
     pub fn open_pairing(self: &Arc<Self>, window: Duration) {
-        self.gate().open_until = Some(Instant::now() + window);
-        let code = match InviteCode::generate() {
+        let shown = match InviteCode::generate() {
             Ok(code) => code.display(),
             Err(e) => {
                 tracing::warn!("no se pudo generar el código de invitación: {e:#}");
+                self.gate().open_until = Some(Instant::now() + window);
                 return;
             }
         };
-        *self.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(InviteState { code: code.clone(), key: None });
-        // En las pruebas no se toca la red real (hay una que sí, ignorada).
-        #[cfg(not(test))]
-        {
-            let this = self.clone();
-            self.rt.spawn(async move {
-                this.publish_invite_loop(code).await;
-            });
-        }
+        let old = {
+            let (mut gate, mut invite) = self.gate_and_invite();
+            gate.open_until = Some(Instant::now() + window);
+            let gen = self.igen.fetch_add(1, Ordering::Relaxed) + 1;
+            invite.replace(InviteState { code: shown.clone(), key: None, gen, published: false })
+        };
+        // El anterior deja de valer de inmediato, sin esperar a que su bucle
+        // lo note (como muy tarde, en el próximo turno).
+        self.unpublish_taken(old);
+        let this = self.clone();
+        self.rt.spawn(async move {
+            this.publish_invite_loop(shown).await;
+        });
     }
 
-    /// Mientras siga abierto este código, republica la invitación en el
-    /// directorio; al salir, que deje de valer también ahí (y aquí se olvida).
+    /// Mientras siga vigente este código, publica la invitación en el
+    /// directorio: el primer intento va en cuanto termina la derivación y, si
+    /// falla, se reintenta con espera corta creciente (no con el turno de un
+    /// minuto). Al salir, que deje de valer también ahí (y aquí se olvida).
+    /// La puerta no se reabre para el mismo código (abrir genera otro), así
+    /// que con la puerta cerrada no hay nada que esperar: se sale y se limpia.
     async fn publish_invite_loop(self: Arc<Self>, code: String) {
         let Some(invite) = InviteCode::parse(&code) else { return };
         // La derivación es lenta: fuera del hilo de red.
         let key = match tokio::task::spawn_blocking(move || invite.mailbox_key()).await {
             Ok(key) => key,
-            Err(_) => return,
-        };
-        {
-            let mut current = self.invite.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(state) = current.as_mut().filter(|i| i.code == code) else { return };
-            if !self.pairing_open() {
+            Err(_) => {
+                // Sin llave no hay nada que publicar: se olvida si sigue vigente.
+                let mut current = self.invite.lock().unwrap_or_else(|e| e.into_inner());
+                if current.as_ref().is_some_and(|i| i.code == code) {
+                    *current = None;
+                }
                 return;
             }
-            state.key = Some(key.clone());
-        }
+        };
+        // Guarda la llave solo si nadie cerró, reemplazó ni vinculó entremedio.
+        let gen = {
+            let mut invite = self.invite.lock().unwrap_or_else(|e| e.into_inner());
+            match invite.as_mut().filter(|i| i.code == code) {
+                Some(state) => {
+                    state.key = Some(key.clone());
+                    state.gen
+                }
+                None => return,
+            }
+        };
         let client = invite::relay_client(&self.endpoint);
         let (id, name) = (self.id(), self.name.clone());
         let mut published = false;
-        while self.invite_is(&code) {
-            match tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::publish(&client, &key, &id, &name)).await {
-                Ok(Ok(())) => published = true,
-                Ok(Err(e)) => tracing::debug!("no se publicó la invitación en el directorio: {e:#}"),
-                Err(_) => tracing::debug!("publicar la invitación tardó demasiado"),
+        let mut failures = 0u32;
+        while self.invite_current(&code, gen) {
+            // Sin puerta abierta no se publica ni se espera: abrir genera otro código.
+            if !self.pairing_open() {
+                break;
             }
-            tokio::time::sleep(invite::REPUBLISH_EVERY).await;
+            // En las pruebas no se toca la red real (hay una que sí, ignorada).
+            #[cfg(test)]
+            let ok = {
+                let _ = (&client, &key, &id, &name);
+                true
+            };
+            #[cfg(not(test))]
+            let ok = match tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::publish(&client, &key, &id, &name)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    tracing::debug!("no se publicó la invitación en el directorio: {e:#}");
+                    false
+                }
+                Err(_) => {
+                    tracing::debug!("publicar la invitación tardó demasiado");
+                    false
+                }
+            };
+            if ok {
+                published = true;
+                failures = 0;
+                self.mark_published(&code, gen);
+                tokio::time::sleep(invite::REPUBLISH_EVERY).await;
+            } else {
+                let wait = invite::PUBLISH_BACKOFF[failures.min(invite::PUBLISH_BACKOFF.len() as u32 - 1) as usize];
+                failures += 1;
+                tokio::time::sleep(wait).await;
+            }
         }
         if published {
             let _ = tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::unpublish(&client, &key)).await;
         }
-        let mut current = self.invite.lock().unwrap_or_else(|e| e.into_inner());
-        if current.as_ref().is_some_and(|i| i.code == code) {
-            *current = None;
+        self.forget_if_current(&code, gen);
+    }
+
+    /// Sigue vigente este código de esta generación: no se cerró, reemplazó ni
+    /// vinculó entremedio.
+    fn invite_current(&self, code: &str, gen: u64) -> bool {
+        self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|i| i.code == code && i.gen == gen)
+    }
+
+    /// Marca la primera publicación: recién ahí el código se muestra.
+    fn mark_published(&self, code: &str, gen: u64) {
+        if let Some(state) = self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|i| i.code == code && i.gen == gen) {
+            state.published = true;
         }
     }
 
-    /// Sigue valiendo este código: se abrió el vínculo con él y no se cerró,
-    /// venció, reemplazó ni vinculó.
-    fn invite_is(&self, code: &str) -> bool {
-        self.pairing_open() && self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|i| i.code == code)
+    /// Olvida el código, pero solo si sigue siendo este (un cierre y una
+    /// apertura cruzados no se pisan).
+    fn forget_if_current(&self, code: &str, gen: u64) {
+        let mut invite = self.invite.lock().unwrap_or_else(|e| e.into_inner());
+        if invite.as_ref().is_some_and(|i| i.code == code && i.gen == gen) {
+            *invite = None;
+        }
     }
 
-    /// Olvida el código corto y, si alcanzó a publicarse, lo borra del
+    /// Olvida el código que se saca y, si alcanzó a publicarse, lo borra del
     /// directorio (lo mejor que se pueda, sin bloquear).
-    fn drop_invite(&self) {
-        let taken = self.invite.lock().unwrap_or_else(|e| e.into_inner()).take();
+    fn unpublish_taken(&self, taken: Option<InviteState>) {
         // En las pruebas no se toca la red real.
         #[cfg(not(test))]
         if let Some(key) = taken.and_then(|i| i.key) {
@@ -328,33 +406,54 @@ impl Node {
         let _ = taken;
     }
 
+    /// Cierra la puerta y olvida el código que haya, si sigue siendo el
+    /// vigente (ver [`Node::gate_and_invite`]).
     pub fn close_pairing(&self) {
-        self.gate().open_until = None;
-        self.drop_invite();
+        let taken = {
+            let (mut gate, mut invite) = self.gate_and_invite();
+            gate.open_until = None;
+            invite.take()
+        };
+        self.unpublish_taken(taken);
     }
 
-    /// El código corto vigente para vincular desde otra red, si se está
-    /// esperando un vínculo. `None` si no se abrió o ya se cerró.
+    /// El código corto vigente para vincular desde otra red: solo cuando ya
+    /// salió publicado al menos una vez (con su llave derivada). Antes, quien
+    /// vincula muestra «preparando»; si falla, quien resuelve reintenta.
     pub fn invite_code(&self) -> Option<String> {
         if !self.pairing_open() {
             return None;
         }
-        self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.code.clone())
+        self.invite
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|i| i.published && i.key.is_some())
+            .map(|i| i.code.clone())
     }
 
     /// Resuelve un código corto: deriva su casillero, lee el directorio y
     /// verifica la firma, y devuelve el id real y el nombre de quien espera.
     /// De ahí se sigue con [`Node::pair`]. Lento (la derivación + la red):
-    /// llamarlo en tokio, fuera del hilo de UI.
+    /// llamarlo en tokio, fuera del hilo de UI. Reintenta unas veces con
+    /// espera corta: el otro puede estar publicando todavía.
     pub async fn resolve_invite(&self, input: &str) -> Result<(EndpointId, String)> {
         let code = InviteCode::parse(input).context("ese código no tiene la forma de un código de invitación")?;
         let key = tokio::task::spawn_blocking(move || code.mailbox_key()).await.context("no se pudo derivar el código")?;
         let client = invite::relay_client(&self.endpoint);
-        let packet = tokio::time::timeout(invite::RESOLVE_TIMEOUT, client.resolve(key.public()))
-            .await
-            .map_err(|_| anyhow!("el directorio no contestó a tiempo"))?
-            .map_err(|e| anyhow!("{e:#}"))?;
-        invite::unpack(&packet, &key.public())
+        let mut last = anyhow!("el directorio no contestó a tiempo");
+        for _ in 0..invite::RESOLVE_ATTEMPTS {
+            match tokio::time::timeout(invite::RESOLVE_TIMEOUT, client.resolve(key.public())).await {
+                Err(_) => last = anyhow!("el directorio no contestó a tiempo"),
+                Ok(Err(e)) => {
+                    tracing::debug!("no se resolvió la invitación todavía: {e:#}");
+                    last = anyhow!("{e:#}");
+                }
+                Ok(Ok(packet)) => return invite::unpack(&packet, &key.public()),
+            }
+            tokio::time::sleep(invite::RESOLVE_RETRY_WAIT).await;
+        }
+        Err(last)
     }
 
     pub fn pairing_open(&self) -> bool {
@@ -497,8 +596,12 @@ impl Node {
         .await;
         let peer = match answered {
             Ok(peer) => {
-                self.gate().paired();
-                self.drop_invite();
+                let taken = {
+                    let (mut gate, mut invite) = self.gate_and_invite();
+                    gate.paired();
+                    invite.take()
+                };
+                self.unpublish_taken(taken);
                 peer
             }
             Err(e) => {
@@ -757,26 +860,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// El código corto vale mientras está abierto: al reabrir cambia, al
-    /// cerrar se olvida, y lo mal formado falla sin tocar la red.
+    /// El código corto vale mientras está abierto y publicado: al reabrir
+    /// cambia (y el anterior se despublica), al cerrar se olvida, y lo mal
+    /// formado falla sin tocar la red.
     #[tokio::test]
-    async fn el_codigo_corto_vale_mientras_esta_abierto() {
+    async fn el_codigo_corto_vale_mientras_esta_abierto_y_publicado() {
+        async fn wait_code(a: &Node) -> String {
+            for _ in 0..200 {
+                if let Some(code) = a.invite_code() {
+                    // Publicado con su llave: lo que se muestra se resuelve.
+                    assert!(crate::invite::InviteCode::parse(&code).is_some());
+                    return code;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("el código no se publicó a tiempo");
+        }
+
         let base = std::env::temp_dir().join(format!("atic-kvm-invite-{}", std::process::id()));
         let a = Node::start(&base.join("a"), "PC".into()).await.unwrap();
         assert_eq!(a.invite_code(), None);
         a.open_pairing(Duration::from_secs(60));
-        let code = a.invite_code().expect("hay código al abrir");
-        assert!(crate::invite::InviteCode::parse(&code).is_some());
+        // Todavía derivando: no se muestra nada a medias.
+        assert_eq!(a.invite_code(), None);
+        let code = wait_code(&a).await;
         // Reabrir genera uno nuevo.
         a.open_pairing(Duration::from_secs(60));
-        let other = a.invite_code().expect("hay código al reabrir");
-        assert!(crate::invite::InviteCode::parse(&other).is_some());
+        let other = wait_code(&a).await;
         assert_ne!(code, other);
         a.close_pairing();
         assert_eq!(a.invite_code(), None);
-        // Mal formado o un id largo: falla sin tocar la red.
+        // Mal formado o un id largo: falla sin tocar la red (ni reintenta).
+        let t = std::time::Instant::now();
         assert!(a.resolve_invite("corto").await.is_err());
         assert!(a.resolve_invite(&a.id().to_string()).await.is_err());
+        assert!(t.elapsed() < invite::RESOLVE_RETRY_WAIT, "reintentó lo que falla sin red");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Cerrar antes de que termine la derivación no deja un código a medias:
+    /// el bucle lo nota y no publica nada.
+    #[tokio::test]
+    async fn cerrar_antes_de_publicar_no_deja_codigo() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-invite-cierre-{}", std::process::id()));
+        let a = Node::start(&base.join("a"), "PC".into()).await.unwrap();
+        a.open_pairing(Duration::from_secs(60));
+        a.close_pairing();
+        // Más que la derivación: si algo se publicara, ya se vería.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(a.invite_code(), None);
+        assert!(!a.pairing_open());
         let _ = std::fs::remove_dir_all(base);
     }
 

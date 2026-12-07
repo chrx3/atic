@@ -3952,6 +3952,8 @@
  "pill.kvm.byIdHint": "If search can't find it, paste here the id the other one shows in this same section, or its short code: the code works from any network.",
   "pill.kvm.inviteCodeTitle": "Code to link from another network",
   "pill.kvm.inviteCodeHint": "Type it on the other computer. Expires in {minutes} min.",
+  "pill.kvm.invitePreparing": "Getting the code ready…",
+  "pill.kvm.invitePreparingHint": "It'll show up here in a moment so you can read it out.",
   "pill.kvm.resolving": "Looking up “{code}”…",
   "pill.kvm.resolvingHint": "Takes a few seconds: it derives the code and asks the network.",
   "pill.kvm.inviteNotFound": "Couldn't find that code: check the other computer is still waiting to link.",
