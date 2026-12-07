@@ -90,13 +90,41 @@ fn title_for(permission: &Permission, agent: &str) -> String {
 
 /// Las reglas que agrega «Permitir siempre», en texto: `Bash(cargo test:*)`.
 pub(super) fn describe_suggestions(suggestions: &Value) -> String {
+    describe_rules(suggestions, None)
+}
+
+/// Lo mismo, pero cada regla en una línea corta (a lo más `max` caracteres de su contenido),
+/// para el menú de «Permitir ▾»: un script de 60 líneas no debe tapar «Permitir todo».
+fn describe_suggestions_short(suggestions: &Value, max: usize) -> String {
+    describe_rules(suggestions, Some(max))
+}
+
+/// La primera línea con texto de `content`, a lo más `max` caracteres; con «…» si se dejó algo fuera.
+fn shorten_rule_content(content: &str, max: usize) -> String {
+    let mut lines = content.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let more_lines = lines.next().is_some();
+    if first.chars().count() > max {
+        let cut: String = first.chars().take(max).collect();
+        format!("{}…", cut.trim_end())
+    } else if more_lines {
+        format!("{first}…")
+    } else {
+        first.to_string()
+    }
+}
+
+fn describe_rules(suggestions: &Value, max: Option<usize>) -> String {
     let mut parts = Vec::new();
     for suggestion in suggestions.as_array().into_iter().flatten() {
         if let Some(rules) = suggestion.get("rules").and_then(Value::as_array) {
             for rule in rules {
                 let tool = rule.get("toolName").and_then(Value::as_str).unwrap_or_default();
                 match rule.get("ruleContent").and_then(Value::as_str) {
-                    Some(content) => parts.push(format!("{tool}({content})")),
+                    Some(content) => match max {
+                        Some(max) => parts.push(format!("{tool}({})", shorten_rule_content(content, max))),
+                        None => parts.push(format!("{tool}({content})")),
+                    },
                     None => parts.push(tool.to_string()),
                 }
             }
@@ -131,6 +159,11 @@ fn options(question: &Value) -> Vec<(String, Option<String>)> {
 pub(super) const KEEP_PLANNING: &str = "El usuario quiere seguir planificando.";
 /// Lo que se le contesta a un subagente en plan cuyo orquestador decide (`deny_plan_for_orchestrator`).
 const PLAN_AS_REPLY: &str = "Quien te delegó la tarea pidió solo el análisis, no cambios: no salgas del modo plan. Entrega ese mismo informe completo como respuesta final en texto, sin resumirlo (veredicto, hallazgos con archivo:línea y la corrección propuesta).";
+
+/// Alto máximo de la vista previa de la herramienta en la tarjeta de permiso; pasado esto, scroll.
+const PREVIEW_MAX_HEIGHT: f32 = 220.;
+/// Cuántos caracteres de cada regla caben en el menú de «Permitir ▾».
+const RULE_MENU_CHARS: usize = 60;
 
 /// Tope de lo que viaja al celular de una solicitud (el plan entero puede ser largo).
 const PHONE_DETAIL_MAX: usize = 8 * 1024;
@@ -714,7 +747,9 @@ impl CodeView {
         let description = permission
             .description
             .clone()
-            .or_else(|| (permission.tool == "Bash").then(|| permission.input.get("description").and_then(Value::as_str).map(str::to_string)).flatten());
+            .or_else(|| (permission.tool == "Bash").then(|| permission.input.get("description").and_then(Value::as_str).map(str::to_string)).flatten())
+            // Codex manda el comando mismo como descripción: repetirlo duplicaría el script.
+            .filter(|text| permission.input.get("command").and_then(Value::as_str).map(str::trim) != Some(text.trim()));
         let rules = (!permission.suppress_always).then(|| permission.suggestions.as_ref().map(describe_suggestions)).flatten().filter(|r| !r.is_empty());
         let feedback = first.then(|| self.perm_feedback.read(cx).text().trim().to_string()).unwrap_or_default();
         let notes = div()
@@ -791,8 +826,10 @@ impl CodeView {
         } else {
             let open = self.perm_split.as_deref() == Some(request.as_str());
             let mut menu = Vec::new();
-            if let Some(rules) = rules {
-                menu.push(MenuItem::new(id("always"), tr("pill.code.permissions.allowAlways")).sublabel(rules).on_click(always));
+            // En el menú, una línea corta por regla; la completa se ve en la rama plana (su globito).
+            if rules.is_some() {
+                let short = permission.suggestions.as_ref().map(|s| describe_suggestions_short(s, RULE_MENU_CHARS)).unwrap_or_default();
+                menu.push(MenuItem::new(id("always"), tr("pill.code.permissions.allowAlways")).sublabel(short).on_click(always));
             }
             menu.push(MenuItem::new(id("all"), tr("pill.code.permissions.allowAll")).sublabel(tr("pill.code.permissions.allowAllTip")).on_click(all));
             let toggle = {
@@ -823,7 +860,10 @@ impl CodeView {
                 .child(allow)
                 .child(action(id("deny"), deny_label, if no_first { Weight::Filled } else { Weight::Outlined }, false, autofocus && no_first, None, None, deny))
         };
-        let mut body = vec![super::view::tool_input(&tool), notes.into_any_element()];
+        // La vista previa del comando con tope de alto y scroll propio: un script largo no debe
+        // mandar los botones fuera de la vista. Un comando corto se ve igual que siempre.
+        let preview = div().id(id("preview")).max_h(px(PREVIEW_MAX_HEIGHT)).overflow_y_scroll().child(super::view::tool_input(&tool));
+        let mut body = vec![preview.into_any_element(), notes.into_any_element()];
         if first {
             body.push(self.perm_feedback.clone().into_any_element());
         }
@@ -1211,6 +1251,23 @@ fn newly_focused(before: &HashSet<(String, usize)>, now: &HashSet<(String, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn las_reglas_del_menu_son_de_una_linea_corta() {
+        let script = format!("$ErrorActionPreference = 'Stop'\n\n{}\nWrite-Host listo", "Get-ChildItem -Recurse -Force C:\\Users\\alguien\\proyecto | Where-Object { $_.Length -gt 1 }");
+        let suggestions = json!([{ "rules": [{ "toolName": "Bash", "ruleContent": script }, { "toolName": "Bash", "ruleContent": "cargo test:*" }] }]);
+        let short = describe_suggestions_short(&suggestions, 20);
+        assert_eq!(short, "Bash($ErrorActionPreferen…), Bash(cargo test:*)");
+        assert!(!short.contains('\n'));
+        // Varias líneas con la primera corta: queda la primera, con «…».
+        assert_eq!(shorten_rule_content("\n  cd app \nls", 60), "cd app…");
+        // Una línea corta queda intacta.
+        assert_eq!(shorten_rule_content("cargo test:*", 60), "cargo test:*");
+        // El largo cuenta caracteres, no bytes.
+        assert_eq!(shorten_rule_content("ñññññ", 3), "ñññ…");
+        // La regla completa sigue disponible para el globito.
+        assert!(describe_suggestions(&suggestions).contains("Write-Host listo"));
+    }
 
     #[test]
     fn otra_se_elige_solo_al_tomar_el_foco() {
