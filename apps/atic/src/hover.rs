@@ -416,8 +416,11 @@ impl Tip {
     fn label(&self, color: Hsla, m3: bool) -> gpui::Div {
         use gpui::{div, prelude::*, px};
         use gpui_m3::theme::type_scale::{TypeScaleExt, LABEL_SMALL};
-        div().flex().items_center().gap(px(6.)).child(self.0.clone()).children(self.1.clone().map(|key| {
+        // En una fila flex el texto no baja de su ancho natural: sin `min_w(0)` no envuelve
+        // y se sale del globito por la derecha.
+        div().flex().items_center().gap(px(6.)).child(div().min_w(px(0.)).flex_shrink().child(self.0.clone())).children(self.1.clone().map(|key| {
             div()
+                .flex_none()
                 .px(px(4.))
                 .rounded(px(4.))
                 .bg(color.opacity(0.18))
