@@ -83,6 +83,7 @@ fn title_for(permission: &Permission, agent: &str) -> String {
             }
         }
         "WebSearch" => tf("pill.code.permissions.titleWebSearch", &[("agent", &agent)]),
+        super::delegate::OUTSIDE_TOOL => tf("pill.code.permissions.titleDelegateOutside", &[("agent", &agent), ("folder", &field("cwd"))]),
         _ => tf("pill.code.permissions.titleUse", &[("agent", &agent), ("tool", &permission.display_name.clone().unwrap_or_else(|| permission.tool.clone()))]),
     }
 }
@@ -565,7 +566,12 @@ impl CodeView {
         self.asks.remove(request_id);
         self.perm_feedback.update(cx, |field, cx| field.set_text("", cx));
         self.plan_feedback.update(cx, |field, cx| field.set_text("", cx));
-        self.fire("permission", json!({ "key": key, "requestId": request_id, "result": result }), cx);
+        // La pregunta de Atic por una carpeta fuera del proyecto no es del agente: la contesta el hub.
+        if permission.tool == super::delegate::OUTSIDE_TOOL {
+            self.answer_outside(request_id, &result, cx);
+        } else {
+            self.fire("permission", json!({ "key": key, "requestId": request_id, "result": result }), cx);
+        }
         cx.notify();
     }
 

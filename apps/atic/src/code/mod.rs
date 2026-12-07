@@ -1173,6 +1173,11 @@ pub struct CodeView {
     /// Subagentes pedidos con el tope lleno: su clave y su encargo, en el orden en que se
     /// pidieron. Arrancan solos al liberarse un cupo (`start_queued`).
     queued_children: Vec<(String, String)>,
+    /// Delegaciones en una carpeta fuera del proyecto que esperan la respuesta del usuario
+    /// (`delegate::OutsideAsk`), por el id de su tarjeta de permiso.
+    outside_asks: HashMap<String, delegate::OutsideAsk>,
+    /// Carpetas fuera del proyecto que el usuario dejó usar a una conversación (su clave).
+    outside_grants: Vec<(String, PathBuf)>,
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
     /// menús se abren sobre ella, como en la referencia.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1933,6 +1938,8 @@ impl CodeView {
             perm_split: None,
             subagent_hint_closed: false,
             queued_children: Vec::new(),
+            outside_asks: HashMap::new(),
+            outside_grants: Vec::new(),
             composer_bounds: Rc::new(Cell::new(None)),
             composer_area_h: Rc::new(Cell::new(0.)),
             side_morph: Default::default(),
@@ -4230,8 +4237,12 @@ impl CodeView {
         if let Some(prompt) = delegate::join_prompts(&system) {
             params["appendSystemPrompt"] = json!(prompt);
         }
-        // Las instrucciones para delegar van delante del primer mensaje de una sesión ACP nueva.
-        let guide = chat.acp.is_some() && delegate_mcp.is_some() && chat.acp_session.is_none();
+        // ACP no tiene prompt de sistema: lo que necesita saber (cómo delegar, qué carpetas
+        // tiene el proyecto) va delante del primer mensaje de una sesión nueva.
+        let guide = (chat.acp.is_some() && chat.acp_session.is_none())
+            .then(|| delegate::acp_instructions(delegate_mcp.is_some(), if isolated { &[] } else { &names }))
+            .flatten();
+        let project_dirs = params.get("additionalDirectories").cloned();
         // Un agente ACP solo necesita la carpeta, cuál es y su sesión anterior.
         if let Some(cli) = chat.acp {
             let resume = chat.acp_session.clone();
@@ -4260,10 +4271,22 @@ impl CodeView {
             if let Some((_, servers)) = &delegate_mcp {
                 params["mcpServers"] = servers.clone();
             }
+            if let Some(dirs) = project_dirs {
+                params["additionalDirectories"] = dirs;
+            }
         }
         // El entorno preparado del worktree del hijo (`.atic/worktree.json`, `CARGO_TARGET_DIR`
         // compartido): llega al proceso del agente, sea Claude o ACP.
-        let worktree_env = delegate::worktree_session_env(chat.delegation.as_ref());
+        let mut worktree_env = delegate::worktree_session_env(chat.delegation.as_ref());
+        // Al agente ACP, además, quién es esta conversación: un `atic-mcp` de su configuración
+        // global (Antigravity le da prioridad sobre el de la sesión) se identifica con eso.
+        if chat.acp.is_some() {
+            if let Some(vars) = worktree_env.as_object_mut() {
+                for (name, value) in delegate::caller_env(key, chat.delegation.as_ref()) {
+                    vars.insert(name, Value::String(value));
+                }
+            }
+        }
         if worktree_env.as_object().is_some_and(|vars| !vars.is_empty()) {
             params["env"] = worktree_env;
         }
@@ -4616,7 +4639,7 @@ impl CodeView {
             chat.note_turn_model(&self.models, &config);
         }
         self.ensure_live(&key, cx);
-        let mut guide = false;
+        let mut guide: Option<String> = None;
         // El contexto traspasado pendiente viaja oculto pegado a este mensaje:
         // la burbuja muestra solo lo escrito y el eco lo confirma sin duplicar.
         // Se toma una sola vez (`take_pending_transfer`).
@@ -4627,7 +4650,7 @@ impl CodeView {
             chat.used_at = std::time::Instant::now();
             // Hay actividad nueva: si vuelve a quedar inactiva, puede compactarse otra vez.
             chat.idle_compacted = false;
-            guide = std::mem::take(&mut chat.guide_pending) && chat.acp.is_some();
+            guide = chat.guide_pending.take().filter(|_| chat.acp.is_some());
             // Su última actividad, para el orden de la lista.
             if let (Some(cli), Some(session)) = (chat.acp.filter(|cli| *cli != "codex"), chat.acp_session.as_deref()) {
                 acp_sessions::record(session, cli, &chat.cwd, &chat.title);
@@ -4650,8 +4673,8 @@ impl CodeView {
             Some(hidden) if !hidden.trim().is_empty() => transfer::wrap_hidden(&hidden, &text),
             _ => text,
         };
-        if guide {
-            text = delegate::with_guide(&text);
+        if let Some(guide) = &guide {
+            text = delegate::with_instructions(guide, &text);
         }
         if had_pending {
             if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
@@ -4764,11 +4787,11 @@ impl CodeView {
             chat.busy = true;
             chat.auto_turn = false;
             chat.transfer_armed = true;
-            std::mem::take(&mut chat.guide_pending) && chat.acp.is_some()
-        }).unwrap_or(false);
+            chat.guide_pending.take().filter(|_| chat.acp.is_some())
+        }).flatten();
         let mut text = transfer::wrap_hidden(&hidden, "");
-        if guide {
-            text = delegate::with_guide(&text);
+        if let Some(guide) = &guide {
+            text = delegate::with_instructions(guide, &text);
         }
         self.limit_live(cx);
         let mut params = json!({ "key": key, "text": text, "images": Vec::<Value>::new() });

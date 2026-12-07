@@ -325,6 +325,9 @@ impl Hub {
         if let Some(vars) = params.get("env").and_then(Value::as_object) {
             *session.extra_env.lock_or_recover() = vars.iter().filter_map(|(name, value)| value.as_str().map(|value| (name.clone(), value.to_string()))).collect();
         }
+        if let Some(dirs) = params.get("additionalDirectories").and_then(Value::as_array) {
+            *session.extra_dirs.lock_or_recover() = dirs.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        }
         self.sessions.lock_or_recover().insert(key.to_string(), session.clone());
         Ok((session, cwd))
     }
@@ -551,6 +554,8 @@ struct Session {
     events: mpsc::UnboundedSender<Incoming>,
     /// Variables extra para el proceso del agente (el entorno del worktree del hijo).
     extra_env: Mutex<Vec<(String, String)>>,
+    /// Las otras carpetas del proyecto, para `additionalDirectories` si el agente las acepta.
+    extra_dirs: Mutex<Vec<String>>,
 }
 
 impl Session {
@@ -578,6 +583,7 @@ impl Session {
             transcript: Mutex::new(None),
             events,
             extra_env: Mutex::new(Vec::new()),
+            extra_dirs: Mutex::new(Vec::new()),
         })
     }
 
@@ -856,11 +862,16 @@ impl Session {
         }
         let init = self.initialize()?;
         let can_load = init.pointer("/agentCapabilities/loadSession").and_then(Value::as_bool).unwrap_or(false);
+        let dirs = session_dirs(&init, &self.extra_dirs.lock_or_recover());
         let cwd = cwd.to_string_lossy().to_string();
         let (id, opened) = match resume {
             Some(id) if can_load => {
                 self.translate.lock_or_recover().muted = true;
-                let loaded = self.request_wait("session/load", json!({ "sessionId": id, "cwd": cwd, "mcpServers": mcp }));
+                let mut load = json!({ "sessionId": id, "cwd": cwd, "mcpServers": mcp });
+                if let Some(dirs) = &dirs {
+                    load["additionalDirectories"] = dirs.clone();
+                }
+                let loaded = self.request_wait("session/load", load);
                 self.translate.lock_or_recover().muted = false;
                 match loaded {
                     Ok(result) => (id.to_string(), result),
@@ -868,15 +879,15 @@ impl Session {
                     Err(error) => {
                         tracing::info!(cli = self.agent.cli, %error, "acp: no se pudo cargar la sesión anterior");
                         self.notice(tf("pill.code.acp.loadFailed", &[("name", &self.agent.name)]));
-                        self.new_session(&cwd, mcp)?
+                        self.new_session(&cwd, mcp, dirs.as_ref())?
                     }
                 }
             }
             Some(_) => {
                 self.notice(tf("pill.code.acp.loadFailed", &[("name", &self.agent.name)]));
-                self.new_session(&cwd, mcp)?
+                self.new_session(&cwd, mcp, dirs.as_ref())?
             }
-            None => self.new_session(&cwd, mcp)?,
+            None => self.new_session(&cwd, mcp, dirs.as_ref())?,
         };
         self.translate.lock_or_recover().opened(&opened);
         // Lo elegido antes del primer mensaje (modelo, esfuerzo, modo): se aplica ahora,
@@ -946,8 +957,12 @@ impl Session {
         }
     }
 
-    fn new_session(&self, cwd: &str, mcp: &Value) -> Result<(String, Value), String> {
-        let created = self.request_wait("session/new", json!({ "cwd": cwd, "mcpServers": mcp }))?;
+    fn new_session(&self, cwd: &str, mcp: &Value, dirs: Option<&Value>) -> Result<(String, Value), String> {
+        let mut params = json!({ "cwd": cwd, "mcpServers": mcp });
+        if let Some(dirs) = dirs {
+            params["additionalDirectories"] = dirs.clone();
+        }
+        let created = self.request_wait("session/new", params)?;
         let id = created.get("sessionId").and_then(Value::as_str).map(str::to_string).ok_or_else(|| tr("pill.code.acp.noSession").to_string())?;
         Ok((id, created))
     }
@@ -1543,6 +1558,13 @@ fn orphan_reply(translate: &mut Translator, codex: bool, message: &Value) -> Vec
 }
 
 /// El id de un mensaje JSON-RPC como texto (los agentes lo mandan como número o texto).
+/// `additionalDirectories` para abrir la sesión: las otras carpetas del proyecto, solo si
+/// el agente dice que las acepta (`sessionCapabilities.additionalDirectories`).
+fn session_dirs(init: &Value, dirs: &[String]) -> Option<Value> {
+    let accepts = init.pointer("/agentCapabilities/sessionCapabilities/additionalDirectories").is_some();
+    (accepts && !dirs.is_empty()).then(|| json!(dirs))
+}
+
 fn id_text(id: &Value) -> String {
     match id {
         Value::String(text) => text.clone(),
@@ -2104,6 +2126,15 @@ fn result_text(tool: &Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn las_carpetas_extra_van_solo_si_el_agente_las_acepta() {
+        let dirs = vec!["/a".to_string()];
+        let acepta = json!({ "agentCapabilities": { "sessionCapabilities": { "additionalDirectories": {} } } });
+        assert_eq!(session_dirs(&acepta, &dirs), Some(json!(["/a"])));
+        assert_eq!(session_dirs(&json!({ "agentCapabilities": {} }), &dirs), None);
+        assert_eq!(session_dirs(&acepta, &[]), None);
+    }
 
     fn events_named<'a>(events: &'a [(&'static str, Value)], name: &str) -> Vec<&'a Value> {
         events.iter().filter(|(event, _)| *event == name).map(|(_, data)| data).collect()

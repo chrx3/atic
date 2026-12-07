@@ -46,6 +46,7 @@ Las tareas comunes no necesitan estas herramientas.
 - Si `model`/`backend`/`effort` van vacíos, el hub los rellena según el modo vigente (ver `selection` en `atic_list_models`; sin `selection`, vale orquestador): `orquestador` (vacío = el del agente), `configurado` (tus predeterminados por `role` y `kind`) o `único` (un solo modelo para todo). Un `model` explícito siempre gana: si el usuario escribe un `@id` de modelo, pásalo en `model` con su `backend` (o `auto` si no trae prefijo) en vez de elegir otro; entre varios, elige uno con `available: true`, de preferencia `opencode-go/…` antes que `opencode/…` de pago.
 - Si ya hay muchos subagentes trabajando, el nuevo queda en cola (`queued`) y arranca solo al liberarse un cupo: no lo vuelvas a pedir. Si un resultado llega recortado, léelo entero con `atic_read` (con `offset`) en vez de pedirle de nuevo al subagente.
 - El hijo no ve esta conversación: recibe solo `text`. Escribe un encargo que baste solo: el objetivo, las rutas que importan, lo que ya descartaste, las restricciones y qué debe entregar.
+- Para que el hijo trabaje en otra carpeta, pásala en `cwd`: sirven todas las del proyecto. Si queda fuera, Atic le pregunta al usuario y el hijo arranca solo si acepta.
 - `atic_delegate` no espera por defecto: cuando el hijo termine, su resultado te llega solo como un mensaje `<atic-subagent>` con su `session`, `status` y `result`. Sigue su `hint`: termina tu turno. No llames `atic_wait` ni consultes en bucle. Usa `mode: \"wait\"` solo si este mismo turno necesita el resultado. Si un subagente pasa mucho rato sin dar señales, te llega un aviso de que parece pegado (`stalled`): no terminó ni se detuvo; sigue sin él, o córtalo con `atic_cancel` y delega de nuevo.
 - Cada revisión o re-chequeo nuevo es un `atic_delegate` nuevo, con el encargo, los hallazgos y las objeciones. Los arreglos chicos que salgan de una revisión, hazlos tú. Si te piden seguir sin un delegado, o con menos, corta los que sobran con `atic_cancel`.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
@@ -696,6 +697,35 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// La tarjeta con que Atic pregunta por una carpeta fuera del proyecto: no la pide ningún
+/// agente, la contesta el hub (`answer_outside`).
+pub const OUTSIDE_TOOL: &str = "AticDelegateOutside";
+const OUTSIDE_PREFIX: &str = "atic-outside-";
+static OUTSIDE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Una delegación fuera del proyecto que espera la respuesta del usuario.
+pub struct OutsideAsk {
+    body: Value,
+    caller: Caller,
+    parent: String,
+    workspace: u64,
+    dir: PathBuf,
+}
+
+/// Carpetas que nunca se dan a un subagente, ni con permiso: la raíz, la carpeta personal
+/// entera, las de llaves y credenciales, y las del sistema.
+fn sensitive_dir(dir: &Path, home: Option<&Path>) -> bool {
+    const PRIVATE: [&str; 9] = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gh", ".password-store", "Library/Keychains", ".tauri"];
+    const SYSTEM: [&str; 8] = ["/etc", "/private/etc", "/System", "/usr", "/bin", "/sbin", "/Library/Keychains", "C:\\Windows"];
+    if dir.parent().is_none() || home.is_some_and(|home| dir == home) {
+        return true;
+    }
+    if home.is_some_and(|home| PRIVATE.iter().any(|name| dir.starts_with(home.join(name)))) {
+        return true;
+    }
+    SYSTEM.iter().any(|system| dir.starts_with(system))
+}
+
 /// ¿Puede el hijo trabajar en `dir`? Dentro de una carpeta del proyecto, o en un
 /// worktree del mismo repositorio que una de ellas.
 /// La carpeta que pidió `request.cwd` (relativa a `base`), ya comprobada: existe y, si hay
@@ -939,7 +969,26 @@ pub fn join_prompts(parts: &[String]) -> Option<String> {
 /// El primer mensaje de una sesión ACP nueva, con las instrucciones delante (ACP no
 /// tiene prompt de sistema).
 pub fn with_guide(text: &str) -> String {
-    format!("<instrucciones_de_atic>\n{DELEGATION_GUIDE}\n</instrucciones_de_atic>\n\n<pedido_del_usuario>\n{text}\n</pedido_del_usuario>")
+    with_instructions(DELEGATION_GUIDE, text)
+}
+
+/// El mensaje con `instructions` delante (lo que `without_guide` le quita).
+pub fn with_instructions(instructions: &str, text: &str) -> String {
+    format!("<instrucciones_de_atic>\n{instructions}\n</instrucciones_de_atic>\n\n<pedido_del_usuario>\n{text}\n</pedido_del_usuario>")
+}
+
+/// Lo que un agente ACP recibe delante de su primer mensaje (no tiene prompt de sistema):
+/// las carpetas del proyecto si son varias, como a Claude, y la guía para delegar si
+/// tiene las herramientas. `None` si no hay nada que decirle.
+pub fn acp_instructions(can_delegate: bool, folders: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if folders.len() > 1 {
+        parts.push(format!("Este proyecto tiene varias carpetas; puedes leer y editar en todas, y delegar en cualquiera de ellas:\n{}", folders.join("\n")));
+    }
+    if can_delegate {
+        parts.push(DELEGATION_GUIDE.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// El mensaje sin las instrucciones de `with_guide` (al rearmar el chat desde el daemon).
@@ -978,6 +1027,12 @@ fn mcp_env(key: &str, delegation: Option<&Delegation>, token: Option<String>) ->
     }
     env.extend(token.map(|token| ("ATIC_HUB_TOKEN".to_string(), token)));
     env
+}
+
+/// Las variables con que un `atic-mcp` cualquiera que lance el agente se identifica como
+/// esta conversación (el de su configuración global, por ejemplo).
+pub fn caller_env(key: &str, delegation: Option<&Delegation>) -> Vec<(String, String)> {
+    mcp_env(key, delegation, hub::session_token(key)).into_iter().filter(|(name, _)| is_reserved_env(name)).collect()
 }
 
 /// `atic-mcp --delegate` en los dos formatos: Claude (un mapa por nombre, `env` como
@@ -1689,6 +1744,93 @@ impl CodeView {
         }
     }
 
+    /// Dónde puede trabajar un hijo de `chat`: su carpeta, las del proyecto y las de fuera que
+    /// el usuario le dejó usar (`outside_grants`).
+    fn delegate_roots(&self, chat: &Chat) -> Vec<PathBuf> {
+        let mut roots = vec![chat.cwd.clone()];
+        roots.extend(self.workspaces.get(chat.workspace).into_iter().flat_map(|w| w.folders.iter().cloned()));
+        roots.extend(self.outside_grants.iter().filter(|(key, _)| *key == chat.key).map(|(_, dir)| dir.clone()));
+        roots
+    }
+
+    /// El `cwd` pedido por una conversación, si queda fuera de su proyecto: quién pide, su
+    /// proyecto y la carpeta, para preguntarle al usuario; o el error si es una que nunca se
+    /// da. `None` si no pidió carpeta, no existe (lo dice el camino normal) o está permitida.
+    fn outside_folder(&self, caller: &Caller, request: &DelegateBody) -> Option<Result<(String, u64, PathBuf), HubFault>> {
+        let Caller::Session(key) = caller else {
+            return None;
+        };
+        let chat = self.chats.iter().find(|c| &c.key == key)?;
+        let dir = request.cwd.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map(|dir| chat.cwd.join(dir))?;
+        if !dir.is_dir() {
+            return None;
+        }
+        let real = real_path(&dir);
+        let roots = unique_paths(self.delegate_roots(chat).iter().map(|root| real_path(root)).collect());
+        if cwd_allowed(&real, &roots) {
+            return None;
+        }
+        if sensitive_dir(&real, crate::paths::home().as_deref()) {
+            return Some(Err(bad_request(format!(
+                "la carpeta «{}» guarda datos delicados del sistema o del usuario: Atic no delega ahí. Pídelo sin `cwd` o en una carpeta de trabajo",
+                real.display()
+            ))));
+        }
+        Some(Ok((key.clone(), chat.workspace, real)))
+    }
+
+    /// Le pregunta al usuario, con una tarjeta de permiso en la conversación que delega, si
+    /// el hijo puede trabajar en `ask.dir`. Al agente se le contesta ya: `atic-mcp` no espera
+    /// más de unos segundos a que arranque un hijo.
+    fn ask_outside(&mut self, ask: OutsideAsk, request: &DelegateBody, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let id = format!("{OUTSIDE_PREFIX}{}", OUTSIDE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let shown = ask.dir.display().to_string();
+        let parent = ask.parent.clone();
+        let data = json!({
+            "requestId": id,
+            "toolName": OUTSIDE_TOOL,
+            "input": { "cwd": shown, "encargo": first_words(&request.text) },
+            "description": tf("pill.code.permissions.delegateOutsideNote", &[("path", &shown)]),
+            "suggestions": [{ "type": "addDirectories", "directories": [shown] }],
+        });
+        tracing::info!(parent = %parent, dir = %shown, "atic code: delegar fuera del proyecto, se le pregunta al usuario");
+        self.outside_asks.insert(id, ask);
+        self.incoming(super::sidecar::Incoming::Event { event: "permission".to_string(), key: Some(parent), data }, cx);
+        let _ = reply.send(Err(HubFault::new(
+            "awaiting_user",
+            format!(
+                "«{shown}» está fuera del proyecto: Atic le preguntó al usuario si puedes delegar ahí. Si acepta, el subagente arranca solo y su resultado te llega como mensaje. Termina tu turno y no lo vuelvas a pedir."
+            ),
+        )));
+    }
+
+    /// La respuesta del usuario a `ask_outside`. «Permitir» deja la carpeta a esta
+    /// conversación y el hijo pregunta antes de actuar; «Permitir siempre» la suma al
+    /// proyecto. Rechazar no arranca nada: el agente ya sabe que se le preguntó.
+    pub(super) fn answer_outside(&mut self, request_id: &str, result: &Value, cx: &mut Context<Self>) {
+        let Some(ask) = self.outside_asks.remove(request_id) else {
+            return;
+        };
+        let allowed = result.get("behavior").and_then(Value::as_str) == Some("allow");
+        let always = result.get("updatedPermissions").and_then(Value::as_array).is_some_and(|rules| !rules.is_empty());
+        tracing::info!(parent = %ask.parent, dir = %ask.dir.display(), allowed, always, "atic code: respuesta por delegar fuera del proyecto");
+        if !allowed {
+            return;
+        }
+        let mut body = ask.body;
+        if always && ask.workspace != LOOSE {
+            self.workspaces.add_folders(ask.workspace, vec![ask.dir.clone()]);
+        } else {
+            self.outside_grants.push((ask.parent.clone(), ask.dir.clone()));
+            body["permissionMode"] = json!("default");
+        }
+        // Nadie espera esta respuesta: el resultado le llega al padre como mensaje.
+        body["cwd"] = json!(ask.dir);
+        body["mode"] = json!("async");
+        let (reply, _) = mpsc::channel();
+        self.hub_delegate(body, &ask.caller, reply, cx);
+    }
+
     /// Dónde trabaja el padre y quién es, sin crear nada: para reservar el
     /// worktree del hijo antes de abrirlo (falla antes de tocar el disco).
     /// Es lo mismo que mira `create_child`; él lo vuelve a mirar al crear.
@@ -1734,8 +1876,7 @@ impl CodeView {
         }
         // Un `cwd` pedido (una subcarpeta del proyecto): el hijo se aísla en el repo de esa
         // carpeta y arranca en la misma subcarpeta de su worktree.
-        let mut roots = vec![chat.cwd.clone()];
-        roots.extend(self.workspaces.get(chat.workspace).into_iter().flat_map(|w| w.folders.iter().cloned()));
+        let roots = self.delegate_roots(chat);
         let dir = requested_dir(request, &chat.cwd, Some(&roots))?.unwrap_or_else(|| chat.cwd.clone());
         Ok((dir, parent_id))
     }
@@ -1776,8 +1917,7 @@ impl CodeView {
                 let own = chat.delegation.as_ref();
                 let depth = own.map_or(0, |d| d.depth as u64);
                 let root = own.map_or_else(|| chat.key.clone(), |d| d.root.clone());
-                let mut roots = vec![chat.cwd.clone()];
-                roots.extend(self.workspaces.get(chat.workspace).into_iter().flat_map(|w| w.folders.iter().cloned()));
+                let roots = self.delegate_roots(chat);
                 (chat.workspace, chat.cwd.clone(), depth, root, chat.acp, chat.key.clone(), roots, self.child_ceiling(chat))
             }
             // Pedido desde una CLI suelta: en el proyecto abierto (o en los chats sueltos).
@@ -2286,6 +2426,7 @@ impl CodeView {
     }
 
     fn hub_delegate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let original = body.clone();
         let request: DelegateBody = match parse(body) {
             Ok(request) => request,
             Err(fault) => {
@@ -2296,6 +2437,18 @@ impl CodeView {
         if request.text.trim().is_empty() {
             let _ = reply.send(Err(bad_request("falta `text`: el encargo para el subagente")));
             return;
+        }
+        // Una carpeta fuera del proyecto: se le pregunta al usuario y el hijo arranca si acepta.
+        match self.outside_folder(caller, &request) {
+            Some(Ok((parent, workspace, dir))) => {
+                self.ask_outside(OutsideAsk { body: original, caller: caller.clone(), parent, workspace, dir }, &request, reply, cx);
+                return;
+            }
+            Some(Err(fault)) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+            None => {}
         }
         let opts = match parse_isolate_opts(&request) {
             Ok(opts) => opts,

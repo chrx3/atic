@@ -1254,6 +1254,8 @@
  "pill.code.permissions.titleRead": "{agent} quiere leer {file}",
  "pill.code.permissions.titleUse": "{agent} quiere usar {tool}",
  "pill.code.permissions.titleWebSearch": "{agent} quiere buscar en la web",
+ "pill.code.permissions.titleDelegateOutside": "{agent} quiere delegar en {folder}, fuera del proyecto",
+ "pill.code.permissions.delegateOutsideNote": "El subagente trabajará en {path} y pedirá permiso para lo que haga. «Permitir siempre» agrega la carpeta al proyecto.",
  "pill.code.permissions.titleWrite": "{agent} quiere escribir {file}",
  "pill.code.profile.addPhoto": "Agregar foto",
  "pill.code.profile.changePhoto": "Cambiar foto",

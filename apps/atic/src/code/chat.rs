@@ -1081,9 +1081,9 @@ pub struct Chat {
     pub long_dismissed: Vec<LongLevel>,
     /// La abrió otra conversación para hacerle un encargo (`delegate.rs`).
     pub delegation: Option<super::delegate::Delegation>,
-    /// Sesión ACP nueva con las herramientas para delegar: el primer mensaje lleva las
-    /// instrucciones delante (ACP no tiene prompt de sistema).
-    pub guide_pending: bool,
+    /// Sesión ACP nueva: el primer mensaje lleva delante estas instrucciones (cómo delegar,
+    /// qué carpetas tiene el proyecto), porque ACP no tiene prompt de sistema.
+    pub guide_pending: Option<String>,
     /// (mensaje, índice del bloque) → fila.
     blocks: HashMap<(String, u64), usize>,
     /// Los bloques de texto y razonamiento de cada mensaje, en orden: (es
@@ -1536,7 +1536,7 @@ impl Chat {
             artifact: None,
             long_dismissed: Vec::new(),
             delegation: None,
-            guide_pending: false,
+            guide_pending: None,
             blocks: HashMap::new(),
             msg_blocks: HashMap::new(),
             nested: HashMap::new(),

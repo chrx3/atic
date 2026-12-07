@@ -1254,6 +1254,8 @@
  "pill.code.permissions.titleRead": "{agent} wants to read {file}",
  "pill.code.permissions.titleUse": "{agent} wants to use {tool}",
  "pill.code.permissions.titleWebSearch": "{agent} wants to search the web",
+ "pill.code.permissions.titleDelegateOutside": "{agent} wants to delegate in {folder}, outside the project",
+ "pill.code.permissions.delegateOutsideNote": "The subagent will work in {path} and ask before what it does. “Always allow” adds the folder to the project.",
  "pill.code.permissions.titleWrite": "{agent} wants to write {file}",
  "pill.code.profile.addPhoto": "Add photo",
  "pill.code.profile.changePhoto": "Change photo",
