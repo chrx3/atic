@@ -440,6 +440,8 @@ impl gpui::Render for Tip {
                 .child(
                     div()
                         .min_h(px(24.))
+                        // Un texto largo envuelve en vez de salirse de la ventana.
+                        .max_w(px(480.))
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(gpui_m3::theme::corner::XS)
@@ -461,6 +463,7 @@ impl gpui::Render for Tip {
             .pt(px(8.))
             .child(
                 div()
+                    .max_w(px(480.))
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(px(8.))

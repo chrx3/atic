@@ -123,6 +123,34 @@ pub(super) fn target_tip(tool: &ToolCall) -> Option<String> {
     }
 }
 
+/// Recorta el texto del globito: a lo más 8 líneas y 600 caracteres, con «…» si se cortó.
+pub(super) fn clip_tip(text: &str) -> String {
+    const MAX_LINES: usize = 8;
+    const MAX_CHARS: usize = 600;
+    let mut out = String::new();
+    let mut cut = false;
+    for (i, line) in text.lines().enumerate() {
+        if i == MAX_LINES {
+            cut = true;
+            break;
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        let room = MAX_CHARS - out.chars().count();
+        if line.chars().count() > room {
+            out.extend(line.chars().take(room));
+            cut = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    if cut {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// El archivo que abre un clic en el objetivo (el visor del panel derecho).
 pub(super) fn target_file(tool: &ToolCall) -> Option<std::path::PathBuf> {
     match tool.name.as_str() {
@@ -483,7 +511,7 @@ impl CodeView {
             .font_family(mono)
             .text_size(px(12.))
             .text_color(muted)
-            .when_some(target_tip(tool), |el, tip| el.tooltip(crate::hover::tip_text(tip.into())))
+            .when_some(target_tip(tool), |el, tip| el.tooltip(crate::hover::tip_text(clip_tip(&tip).into())))
             .when_some(file.clone(), |el, path| {
                 el.cursor_pointer()
                     .hover(|el| el.text_color(t.accent))
@@ -829,6 +857,19 @@ pub(super) fn flat_card(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clip_tip_recorta_lineas_y_caracteres() {
+        assert_eq!(clip_tip("ls -la"), "ls -la");
+        let largo = (1..=20).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+        assert_eq!(clip_tip(&largo), "1\n2\n3\n4\n5\n6\n7\n8\u{2026}");
+        let ancho = "x".repeat(1000);
+        let r = clip_tip(&ancho);
+        assert_eq!(r.chars().count(), 601);
+        assert!(r.ends_with('\u{2026}'));
+        let ocho = (0..8).map(|_| "a").collect::<Vec<_>>().join("\n");
+        assert_eq!(clip_tip(&ocho), ocho);
+    }
 
     #[test]
     fn el_rango_de_read_cuenta_desde_el_offset_inclusive() {
