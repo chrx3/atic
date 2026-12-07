@@ -11,6 +11,10 @@
 //!   código de 6 dígitos y quien pide lo escribe. Un intento por conexión, y
 //!   solo se atiende mientras el usuario abrió el vínculo en este equipo
 //!   ([`Node::open_pairing`]), de a un pedido y con un tope de intentos fallidos.
+//! - En redes distintas, el vínculo se abre con un código corto de invitación
+//!   ([`crate::invite`]): quien espera lo muestra y lo publica en el directorio
+//!   pkarr de n0; quien pide lo escribe y resuelve ([`Node::resolve_invite`])
+//!   para saber el id real, y de ahí sigue el mismo vínculo de 6 dígitos.
 //! - La sesión ([`ALPN`]) solo se acepta entre equipos vinculados.
 
 use std::collections::BTreeMap;
@@ -27,6 +31,7 @@ use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::proto::{ALPN, PAIR_ALPN};
+use crate::invite::{self, InviteCode};
 use crate::proto::{clean_name, clean_text, read_frame_max, write_frame, Msg, Os, PairMsg, MAX_GREETING, PAIR_BUSY, PAIR_CLOSED, PAIR_LOCKED};
 
 const MDNS_SERVICE: &str = "atic-kvm";
@@ -157,6 +162,21 @@ pub struct Node {
     pub name: String,
     peers: Mutex<BTreeMap<String, Peer>>,
     pairing: Mutex<PairGate>,
+    /// El código corto vigente para vincular desde otra red, si se abrió el
+    /// vínculo ([`Node::open_pairing`]): se olvida al cerrarse, vencerse o
+    /// vincularse. `key` llega cuando termina la derivación lenta.
+    invite: Mutex<Option<InviteState>>,
+    /// Para publicar y borrar la invitación en el directorio sin pedirle el
+    /// runtime a quien llama.
+    rt: tokio::runtime::Handle,
+}
+
+/// El código corto que muestra quien espera el vínculo y su casillero.
+struct InviteState {
+    /// Para mostrarlo y dictarlo (`K7Q-4MZ-9TP`).
+    code: String,
+    /// La llave derivada del código, lista para publicar.
+    key: Option<SecretKey>,
 }
 
 impl Node {
@@ -217,7 +237,7 @@ impl Node {
             .and_then(|b| serde_json::from_slice::<PeerFile>(&b).ok())
             .map(|f| f.peers)
             .unwrap_or_default();
-        Ok(Arc::new(Self { endpoint, found, _mdns: mdns, dir: dir.to_path_buf(), name, peers: Mutex::new(peers), pairing: Mutex::default() }))
+        Ok(Arc::new(Self { endpoint, found, _mdns: mdns, dir: dir.to_path_buf(), name, peers: Mutex::new(peers), pairing: Mutex::default(), invite: Mutex::new(None), rt: tokio::runtime::Handle::current() }))
     }
 
     fn gate(&self) -> std::sync::MutexGuard<'_, PairGate> {
@@ -226,12 +246,115 @@ impl Node {
 
     /// Abre el vínculo por `window`: mientras tanto se atiende a un equipo que
     /// pida vincularse. Lo llama la app cuando el usuario está vinculando.
-    pub fn open_pairing(&self, window: Duration) {
+    /// Además genera un código corto nuevo para vincular desde otra red
+    /// ([`Node::invite_code`]) y lo publica en el directorio; al cerrarse,
+    /// vencerse o vincularse, el código se olvida.
+    pub fn open_pairing(self: &Arc<Self>, window: Duration) {
         self.gate().open_until = Some(Instant::now() + window);
+        let code = match InviteCode::generate() {
+            Ok(code) => code.display(),
+            Err(e) => {
+                tracing::warn!("no se pudo generar el código de invitación: {e:#}");
+                return;
+            }
+        };
+        *self.invite.lock().unwrap_or_else(|e| e.into_inner()) = Some(InviteState { code: code.clone(), key: None });
+        // En las pruebas no se toca la red real (hay una que sí, ignorada).
+        #[cfg(not(test))]
+        {
+            let this = self.clone();
+            self.rt.spawn(async move {
+                this.publish_invite_loop(code).await;
+            });
+        }
+    }
+
+    /// Mientras siga abierto este código, republica la invitación en el
+    /// directorio; al salir, que deje de valer también ahí (y aquí se olvida).
+    async fn publish_invite_loop(self: Arc<Self>, code: String) {
+        let Some(invite) = InviteCode::parse(&code) else { return };
+        // La derivación es lenta: fuera del hilo de red.
+        let key = match tokio::task::spawn_blocking(move || invite.mailbox_key()).await {
+            Ok(key) => key,
+            Err(_) => return,
+        };
+        {
+            let mut current = self.invite.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = current.as_mut().filter(|i| i.code == code) else { return };
+            if !self.pairing_open() {
+                return;
+            }
+            state.key = Some(key.clone());
+        }
+        let client = invite::relay_client(&self.endpoint);
+        let (id, name) = (self.id(), self.name.clone());
+        let mut published = false;
+        while self.invite_is(&code) {
+            match tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::publish(&client, &key, &id, &name)).await {
+                Ok(Ok(())) => published = true,
+                Ok(Err(e)) => tracing::debug!("no se publicó la invitación en el directorio: {e:#}"),
+                Err(_) => tracing::debug!("publicar la invitación tardó demasiado"),
+            }
+            tokio::time::sleep(invite::REPUBLISH_EVERY).await;
+        }
+        if published {
+            let _ = tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::unpublish(&client, &key)).await;
+        }
+        let mut current = self.invite.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|i| i.code == code) {
+            *current = None;
+        }
+    }
+
+    /// Sigue valiendo este código: se abrió el vínculo con él y no se cerró,
+    /// venció, reemplazó ni vinculó.
+    fn invite_is(&self, code: &str) -> bool {
+        self.pairing_open() && self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|i| i.code == code)
+    }
+
+    /// Olvida el código corto y, si alcanzó a publicarse, lo borra del
+    /// directorio (lo mejor que se pueda, sin bloquear).
+    fn drop_invite(&self) {
+        let taken = self.invite.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // En las pruebas no se toca la red real.
+        #[cfg(not(test))]
+        if let Some(key) = taken.and_then(|i| i.key) {
+            let client = invite::relay_client(&self.endpoint);
+            self.rt.spawn(async move {
+                let _ = tokio::time::timeout(invite::PUBLISH_TIMEOUT, invite::unpublish(&client, &key)).await;
+            });
+        }
+        #[cfg(test)]
+        let _ = taken;
     }
 
     pub fn close_pairing(&self) {
         self.gate().open_until = None;
+        self.drop_invite();
+    }
+
+    /// El código corto vigente para vincular desde otra red, si se está
+    /// esperando un vínculo. `None` si no se abrió o ya se cerró.
+    pub fn invite_code(&self) -> Option<String> {
+        if !self.pairing_open() {
+            return None;
+        }
+        self.invite.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.code.clone())
+    }
+
+    /// Resuelve un código corto: deriva su casillero, lee el directorio y
+    /// verifica la firma, y devuelve el id real y el nombre de quien espera.
+    /// De ahí se sigue con [`Node::pair`]. Lento (la derivación + la red):
+    /// llamarlo en tokio, fuera del hilo de UI.
+    pub async fn resolve_invite(&self, input: &str) -> Result<(EndpointId, String)> {
+        let code = InviteCode::parse(input).context("ese código no tiene la forma de un código de invitación")?;
+        let key = tokio::task::spawn_blocking(move || code.mailbox_key()).await.context("no se pudo derivar el código")?;
+        let client = invite::relay_client(&self.endpoint);
+        let packet = tokio::time::timeout(invite::RESOLVE_TIMEOUT, client.resolve(key.public()))
+            .await
+            .map_err(|_| anyhow!("el directorio no contestó a tiempo"))?
+            .map_err(|e| anyhow!("{e:#}"))?;
+        invite::unpack(&packet, &key.public())
     }
 
     pub fn pairing_open(&self) -> bool {
@@ -375,6 +498,7 @@ impl Node {
         let peer = match answered {
             Ok(peer) => {
                 self.gate().paired();
+                self.drop_invite();
                 peer
             }
             Err(e) => {
@@ -630,6 +754,29 @@ mod tests {
         assert_eq!(back, Msg::Back { along: 0.5 });
         s.conn.close(0u32.into(), b"");
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// El código corto vale mientras está abierto: al reabrir cambia, al
+    /// cerrar se olvida, y lo mal formado falla sin tocar la red.
+    #[tokio::test]
+    async fn el_codigo_corto_vale_mientras_esta_abierto() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-invite-{}", std::process::id()));
+        let a = Node::start(&base.join("a"), "PC".into()).await.unwrap();
+        assert_eq!(a.invite_code(), None);
+        a.open_pairing(Duration::from_secs(60));
+        let code = a.invite_code().expect("hay código al abrir");
+        assert!(crate::invite::InviteCode::parse(&code).is_some());
+        // Reabrir genera uno nuevo.
+        a.open_pairing(Duration::from_secs(60));
+        let other = a.invite_code().expect("hay código al reabrir");
+        assert!(crate::invite::InviteCode::parse(&other).is_some());
+        assert_ne!(code, other);
+        a.close_pairing();
+        assert_eq!(a.invite_code(), None);
+        // Mal formado o un id largo: falla sin tocar la red.
+        assert!(a.resolve_invite("corto").await.is_err());
+        assert!(a.resolve_invite(&a.id().to_string()).await.is_err());
         let _ = std::fs::remove_dir_all(base);
     }
 

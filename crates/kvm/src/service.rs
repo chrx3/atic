@@ -318,6 +318,19 @@ impl Service {
         self.shared.node.pairing_state()
     }
 
+    /// El código corto vigente para vincular desde otra red, si se está
+    /// esperando un vínculo (lo publica [`Node::open_pairing`] en el
+    /// directorio; se olvida al cerrarse, vencerse o vincularse).
+    pub fn invite_code(&self) -> Option<String> {
+        self.shared.node.invite_code()
+    }
+
+    /// Resuelve un código corto al id real y el nombre de quien espera el
+    /// vínculo. Lento (la derivación + la red): no lo llames en el hilo de UI.
+    pub async fn resolve_invite(&self, code: &str) -> Result<(EndpointId, String)> {
+        self.shared.node.resolve_invite(code).await
+    }
+
     /// Pide vincularse con `id`; `code` es el código que muestra el otro.
     pub async fn pair(&self, id: EndpointId, code: impl Future<Output = Result<String>>) -> Result<Peer> {
         match self.shared.node.pair(id, code).await {
