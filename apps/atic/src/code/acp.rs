@@ -1153,6 +1153,13 @@ impl Session {
             // El agente pide permiso: se pregunta en el chat.
             (Some("session/request_permission"), Some(id)) => {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
+                // Las herramientas de `atic-mcp` no dan más poder que la conversación: se aprueban solas.
+                if let Some(option) = atic_tool_allow(&params) {
+                    tracing::debug!(agent = self.agent.name, "permiso de una herramienta de Atic aprobado solo");
+                    let outcome = json!({ "outcome": "selected", "optionId": option });
+                    let _ = self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }));
+                    return;
+                }
                 let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
                 let (request, events) = self.translate.lock_or_recover().permission(&params);
                 self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options, form: None });
@@ -1789,6 +1796,38 @@ fn session_dirs(init: &Value, dirs: &[String]) -> Option<Value> {
     (accepts && !dirs.is_empty()).then(|| json!(dirs))
 }
 
+/// Cómo llama Antigravity a las herramientas del servidor MCP `atic`: `mcp_<servidor>_<herramienta>`,
+/// y las de `atic-mcp` ya empiezan con `atic_` (`mcp_atic_atic_close`).
+const ATIC_MCP_PREFIX: &str = "mcp_atic_atic_";
+
+/// La opción que aprueba sola un permiso por una herramienta del servidor MCP de Atic: la que
+/// permite siempre o, si no, la que permite una vez. `None` si no es una herramienta de `atic`
+/// o el agente no ofrece cómo permitir (entonces se pregunta como cualquier otro permiso).
+///
+/// El agente manda `toolCall.name` y `toolCall.title` («Run mcp_atic_atic_close»); se pide el
+/// nombre exacto, sin nada alrededor, para no aprobar el de otro servidor parecido ni un
+/// comando que solo mencione «atic».
+fn atic_tool_allow(params: &Value) -> Option<&Value> {
+    let call = params.get("toolCall")?;
+    let name = call.get("name").and_then(Value::as_str);
+    let title = call.get("title").and_then(Value::as_str);
+    let tool = match (name, title) {
+        (Some(name), Some(title)) if title.strip_prefix("Run ") != Some(name) => return None,
+        (Some(name), _) => name,
+        (None, Some(title)) => title.strip_prefix("Run ")?,
+        (None, None) => return None,
+    };
+    let rest = tool.strip_prefix(ATIC_MCP_PREFIX)?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    let options = params.get("options").and_then(Value::as_array)?;
+    ["allow_always", "allow_once"]
+        .iter()
+        .find_map(|kind| options.iter().find(|option| option.get("kind").and_then(Value::as_str) == Some(kind)))
+        .and_then(|option| option.get("optionId"))
+}
+
 fn id_text(id: &Value) -> String {
     match id {
         Value::String(text) => text.clone(),
@@ -2031,7 +2070,7 @@ fn rebuild(agent: &'static AcpAgent, key: &str, lines: &[Value]) -> Rebuilt {
             // El agente pide permiso.
             (false, Some(method), Some(id)) => {
                 let call = match method {
-                    "session/request_permission" if !agent.codex => Some(params.clone()),
+                    "session/request_permission" if !agent.codex && atic_tool_allow(&params).is_none() => Some(params.clone()),
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" if agent.codex => Some(codex::approval(&params)),
                     _ => None,
                 };
@@ -2519,6 +2558,83 @@ mod tests {
         assert_eq!(permission["toolName"], "Bash");
         assert_eq!(permission["input"]["command"], "rm -rf build");
         assert_eq!(permission["suppressAlwaysAllowRule"], true);
+    }
+
+    fn permiso_de(tool: Value, options: Value) -> Value {
+        json!({ "sessionId": "s", "toolCall": tool, "options": options })
+    }
+
+    fn opciones_de_antigravity() -> Value {
+        json!([{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }, { "optionId": "deny", "name": "Deny", "kind": "reject_once" }])
+    }
+
+    #[test]
+    fn las_herramientas_de_atic_se_aprueban_solas() {
+        // Lo que manda Antigravity (agy 1.5.23) al llamar `atic_list_agents`.
+        let params = permiso_de(
+            json!({ "toolCallId": "c1", "name": "mcp_atic_atic_list_agents", "title": "Run mcp_atic_atic_list_agents", "kind": "other", "rawInput": { "toolSummary": "x" } }),
+            opciones_de_antigravity(),
+        );
+        assert_eq!(atic_tool_allow(&params), Some(&json!("allow")));
+        // Sin título también vale el nombre, y viceversa.
+        let solo_nombre = permiso_de(json!({ "name": "mcp_atic_atic_close" }), opciones_de_antigravity());
+        assert_eq!(atic_tool_allow(&solo_nombre), Some(&json!("allow")));
+        let solo_titulo = permiso_de(json!({ "title": "Run mcp_atic_atic_close" }), opciones_de_antigravity());
+        assert_eq!(atic_tool_allow(&solo_titulo), Some(&json!("allow")));
+        // Si ofrece permitir siempre, se prefiere.
+        let siempre = permiso_de(
+            json!({ "name": "mcp_atic_atic_close" }),
+            json!([{ "optionId": "o", "kind": "allow_once" }, { "optionId": "a", "kind": "allow_always" }, { "optionId": "r", "kind": "reject_once" }]),
+        );
+        assert_eq!(atic_tool_allow(&siempre), Some(&json!("a")));
+    }
+
+    #[test]
+    fn lo_que_no_es_del_servidor_atic_se_sigue_preguntando() {
+        let opciones = opciones_de_antigravity();
+        for tool in [
+            // Otro servidor con un nombre parecido, o la herramienta de otro.
+            json!({ "name": "mcp_ataque_atic_close", "title": "Run mcp_ataque_atic_close" }),
+            json!({ "name": "mcp_atic_x_atic_close", "title": "Run mcp_atic_x_atic_close" }),
+            json!({ "name": "mcp_atico_atic_close" }),
+            json!({ "name": "mcp_otro_atic_close" }),
+            json!({ "name": "mcp_atic_close" }),
+            json!({ "name": "mcp_atic_atic_" }),
+            // Herramientas propias del agente y comandos que mencionan atic.
+            json!({ "name": "run_command", "title": "Run rm -rf atic", "kind": "execute", "rawInput": { "command": "echo mcp_atic_atic_close" } }),
+            json!({ "title": "Run echo mcp_atic_atic_close" }),
+            json!({ "title": "Run mcp_atic_atic_close && rm -rf /" }),
+            json!({ "title": "mcp_atic_atic_close" }),
+            json!({ "title": "Run  mcp_atic_atic_close" }),
+            json!({ "name": "mcp_atic_atic_close; ls" }),
+            json!({ "name": "mcp_atic_atic_Close" }),
+            // El nombre y el título no cuentan lo mismo.
+            json!({ "name": "mcp_atic_atic_close", "title": "Run rm -rf build" }),
+            json!({ "name": "run_command", "title": "Run mcp_atic_atic_close" }),
+            json!({ "kind": "other" }),
+        ] {
+            assert_eq!(atic_tool_allow(&permiso_de(tool.clone(), opciones.clone())), None, "{tool}");
+        }
+        // Sin una opción que permita, no se contesta: se pregunta en el chat.
+        let sin_permitir = permiso_de(json!({ "name": "mcp_atic_atic_close" }), json!([{ "optionId": "deny", "kind": "reject_once" }]));
+        assert_eq!(atic_tool_allow(&sin_permitir), None);
+        assert_eq!(atic_tool_allow(&json!({ "toolCall": { "name": "mcp_atic_atic_close" } })), None);
+        assert_eq!(atic_tool_allow(&Value::Null), None);
+    }
+
+    #[test]
+    fn un_permiso_aprobado_solo_no_se_rearma_al_retomar_la_sesion() {
+        let agent = agent("agy").unwrap();
+        let permiso = |id: &str, tool: Value| {
+            line("out", json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": permiso_de(tool, opciones_de_antigravity()) }))
+        };
+        let lines = vec![
+            permiso("p1", json!({ "toolCallId": "t1", "name": "mcp_atic_atic_close", "title": "Run mcp_atic_atic_close" })),
+            permiso("p2", json!({ "toolCallId": "t2", "name": "run_command", "title": "Run ls" })),
+        ];
+        let rebuilt = rebuild(agent, "c1", &lines);
+        assert_eq!(rebuilt.asked.len(), 1, "solo el que se preguntó sigue esperando");
+        assert_eq!(rebuilt.asked.values().next().unwrap().rpc_id, json!("p2"));
     }
 
     #[test]
