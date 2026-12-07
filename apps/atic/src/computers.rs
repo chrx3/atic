@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
+use atic_kvm::invite::InviteCode;
 use atic_kvm::{EndpointId, Event, Os, PairingState, Placement, Service, Share, Side};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -159,8 +160,13 @@ pub struct Status {
     pub pair_code: Option<(String, String)>,
     /// Si se atiende a un equipo que pida vincularse con este.
     pub pair_window: PairWindow,
+    /// El código corto vigente para vincular desde otra red, si se está
+    /// esperando un vínculo.
+    pub invite_code: Option<String>,
     /// Vinculando con otro: su nombre y si ya hay que escribir su código.
     pub pairing: Option<(String, bool)>,
+    /// Resolviendo un código corto en el directorio (todavía no se sabe el id).
+    pub resolving: Option<String>,
     pub searching: bool,
     /// Lo que encontró la última búsqueda (id y nombre), sin los ya vinculados.
     pub nearby: Option<Vec<(String, String)>>,
@@ -253,11 +259,19 @@ struct Pairing {
     task: Option<tokio::task::AbortHandle>,
 }
 
+/// Resolviendo un código corto en el directorio: todavía no se sabe el id.
+struct Resolving {
+    code: String,
+    task: Option<tokio::task::AbortHandle>,
+}
+
 #[derive(Default)]
 struct State {
     /// El código para mostrar y cuándo llegó (vence en `CODE_VALID`).
     pair_code: Option<(String, String, Instant)>,
     pairing: Option<Pairing>,
+    /// Resolviendo un código corto en el directorio.
+    resolving: Option<Resolving>,
     searching: bool,
     nearby: Option<Vec<(String, String)>>,
     notice: Option<Notice>,
@@ -636,6 +650,7 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 let mut state = STATE.lock_or_recover();
                 state.pair_code = None;
                 state.pairing = None;
+                state.resolving = None;
                 if let Some(found) = state.nearby.as_mut() {
                     found.retain(|(other, _)| *other != id.to_string());
                 }
@@ -645,6 +660,7 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 let mut state = STATE.lock_or_recover();
                 state.pair_code = None;
                 state.pairing = None;
+                state.resolving = None;
                 state.notice = Some(Notice::Error(tf("pill.kvm.pairFailed", &[("reason", &reason)])));
             }
             Event::Connected { name, .. } => tracing::info!("computadores: «{name}» conectado"),
@@ -833,7 +849,7 @@ pub fn tab_status() -> Option<(String, u32)> {
 pub fn status() -> Status {
     let prefs = load_prefs();
     let starting = STARTING.load(Ordering::SeqCst);
-    let (running, id, peers, pair_window) = {
+    let (running, id, peers, pair_window, invite_code) = {
         let guard = RUNNING.lock_or_recover();
         match guard.as_ref() {
             Some(running) => {
@@ -854,9 +870,9 @@ pub fn status() -> Status {
                     })
                     .collect();
                 peers.sort_by_key(|p| p.name.to_lowercase());
-                (true, service.id().to_string(), peers, PairWindow::from(service.pairing_state()))
+                (true, service.id().to_string(), peers, PairWindow::from(service.pairing_state()), service.invite_code())
             }
-            None => (false, String::new(), Vec::new(), PairWindow::Closed),
+            None => (false, String::new(), Vec::new(), PairWindow::Closed, None),
         }
     };
     let state = STATE.lock_or_recover();
@@ -878,7 +894,9 @@ pub fn status() -> Status {
             .filter(|(_, _, at)| at.elapsed() < CODE_VALID)
             .map(|(name, code, _)| (name.clone(), code.clone())),
         pair_window,
+        invite_code,
         pairing: state.pairing.as_ref().map(|p| (p.name.clone(), p.asking)),
+        resolving: state.resolving.as_ref().map(|r| r.code.clone()),
         searching: state.searching,
         nearby: state.nearby.clone(),
         notice: state.notice.clone(),
@@ -909,9 +927,7 @@ pub fn set_enabled(on: bool) {
     CROSS_DIRTY.store(true, Ordering::SeqCst);
     {
         let mut state = STATE.lock_or_recover();
-        if let Some(task) = state.pairing.take().and_then(|p| p.task) {
-            task.abort();
-        }
+        abort_pairing_locked(&mut state);
         // La lista de recibidos sobrevive al apagado (está guardada en disco).
         let received = std::mem::take(&mut state.received);
         let fly_seq = state.fly_seq;
@@ -959,27 +975,37 @@ pub fn search() {
     state.nearby = Some(found);
 }
 
-/// Pide vincularse con `id` (de la búsqueda o pegado a mano). Cuando el otro
-/// muestra su código, Ajustes pide escribirlo ([`submit_code`]).
+/// Pide vincularse con `id` (de la búsqueda o pegado a mano) o con un código
+/// corto de invitación (de cualquier red). Cuando el otro muestra su código,
+/// Ajustes pide escribirlo ([`submit_code`]).
 pub fn pair(id: &str, name: Option<String>) -> Result<(), String> {
-    let id: EndpointId = id.trim().parse().map_err(|_| t("pill.kvm.badId").to_string())?;
+    let trimmed = id.trim();
+    // Corto y legible: es una invitación, no un id (se distingue por la forma).
+    if InviteCode::parse(trimmed).is_some() {
+        return pair_with_invite(trimmed);
+    }
+    let id: EndpointId = trimmed.parse().map_err(|_| t("pill.kvm.badId").to_string())?;
     let guard = RUNNING.lock_or_recover();
     let running = guard.as_ref().ok_or_else(|| t("pill.kvm.off").to_string())?;
     if running.service.id() == id {
         return Err(t("pill.kvm.ownIdError").to_string());
     }
     let name = name.unwrap_or_else(|| t("pill.kvm.theOther").to_string());
+    start_pairing(running.service.clone(), running.rt.handle().clone(), id, name);
+    Ok(())
+}
+
+/// Empieza el vínculo de 6 dígitos con `id`: espera su código y lo manda.
+/// Aborta lo que estuviera en curso (otro vínculo o una resolución).
+fn start_pairing(service: Arc<Service>, rt: tokio::runtime::Handle, id: EndpointId, name: String) {
     let (code_tx, code_rx) = oneshot::channel::<String>();
     {
         let mut state = STATE.lock_or_recover();
-        if let Some(task) = state.pairing.take().and_then(|p| p.task) {
-            task.abort();
-        }
+        abort_pairing_locked(&mut state);
         state.notice = None;
         state.pairing = Some(Pairing { id, name, asking: false, code: Some(code_tx), task: None });
     }
-    let service = running.service.clone();
-    let task = running.rt.spawn(async move {
+    let task = rt.spawn(async move {
         // Se espera recién cuando el otro ya muestra su código.
         let code = async move {
             if let Some(pairing) = STATE.lock_or_recover().pairing.as_mut().filter(|p| p.id == id) {
@@ -992,7 +1018,61 @@ pub fn pair(id: &str, name: Option<String>) -> Result<(), String> {
     if let Some(pairing) = STATE.lock_or_recover().pairing.as_mut().filter(|p| p.id == id) {
         pairing.task = Some(task.abort_handle());
     }
+}
+
+/// Resuelve un código corto en el directorio y, con el id real que trae,
+/// empieza el vínculo de 6 dígitos de siempre. Tarda unos segundos (derivar
+/// el código + preguntar en la red): corre fuera del hilo de la ventana.
+fn pair_with_invite(input: &str) -> Result<(), String> {
+    let code = InviteCode::parse(input).map(|code| code.display()).ok_or_else(|| t("pill.kvm.badId").to_string())?;
+    let guard = RUNNING.lock_or_recover();
+    let running = guard.as_ref().ok_or_else(|| t("pill.kvm.off").to_string())?;
+    let (service, rt) = (running.service.clone(), running.rt.handle().clone());
+    {
+        let mut state = STATE.lock_or_recover();
+        abort_pairing_locked(&mut state);
+        state.notice = None;
+        state.resolving = Some(Resolving { code: code.clone(), task: None });
+    }
+    let task = {
+        let (service, code) = (service, code.clone());
+        rt.clone().spawn(async move {
+            match service.resolve_invite(&code).await {
+                Err(error) => {
+                    // Sin el código en el registro: nunca se publica ni se manda.
+                    tracing::warn!("computadores: no se resolvió la invitación: {error:#}");
+                    let mut state = STATE.lock_or_recover();
+                    state.resolving = None;
+                    state.notice = Some(Notice::Error(t("pill.kvm.inviteNotFound").to_string()));
+                }
+                Ok((id, name)) => {
+                    if service.id() == id {
+                        let mut state = STATE.lock_or_recover();
+                        state.resolving = None;
+                        state.notice = Some(Notice::Error(t("pill.kvm.ownIdError").to_string()));
+                        return;
+                    }
+                    start_pairing(service, rt, id, name);
+                }
+            }
+        })
+    };
+    // start_pairing ya limpió `resolving` si alcanzó a arrancar; si este
+    // todavía es el mismo, guarda cómo abortarlo.
+    if let Some(resolving) = STATE.lock_or_recover().resolving.as_mut().filter(|r| r.code == code) {
+        resolving.task = Some(task.abort_handle());
+    }
     Ok(())
+}
+
+/// Aborta el vínculo y la resolución en curso, si los hay.
+fn abort_pairing_locked(state: &mut State) {
+    if let Some(task) = state.pairing.take().and_then(|p| p.task) {
+        task.abort();
+    }
+    if let Some(task) = state.resolving.take().and_then(|r| r.task) {
+        task.abort();
+    }
 }
 
 /// El código que muestra el otro equipo.
@@ -1009,9 +1089,7 @@ pub fn submit_code(code: &str) {
 
 pub fn cancel_pair() {
     let mut state = STATE.lock_or_recover();
-    if let Some(task) = state.pairing.take().and_then(|p| p.task) {
-        task.abort();
-    }
+    abort_pairing_locked(&mut state);
 }
 
 /// Usar (o dejar de usar) este mouse y teclado en `id`. Para usarlo hay que

@@ -135,6 +135,34 @@ impl ComputersPane {
         )
     }
 
+    /// El código corto para vincular desde otra red, grande para dictarlo.
+    fn invite_code_block(&self, code: &str, minutes: u64) -> impl IntoElement {
+        // Con espacios para leerlo en grupos, como el de 6 dígitos.
+        let spaced = code.replace('-', " ");
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(10.))
+            .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.kvm.inviteCodeTitle")))
+            .child(
+                div()
+                    // El dato que hay que dictar: grande y enfatizado, como el de 6 dígitos.
+                    .type_emphasized(type_scale::DISPLAY_SMALL)
+                    .font_family(crate::fonts::MONO)
+                    .text_color(hsla(TEXT))
+                    .child(spaced),
+            )
+            .child(
+                div()
+                    .type_style(type_scale::BODY_MEDIUM)
+                    .text_color(hsla(MUTED))
+                    .child(tf("pill.kvm.inviteCodeHint", &[("minutes", &minutes)])),
+            )
+    }
+
     /// Un equipo vinculado: su estado, si se usa este mouse y teclado en él y de qué lado está.
     fn peer(&self, index: usize, peer: &PeerRow, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match (peer.connected, peer.mac) {
@@ -368,6 +396,11 @@ impl ComputersPane {
             .child(self.pair_window(status.pair_window, cx))
             .child(row(t("pill.kvm.search"), t("pill.kvm.searchHint"), search_control));
 
+        // El código corto para vincular desde otra red, mientras se espera.
+        if let (PairWindow::Open { minutes }, Some(code)) = (&status.pair_window, &status.invite_code) {
+            add = add.child(self.invite_code_block(code, *minutes));
+        }
+
         // Lo que encontró la búsqueda.
         match &status.nearby {
             Some(found) if found.is_empty() && !status.searching => {
@@ -420,6 +453,19 @@ impl ComputersPane {
             });
         }
 
+        // Resolviendo un código corto en el directorio: todavía no se sabe el id.
+        if let Some(code) = &status.resolving {
+            let cancel = button("kvm-resolving-cancel".into(), t("pill.kvm.cancel"), cx.listener(|pane, _: &ClickEvent, _, cx| {
+                computers::cancel_pair();
+                pane.refresh(cx);
+            }));
+            add = add.child(stacked(
+                tf("pill.kvm.resolving", &[("code", code)]),
+                t("pill.kvm.resolvingHint"),
+                div().flex().flex_wrap().items_center().gap(px(8.)).child(cancel),
+            ));
+        }
+
         // Por el id: cuando el firewall bloquea la búsqueda.
         add = add.child(stacked(
             t("pill.kvm.byId").into(),
@@ -430,7 +476,7 @@ impl ComputersPane {
                 .items_center()
                 .gap(px(8.))
                 .child(field(&self.peer_id))
-                .when(status.pairing.is_none(), |el| {
+                .when(status.pairing.is_none() && status.resolving.is_none(), |el| {
                     el.child(button("kvm-pair-id".into(), t("pill.kvm.pair"), cx.listener(|pane, _: &ClickEvent, _, cx| pane.pair_by_id(cx))))
                 }),
         ));
