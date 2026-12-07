@@ -1166,6 +1166,15 @@ pub fn herramientas(modo: ModoServidor) -> Vec<rmcp::model::Tool> {
     AticServer::con_modo(None, None, modo).listado()
 }
 
+/// La respuesta de `tools/list`, con `ttlMs` y `cacheScope` aunque el cliente negocie una
+/// versión de MCP que no los pide: OpenCode la valida con el esquema 2026-07-28, que los exige,
+/// y sin ellos descarta el servidor entero. Sin caché: la lista cambia con el modo.
+fn lista_de_herramientas(tools: Vec<rmcp::model::Tool>) -> rmcp::model::ListToolsResult {
+    rmcp::model::ListToolsResult::with_all_items(tools)
+        .with_ttl_ms(0)
+        .with_cache_scope(rmcp::model::CacheScope::Private)
+}
+
 /// El handler vive acá (y no en `main.rs`) porque el router generado es
 /// privado del módulo: fuera de acá no se puede nombrar.
 impl rmcp::ServerHandler for AticServer {
@@ -1201,10 +1210,7 @@ impl rmcp::ServerHandler for AticServer {
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
         // La lista es estática: el hub se consulta recién en `tools/call`,
         // porque OpenCode corta el listado a los 5 s.
-        Ok(rmcp::model::ListToolsResult {
-            tools: self.listado(),
-            ..Default::default()
-        })
+        Ok(lista_de_herramientas(self.listado()))
     }
 
     async fn call_tool(
@@ -1220,6 +1226,14 @@ impl rmcp::ServerHandler for AticServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_lista_lleva_ttl_y_alcance_para_opencode() {
+        let lista = serde_json::to_value(lista_de_herramientas(herramientas(ModoServidor::Delegate))).unwrap();
+        assert_eq!(lista["ttlMs"], serde_json::json!(0));
+        assert_eq!(lista["cacheScope"], serde_json::json!("private"));
+        assert!(lista["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    }
 
     fn esquema_de(modo: ModoServidor, nombre: &str) -> serde_json::Value {
         let herramienta = herramientas(modo)
