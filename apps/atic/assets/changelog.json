@@ -8,6 +8,21 @@
           "kind": "fixed",
           "es": "OpenCode vuelve a ver las herramientas de Atic en Atic Code y puede delegar tareas a otros agentes",
           "en": "OpenCode sees Atic's tools again in Atic Code and can delegate tasks to other agents"
+        },
+        {
+          "kind": "new",
+          "es": "OpenCode y los demás agentes pueden hacerte preguntas en Atic Code con la misma tarjeta de opciones que Claude",
+          "en": "OpenCode and other agents can ask you questions in Atic Code with the same options card Claude uses"
+        },
+        {
+          "kind": "improved",
+          "es": "En un proyecto con varias carpetas, Antigravity, OpenCode, Cursor y Grok saben que pueden trabajar y delegar en todas",
+          "en": "In a project with several folders, Antigravity, OpenCode, Cursor and Grok know they can work and delegate in all of them"
+        },
+        {
+          "kind": "new",
+          "es": "Si un agente quiere delegar en una carpeta fuera del proyecto, Atic te pregunta y puedes permitirlo una vez o sumarla al proyecto",
+          "en": "If an agent wants to delegate in a folder outside the project, Atic asks you and you can allow it once or add it to the project"
         }
       ]
     },
