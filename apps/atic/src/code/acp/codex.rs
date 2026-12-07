@@ -849,7 +849,7 @@ impl Session {
             // Un permiso: la herramienta (ya avisada al empezar) y la pregunta en el chat.
             (Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"), Some(id)) => {
                 let (request, events) = self.translate.lock_or_recover().permission(&approval(&params));
-                self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options: Vec::new() });
+                self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options: Vec::new(), form: None });
                 self.send_all(events);
             }
             (Some(_), Some(id)) => {

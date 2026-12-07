@@ -616,6 +616,8 @@
  "pill.code.acp.effXhigh": "Muy alto",
  "pill.code.acp.effort": "esfuerzo {level}",
  "pill.code.acp.fast": "rápido",
+ "pill.code.acp.formNo": "No",
+ "pill.code.acp.formYes": "Sí",
  "pill.code.acp.free": "Gratis",
  "pill.code.acp.goExpired": "Tu suscripción de OpenCode Go no está activa, así que sus modelos no responden. Elige un modelo gratis de Zen o renueva la suscripción.",
  "pill.code.acp.zenNoFunds": "Tu cuenta de OpenCode Zen no tiene saldo, así que sus modelos de pago no responden. Usa uno de OpenCode Go (opencode-go/…) o uno gratis de Zen.",

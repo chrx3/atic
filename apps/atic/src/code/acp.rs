@@ -10,7 +10,9 @@
 //!
 //! El cliente no ofrece archivos ni terminal (`clientCapabilities` en falso): cada
 //! agente lee, edita y ejecuta con sus propias herramientas y pide permiso por
-//! `session/request_permission`.
+//! `session/request_permission`. Sí ofrece formularios (`elicitation.form`): las
+//! preguntas del agente (la herramienta `question` de OpenCode) llegan por
+//! `elicitation/create` y se contestan en la tarjeta de preguntas del chat.
 //!
 //! Lo que cada agente deja elegir (su modelo, el nivel de razonamiento, sus modos como
 //! Build y Plan) llega en `configOptions` y `modes` y va al chat como `acp_config`; sus
@@ -497,10 +499,12 @@ impl Drop for Tree {
 /// Lo que espera una petición nuestra: su respuesta.
 type Waiter = std_mpsc::Sender<Result<Value, Value>>;
 
-/// Un permiso pedido por el agente: el id de su petición y las opciones que ofreció.
+/// Un permiso pedido por el agente: el id de su petición y las opciones que ofreció. Si es
+/// una pregunta (`elicitation/create`), `form` guarda sus campos para armar la respuesta.
 struct Asked {
     rpc_id: Value,
     options: Vec<Value>,
+    form: Option<Vec<FormField>>,
 }
 
 /// Por dónde se le habla al proceso del agente.
@@ -903,7 +907,7 @@ impl Session {
 
     /// `initialize`: la versión del protocolo y lo que el agente sabe hacer.
     fn initialize(&self) -> Result<Value, String> {
-        let capabilities = json!({ "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false });
+        let capabilities = json!({ "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "elicitation": { "form": {} } });
         let init = self.request_wait("initialize", json!({ "protocolVersion": diag::PROTOCOL_VERSION, "clientCapabilities": capabilities }))?;
         let version = diag::protocol_version(&init).map_err(|problem| self.explain(tf("pill.code.acp.noReply", &[("error", &problem)])))?;
         // Un agente con un ACP más nuevo puede mandar cosas que Atic no entiende: se sigue,
@@ -1102,7 +1106,8 @@ impl Session {
         }
         let asked: Vec<Asked> = self.asked.lock_or_recover().drain().map(|(_, asked)| asked).collect();
         for asked in asked {
-            let _ = self.write(&json!({ "jsonrpc": "2.0", "id": asked.rpc_id, "result": { "outcome": { "outcome": "cancelled" } } }));
+            let result = if asked.form.is_some() { json!({ "action": "cancel" }) } else { json!({ "outcome": { "outcome": "cancelled" } }) };
+            let _ = self.write(&json!({ "jsonrpc": "2.0", "id": asked.rpc_id, "result": result }));
         }
     }
 
@@ -1111,6 +1116,11 @@ impl Session {
         let Some(asked) = self.asked.lock_or_recover().remove(request) else {
             return;
         };
+        if let Some(form) = &asked.form {
+            let result = elicitation_result(form, tr("pill.code.permissions.attachedFiles"), result);
+            let _ = self.write(&json!({ "jsonrpc": "2.0", "id": asked.rpc_id, "result": result }));
+            return;
+        }
         let allow = result.get("behavior").and_then(Value::as_str) == Some("allow");
         let always = result.get("updatedPermissions").and_then(Value::as_array).is_some_and(|rules| !rules.is_empty());
         if self.agent.codex {
@@ -1145,8 +1155,23 @@ impl Session {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
                 let options = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
                 let (request, events) = self.translate.lock_or_recover().permission(&params);
-                self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options });
+                self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options, form: None });
                 self.send_all(events);
+            }
+            // El agente le hace una pregunta al usuario: una tarjeta de preguntas en el chat.
+            (Some("elicitation/create"), Some(id)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let form = self.translate.lock_or_recover().elicitation(&params);
+                match form {
+                    Some((request, form, events)) => {
+                        self.asked.lock_or_recover().insert(request, Asked { rpc_id: id, options: Vec::new(), form: Some(form) });
+                        self.send_all(events);
+                    }
+                    // Un formulario que no sabemos dibujar (o por URL, que no ofrecemos): se rechaza.
+                    None => {
+                        let _ = self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "decline" } }));
+                    }
+                }
             }
             // Otra petición del agente (archivos, terminal): no las ofrecemos.
             (Some(_), Some(id)) => {
@@ -1510,6 +1535,31 @@ impl Translator {
         (request, events)
     }
 
+    /// Una pregunta del agente (`elicitation/create`) como una solicitud `AskUserQuestion`, la
+    /// misma tarjeta que dibuja las preguntas de Claude. `None` si no es un formulario que
+    /// sepamos dibujar.
+    fn elicitation(&mut self, params: &Value) -> Option<(String, Vec<FormField>, Vec<(&'static str, Value)>)> {
+        if params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode != "form") {
+            return None;
+        }
+        let form = form_fields(params.get("requestedSchema")?)?;
+        self.permissions += 1;
+        let request = format!("acp-perm-{}", self.permissions);
+        let mut events = self.finish_message();
+        events.push((
+            "permission",
+            json!({
+                "requestId": request,
+                "toolName": "AskUserQuestion",
+                "input": form_questions(&form),
+                "toolUseID": params.get("toolCallId").and_then(Value::as_str).unwrap_or_default(),
+                "suggestions": null,
+                "suppressAlwaysAllowRule": true,
+            }),
+        ));
+        Some((request, form, events))
+    }
+
     /// Fin del turno: el mensaje en curso se cierra y llega el `result` del sidecar.
     fn end_turn(&mut self, result: &Value, error: Option<String>) -> Vec<(&'static str, Value)> {
         let mut events = self.finish_message();
@@ -1534,6 +1584,180 @@ impl Translator {
         events.push(("result", data));
         events
     }
+}
+
+// --- Preguntas del agente (elicitation) -----------------------------------------------
+
+/// Un campo del formulario que pide el agente: una pregunta de la tarjeta.
+struct FormField {
+    /// La clave en `content` de la respuesta.
+    key: String,
+    header: String,
+    question: String,
+    kind: FieldKind,
+    /// Las opciones: etiqueta, descripción y el valor que va en `content` si se elige.
+    options: Vec<(String, Option<String>, Value)>,
+    /// La clave del campo de texto «Otro» que el agente puso junto a las opciones.
+    custom_key: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FieldKind {
+    /// Una opción entre varias.
+    Single,
+    /// Varias opciones.
+    Multi,
+    /// Texto libre, sin opciones.
+    Text,
+    Number,
+    Integer,
+}
+
+/// Los campos del `requestedSchema` de un formulario, en orden. `None` si no hay nada que
+/// preguntar o hay un campo que no sabemos contestar.
+fn form_fields(schema: &Value) -> Option<Vec<FormField>> {
+    let properties = schema.get("properties").and_then(Value::as_object)?;
+    // El agente nombra sus campos q0, q1… (y q0_custom junto a q0): sin `preserve_order` el
+    // mapa viene ordenado como texto, así que q10 iría antes que q2.
+    let mut keys: Vec<&String> = properties.keys().collect();
+    keys.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    let is_custom = |key: &str| key.strip_suffix("_custom").is_some_and(|base| properties.contains_key(base));
+    let mut fields = Vec::new();
+    for key in keys.iter().filter(|key| !is_custom(key)) {
+        let property = &properties[*key];
+        let title = property.get("title").and_then(Value::as_str).unwrap_or_default();
+        let description = property.get("description").and_then(Value::as_str).unwrap_or_default();
+        let (header, question) = if description.is_empty() { (String::new(), title.to_string()) } else { (title.to_string(), description.to_string()) };
+        let choices = |list: Option<&Value>| -> Vec<(String, Option<String>, Value)> {
+            list.and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|choice| match choice {
+                    Value::String(text) => Some((text.clone(), None, choice.clone())),
+                    _ => {
+                        let value = choice.get("const")?;
+                        let label = choice.get("title").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| id_text(value));
+                        let detail = choice.get("description").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_string);
+                        Some((label, detail, value.clone()))
+                    }
+                })
+                .collect()
+        };
+        let (kind, options) = match property.get("type").and_then(Value::as_str) {
+            Some("string") => match choices(property.get("oneOf").or_else(|| property.get("enum"))) {
+                options if options.is_empty() => (FieldKind::Text, options),
+                options => (FieldKind::Single, options),
+            },
+            Some("array") => {
+                let items = property.get("items");
+                (FieldKind::Multi, choices(items.and_then(|i| i.get("anyOf").or_else(|| i.get("oneOf")).or_else(|| i.get("enum")))))
+            }
+            Some("boolean") => (
+                FieldKind::Single,
+                vec![(tr("pill.code.acp.formYes").to_string(), None, json!(true)), (tr("pill.code.acp.formNo").to_string(), None, json!(false))],
+            ),
+            Some("number") => (FieldKind::Number, Vec::new()),
+            Some("integer") => (FieldKind::Integer, Vec::new()),
+            _ => return None,
+        };
+        if kind == FieldKind::Multi && options.is_empty() {
+            return None;
+        }
+        let custom_key = format!("{key}_custom");
+        let custom_key = properties.contains_key(&custom_key).then_some(custom_key);
+        fields.push(FormField { key: key.to_string(), header, question, kind, options, custom_key });
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
+/// La entrada de `AskUserQuestion` (la que dibuja `ask_card`) para esos campos.
+fn form_questions(form: &[FormField]) -> Value {
+    let questions: Vec<Value> = form
+        .iter()
+        .map(|field| {
+            let options: Vec<Value> = field.options.iter().map(|(label, description, _)| json!({ "label": label, "description": description })).collect();
+            json!({ "header": field.header, "question": field.question, "options": options, "multiSelect": field.kind == FieldKind::Multi })
+        })
+        .collect();
+    json!({ "questions": questions })
+}
+
+/// Parte «a, b, texto de Otro» (como la arma `submit_answers`) en las opciones elegidas y el
+/// texto que sobra. Una etiqueta puede llevar «, »: se toma la secuencia más larga que
+/// coincida. El texto de «Otro» va último, así que lo primero que no es opción lo empieza.
+fn split_answer(answer: &str, labels: &[&str]) -> (Vec<usize>, String) {
+    let parts: Vec<&str> = answer.split(", ").collect();
+    let mut picked = Vec::new();
+    let mut at = 0;
+    'next: while at < parts.len() {
+        for end in (at + 1..=parts.len()).rev() {
+            if let Some(index) = labels.iter().position(|label| *label == parts[at..end].join(", ")) {
+                picked.push(index);
+                at = end;
+                continue 'next;
+            }
+        }
+        break;
+    }
+    (picked, parts[at..].join(", "))
+}
+
+/// Lo que se le contesta al agente: `accept` con lo respondido en la tarjeta (`result` es el
+/// de un permiso, con las respuestas en `updatedInput.answers` por texto de pregunta) o
+/// `decline` si el usuario la rechazó. `note` es el encabezado de los archivos adjuntos,
+/// que `submit_answers` agrega a la primera respuesta y aquí pasa al texto libre.
+fn elicitation_result(form: &[FormField], note: &str, result: &Value) -> Value {
+    let answers = match (result.get("behavior").and_then(Value::as_str), result.pointer("/updatedInput/answers")) {
+        (Some("allow"), Some(answers)) => answers,
+        _ => return json!({ "action": "decline" }),
+    };
+    let mut content = serde_json::Map::new();
+    for field in form {
+        let Some(answer) = answers.get(&field.question).and_then(Value::as_str) else {
+            continue;
+        };
+        let (body, attached) = match answer.find(&format!("\n\n{note}")) {
+            _ if note.is_empty() => (answer, ""),
+            Some(at) => (&answer[..at], &answer[at + 2..]),
+            None if answer.starts_with(note) => ("", answer),
+            None => (answer, ""),
+        };
+        let joined = |text: &str| [text.trim(), attached].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+        match field.kind {
+            FieldKind::Single | FieldKind::Multi => {
+                let labels: Vec<&str> = field.options.iter().map(|(label, ..)| label.as_str()).collect();
+                let (picked, rest) = split_answer(body.trim(), &labels);
+                let values: Vec<Value> = picked.iter().map(|i| field.options[*i].2.clone()).collect();
+                let rest = joined(&rest);
+                if field.kind == FieldKind::Multi {
+                    if !values.is_empty() {
+                        content.insert(field.key.clone(), Value::Array(values));
+                    }
+                } else if let Some(value) = values.into_iter().next() {
+                    content.insert(field.key.clone(), value);
+                }
+                if !rest.is_empty() {
+                    if let Some(custom) = &field.custom_key {
+                        content.insert(custom.clone(), json!(rest));
+                    }
+                }
+            }
+            FieldKind::Text => {
+                content.insert(field.key.clone(), json!(joined(body)));
+            }
+            FieldKind::Number => {
+                if let Some(number) = body.trim().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                    content.insert(field.key.clone(), Value::Number(number));
+                }
+            }
+            FieldKind::Integer => {
+                if let Ok(number) = body.trim().parse::<i64>() {
+                    content.insert(field.key.clone(), json!(number));
+                }
+            }
+        }
+    }
+    json!({ "action": "accept", "content": content })
 }
 
 // --- Retomar una conversación del daemon ---------------------------------------------
@@ -1814,8 +2038,13 @@ fn rebuild(agent: &'static AcpAgent, key: &str, lines: &[Value]) -> Rebuilt {
                 if let Some(call) = call {
                     let options = if agent.codex { Vec::new() } else { call.get("options").and_then(Value::as_array).cloned().unwrap_or_default() };
                     let (request, events) = r.translate.permission(&call);
-                    r.asked.insert(request, Asked { rpc_id: id.clone(), options });
+                    r.asked.insert(request, Asked { rpc_id: id.clone(), options, form: None });
                     r.events.extend(events);
+                } else if method == "elicitation/create" && !agent.codex {
+                    if let Some((request, form, events)) = r.translate.elicitation(&params) {
+                        r.asked.insert(request, Asked { rpc_id: id.clone(), options: Vec::new(), form: Some(form) });
+                        r.events.extend(events);
+                    }
                 }
             }
             // Un aviso del agente.
@@ -2402,6 +2631,129 @@ mod tests {
         // Codex cierra con `turn/completed`, no con una respuesta.
         t.begin_turn();
         assert!(orphan_reply(&mut t, true, &json!({ "id": 7, "result": { "stopReason": "end_turn" } })).is_empty());
+    }
+
+    /// El formulario que OpenCode 2.4.5 manda por `elicitation/create` para su herramienta `question`
+    /// (capturado con `opencode acp`): una pregunta de una opción y otra de varias, cada una con su
+    /// campo «Otro» (`q0_custom`, `q1_custom`).
+    fn opencode_form() -> Value {
+        json!({
+            "mode": "form", "sessionId": "ses_1", "toolCallId": "call_1", "message": "Questions",
+            "requestedSchema": { "type": "object", "required": [], "properties": {
+                "q0": { "type": "string", "title": "Color", "description": "¿Qué color prefieres?", "oneOf": [
+                    { "const": "Rojo", "title": "Rojo", "description": "Color rojo" },
+                    { "const": "Azul", "title": "Azul", "description": "Color azul" } ] },
+                "q0_custom": { "type": "string", "title": "Color (other)", "description": "Type your own answer" },
+                "q1": { "type": "array", "title": "Extras", "description": "¿Qué extras quieres?", "items": { "anyOf": [
+                    { "const": "A", "title": "A", "description": "Extra A" },
+                    { "const": "B", "title": "B, con coma", "description": "Extra B" } ] } },
+                "q1_custom": { "type": "string", "title": "Extras (other)", "description": "Add your own answer" },
+            } }
+        })
+    }
+
+    fn allow_with(answers: Value) -> Value {
+        json!({ "behavior": "allow", "updatedInput": { "questions": [], "answers": answers } })
+    }
+
+    #[test]
+    fn una_pregunta_del_agente_llega_como_la_tarjeta_de_preguntas() {
+        let mut t = Translator::new("c", "OpenCode");
+        let (request, form, events) = t.elicitation(&opencode_form()).expect("un formulario de opciones se dibuja");
+        let permission = events_named(&events, "permission")[0];
+        assert_eq!(permission["requestId"], request.as_str());
+        assert_eq!(permission["toolName"], "AskUserQuestion");
+        assert_eq!(permission["toolUseID"], "call_1");
+        let questions = permission["input"]["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 2, "los campos _custom no son preguntas");
+        assert_eq!(questions[0]["header"], "Color");
+        assert_eq!(questions[0]["question"], "¿Qué color prefieres?");
+        assert_eq!(questions[0]["options"][1], json!({ "label": "Azul", "description": "Color azul" }));
+        assert_eq!(questions[0]["multiSelect"], false);
+        assert_eq!(questions[1]["multiSelect"], true);
+        assert_eq!(form[1].custom_key.as_deref(), Some("q1_custom"));
+    }
+
+    #[test]
+    fn los_campos_van_en_orden_numerico_y_lo_que_no_se_sabe_contestar_se_rechaza() {
+        let mut properties = serde_json::Map::new();
+        for n in 0..12 {
+            properties.insert(format!("q{n}"), json!({ "type": "string", "title": format!("P{n}") }));
+        }
+        let form = form_fields(&json!({ "properties": properties })).unwrap();
+        let titles: Vec<&str> = form.iter().map(|field| field.question.as_str()).collect();
+        assert_eq!(&titles[..3], ["P0", "P1", "P2"]);
+        assert_eq!(titles[11], "P11");
+        assert!(form_fields(&json!({ "properties": {} })).is_none());
+        assert!(form_fields(&json!({ "properties": { "a": { "type": "object" } } })).is_none());
+        // Un formulario por URL no se ofrece: se rechaza.
+        let mut t = Translator::new("c", "OpenCode");
+        assert!(t.elicitation(&json!({ "mode": "url", "url": "https://x", "message": "m" })).is_none());
+    }
+
+    #[test]
+    fn lo_elegido_en_la_tarjeta_vuelve_como_el_resultado_del_formulario() {
+        let mut t = Translator::new("c", "OpenCode");
+        let (_, form, _) = t.elicitation(&opencode_form()).unwrap();
+        let note = "Archivos adjuntos:";
+        // Una opción y varias, una de ellas con coma en la etiqueta.
+        let done = elicitation_result(&form, note, &allow_with(json!({ "¿Qué color prefieres?": "Azul", "¿Qué extras quieres?": "A, B, con coma" })));
+        assert_eq!(done, json!({ "action": "accept", "content": { "q0": "Azul", "q1": ["A", "B"] } }));
+        // El texto de «Otro» (con comas) va a su campo y no a la opción.
+        let other = elicitation_result(&form, note, &allow_with(json!({ "¿Qué color prefieres?": "Turquesa, casi verde", "¿Qué extras quieres?": "A, algo más, y más" })));
+        assert_eq!(other["content"], json!({ "q0_custom": "Turquesa, casi verde", "q1": ["A"], "q1_custom": "algo más, y más" }));
+        // Los archivos adjuntos que `submit_answers` pega a la primera respuesta no rompen las etiquetas.
+        let attached = elicitation_result(&form, note, &allow_with(json!({ "¿Qué color prefieres?": "Rojo\n\nArchivos adjuntos:\n- /tmp/a.png", "¿Qué extras quieres?": "B, con coma" })));
+        assert_eq!(attached["content"]["q0"], "Rojo");
+        assert_eq!(attached["content"]["q0_custom"], "Archivos adjuntos:\n- /tmp/a.png");
+        assert_eq!(attached["content"]["q1"], json!(["B"]));
+    }
+
+    #[test]
+    fn rechazar_la_tarjeta_rechaza_el_formulario() {
+        let mut t = Translator::new("c", "OpenCode");
+        let (_, form, _) = t.elicitation(&opencode_form()).unwrap();
+        assert_eq!(elicitation_result(&form, "", &json!({ "behavior": "deny", "message": "no" })), json!({ "action": "decline" }));
+        assert_eq!(elicitation_result(&form, "", &json!({ "behavior": "allow" })), json!({ "action": "decline" }), "sin respuestas no hay qué aceptar");
+    }
+
+    #[test]
+    fn los_campos_sin_opciones_se_contestan_con_texto() {
+        let schema = json!({ "properties": {
+            "nombre": { "type": "string", "title": "Nombre" },
+            "edad": { "type": "integer", "title": "Edad", "description": "¿Cuántos años tienes?" },
+            "peso": { "type": "number", "title": "Peso" },
+            "ok": { "type": "boolean", "title": "Confirmas", "description": "¿Seguimos?" },
+        } });
+        let form = form_fields(&schema).unwrap();
+        let questions = form_questions(&form);
+        assert_eq!(questions["questions"].as_array().unwrap().len(), 4);
+        let yes = tr("pill.code.acp.formYes");
+        let answers = json!({ "Nombre": "Ana, la de siempre", "¿Cuántos años tienes?": "31", "Peso": "70.5", "¿Seguimos?": yes });
+        let done = elicitation_result(&form, "", &allow_with(answers));
+        assert_eq!(done["content"], json!({ "nombre": "Ana, la de siempre", "edad": 31, "peso": 70.5, "ok": true }));
+        // Un número que no es número no se manda.
+        let wrong = elicitation_result(&form, "", &allow_with(json!({ "¿Cuántos años tienes?": "mucha" })));
+        assert_eq!(wrong["content"], json!({}));
+    }
+
+    #[test]
+    fn una_pregunta_sin_contestar_en_el_daemon_se_rearma() {
+        let agent = agent("opencode").unwrap();
+        let lines = vec![
+            line("in", json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": { "sessionId": "s", "prompt": [{ "type": "text", "text": "pregúntame" }] } })),
+            line("out", json!({ "jsonrpc": "2.0", "id": 0, "method": "elicitation/create", "params": opencode_form() })),
+        ];
+        let r = rebuild(agent, "c1", &lines);
+        assert_eq!(events_named(&r.events, "permission")[0]["toolName"], "AskUserQuestion");
+        let asked = r.asked.get("acp-perm-1").unwrap();
+        assert_eq!(asked.rpc_id, json!(0));
+        assert!(asked.form.is_some());
+        // Contestada antes de cerrarse la pill: ya no espera.
+        let mut answered = lines.clone();
+        answered.push(line("in", json!({ "jsonrpc": "2.0", "id": 0, "result": { "action": "accept", "content": {} } })));
+        let r = rebuild(agent, "c1", &answered);
+        assert!(r.asked.is_empty());
     }
 
     #[test]
