@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.7.14",
+      "date": "2026-12-07",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "OpenCode vuelve a ver las herramientas de Atic en Atic Code y puede delegar tareas a otros agentes",
+          "en": "OpenCode sees Atic's tools again in Atic Code and can delegate tasks to other agents"
+        }
+      ]
+    },
+    {
       "version": "0.7.13",
       "date": "2026-12-06",
       "items": [
