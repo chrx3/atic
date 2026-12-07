@@ -124,14 +124,15 @@ pub fn relay_client(endpoint: &Endpoint) -> PkarrRelayClient {
 }
 
 /// Lo que va en el `user_data` del paquete: la versión, el id real (en hex,
-/// que es lo que lee `EndpointId::from_str`) y el nombre (en base64, que
-/// puede traer espacios o `=`). Cabe en los 245 bytes del `UserData`: el
+/// que es lo que lee `EndpointId::from_str`) y el nombre (en base64 URL sin
+/// relleno: iroh corta el atributo en cada `=`, y el nombre puede traer
+/// espacios). Cabe en los 245 bytes del `UserData`: el
 /// nombre se corta si hace falta.
 fn payload(id: &EndpointId, name: &str) -> Result<String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let name = clean_name(name);
     let name = cut_to_bytes(&name, 129);
-    let text = format!("{PAYLOAD_V1} {id} {}", STANDARD.encode(name.as_bytes()));
+    let text = format!("{PAYLOAD_V1} {id} {}", URL_SAFE_NO_PAD.encode(name.as_bytes()));
     UserData::try_from(text.clone()).map(|_| text).map_err(|_| anyhow!("el nombre no cabe en el paquete"))
 }
 
@@ -167,12 +168,12 @@ pub fn unpack(packet: &SignedPacket, mailbox: &EndpointId) -> Result<(EndpointId
 }
 
 fn parse_payload(text: &str) -> Result<(EndpointId, String)> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let mut parts = text.split(' ');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(PAYLOAD_V1), Some(id), Some(name), None) => {
             let id: EndpointId = id.parse().map_err(|_| anyhow!("el paquete trae un id ilegible"))?;
-            let name = String::from_utf8(STANDARD.decode(name).map_err(|_| anyhow!("el paquete trae un nombre ilegible"))?)
+            let name = String::from_utf8(URL_SAFE_NO_PAD.decode(name).map_err(|_| anyhow!("el paquete trae un nombre ilegible"))?)
                 .map_err(|_| anyhow!("el paquete trae un nombre ilegible"))?;
             Ok((id, clean_name(&name)))
         }
@@ -268,6 +269,9 @@ mod tests {
         // Nombres con espacios y paréntesis van y vuelven.
         let packet = pack(&mailbox, &id, "PC (oficina) ñ", INVITE_TTL).unwrap();
         assert_eq!(unpack(&packet, &mailbox.public()).unwrap().1, "PC (oficina) ñ");
+        // Con un largo que en base64 normal llevaría relleno `=`: iroh corta ahí.
+        let packet = pack(&mailbox, &id, "Equipo de prueba", INVITE_TTL).unwrap();
+        assert_eq!(unpack(&packet, &mailbox.public()).unwrap().1, "Equipo de prueba");
         // Firmado por otra llave: se rechaza.
         let other = InviteCode::parse("AAAAAAAAA").unwrap().mailbox_key();
         let foreign = pack(&other, &id, "Otro", INVITE_TTL).unwrap();
