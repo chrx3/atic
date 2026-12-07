@@ -1221,7 +1221,7 @@
  "pill.code.permissions.allowAll": "Allow all",
  "pill.code.permissions.allowAllTip": "Only in this conversation, until you pick another permission mode",
  "pill.code.permissions.allowAlways": "Always allow",
- "pill.code.permissions.askTitle": "Claude has questions",
+ "pill.code.permissions.askTitle": "{agent} has questions",
  "pill.code.permissions.attachFiles": "Attach files",
  "pill.code.permissions.attachedFiles": "Attached files:",
  "pill.code.permissions.autonomyCopied": "Prompt copied: paste it into your agent",

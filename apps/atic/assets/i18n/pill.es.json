@@ -1221,7 +1221,7 @@
  "pill.code.permissions.allowAll": "Permitir todo",
  "pill.code.permissions.allowAllTip": "Solo en esta conversación, hasta que elijas otro modo de permisos",
  "pill.code.permissions.allowAlways": "Permitir siempre",
- "pill.code.permissions.askTitle": "Claude tiene preguntas",
+ "pill.code.permissions.askTitle": "{agent} tiene preguntas",
  "pill.code.permissions.attachFiles": "Adjuntar archivos",
  "pill.code.permissions.attachedFiles": "Archivos adjuntos:",
  "pill.code.permissions.autonomyCopied": "Prompt copiado: pégalo en tu agente",

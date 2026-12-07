@@ -1090,7 +1090,8 @@ impl CodeView {
             })
         };
         let id = |name: &str| SharedString::from(format!("ask-{name}-{request}"));
-        let title = permission.title.clone().unwrap_or_else(|| tr("pill.code.permissions.askTitle").into());
+        let agent = self.chats.iter().find(|c| c.key == key).map_or("Claude", |c| c.agent_name());
+        let title = permission.title.clone().unwrap_or_else(|| tf("pill.code.permissions.askTitle", &[("agent", &agent)]));
         let actions = div()
             .flex()
             .flex_wrap()
