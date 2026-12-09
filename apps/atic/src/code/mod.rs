@@ -2158,6 +2158,12 @@ impl CodeView {
                 // propio (sin daemon) siguen.
                 self.acp.disconnected();
                 let local: Vec<String> = self.chats.iter().filter(|c| c.acp.is_some() && self.acp.local_alive(&c.key)).map(|c| c.key.clone()).collect();
+                // Los procesos que se fueron con el daemon: su pid anotado deja de valer
+                // (al retomarlos, `adopt_agents` lo anota de nuevo). Los de tubo propio siguen.
+                let gone: Vec<String> = self.chats.iter().filter(|c| c.live && !local.contains(&c.key)).map(|c| c.key.clone()).collect();
+                for key in &gone {
+                    hub::forget_agent_pid(key);
+                }
                 // Los subagentes que trabajaban no van a terminar: quien los espera recibe
                 // `failed` (después de marcar las conversaciones como cerradas).
                 let lost: Vec<String> = self.delegations_pending().into_iter().filter(|key| !local.contains(key) && self.chats.iter().any(|c| &c.key == key && c.live)).collect();
@@ -2288,6 +2294,8 @@ impl CodeView {
                 }
                 // Un subagente cuyo proceso se cerró a mitad de turno no va a terminar.
                 if event == "closed" {
+                    // El proceso se fue: su pid anotado deja de valer hasta que se reanude.
+                    hub::forget_agent_pid(&key);
                     self.delegate_lost(&key, cx);
                 }
                 if event == "result" {
@@ -2561,10 +2569,21 @@ impl CodeView {
         let mut delegations: Vec<(String, Value, Option<Value>)> = Vec::new();
         let alive: Vec<&str> = hello.get("alive").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         if hello.get("fresh").and_then(Value::as_bool) == Some(false) {
+            // Los procesos que ya no están: su pid deja de valer (si el proceso vuelve,
+            // `adopt_agents` lo anota de nuevo; el del daemon nunca se anota).
+            let gone: Vec<String> = self
+                .chats
+                .iter()
+                .filter(|c| c.live && c.acp.is_none() && !alive.contains(&c.key.as_str()))
+                .map(|c| c.key.clone())
+                .collect();
             for chat in self.chats.iter_mut().filter(|c| c.live && c.acp.is_none() && !alive.contains(&c.key.as_str())) {
                 chat.live = false;
                 chat.busy = false;
                 chat.starting = false;
+            }
+            for key in &gone {
+                hub::forget_agent_pid(key);
             }
         }
         for session in hello.get("sessions").and_then(Value::as_array).into_iter().flatten() {
@@ -2603,13 +2622,10 @@ impl CodeView {
                     Twin::Both => tracing::warn!(key, twin = twin_key, "atic code: sesión con dos procesos trabajando; quedan los dos"),
                 }
             }
-            // La foto de una sesión de Claude no trae su pid (el subproceso lo lleva el SDK
-            // dentro del daemon): el del saludo es el del daemon, compartido por todas sus
-            // sesiones. `session_of_chain` no atribuye un pid de dos dueños, así que este
-            // respaldo solo vale con una conversación de Claude retomada a la vez.
-            if let Some(pid) = hello.get("pid").and_then(Value::as_u64) {
-                hub::register_agent_pid(&key, pid as u32);
-            }
+            // Sin pid para las sesiones de Claude: su subproceso lo lleva el SDK dentro del
+            // daemon y el pid del saludo es el del daemon, compartido por todas. Anotarlo
+            // atribuiría pedidos de una conversación nueva bajo el mismo daemon a esta
+            // retomada; estas se reconocen solo por su token persistido.
             // El saludo puede traer la carpeta de los chats sueltos para una sesión de
             // proyecto (se retomó una vez con ese `cwd` y el proceso lo guardó así): se
             // retoma con la del proyecto, o el chat quedaba «sin proyecto» y vacío.
@@ -2704,6 +2720,12 @@ impl CodeView {
                 self.rehydrate_chain(&key, records, cx);
             }
         }
+        // Con el saludo ya retomado se sabe qué conversaciones existen: los tokens
+        // cargados de `hub-sessions.json` que no sean de ninguna se podan (y el archivo
+        // se reescribe sin ellos). Los chats que ya estaban y no volvieron en el saludo
+        // siguen en la lista, así que su token queda.
+        let known: Vec<String> = self.chats.iter().map(|c| c.key.clone()).collect();
+        hub::prune_session_tokens(&known);
     }
 
     /// Los agentes ACP que el proceso del agente siguió corriendo: una sesión que les habla
@@ -4004,6 +4026,8 @@ impl CodeView {
 
     /// Cierra el proceso de una conversación; queda en la lista para retomarla.
     fn retire(&mut self, key: &str, cx: &mut Context<Self>) {
+        // Su proceso se fue: el pid anotado deja de valer hasta que se reanude.
+        hub::forget_agent_pid(key);
         self.fire("close", json!({ "key": key }), cx);
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
             chat.live = false;

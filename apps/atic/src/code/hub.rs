@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -140,25 +140,53 @@ static HUB_ON: AtomicBool = AtomicBool::new(false);
 /// mismo cada vez que se pide). `None` si el sistema no dio con qué armarlo: esa
 /// conversación pide entonces como alguien de fuera.
 pub fn session_token(key: &str) -> Option<String> {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((token, _)) = sessions.iter().find(|(_, owner)| owner == key) {
-        return Some(token.clone());
-    }
-    let token = new_token()?;
-    sessions.push((token.clone(), key.to_string()));
-    persist_sessions(&sessions);
+    let (token, foto) = {
+        let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((token, _)) = sessions.iter().find(|(_, owner)| owner == key) {
+            return Some(token.clone());
+        }
+        let token = new_token()?;
+        sessions.push((token.clone(), key.to_string()));
+        (token, foto_persistente(&sessions))
+    };
+    persistir_foto(foto);
     Some(token)
 }
 
 /// Quita el token de la conversación `key` (al cerrarla): deja de valer en memoria y en
 /// `hub-sessions.json`, para que un `atic-mcp` huérfano no siga entrando como ella.
 pub fn forget_session_token(key: &str) {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let antes = sessions.len();
-    sessions.retain(|(_, owner)| owner != key);
-    if sessions.len() != antes {
-        persist_sessions(&sessions);
+    let foto = {
+        let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let antes = sessions.len();
+        sessions.retain(|(_, owner)| owner != key);
+        (sessions.len() != antes).then(|| foto_persistente(&sessions))
+    };
+    if let Some(foto) = foto {
+        persistir_foto(foto);
     }
+}
+
+/// Quita del mapa los tokens de las conversaciones que ya no existen (las que no están en
+/// `alive`) y persiste el resto. Lo llama la vista tras el saludo del daemon, cuando ya se
+/// sabe qué conversaciones hay: así el archivo no acumula tokens de sesiones cerradas sin
+/// que esta pill las viera cerrar. En memoria poda siempre; al archivo escribe solo si
+/// este proceso encendió el hub (el dueño del archivo es quien lo poda para todos).
+pub fn prune_session_tokens(alive: &[String]) {
+    let foto = {
+        let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        podar(&mut sessions, alive).then(|| foto_persistente(&sessions))
+    };
+    if let Some(foto) = foto {
+        persistir_foto(foto);
+    }
+}
+
+/// Quita de `sessions` las entradas cuya conversación no está en `alive`; `true` si cambió.
+fn podar(sessions: &mut Vec<(String, String)>, alive: &[String]) -> bool {
+    let antes = sessions.len();
+    sessions.retain(|(_, key)| alive.iter().any(|known| known == key));
+    sessions.len() != antes
 }
 
 /// Los procesos de los agentes ACP: (pid, clave de su conversación). Sirve para reconocer
@@ -166,8 +194,10 @@ pub fn forget_session_token(key: &str) {
 /// `atic` registrado a mano en vez del que le pasa Atic Code).
 static AGENT_PIDS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
-/// Anota el proceso del agente de la conversación `key` (su pid lo da el daemon al lanzarlo
-/// y en la foto al volver la pill).
+/// Anota el proceso del agente de la conversación `key` (su pid propio: el que da el daemon
+/// al lanzar un ACP, el del hijo local, y el de la foto al volver la pill). El pid del
+/// daemon no se anota: es compartido por todas las sesiones de Claude y atribuiría pedidos
+/// de una conversación nueva a una retomada.
 pub fn register_agent_pid(key: &str, pid: u32) {
     let mut pids = AGENT_PIDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pids.retain(|(_, owner)| owner != key);
@@ -182,15 +212,20 @@ pub fn forget_agent_pid(key: &str) {
 }
 
 /// La conversación a la que pertenece alguno de los procesos de `chain` (un proceso y sus
-/// ancestros, del más cercano al más lejano). Un pid anotado para dos conversaciones a la
-/// vez (el proceso del daemon, compartido por las sesiones de Claude) no se le atribuye a
-/// ninguna: mejor «de fuera» que la conversación equivocada.
+/// ancestros, del más cercano al más lejano). El primer pid de la cadena que esté anotado
+/// decide: si tiene dos dueños (p. ej. el proceso del daemon quedó anotado para una
+/// conversación retomada y otra nueva corre bajo el mismo daemon), no se le atribuye a
+/// ninguna y no se sigue subiendo — mejor «de fuera» que la conversación equivocada.
 fn session_of_chain(chain: &[u32], pids: &[(u32, String)]) -> Option<String> {
-    chain.iter().find_map(|pid| {
+    for pid in chain {
         let mut owners = pids.iter().filter(|(known, _)| known == pid).map(|(_, key)| key);
-        let first = owners.next()?;
-        owners.next().is_none().then(|| first.clone())
-    })
+        let Some(first) = owners.next() else { continue };
+        if owners.next().is_some() {
+            return None;
+        }
+        return Some(first.clone());
+    }
+    None
 }
 
 /// ¿Tiene la forma de los tokens de `new_token`?
@@ -213,10 +248,13 @@ fn adopt_token(sessions: &mut Vec<(String, String)>, key: &str, token: &str) -> 
 /// la pill se reiniciaba: su `atic-mcp` lo sigue trayendo en el entorno, y la pill lo dejó
 /// guardado en ese proceso (`CodeView::sync_tag`), que solo se lo da a quien trae su token.
 pub fn adopt_session_token(key: &str, token: &str) -> bool {
-    let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let adopted = adopt_token(&mut sessions, key, token);
-    if adopted {
-        persist_sessions(&sessions);
+    let (adopted, foto) = {
+        let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let adopted = adopt_token(&mut sessions, key, token);
+        (adopted, adopted.then(|| foto_persistente(&sessions)))
+    };
+    if let Some(foto) = foto {
+        persistir_foto(foto);
     }
     adopted
 }
@@ -258,53 +296,112 @@ fn read_sessions_file(path: &std::path::Path) -> Vec<(String, String)> {
     std::fs::read_to_string(path).map_or_else(|_| Vec::new(), |text| sessions_from_json(&text))
 }
 
+/// Carga en `SESSIONS` los tokens guardados en `path`: la misma carga que usa `start()`
+/// al encender. Devuelve cuántos entraron.
+fn load_sessions_from(path: &std::path::Path) -> usize {
+    let saved = read_sessions_file(path);
+    let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut loaded = 0;
+    for (token, key) in &saved {
+        if adopt_token(&mut sessions, key, token) {
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
+/// Una foto del mapa para persistirla, con su número de secuencia (tomada con el candado
+/// de `SESSIONS` puesto, para que el orden de las fotos sea el orden de los cambios).
+fn foto_persistente(sessions: &[(String, String)]) -> (u64, Vec<(String, String)>) {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    (SEQ.fetch_add(1, Ordering::Relaxed), sessions.to_vec())
+}
+
+/// El canal hacia el hilo que escribe `hub-sessions.json` fuera del hilo de la interfaz y
+/// fuera del candado de `SESSIONS`, en orden (FIFO) y descartando fotos viejas que
+/// llegaran tarde. `None` en el primer uso si no se pudo crear el hilo: se reintenta.
+static PERSIST_TX: Mutex<Option<mpsc::Sender<(u64, Vec<(String, String)>)>>> = Mutex::new(None);
+
+/// Pone la foto en la cola del hilo escritor. Solo si este proceso encendió el hub: sin
+/// hub propio (otra pill delega) este mapa no manda y no se pisa el suyo. Nunca deja
+/// tokens en el log (solo el error de IO).
+fn persistir_foto(foto: (u64, Vec<(String, String)>)) {
+    if !HUB_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut slot = PERSIST_TX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        let (tx, rx) = mpsc::channel::<(u64, Vec<(String, String)>)>();
+        let spawned = std::thread::Builder::new().name("hub-sessions".into()).spawn(move || {
+            let mut written = 0u64;
+            for (seq, sessions) in rx {
+                if seq <= written {
+                    continue;
+                }
+                written = seq;
+                let Some(path) = sessions_path() else { continue };
+                if let Err(error) = write_restricted_atomic(&path, &sessions_json(&sessions)) {
+                    tracing::warn!(%error, "atic code: no se pudo escribir hub-sessions.json");
+                }
+            }
+        });
+        if spawned.is_ok() {
+            *slot = Some(tx);
+        }
+    }
+    if let Some(tx) = slot.as_ref() {
+        let _ = tx.send(foto);
+    }
+}
+
+/// Crea `tmp` sin pisar nada (ni seguir un enlace ya plantado ahí), cerrado para los
+/// demás, y le escribe `text`. `AlreadyExists` si algo ya ocupaba ese nombre.
+fn write_new_restricted(tmp: &std::path::Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(text.as_bytes())
+    }
+    #[cfg(windows)]
+    {
+        // Primero se crea vacío y se restringe al usuario; el contenido va después de
+        // eso. La ventana que queda es la de un archivo vacío sin contenido todavía.
+        std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+        restrict_to_user(tmp)?;
+        std::fs::write(tmp, text)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?.write_all(text.as_bytes())
+    }
+}
+
 /// Escribe `text` en `path` sin que nadie lo vea a medias ni lo lea otro usuario: va a un
-/// archivo temporal cerrado (0o600 / solo el usuario) en la misma carpeta, y de ahí toma
-/// el nombre de `path` de una vez. Se llama con el candado de `SESSIONS` tomado, para que
-/// dos escrituras no se pisen en orden distinto al de sus cambios.
+/// temporal de nombre al azar (creado con `create_new`, reintentando si ya existía algo
+/// con ese nombre) en la misma carpeta, y de ahí toma el nombre de `path` de una vez.
 fn write_restricted_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "hub-sessions.json".to_string());
-    let tmp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
-    let written = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            // El `mode` no vale si el temporal ya existía: se cierra igual.
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())
+    let mut attempt = 0;
+    let tmp = loop {
+        attempt += 1;
+        let suffix = new_token().unwrap_or_default();
+        let tmp = path.with_file_name(format!("{name}.tmp-{}-{attempt}-{suffix}", std::process::id()));
+        match write_new_restricted(&tmp, text) {
+            Ok(()) => break tmp,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => continue,
+            Err(error) => return Err(error),
         }
-        #[cfg(windows)]
-        {
-            std::fs::write(&tmp, "")?;
-            restrict_to_user(&tmp)?;
-            std::fs::write(&tmp, text)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            std::fs::write(&tmp, text)
-        }
-    })();
-    if written.is_err() {
+    };
+    if let Err(error) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return written;
+        return Err(error);
     }
-    std::fs::rename(&tmp, path)
-}
-
-/// Persiste el mapa de tokens. Solo si este proceso encendió el hub: sin hub propio
-/// (otra pill delega) este mapa no manda y no se pisa el suyo. Nunca deja tokens en el log.
-fn persist_sessions(sessions: &[(String, String)]) {
-    if !HUB_ON.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(path) = sessions_path() else { return };
-    if let Err(error) = write_restricted_atomic(&path, &sessions_json(sessions)) {
-        tracing::warn!(%error, "atic code: no se pudo escribir hub-sessions.json");
-    }
+    Ok(())
 }
 
 fn write_hub_file(port: u16, token: &str) {
@@ -434,15 +531,11 @@ pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
         return None;
     }
     // Los tokens de conversaciones que sobrevivieron a la pill anterior (su `atic-mcp`
-    // sigue pidiendo con el suyo): vuelven al mapa antes de atender a nadie.
+    // sigue pidiendo con el suyo): se cargan al mapa antes de atender a nadie. Los que
+    // resulten ser de conversaciones que ya no existen los poda la vista tras el saludo
+    // del daemon (`prune_session_tokens`), cuando ya sabe cuáles hay.
     if let Some(path) = sessions_path() {
-        let saved = read_sessions_file(&path);
-        if !saved.is_empty() {
-            let mut sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (token, key) in &saved {
-                adopt_token(&mut sessions, key, token);
-            }
-        }
+        load_sessions_from(&path);
     }
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
@@ -476,6 +569,13 @@ pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
     }
     write_hub_file(port, &token);
     HUB_ON.store(true, Ordering::Relaxed);
+    // Lo que se acuñó antes de encender el hub (`session_token` sin hub propio no
+    // escribe) queda persistido ahora, junto con lo recién cargado del archivo.
+    let foto = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        foto_persistente(&sessions)
+    };
+    persistir_foto(foto);
     tracing::info!(port, "atic code: hub para delegar encendido");
     Some((Server { port, stop }, incoming))
 }
@@ -776,7 +876,7 @@ mod tests {
         assert_eq!(session_of_chain(&[500, 7], &pids), None);
         register_agent_pid("prueba-pid", 424242);
         register_agent_pid("prueba-pid", 424243);
-        let known = AGENT_PIDS.lock().unwrap().iter().filter(|(_, key)| key == "prueba-pid").count();
+        let known = AGENT_PIDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().filter(|(_, key)| key == "prueba-pid").count();
         assert_eq!(known, 1, "un pid nuevo reemplaza al anterior de la misma conversación");
     }
 
@@ -884,7 +984,7 @@ mod tests {
         let (a, b) = (session_token("prueba-a").unwrap(), session_token("prueba-b").unwrap());
         assert_ne!(a, b);
         assert_eq!(session_token("prueba-a").unwrap(), a);
-        let sessions = SESSIONS.lock().unwrap().clone();
+        let sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert_eq!(caller_of(&a, "compartido", &sessions), Some(Caller::Session("prueba-a".into())));
         assert_eq!(caller_of(&b, "compartido", &sessions), Some(Caller::Session("prueba-b".into())));
     }
@@ -919,28 +1019,30 @@ mod tests {
     fn los_tokens_persisten_y_se_reconocen_tras_reiniciar() {
         let path = std::env::temp_dir().join(format!("atic-hub-sessions-{}-{}.json", std::process::id(), "reinicio"));
         let _ = std::fs::remove_file(&path);
+        let (viva, muerta) = ("prueba-viva", "prueba-muerta");
         let (tok1, tok2) = ("aa".repeat(32), "bb".repeat(32));
-        let antes = vec![(tok1.clone(), "c1".to_string()), (tok2.clone(), "c2".to_string())];
+        let antes = vec![(tok1.clone(), viva.to_string()), (tok2.clone(), muerta.to_string())];
         write_restricted_atomic(&path, &sessions_json(&antes)).unwrap();
-        // Una pill nueva: el mapa nace vacío y se carga desde el archivo.
-        let mut despues: Vec<(String, String)> = Vec::new();
-        for (token, key) in read_sessions_file(&path) {
-            assert!(adopt_token(&mut despues, &key, &token));
-        }
-        assert_eq!(caller_of(&tok1, "compartido", &despues), Some(Caller::Session("c1".into())));
-        assert_eq!(caller_of(&tok2, "compartido", &despues), Some(Caller::Session("c2".into())));
+        // Una pill nueva: la misma carga que usa `start()` mete los dos en el mapa.
+        assert_eq!(load_sessions_from(&path), 2);
+        let sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        assert_eq!(caller_of(&tok1, "compartido", &sessions), Some(Caller::Session(viva.into())));
+        assert_eq!(caller_of(&tok2, "compartido", &sessions), Some(Caller::Session(muerta.into())));
+        // Tras el saludo, la poda (el núcleo de `prune_session_tokens`) deja solo a la
+        // conversación que existe. Sobre una copia: podar el mapa global aquí borraría
+        // los tokens que otros tests paralelos acuñaron.
+        let mut recargados = read_sessions_file(&path);
+        assert!(podar(&mut recargados, &[viva.to_string()]));
+        assert_eq!(caller_of(&tok1, "compartido", &recargados), Some(Caller::Session(viva.into())));
+        assert_eq!(caller_of(&tok2, "compartido", &recargados), None);
+        assert!(!podar(&mut recargados, &[viva.to_string()]));
+        forget_session_token(viva);
+        forget_session_token(muerta);
         // El compartido, aunque quede guardado como de sesión, sigue siendo de fuera.
         let shared = "ef".repeat(32);
-        let mut con_el_compartido = vec![(shared.clone(), "c1".to_string())];
+        let con_el_compartido = vec![(shared.clone(), "c1".to_string())];
         write_restricted_atomic(&path, &sessions_json(&con_el_compartido)).unwrap();
-        con_el_compartido = read_sessions_file(&path);
-        assert_eq!(caller_of(&shared, &shared, &con_el_compartido), Some(Caller::External));
-        // Al cerrar la conversación, su token sale del archivo y deja de valer.
-        despues.retain(|(_, key)| key != "c1");
-        write_restricted_atomic(&path, &sessions_json(&despues)).unwrap();
-        let recargados = read_sessions_file(&path);
-        assert_eq!(caller_of(&tok1, "compartido", &recargados), None);
-        assert_eq!(caller_of(&tok2, "compartido", &recargados), Some(Caller::Session("c2".into())));
+        assert_eq!(caller_of(&shared, &shared, &read_sessions_file(&path)), Some(Caller::External));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -975,6 +1077,30 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_plantado_no_se_sigue_al_escribir() {
+        let dir = std::env::temp_dir().join(format!("atic-hub-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victima.txt");
+        std::fs::write(&victim, "original").unwrap();
+        // Un temporal ya ocupado por un enlace a otro archivo: `create_new` no lo sigue.
+        let planted = dir.join("temporal");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let error = write_new_restricted(&planted, "token-que-no-debia-escribirse").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        // Y si el destino mismo es un enlace, el `rename` lo reemplaza a él, no a su blanco.
+        let dest = dir.join("hub-sessions.json");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        write_restricted_atomic(&dest, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        assert!(!dest.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn un_pid_de_dos_conversaciones_no_se_atribuye() {
         // El pid del daemon lo comparten las sesiones de Claude retomadas: con dos dueños
@@ -985,14 +1111,26 @@ mod tests {
     }
 
     #[test]
+    fn un_pid_ambiguo_en_la_cadena_corta_la_busqueda() {
+        // Una conversación nueva bajo el mismo daemon (pid 100, ya anotado para la
+        // retomada): su pedido no se le atribuye a la retomada, y la búsqueda no sigue
+        // subiendo hasta el pid propio de otro agente más arriba (200).
+        let pids = vec![(100, "retomada".to_string()), (100, "nueva".to_string()), (200, "otro-agente".to_string())];
+        assert_eq!(session_of_chain(&[500, 100], &pids), None);
+        assert_eq!(session_of_chain(&[500, 100, 200], &pids), None);
+        // Y sin el pid ambiguo en el camino, el propio sí vale.
+        assert_eq!(session_of_chain(&[500, 200, 100], &pids), Some("otro-agente".to_string()));
+    }
+
+    #[test]
     fn cerrar_una_conversacion_le_quita_su_token_y_su_pid() {
         let token = session_token("prueba-cierre").unwrap();
         register_agent_pid("prueba-cierre", 424244);
         forget_session_token("prueba-cierre");
         forget_agent_pid("prueba-cierre");
-        let sessions = SESSIONS.lock().unwrap().clone();
+        let sessions = SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert_eq!(caller_of(&token, "compartido", &sessions), None);
-        let pids = AGENT_PIDS.lock().unwrap().clone();
+        let pids = AGENT_PIDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(pids.iter().all(|(_, key)| key != "prueba-cierre"));
     }
 

@@ -764,6 +764,27 @@ fn cwd_allowed(dir: &Path, roots: &[PathBuf]) -> bool {
         || git_common_dir(dir).is_some_and(|common| roots.iter().any(|root| git_common_dir(root).as_ref() == Some(&common)))
 }
 
+/// ¿`dir` es `folder` o está dentro de ella, componente a componente? Con las rutas ya
+/// resueltas es `starts_with`; si alguna no se pudo canonicalizar (no existe), en macOS y
+/// Windows se compara sin distinguir mayúsculas, el mismo criterio que `workspaces::same`
+/// (ahí los sistemas de archivos no distinguen), y en los demás, exacto.
+fn path_within(dir: &Path, folder: &Path) -> bool {
+    if dir == folder || dir.starts_with(folder) {
+        return true;
+    }
+    if !(cfg!(target_os = "macos") || cfg!(windows)) {
+        return false;
+    }
+    let mut dir_parts = dir.components();
+    for part in folder.components() {
+        match dir_parts.next() {
+            Some(head) if head.as_os_str().to_string_lossy().eq_ignore_ascii_case(&part.as_os_str().to_string_lossy()) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// El espacio cuya carpeta contiene a `dir` (la carpeta misma o algo dentro de ella); si
 /// calzan varios, el de la carpeta más larga. Las rutas van por la de verdad (sin enlaces)
 /// cuando existen, como en `cwd_allowed`.
@@ -773,7 +794,7 @@ fn espacio_que_contiene<'a>(spaces: &'a [crate::kit::workspaces::Workspace], dir
     for space in spaces {
         for folder in &space.folders {
             let folder = real_path(folder);
-            if crate::kit::workspaces::same(&folder, &dir) || dir.starts_with(&folder) {
+            if path_within(&dir, &folder) {
                 let depth = folder.components().count();
                 if best.is_none_or(|(_, known)| depth > known) {
                     best = Some((space, depth));
@@ -782,6 +803,14 @@ fn espacio_que_contiene<'a>(spaces: &'a [crate::kit::workspaces::Workspace], dir
         }
     }
     best.map(|(space, _)| space)
+}
+
+/// El espacio de algún repositorio del que `dir` es carpeta o worktree: el `.git` común
+/// (`git_common_dir`) es el mismo para el repo y sus worktrees administrados, que viven
+/// fuera de sus carpetas.
+fn espacio_del_repo<'a>(spaces: &'a [crate::kit::workspaces::Workspace], dir: &Path) -> Option<&'a crate::kit::workspaces::Workspace> {
+    let common = git_common_dir(dir)?;
+    spaces.iter().find(|space| space.folders.iter().any(|folder| git_common_dir(folder).as_ref() == Some(&common)))
 }
 
 /// Las rutas sin repetir, en su orden (la carpeta de la conversación suele ser también una del
@@ -1898,12 +1927,13 @@ impl CodeView {
     }
 
     /// Donde abre un hijo pedido desde fuera (`Caller::External`): si el `cwd` absoluto
-    /// que trajo cae en un espacio, ese espacio y esa carpeta; si no calza ninguno (o no
-    /// trajo `cwd`, o es relativo), el proyecto activo o los chats sueltos, como siempre.
+    /// que trajo cae en un espacio, ese espacio y esa carpeta; si no, el espacio del
+    /// repositorio del que es worktree; si no calza ninguno (o no trajo `cwd`, o es
+    /// relativo), el proyecto activo o los chats sueltos, como siempre.
     fn external_place(&self, request: &DelegateBody) -> Option<(u64, PathBuf)> {
         let asked = request.cwd.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map(PathBuf::from).filter(|dir| dir.is_absolute());
         if let Some(dir) = &asked {
-            if let Some(space) = espacio_que_contiene(self.workspaces.list(), dir) {
+            if let Some(space) = espacio_que_contiene(self.workspaces.list(), dir).or_else(|| espacio_del_repo(self.workspaces.list(), dir)) {
                 return Some((space.id, dir.clone()));
             }
         }
@@ -4340,6 +4370,42 @@ mod tests {
         // Fuera de todo espacio, y un prefijo de texto que no es carpeta: ninguno calza.
         assert_eq!(id("/home/usuario"), None);
         assert_eq!(id("/proyectos-atic"), None);
+    }
+
+    #[test]
+    fn el_espacio_de_un_worktree_sale_del_repo_comun() {
+        use crate::kit::workspaces::Workspace;
+        let base = std::env::temp_dir().join(format!("atic-espacio-wt-{}", std::process::id()));
+        let repo = base.join("repo");
+        let tree = base.join("repo-feature");
+        let other = base.join("otro");
+        std::fs::create_dir_all(repo.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/feature").display())).unwrap();
+        let espacios = [
+            Workspace { id: 1, name: "repo".into(), folders: vec![repo.clone()], collapsed: false },
+            Workspace { id: 2, name: "otro".into(), folders: vec![other.clone()], collapsed: false },
+        ];
+        // El worktree no está dentro de ninguna carpeta de espacio, pero es del repo del 1.
+        assert!(espacio_que_contiene(&espacios, &tree.join("sub")).is_none());
+        assert_eq!(espacio_del_repo(&espacios, &tree.join("sub")).map(|w| w.id), Some(1));
+        assert_eq!(espacio_del_repo(&espacios, &repo).map(|w| w.id), Some(1));
+        assert_eq!(espacio_del_repo(&espacios, &other).map(|w| w.id), Some(2));
+        assert!(espacio_del_repo(&espacios, &base).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn la_contencion_no_distingue_mayusculas_donde_el_sistema_tampoco() {
+        // Rutas que no existen (no se canonicalizan): el prefijo manda por componentes,
+        // sin distinguir mayúsculas, como `workspaces::same`.
+        assert!(path_within(Path::new("/Proyectos/Atic/apps"), Path::new("/proyectos/atic")));
+        assert!(path_within(Path::new("/proyectos/atic"), Path::new("/PROYECTOS/ATIC")));
+        assert!(!path_within(Path::new("/proyectos/atic-otro"), Path::new("/proyectos/atic")));
+        assert!(!path_within(Path::new("/proyectos"), Path::new("/proyectos/atic")));
     }
 
     #[test]

@@ -45,12 +45,20 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   trae pide como alguien de fuera de Atic Code (`Caller::External`). Cada conversación
   recibe además el suyo (`hub::session_token`, al azar), y con él el hub sabe qué
   conversación pide, a qué profundidad está y cuál es su raíz. Ese token se guarda en
-  `hub-sessions.json` (solo para el usuario, junto a `hub.json`) apenas se acuña, para que
-  sobreviva a un reinicio de la pill aunque el `tag` del daemon no se haya alcanzado a
-  sincronizar; al cerrar la conversación se borra de ahí. Lo que diga el cuerpo del pedido
-  (`parent`, `from`, `depth`) solo se usa para quien pide desde fuera, y nunca lo hace
-  pasar por una conversación. Aun si el token compartido quedara guardado como de alguna
-  conversación, `caller_of` lo sigue tratando como de fuera.
+  `hub-sessions.json`, junto a `hub.json`, apenas se acuña, para que sobreviva a un
+  reinicio de la pill aunque el `tag` del daemon no se haya alcanzado a sincronizar. El
+  archivo contiene una lista `{clave, token}` por conversación viva en la última
+  ejecución (nada más: ni mensajes ni pedidos). Lo puede leer cualquier proceso del mismo
+  usuario (el archivo se escribe cerrado a los demás — `0600` / ACL propia — pero quien
+  corre como el usuario puede leerlo igual que `hub.json`: es el riesgo ya aceptado de
+  `hub.json`, y quien leyera un token de sesión solo se haría pasar por esa conversación
+  ante el hub local). Se poda así: al cerrar una conversación el token sale del archivo
+  (si esta pill encendió el hub; si no, queda hasta la poda siguiente), y al arrancar, tras
+  el saludo del daemon que retoma las sesiones, se descartan las entradas cuyas
+  conversaciones ya no existen y el archivo se reescribe sin ellas. Lo que diga el cuerpo
+  del pedido (`parent`, `from`, `depth`) solo se usa para quien pide desde fuera, y nunca
+  lo hace pasar por una conversación. Aun si el token compartido quedara guardado como de
+  alguna conversación, `caller_of` lo sigue tratando como de fuera.
 - **Cada uno maneja lo suyo.** `atic_prompt`, `atic_wait`, `atic_cancel`, `atic_close`,
   `atic_rename` y `atic_permission` solo valen sobre las tareas que delegó quien pide (o
   sus hijos); desde fuera, solo sobre lo que se pidió desde fuera (`owns`).
@@ -59,7 +67,8 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   fuera (`sees`): no las demás conversaciones del usuario.
 - **La carpeta.** Un hijo trabaja en la carpeta del padre o en otra de su mismo proyecto.
   Desde fuera se puede pedir cualquier carpeta; si el `cwd` absoluto cae dentro de un
-  espacio, el hijo se abre en ese espacio (si no calza en ninguno, en el activo).
+  espacio, el hijo se abre en ese espacio; si es un worktree de un repo de un espacio
+  (fuera de sus carpetas), en el espacio de ese repo; si no calza en ninguno, en el activo.
 - **Desde fuera nunca sin preguntar.** Lo que se pide con el token de `hub.json` lleva de
   techo el modo guardado, pero a lo más `default` (`external_ceiling`): un hijo Claude
   pregunta y uno de Codex va en solo lectura, aunque el usuario tenga guardado «sin
@@ -89,9 +98,13 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   antes, que no lo guardó, y sin archivo), `atic-mcp` repite el pedido con el de
   `hub.json` y delega como alguien de fuera (espera el resultado, sin despertar y sin
   pasar de `default`) hasta que la conversación se abra de nuevo. Del mismo modo, al
-  retomarla se anota el pid de su proceso en `AGENT_PIDS`: el de un agente ACP viene en el
-  saludo (`procs`), y el de una sesión de Claude es el pid del daemon, compartido — por
-  eso `session_of_chain` no atribuye un pid que tenga dos dueños.
+  retomar un agente ACP se anota el pid de su proceso en `AGENT_PIDS` (viene en el
+  saludo, `procs`); el de los lanzados en un tubo propio se anota al lanzarlos, y se
+  olvida al cerrar el proceso (`retire`, el evento `closed`, la salida del daemon),
+  volviéndose a anotar al retomar. Las sesiones de Claude no tienen pid propio anotable
+  (el suyo es el del daemon, compartido por todas): se reconocen solo por su token
+  persistido. Así y todo, `session_of_chain` corta en el primer pid anotado de la cadena
+  si ese pid tiene dos dueños.
 - **Los mensajes de otra sesión** (`<cross-session-message>`) se dibujan como tarjeta solo
   si Claude Code dice que llegaron por ese canal (`origin.kind == "peer"`, que viaja con el
   mensaje en vivo y en el historial; `chat::peer_messages`). El mismo texto escrito o pegado
