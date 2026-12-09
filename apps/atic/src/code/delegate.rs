@@ -1540,19 +1540,49 @@ impl CodeView {
     }
 
     /// Avisa de los worktrees administrados cuyo hijo ya no está (quedaron de
-    /// una pill anterior): los marca para el usuario sin borrarlos solos.
+    /// una pill anterior): purga en segundo plano los ya fusionados y avisa
+    /// solo si queda trabajo sin fusionar. Es git y borrar GBs: nunca en el
+    /// hilo de la interfaz.
     fn note_orphan_worktrees(&mut self, cx: &mut Context<Self>) {
         let live: HashSet<String> = self.chats.iter().map(|c| c.key.clone()).collect();
         let orphans = child_worktree::prune_orphans(&live);
         if orphans.is_empty() {
             return;
         }
-        tracing::info!(count = orphans.len(), "atic code: worktrees huérfanos de subagentes");
-        // El aviso es corto: la lista con rutas va al log, no a la pantalla.
-        for (key, path) in &orphans {
-            tracing::info!(child = %key, path = %path.display(), "atic code: worktree huérfano");
+        // Rutas con `keep` pedido: la purga no las toca.
+        let keep: HashSet<PathBuf> = self
+            .chats
+            .iter()
+            .filter_map(|chat| chat.delegation.as_ref()?.worktree.as_ref())
+            .filter(|work| work.keep)
+            .map(|work| work.path.clone())
+            .collect();
+        let scan = cx.background_executor().spawn(async move { child_worktree::cleanup_orphans(orphans, &keep) });
+        cx.spawn(async move |this, cx| {
+            let report = scan.await;
+            let _ = this.update(cx, |view, cx| view.note_orphans_cleaned(report, cx));
+        })
+        .detach();
+    }
+
+    /// Terminó la purga de huérfanos: si no queda trabajo sin fusionar, no se
+    /// avisa (lo limpiado ya quedó en el log); si queda, se cuenta lo limpiado
+    /// y lo que sigue esperando fusión.
+    fn note_orphans_cleaned(&mut self, report: child_worktree::OrphanReport, cx: &mut Context<Self>) {
+        if report.kept.is_empty() {
+            tracing::info!(cleaned = report.cleaned.len(), "atic code: purga de worktrees huérfanos sin pendientes");
+            return;
         }
-        self.show_toast_for(tf("pill.code.worktree.orphans", &[("n", &orphans.len().to_string())]), 7000, cx);
+        let left = report.kept.len();
+        for (key, reason) in &report.kept {
+            tracing::info!(child = %key, reason = %reason, "atic code: worktree huérfano que sigue esperando fusión");
+        }
+        let text = if report.cleaned.is_empty() {
+            tf("pill.code.worktree.orphansLeft", &[("n", &left.to_string())])
+        } else {
+            tf("pill.code.worktree.orphansCleaned", &[("cleaned", &report.cleaned.len().to_string()), ("left", &left.to_string())])
+        };
+        self.show_toast_for(text, 7000, cx);
     }
 
     /// Las cuentas de un proveedor multicuenta para `atic_list_agents`: la de
@@ -2762,8 +2792,8 @@ impl CodeView {
         let mut closed = json!({ "session": request.session, "status": "closed" });
         if let Some(work) = worktree {
             match child_worktree::cleanup_child(&work) {
-                child_worktree::Cleanup::Removed { branch } => {
-                    tracing::debug!(branch = %branch, "atic code: worktree del subagente borrado");
+                child_worktree::Cleanup::Removed { branch, branch_deleted } => {
+                    tracing::debug!(branch = %branch, branch_deleted = branch_deleted, "atic code: worktree del subagente borrado");
                 }
                 child_worktree::Cleanup::Kept { reason } => {
                     closed["note"] = json!(format!("se conserva su worktree en «{}»: {}", work.path.display(), reason));

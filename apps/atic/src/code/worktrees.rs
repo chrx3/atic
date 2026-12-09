@@ -369,6 +369,44 @@ pub fn is_ancestor(repo: &Path, anterior: &str, posterior: &str) -> Result<bool>
     }
 }
 
+/// Las ramas locales que ya contienen `rev` (rama, commit o tag).
+pub fn branches_containing(repo: &Path, rev: &str) -> Result<Vec<String>> {
+    let raw = salida(repo, &["branch", "--format=%(refname:short)", "--contains", rev])?;
+    Ok(texto(&raw).lines().map(str::trim).filter(|linea| !linea.is_empty()).map(str::to_string).collect())
+}
+
+/// ¿La punta de `branch` ya está integrada fuera de las ramas de hijos? Vale
+/// si es ancestro del checkout actual (`HEAD`) o si alguna otra rama local
+/// que no sea de hijos (`atic/…`) ya la contiene (p. ej. la fusionaste a mano
+/// en `main`). Si la rama ya no existe, vale como fusionada: no hay nada que
+/// conservar.
+pub fn branch_merged(repo: &Path, branch: &str) -> Result<bool> {
+    if !branch_exists(repo, branch)? {
+        return Ok(true);
+    }
+    if is_ancestor(repo, branch, "HEAD").unwrap_or(false) {
+        return Ok(true);
+    }
+    let contenedoras = branches_containing(repo, branch)?;
+    Ok(contenedoras.iter().any(|otra| otra != branch && !otra.starts_with("atic/")))
+}
+
+/// El ancestro común de `branch` y el checkout actual: el punto del que
+/// partió, si no hubo fusiones cruzadas por en medio. `None` si no se puede
+/// calcular (sin commits, historias sueltas…).
+pub fn merge_base_with_head(repo: &Path, branch: &str) -> Option<String> {
+    let raw = salida(repo, &["merge-base", branch, "HEAD"]).ok()?;
+    let base = texto(&raw);
+    (!base.is_empty()).then_some(base)
+}
+
+/// Cuántos commits de `branch` no están en el checkout actual (`HEAD..branch`):
+/// el trabajo propio sin integrar ahí. Es para el aviso, no para decidir.
+pub fn unmerged_commits(repo: &Path, branch: &str) -> Result<usize> {
+    let rango = format!("HEAD..{branch}");
+    Ok(texto(&salida(repo, &["rev-list", "--count", rango.as_str()])?).parse().unwrap_or(0))
+}
+
 /// Un worktree con su rama. `branch` es `None` en uno suelto (`--detach`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -888,9 +926,10 @@ pub fn prune_stale(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Quita el worktree y, si su rama quedó fusionada en su base, la borra; con
-/// commits sin fusionar la conserva, salvo que `keep_branch_if_unmerged` sea
-/// `false` (ahí la borra con `-D`). El worktree sucio no se quita (git avisa).
+/// Quita el worktree y, si su rama quedó fusionada fuera de las ramas de
+/// hijos, la borra con `git branch -d` (nunca `-D`); si no, la conserva, salvo
+/// que `keep_branch_if_unmerged` sea `false` (ahí la borra con `-D`). El
+/// worktree sucio no se quita (git avisa).
 pub fn cleanup(repo: &Path, worktree: &Worktree, keep_branch_if_unmerged: bool) -> Result<()> {
     let repo = repo_root(repo)?;
     remove_worktree(&repo, &worktree.path, false)?;
@@ -901,12 +940,16 @@ pub fn cleanup(repo: &Path, worktree: &Worktree, keep_branch_if_unmerged: bool) 
     if branch == worktree.base {
         return Ok(());
     }
-    let fusionada = is_ancestor(&repo, branch, worktree.base.as_str()).unwrap_or(false);
+    let fusionada = branch_merged(&repo, branch).unwrap_or(false);
     if fusionada || !keep_branch_if_unmerged {
         match delete_branch(&repo, branch, !fusionada) {
             Ok(()) => Ok(()),
             // Si ya no está, el objetivo se cumplió igual.
             Err(GitError::RamaNoExiste(_)) => Ok(()),
+            // La carpeta ya está fuera y el trabajo a salvo en su rama: si
+            // `-d` se niega (fusionada en otra rama, no en este HEAD), se
+            // conserva la rama en vez de fallar a medias.
+            Err(_) if fusionada => Ok(()),
             Err(otro) => Err(otro),
         }
     } else {
@@ -1215,6 +1258,35 @@ mod tests {
         assert_eq!(gg(&dir, &["for-each-ref"]), antes_refs);
         assert_eq!(gg(&dir, &["rev-list", "--all", "--count"]), antes_n);
         assert_eq!(list_worktrees(&dir).unwrap().len(), 1);
+        limpiar(&dir);
+    }
+
+    #[test]
+    fn fusionada_de_verdad_mira_el_checkout_y_otras_ramas() {
+        let dir = repo_o_salta!();
+        let base = current_branch(&dir).unwrap().expect("rama base");
+        gg(&dir, &["checkout", "-b", "hija"]);
+        std::fs::write(dir.join("hija.txt"), "hola\n").unwrap();
+        gg(&dir, &["add", "-A"]);
+        gg(&dir, &["commit", "-m", "hija"]);
+        gg(&dir, &["checkout", base.as_str()]);
+        assert!(!branch_merged(&dir, "hija").unwrap(), "sin fusionar no vale");
+        // Otra rama de hijo que la contenga no cuenta.
+        gg(&dir, &["checkout", "-b", "atic/copia", "hija"]);
+        gg(&dir, &["checkout", base.as_str()]);
+        assert!(!branch_merged(&dir, "hija").unwrap(), "solo en ramas atic/ no vale");
+        // Fusionada a mano en una rama normal, sin pasar por el checkout: vale.
+        gg(&dir, &["checkout", "-b", "release"]);
+        gg(&dir, &["merge", "--no-ff", "--no-edit", "-m", "Fusionar hija", "hija"]);
+        gg(&dir, &["checkout", base.as_str()]);
+        assert!(branch_merged(&dir, "hija").unwrap(), "fusionada en otra rama vale");
+        assert!(unmerged_commits(&dir, "hija").unwrap() >= 1);
+        // Fusionada en el checkout: también vale (y ya no debe nada).
+        gg(&dir, &["merge", "--ff-only", "release"]);
+        assert!(branch_merged(&dir, "hija").unwrap());
+        assert_eq!(unmerged_commits(&dir, "hija").unwrap(), 0);
+        // La que no existe no tiene nada que conservar.
+        assert!(branch_merged(&dir, "rama-que-no-existe").unwrap());
         limpiar(&dir);
     }
 

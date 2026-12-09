@@ -315,7 +315,12 @@ pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
 pub fn discard_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
     let scan = cx.background_executor().spawn(async move {
         match super::child_worktree::cleanup_child(&work) {
-            super::child_worktree::Cleanup::Removed { branch } => tf("pill.code.worktree.discarded", &[("branch", &branch)]),
+            super::child_worktree::Cleanup::Removed { branch, branch_deleted } if branch_deleted => {
+                tf("pill.code.worktree.discarded", &[("branch", &branch)])
+            }
+            super::child_worktree::Cleanup::Removed { branch, .. } => {
+                tf("pill.code.worktree.discardedBranchKept", &[("branch", &branch)])
+            }
             super::child_worktree::Cleanup::Kept { reason } => tf("pill.code.worktree.discardKept", &[("reason", &reason)]),
         }
     });

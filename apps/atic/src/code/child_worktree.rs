@@ -545,47 +545,195 @@ fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
 /// Lo que se decidió al cerrar al hijo: quitarlo o conservarlo (con su motivo).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cleanup {
-    Removed { branch: String },
+    /// Se quitó el worktree; `branch_deleted` dice si también cayó su rama
+    /// (solo cae si quedó fusionada, con `git branch -d`).
+    Removed { branch: String, branch_deleted: bool },
     Kept { reason: String },
 }
 
 /// Quita el worktree del hijo solo si no tiene trabajo sin fusionar: ni
-/// cambios sin commitear ni commits por encima de su base (se miran el estado
-/// y si su rama ya está en la base). Si hay trabajo, se conserva el worktree y
+/// cambios sin commitear ni una punta que no esté integrada (ancestro del
+/// checkout actual o de otra rama local que no sea de hijos; ver
+/// `worktrees::branch_merged`). Si hay trabajo, se conserva el worktree y
 /// la rama y se avisa. Jamás `--force` automático, y nada fuera de la carpeta
 /// administrada.
 pub fn cleanup_child(work: &ChildWorktree) -> Cleanup {
+    limpiar_managed(&Limpieza {
+        repo: work.repo_root.clone(),
+        path: work.path.clone(),
+        branch: Some(work.branch.clone()),
+        base: Some(work.base_commit.clone()),
+        keep: work.keep,
+    })
+}
+
+/// Lo necesario para decidir si un worktree administrado se puede quitar,
+/// venga del cierre del hijo o de la purga de huérfanos al abrir la pill.
+struct Limpieza {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: Option<String>,
+    /// La base original del hijo; `None` si ya no se conoce (huérfano sin
+    /// metadata): ahí solo vale quitar si su punta ya está integrada.
+    base: Option<String>,
+    keep: bool,
+}
+
+fn limpiar_managed(limpieza: &Limpieza) -> Cleanup {
     let Some(managed) = managed_root() else {
         return Cleanup::Kept { reason: "no encontré la carpeta de datos de Atic: no toco nada".to_string() };
     };
-    if worktrees::ensure_inside(&managed, &work.path).is_err() {
+    if worktrees::ensure_inside(&managed, &limpieza.path).is_err() {
         return Cleanup::Kept { reason: "su worktree está fuera de la carpeta administrada: no lo borro".to_string() };
     }
-    if work.keep {
+    if limpieza.keep {
         return Cleanup::Kept { reason: "pediste conservar su worktree (`keep`)".to_string() };
     }
-    let status = match worktrees::status(&work.path, &work.base_commit) {
+    let rama = match limpieza.branch.as_deref().map(str::trim).filter(|rama| !rama.is_empty()) {
+        Some(rama) => rama,
+        None => return Cleanup::Kept { reason: "su worktree no tiene rama asociada: lo conservo".to_string() },
+    };
+    // Sin base conocida no se cuenta por encima de ella: se lee contra el
+    // checkout actual; lo sin fusionar se cuenta aparte para el aviso.
+    let base = limpieza.base.as_deref().unwrap_or("HEAD");
+    let status = match worktrees::status(&limpieza.path, base) {
         Ok(status) => status,
         Err(error) => {
             return Cleanup::Kept { reason: format!("no pude revisar su worktree ({error}): lo conservo") };
         }
     };
+    // La rama esperada tiene que ser la que tiene abierta (si no, alguien la
+    // movió a mano y no se sabe qué se borraría).
+    if status.branch.as_deref() != Some(rama) {
+        let donde = status.branch.as_deref().unwrap_or("ninguna (HEAD suelto)");
+        return Cleanup::Kept {
+            reason: format!("su worktree está en «{donde}» y no en su rama {rama}: lo conservo"),
+        };
+    }
     if status.dirty {
         let cambios = status.uncommitted.len();
         let cuantos = if cambios == 1 { "1 cambio".to_string() } else { format!("{cambios} cambios") };
         return Cleanup::Kept { reason: format!("tiene {cuantos} sin commitear") };
     }
-    let merged = worktrees::is_ancestor(&work.repo_root, &work.branch, &work.base_commit).unwrap_or(false);
-    if !merged || status.ahead > 0 {
-        let cuantos = if status.ahead == 1 { "1 commit".to_string() } else { format!("{} commits", status.ahead) };
-        return Cleanup::Kept { reason: format!("su rama {} lleva {cuantos} sin fusionar: consérvala o intégrala antes de borrar", work.branch) };
+    // Con la base original, sin commits propios ya vale; sin ella, solo si su
+    // punta ya está integrada en otra rama.
+    let fusionada = match limpieza.base.as_deref() {
+        Some(_) => status.ahead == 0 || worktrees::branch_merged(&limpieza.repo, rama).unwrap_or(false),
+        None => worktrees::branch_merged(&limpieza.repo, rama).unwrap_or(false),
+    };
+    if !fusionada {
+        let por_delante = match limpieza.base.as_deref() {
+            Some(_) => status.ahead,
+            None => worktrees::unmerged_commits(&limpieza.repo, rama).unwrap_or(0),
+        };
+        let cuantos = if por_delante == 1 { "1 commit".to_string() } else { format!("{por_delante} commits") };
+        return Cleanup::Kept {
+            reason: format!(
+                "su rama {rama} lleva {cuantos} sin fusionar en tu checkout ni en otra rama: consérvala o intégrala antes de borrar"
+            ),
+        };
     }
-    let wt =
-        worktrees::Worktree { path: work.path.clone(), branch: Some(work.branch.clone()), base: work.base_commit.clone(), head: String::new() };
-    match worktrees::cleanup(&work.repo_root, &wt, true) {
-        Ok(()) => Cleanup::Removed { branch: work.branch.clone() },
+    let wt = worktrees::Worktree {
+        path: limpieza.path.clone(),
+        branch: Some(rama.to_string()),
+        base: limpieza.base.clone().unwrap_or_default(),
+        head: String::new(),
+    };
+    match worktrees::cleanup(&limpieza.repo, &wt, true) {
+        Ok(()) => {
+            let rama_fuera = !worktrees::branch_exists(&limpieza.repo, rama).unwrap_or(true);
+            Cleanup::Removed { branch: rama.to_string(), branch_deleted: rama_fuera }
+        }
         Err(error) => Cleanup::Kept { reason: format!("no pude quitar su worktree ({error}): lo conservo") },
     }
+}
+
+/// Dos rutas son la misma si resuelven igual (con enlaces); si no resuelven,
+/// si son iguales tal cual.
+fn misma_ruta(una: &Path, otra: &Path) -> bool {
+    match (worktrees::canonical(una), worktrees::canonical(otra)) {
+        (Ok(una), Ok(otra)) => una == otra,
+        _ => una == otra,
+    }
+}
+
+/// Lo que pide no tocarse aunque sea huérfano: las rutas con `keep` de hijos
+/// conocidos, ya resueltas para comparar.
+fn en_keep(path: &Path, keep_paths: &HashSet<PathBuf>) -> bool {
+    keep_paths.iter().any(|mantenida| misma_ruta(path, mantenida))
+}
+
+/// Arma la limpieza de un huérfano (worktree administrado sin conversación
+/// viva); `None` si no es algo de un hijo y no se toca: no es un worktree git
+/// válido o registrado (p. ej. la carpeta `gpui-m3`), es el checkout
+/// principal, no tiene rama de hijo o es la integración (esa la maneja otra
+/// fase, no la purga).
+fn orphan_limpieza(key: &str, path: &Path) -> Option<Limpieza> {
+    // La integración vive junto a los hijos, con su propia clave: no es de
+    // ningún hijo y la purga no la toca.
+    if key.starts_with("integration-") {
+        return None;
+    }
+    let repo = worktrees::repo_root(path).ok()?;
+    let registrados = worktrees::list_worktrees(&repo).ok()?;
+    let info = registrados.iter().find(|w| misma_ruta(&w.path, path))?;
+    // Un checkout principal clonado bajo la administrada no se toca.
+    if misma_ruta(&info.path, &repo) {
+        return None;
+    }
+    let rama = info.branch.clone().or_else(|| worktrees::current_branch(path).ok().flatten())?;
+    // Solo ramas de hijos; la integración y lo ajeno los maneja otra fase.
+    if !rama.starts_with("atic/") || rama.starts_with("atic/integration/") {
+        return None;
+    }
+    Some(Limpieza {
+        repo: repo.clone(),
+        path: path.to_path_buf(),
+        branch: Some(rama.clone()),
+        base: worktrees::merge_base_with_head(&repo, &rama),
+        keep: false,
+    })
+}
+
+/// Lo que salió de purgar huérfanos: claves limpiadas y las que quedan con su motivo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrphanReport {
+    pub cleaned: Vec<String>,
+    pub kept: Vec<(String, String)>,
+}
+
+/// Borra los huérfanos que sea seguro quitar: sin cambios en archivos
+/// seguidos, sin archivos sin seguimiento que no estén ignorados (los
+/// ignorados, como builds, no cuentan) y con su punta ya integrada (la misma
+/// regla del cierre). Bloqueante: es git y borrar GBs, córrelo fuera del hilo
+/// de la interfaz. Respeta `keep_paths` y no toca lo que no sea un worktree
+/// de un hijo.
+pub fn cleanup_orphans(orphans: Vec<(String, PathBuf)>, keep_paths: &HashSet<PathBuf>) -> OrphanReport {
+    let mut report = OrphanReport::default();
+    for (key, path) in orphans {
+        if en_keep(&path, keep_paths) {
+            tracing::info!(child = %key, path = %path.display(), "atic code: worktree huérfano con `keep`: no se toca");
+            report.kept.push((key, "pediste conservar su worktree (`keep`)".to_string()));
+            continue;
+        }
+        let Some(limpieza) = orphan_limpieza(&key, &path) else {
+            tracing::info!(child = %key, path = %path.display(), "atic code: carpeta bajo worktrees que no es un worktree de un hijo: no se toca");
+            continue;
+        };
+        match limpiar_managed(&limpieza) {
+            Cleanup::Removed { branch_deleted, .. } => {
+                tracing::info!(child = %key, path = %path.display(), branch_deleted = branch_deleted, "atic code: worktree huérfano ya fusionado, borrado");
+                report.cleaned.push(key);
+            }
+            Cleanup::Kept { reason } => {
+                tracing::info!(child = %key, path = %path.display(), reason = %reason, "atic code: worktree huérfano con trabajo sin fusionar: se conserva");
+                report.kept.push((key, reason));
+            }
+        }
+    }
+    report.cleaned.sort();
+    report.kept.sort();
+    report
 }
 
 /// Worktrees administrados cuyo hijo ya no está abierto: `(clave, ruta)`.
@@ -934,6 +1082,222 @@ mod tests {
         assert!(worktrees::branch_exists(&repo, &sucio.branch).unwrap());
         let _ = worktrees::remove_worktree(&repo, &sucio.path, true);
         let _ = worktrees::delete_branch(&repo, &sucio.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn fusionada_a_mano_en_el_principal_se_limpia() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "fusionada") else {
+            return;
+        };
+        std::fs::write(child.path.join("cambio.txt"), "cambio\n").unwrap();
+        worktrees::commit_all(&child.path, "cambio del hijo").unwrap();
+        // El padre la fusiona a mano en su checkout: ya está integrada.
+        gg(&repo, &["merge", "--ff-only", child.branch.as_str()]);
+        match cleanup_child(&child) {
+            Cleanup::Removed { branch_deleted, .. } => assert!(branch_deleted, "la rama fusionada también cae"),
+            otro => panic!("fusionada a mano se limpia: {otro:?}"),
+        }
+        assert!(!child.path.exists());
+        assert!(!worktrees::branch_exists(&repo, &child.branch).unwrap());
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn fusionada_en_otra_rama_limpia_la_carpeta_y_deja_la_rama() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "otra-rama") else {
+            return;
+        };
+        std::fs::write(child.path.join("cambio.txt"), "cambio\n").unwrap();
+        worktrees::commit_all(&child.path, "cambio del hijo").unwrap();
+        let base = worktrees::current_branch(&repo).unwrap().expect("rama base");
+        // Se fusiona a mano en `release`, sin pasar por el checkout actual.
+        gg(&repo, &["checkout", "-b", "release"]);
+        gg(&repo, &["merge", "--no-ff", "--no-edit", "-m", "Fusionar hijo", child.branch.as_str()]);
+        gg(&repo, &["checkout", base.as_str()]);
+        match cleanup_child(&child) {
+            Cleanup::Removed { branch_deleted, .. } => {
+                assert!(!branch_deleted, "fusionada en otra rama: la carpeta fuera, la rama sigue");
+            }
+            otro => panic!("fusionada en otra rama se limpia: {otro:?}"),
+        }
+        assert!(!child.path.exists());
+        assert!(worktrees::branch_exists(&repo, &child.branch).unwrap(), "la rama sigue para integrarla");
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        let _ = worktrees::delete_branch(&repo, "release", true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn con_cambios_o_nuevos_sin_commitear_se_conserva() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "travieso") else {
+            return;
+        };
+        // Un archivo seguido tocado: se conserva.
+        std::fs::write(child.path.join("base.txt"), "cambiado\n").unwrap();
+        match cleanup_child(&child) {
+            Cleanup::Kept { reason } => assert!(reason.contains("sin commitear"), "{reason}"),
+            otro => panic!("con cambios se conserva: {otro:?}"),
+        }
+        // Un archivo nuevo sin seguimiento (no ignorado): también se conserva.
+        std::fs::write(child.path.join("base.txt"), "base\n").unwrap();
+        std::fs::write(child.path.join("nuevo.txt"), "nuevo\n").unwrap();
+        match cleanup_child(&child) {
+            Cleanup::Kept { reason } => assert!(reason.contains("sin commitear"), "{reason}"),
+            otro => panic!("con nuevos se conserva: {otro:?}"),
+        }
+        assert!(child.path.is_dir());
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn lo_ignorado_no_impide_limpiar() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        // El repo ignora `build/` desde antes: el hijo lo hereda commiteado.
+        std::fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+        gg(&repo, &["add", "-A"]);
+        gg(&repo, &["commit", "-m", "ignora builds"]);
+        let Some((child, _)) = hijo(&repo, "ignorado") else {
+            return;
+        };
+        std::fs::create_dir_all(child.path.join("build")).unwrap();
+        std::fs::write(child.path.join("build").join("salida.bin"), "binario").unwrap();
+        match cleanup_child(&child) {
+            Cleanup::Removed { .. } => {}
+            otro => panic!("lo ignorado no frena la limpieza: {otro:?}"),
+        }
+        assert!(!child.path.exists());
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn si_el_worktree_cambio_de_rama_se_conserva() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "movido") else {
+            return;
+        };
+        // Alguien abrió otra rama dentro del worktree a mano.
+        gg(&child.path, &["checkout", "-b", "manual"]);
+        match cleanup_child(&child) {
+            Cleanup::Kept { reason } => assert!(reason.contains("no en su rama"), "{reason}"),
+            otro => panic!("con otra rama abierta se conserva: {otro:?}"),
+        }
+        assert!(child.path.is_dir());
+        gg(&child.path, &["checkout", child.branch.as_str()]);
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        let _ = worktrees::delete_branch(&repo, "manual", true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn los_huerfanos_fusionados_se_limpian_y_los_demas_se_conservan() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((fusionado, _)) = hijo(&repo, "huerfano-limpio") else {
+            return;
+        };
+        std::fs::write(fusionado.path.join("cambio.txt"), "cambio\n").unwrap();
+        worktrees::commit_all(&fusionado.path, "cambio").unwrap();
+        gg(&repo, &["merge", "--ff-only", fusionado.branch.as_str()]);
+        let Some((pendiente, _)) = hijo(&repo, "huerfano-sucio") else {
+            return;
+        };
+        std::fs::write(pendiente.path.join("otro.txt"), "otro\n").unwrap();
+        worktrees::commit_all(&pendiente.path, "otro").unwrap();
+        let clave = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let report = cleanup_orphans(
+            vec![(clave(&fusionado.path), fusionado.path.clone()), (clave(&pendiente.path), pendiente.path.clone())],
+            &HashSet::new(),
+        );
+        assert_eq!(report.cleaned, vec![clave(&fusionado.path)], "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert_eq!(report.kept[0].0, clave(&pendiente.path), "{report:?}");
+        assert!(report.kept[0].1.contains("sin fusionar"), "{report:?}");
+        assert!(!fusionado.path.exists());
+        assert!(!worktrees::branch_exists(&repo, &fusionado.branch).unwrap());
+        assert!(pendiente.path.is_dir(), "el pendiente se conserva");
+        assert!(worktrees::branch_exists(&repo, &pendiente.branch).unwrap());
+        let _ = worktrees::remove_worktree(&repo, &pendiente.path, true);
+        let _ = worktrees::delete_branch(&repo, &pendiente.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn lo_que_no_es_un_worktree_de_un_hijo_no_se_toca() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let managed = managed_root().expect("carpeta de datos en tests");
+        let n = SIGUIENTE.fetch_add(1, Ordering::Relaxed);
+        let cajon = managed.join(format!("atic-ajeno-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&cajon).unwrap();
+        // Como `gpui-m3`: su propio checkout principal bajo la administrada.
+        let clon = cajon.join("gpui-m3");
+        std::fs::create_dir_all(&clon).unwrap();
+        gg(&clon, &["init"]);
+        gg(&clon, &["config", "user.name", "Test"]);
+        gg(&clon, &["config", "user.email", "test@localhost"]);
+        std::fs::write(clon.join("algo.txt"), "algo\n").unwrap();
+        gg(&clon, &["add", "-A"]);
+        gg(&clon, &["commit", "-m", "algo"]);
+        // Y una carpeta que ni siquiera es un repo.
+        let suelta = cajon.join("suelta");
+        std::fs::create_dir_all(&suelta).unwrap();
+        std::fs::write(suelta.join("notas.md"), "notas\n").unwrap();
+        let report =
+            cleanup_orphans(vec![("gpui-m3".to_string(), clon.clone()), ("suelta".to_string(), suelta.clone())], &HashSet::new());
+        assert!(report.cleaned.is_empty() && report.kept.is_empty(), "{report:?}");
+        assert!(clon.join("algo.txt").is_file(), "el clon ajeno no se toca");
+        assert!(suelta.join("notas.md").is_file(), "la carpeta suelta no se toca");
+        let _ = std::fs::remove_dir_all(&cajon);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn el_huerfano_con_keep_se_respeta() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "huerfano-keep") else {
+            return;
+        };
+        std::fs::write(child.path.join("cambio.txt"), "cambio\n").unwrap();
+        worktrees::commit_all(&child.path, "cambio").unwrap();
+        gg(&repo, &["merge", "--ff-only", child.branch.as_str()]);
+        let clave = child.path.file_name().unwrap().to_string_lossy().into_owned();
+        let keep: HashSet<PathBuf> = [child.path.clone()].into_iter().collect();
+        let report = cleanup_orphans(vec![(clave.clone(), child.path.clone())], &keep);
+        assert!(report.cleaned.is_empty(), "{report:?}");
+        assert_eq!(report.kept.len(), 1, "{report:?}");
+        assert!(report.kept[0].1.contains("keep"), "{report:?}");
+        assert!(child.path.is_dir(), "con keep no se borra nada");
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
         limpiar_repo(&repo);
     }
 
