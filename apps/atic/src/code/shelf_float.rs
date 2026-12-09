@@ -163,7 +163,9 @@ impl ShelfFloat {
         let chevron = gpui_m3::Icon::new("chevron-down").size(px(14.)).color(ink).rotate(PI);
         let id = SharedString::from(format!("shelf-float-{}-{}", u8::from(shelf.snoozed), shelf.key));
         let item = NavItem::new(id, shelf.label.clone()).dense(true).muted(true).trailing(chevron).on_click(on_fold);
-        let bar = div().absolute().top(px(bar_top(&shelf, self.edge(), self.inset))).left(px(shelf.left)).w(px(shelf.width)).h(px(HEAD)).bg(t().bg).child(item);
+        // La cabecera pegada tapa la fila de abajo, menos la rueda (la lista sigue
+        // moviéndose): sin esto el clic la atravesaba y abría la conversación de atrás.
+        let bar = div().absolute().top(px(bar_top(&shelf, self.edge(), self.inset))).left(px(shelf.left)).w(px(shelf.width)).h(px(HEAD)).bg(t().bg).block_mouse_except_scroll().child(item);
         Some(div().absolute().top(px(self.inset)).left_0().right_0().bottom_0().overflow_hidden().child(bar).into_any_element())
     }
 }
