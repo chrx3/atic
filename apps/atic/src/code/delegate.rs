@@ -764,6 +764,26 @@ fn cwd_allowed(dir: &Path, roots: &[PathBuf]) -> bool {
         || git_common_dir(dir).is_some_and(|common| roots.iter().any(|root| git_common_dir(root).as_ref() == Some(&common)))
 }
 
+/// El espacio cuya carpeta contiene a `dir` (la carpeta misma o algo dentro de ella); si
+/// calzan varios, el de la carpeta más larga. Las rutas van por la de verdad (sin enlaces)
+/// cuando existen, como en `cwd_allowed`.
+fn espacio_que_contiene<'a>(spaces: &'a [crate::kit::workspaces::Workspace], dir: &Path) -> Option<&'a crate::kit::workspaces::Workspace> {
+    let dir = real_path(dir);
+    let mut best: Option<(&crate::kit::workspaces::Workspace, usize)> = None;
+    for space in spaces {
+        for folder in &space.folders {
+            let folder = real_path(folder);
+            if crate::kit::workspaces::same(&folder, &dir) || dir.starts_with(&folder) {
+                let depth = folder.components().count();
+                if best.is_none_or(|(_, known)| depth > known) {
+                    best = Some((space, depth));
+                }
+            }
+        }
+    }
+    best.map(|(space, _)| space)
+}
+
 /// Las rutas sin repetir, en su orden (la carpeta de la conversación suele ser también una del
 /// proyecto).
 fn unique_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1877,6 +1897,19 @@ impl CodeView {
         self.hub_delegate(body, &ask.caller, reply, cx);
     }
 
+    /// Donde abre un hijo pedido desde fuera (`Caller::External`): si el `cwd` absoluto
+    /// que trajo cae en un espacio, ese espacio y esa carpeta; si no calza ninguno (o no
+    /// trajo `cwd`, o es relativo), el proyecto activo o los chats sueltos, como siempre.
+    fn external_place(&self, request: &DelegateBody) -> Option<(u64, PathBuf)> {
+        let asked = request.cwd.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map(PathBuf::from).filter(|dir| dir.is_absolute());
+        if let Some(dir) = &asked {
+            if let Some(space) = espacio_que_contiene(self.workspaces.list(), dir) {
+                return Some((space.id, dir.clone()));
+            }
+        }
+        self.workspaces.active().and_then(|w| w.main().cloned().map(|cwd| (w.id, cwd))).or_else(|| loose_dir().map(|dir| (LOOSE, dir)))
+    }
+
     /// Dónde trabaja el padre y quién es, sin crear nada: para reservar el
     /// worktree del hijo antes de abrirlo (falla antes de tocar el disco).
     /// Es lo mismo que mira `create_child`; él lo vuelve a mirar al crear.
@@ -1892,7 +1925,7 @@ impl CodeView {
             if request.depth >= MAX_DEPTH {
                 return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
             }
-            let place = self.workspaces.active().and_then(|w| w.main().cloned().map(|cwd| (w.id, cwd))).or_else(|| loose_dir().map(|dir| (LOOSE, dir)));
+            let place = self.external_place(request);
             let Some((_, cwd)) = place else {
                 return Err(bad_request("Atic Code no tiene una carpeta donde abrir la tarea: abre un proyecto"));
             };
@@ -1966,9 +1999,10 @@ impl CodeView {
                 let roots = self.delegate_roots(chat);
                 (chat.workspace, chat.cwd.clone(), depth, root, chat.acp, chat.key.clone(), roots, self.child_ceiling(chat))
             }
-            // Pedido desde una CLI suelta: en el proyecto abierto (o en los chats sueltos).
+            // Pedido desde fuera: en el espacio del `cwd` pedido si calza en alguno; si no,
+            // en el proyecto abierto (o en los chats sueltos), como siempre.
             None => {
-                let place = self.workspaces.active().and_then(|w| w.main().cloned().map(|cwd| (w.id, cwd))).or_else(|| loose_dir().map(|dir| (LOOSE, dir)));
+                let place = self.external_place(request);
                 let Some((workspace, cwd)) = place else {
                     return Err(bad_request("Atic Code no tiene una carpeta donde abrir la tarea: abre un proyecto"));
                 };
@@ -2068,7 +2102,7 @@ impl CodeView {
         // Con muchos worktrees a la vez, aviso de RAM/disco en el resultado (fase 5).
         notes.extend(super::worktree_env::resource_note(working + waiting));
         // Pedido desde fuera (o tras perder la conexión): el hijo no cuelga de
-        // ninguna conversación y se abre en el proyecto activo.
+        // ninguna conversación y se abre suelto, en el espacio de su `cwd` o el activo.
         if external {
             let nombre = self
                 .workspaces
@@ -4286,6 +4320,26 @@ mod tests {
         let mut config = AcpConfig { mode: Some("default".into()), ..Default::default() };
         cap_acp_config(&mut config, "agy", "bypassPermissions", true);
         assert_eq!(config.mode.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn el_espacio_de_un_hijo_externo_sale_de_su_cwd() {
+        use crate::kit::workspaces::Workspace;
+        let espacios = [
+            Workspace { id: 1, name: "a".into(), folders: vec![PathBuf::from("/proyectos/atic")], collapsed: false },
+            Workspace { id: 2, name: "b".into(), folders: vec![PathBuf::from("/proyectos/atic/apps"), PathBuf::from("/proyectos/otro")], collapsed: false },
+            Workspace { id: 3, name: "c".into(), folders: vec![PathBuf::from("/proyectos")], collapsed: false },
+        ];
+        let id = |dir: &str| espacio_que_contiene(&espacios, Path::new(dir)).map(|w| w.id);
+        // El espacio 3 contiene todo, pero manda la carpeta más larga que calza.
+        assert_eq!(id("/proyectos/atic"), Some(1));
+        assert_eq!(id("/proyectos/atic/apps/atic/src"), Some(2));
+        assert_eq!(id("/proyectos/otro"), Some(2));
+        assert_eq!(id("/proyectos"), Some(3));
+        assert_eq!(id("/proyectos/otra-carpeta"), Some(3));
+        // Fuera de todo espacio, y un prefijo de texto que no es carpeta: ninguno calza.
+        assert_eq!(id("/home/usuario"), None);
+        assert_eq!(id("/proyectos-atic"), None);
     }
 
     #[test]

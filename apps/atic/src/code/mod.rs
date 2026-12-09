@@ -2603,6 +2603,13 @@ impl CodeView {
                     Twin::Both => tracing::warn!(key, twin = twin_key, "atic code: sesión con dos procesos trabajando; quedan los dos"),
                 }
             }
+            // La foto de una sesión de Claude no trae su pid (el subproceso lo lleva el SDK
+            // dentro del daemon): el del saludo es el del daemon, compartido por todas sus
+            // sesiones. `session_of_chain` no atribuye un pid de dos dueños, así que este
+            // respaldo solo vale con una conversación de Claude retomada a la vez.
+            if let Some(pid) = hello.get("pid").and_then(Value::as_u64) {
+                hub::register_agent_pid(&key, pid as u32);
+            }
             // El saludo puede traer la carpeta de los chats sueltos para una sesión de
             // proyecto (se retomó una vez con ese `cwd` y el proceso lo guardó así): se
             // retoma con la del proyecto, o el chat quedaba «sin proyecto» y vacío.
@@ -2827,6 +2834,10 @@ impl CodeView {
     /// El chat `new` reemplazó en la lista al `old` de la misma sesión: se queda con su lugar
     /// a la vista, su borrador y sus hijas.
     fn hand_over(&mut self, old: &str, new: &str) {
+        // La misma conversación sigue con la clave nueva: el token y el pid de la vieja
+        // dejan de valer (y el suyo, si el `tag` lo trae, se adopta para la nueva).
+        hub::forget_session_token(old);
+        hub::forget_agent_pid(old);
         self.drop_list(old);
         if self.active.as_deref() == Some(old) {
             self.active = Some(new.to_string());
@@ -3421,7 +3432,12 @@ impl CodeView {
         };
         // Los chats sueltos vacíos que quedaron sin usar se descartan.
         let current = self.active.clone();
+        let antes: Vec<String> = self.chats.iter().map(|c| c.key.clone()).collect();
         self.chats.retain(|c| c.workspace != LOOSE || !c.items.is_empty() || c.live || c.session_id.is_some() || Some(&c.key) == current.as_ref());
+        for key in antes.iter().filter(|key| !self.chats.iter().any(|c| &c.key == *key)) {
+            hub::forget_session_token(key);
+            hub::forget_agent_pid(key);
+        }
         if self.active_chat().is_some_and(|c| c.workspace == LOOSE && c.items.is_empty() && c.session_id.is_none()) {
             self.refresh_provider_presence(cx);
             self.apply_default_provider(cx);
@@ -4134,6 +4150,9 @@ impl CodeView {
             None => {}
         }
         self.chats.retain(|c| c.key != key);
+        // Su token y su pid dejan de valer: ningún proceso huérfano sigue entrando como ella.
+        hub::forget_session_token(key);
+        hub::forget_agent_pid(key);
         self.drop_list(key);
         if self.active.as_deref() == Some(key) {
             self.active = None;

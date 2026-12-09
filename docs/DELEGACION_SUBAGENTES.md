@@ -43,10 +43,14 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
 
 - **Dos tokens.** El de `hub.json` lo puede leer cualquier programa del usuario: quien lo
   trae pide como alguien de fuera de Atic Code (`Caller::External`). Cada conversación
-  recibe además el suyo (`hub::session_token`, al azar; no se escribe en ningún archivo), y
-  con él el hub sabe qué conversación pide, a qué profundidad está y cuál es su raíz. Lo que
-  diga el cuerpo del pedido (`parent`, `from`, `depth`) solo se usa para quien pide desde
-  fuera, y nunca lo hace pasar por una conversación.
+  recibe además el suyo (`hub::session_token`, al azar), y con él el hub sabe qué
+  conversación pide, a qué profundidad está y cuál es su raíz. Ese token se guarda en
+  `hub-sessions.json` (solo para el usuario, junto a `hub.json`) apenas se acuña, para que
+  sobreviva a un reinicio de la pill aunque el `tag` del daemon no se haya alcanzado a
+  sincronizar; al cerrar la conversación se borra de ahí. Lo que diga el cuerpo del pedido
+  (`parent`, `from`, `depth`) solo se usa para quien pide desde fuera, y nunca lo hace
+  pasar por una conversación. Aun si el token compartido quedara guardado como de alguna
+  conversación, `caller_of` lo sigue tratando como de fuera.
 - **Cada uno maneja lo suyo.** `atic_prompt`, `atic_wait`, `atic_cancel`, `atic_close`,
   `atic_rename` y `atic_permission` solo valen sobre las tareas que delegó quien pide (o
   sus hijos); desde fuera, solo sobre lo que se pidió desde fuera (`owns`).
@@ -54,7 +58,8 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   suya y las que delegó (hijos y nietos), y a quien pide desde fuera, solo lo pedido desde
   fuera (`sees`): no las demás conversaciones del usuario.
 - **La carpeta.** Un hijo trabaja en la carpeta del padre o en otra de su mismo proyecto.
-  Desde fuera se puede pedir cualquier carpeta.
+  Desde fuera se puede pedir cualquier carpeta; si el `cwd` absoluto cae dentro de un
+  espacio, el hijo se abre en ese espacio (si no calza en ninguno, en el activo).
 - **Desde fuera nunca sin preguntar.** Lo que se pide con el token de `hub.json` lleva de
   techo el modo guardado, pero a lo más `default` (`external_ceiling`): un hijo Claude
   pregunta y uno de Codex va en solo lectura, aunque el usuario tenga guardado «sin
@@ -77,12 +82,16 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   no pregunta (`parent_may_allow`); si no, recibe `needs_user`. Las preguntas al usuario y
   la salida del modo plan son siempre del usuario, y «permitir siempre» también.
 - **Si la pill se reinicia** y la conversación siguió viva en el daemon, conserva su
-  token: la pill lo deja en el `tag` de la conversación (`sync_tag`, campo `hubToken`), que
-  el daemon guarda en memoria y solo le devuelve a quien trae su token, y al retomarla lo
-  vuelve a registrar (`hub::adopt_session_token`). Con un daemon de antes, que no lo
-  guardó, `atic-mcp` repite el pedido con el de `hub.json` y delega como alguien de fuera
-  (espera el resultado, sin despertar y sin pasar de `default`) hasta que la conversación
-  se abra de nuevo.
+  token: el hub lo recarga desde `hub-sessions.json` al encenderse. Como respaldo, la pill
+  también lo deja en el `tag` de la conversación (`sync_tag`, campo `hubToken`), que el
+  daemon guarda en memoria y solo le devuelve a quien trae su token, y al retomarla lo
+  vuelve a registrar (`hub::adopt_session_token`). Sin ninguno de los dos (un daemon de
+  antes, que no lo guardó, y sin archivo), `atic-mcp` repite el pedido con el de
+  `hub.json` y delega como alguien de fuera (espera el resultado, sin despertar y sin
+  pasar de `default`) hasta que la conversación se abra de nuevo. Del mismo modo, al
+  retomarla se anota el pid de su proceso en `AGENT_PIDS`: el de un agente ACP viene en el
+  saludo (`procs`), y el de una sesión de Claude es el pid del daemon, compartido — por
+  eso `session_of_chain` no atribuye un pid que tenga dos dueños.
 - **Los mensajes de otra sesión** (`<cross-session-message>`) se dibujan como tarjeta solo
   si Claude Code dice que llegaron por ese canal (`origin.kind == "peer"`, que viaja con el
   mensaje en vivo y en el historial; `chat::peer_messages`). El mismo texto escrito o pegado

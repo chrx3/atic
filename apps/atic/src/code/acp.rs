@@ -648,6 +648,8 @@ impl Session {
             // carpeta va en el aviso para no confundirlos.
             format!("{} (cwd: {})", tf("pill.code.acp.startFailed", &[("name", &agent.name), ("error", &e)]), cwd.display())
         })?;
+        // Su pid sirve para reconocer a su `atic-mcp` aunque no traiga el token de la conversación.
+        super::hub::register_agent_pid(&self.key, child.id());
         #[cfg(windows)]
         let tree = Tree::new(&child);
         let stdin = child.stdin.take().ok_or_else(|| tr("pill.code.acp.noStdin").to_string())?;
