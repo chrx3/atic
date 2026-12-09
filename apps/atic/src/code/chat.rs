@@ -2337,7 +2337,7 @@ impl Chat {
                 self.starting = false;
                 self.applied = None;
                 self.busy = false;
-                self.permissions.clear();
+                self.drop_agent_permissions();
                 if let Some(error) = data.get("error").and_then(Value::as_str) {
                     self.notice(tf("pill.code.chat.sessionClosed", &[("error", &error)]), true);
                 }
@@ -2732,6 +2732,13 @@ impl Chat {
         self.busy = true;
     }
 
+    /// Suelta las solicitudes que esperaba el agente (su turno o su proceso
+    /// terminó). Las de delegar fuera del proyecto las contesta Atic, no el agente,
+    /// y se le pidió terminar el turno mientras tanto: esas siguen.
+    pub fn drop_agent_permissions(&mut self) {
+        self.permissions.retain(|p| p.tool == super::delegate::OUTSIDE_TOOL);
+    }
+
     fn result(&mut self, data: &Value) {
         self.busy = false;
         // El turno terminó (bien o mal): el reintento del traspaso ya decidió.
@@ -2739,7 +2746,7 @@ impl Chat {
         self.finished_at = Some(std::time::Instant::now());
         self.streaming.clear();
         self.arrivals.clear();
-        self.permissions.clear();
+        self.drop_agent_permissions();
         let stopped = std::mem::take(&mut self.interrupted);
         let is_error = data.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let subtype = data.get("subtype").and_then(Value::as_str).unwrap_or("success");
@@ -4001,6 +4008,18 @@ mod tests {
         assert_eq!(chat.user_turns(), vec![("u1".into(), "arregla el bug\ndel login".into())]);
         chat.reset_items();
         assert!(chat.items.is_empty() && chat.uuid_before("a1").is_none());
+    }
+
+    #[test]
+    fn delegar_fuera_del_proyecto_sobrevive_al_fin_del_turno() {
+        let mut chat = chat();
+        chat.apply("permission", &json!({ "requestId": "p1", "toolName": "Bash", "input": { "command": "ls" } }));
+        chat.apply("permission", &json!({ "requestId": "atic-outside-1", "toolName": super::super::delegate::OUTSIDE_TOOL, "input": { "cwd": "/tmp/x" } }));
+        // El agente termina su turno (se le pidió) y después se cierra su proceso.
+        chat.apply("result", &json!({ "subtype": "success" }));
+        assert_eq!(chat.permissions.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), vec!["atic-outside-1"]);
+        chat.apply("closed", &json!({}));
+        assert_eq!(chat.permissions.len(), 1);
     }
 
     #[test]

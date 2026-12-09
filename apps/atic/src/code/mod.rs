@@ -2152,7 +2152,7 @@ impl CodeView {
                     if chat.live && !local.contains(&chat.key) {
                         chat.live = false;
                         chat.busy = false;
-                        chat.permissions.clear();
+                        chat.drop_agent_permissions();
                         // Sin proceso la cola no puede salir: se avisa y se suelta,
                         // para que no queden chips pegados que nunca se envían.
                         let message = if chat.queued.is_empty() {
