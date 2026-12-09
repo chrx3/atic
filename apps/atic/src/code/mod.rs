@@ -82,6 +82,7 @@ mod split;
 mod stash;
 pub(crate) mod style;
 mod subagents;
+mod subagents_panel;
 mod subscriptions;
 mod swap;
 mod term_find;
@@ -197,6 +198,8 @@ pub enum Menu {
     Mode,
     /// El proyecto, desde la pantalla de inicio.
     Project,
+    /// El panel rápido «Subagentes» del chip bajo la caja.
+    Subagents,
 }
 
 /// Una capa flotante que se cerró con un clic fuera de ella (ver `note_dismiss`).
@@ -1178,6 +1181,13 @@ pub struct CodeView {
     outside_asks: HashMap<String, delegate::OutsideAsk>,
     /// Carpetas fuera del proyecto que el usuario dejó usar a una conversación (su clave).
     outside_grants: Vec<(String, PathBuf)>,
+    /// Lo que ocupan los worktrees de subagentes, para el panel «Subagentes»: se
+    /// calcula en segundo plano al abrirlo y se cachea aquí.
+    sub_stats: Option<child_worktree::ManagedStats>,
+    /// Hay un cálculo de `sub_stats` en curso (no se lanza otro encima).
+    sub_stats_loading: bool,
+    /// Se está limpiando las carpetas fusionadas desde el panel (su botón se apaga).
+    sub_cleaning: bool,
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
     /// menús se abren sobre ella, como en la referencia.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1940,6 +1950,9 @@ impl CodeView {
             queued_children: Vec::new(),
             outside_asks: HashMap::new(),
             outside_grants: Vec::new(),
+            sub_stats: None,
+            sub_stats_loading: false,
+            sub_cleaning: false,
             composer_bounds: Rc::new(Cell::new(None)),
             composer_area_h: Rc::new(Cell::new(0.)),
             side_morph: Default::default(),

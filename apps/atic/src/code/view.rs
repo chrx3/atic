@@ -4223,6 +4223,7 @@ impl CodeView {
             .pt(px(6.))
             .child(mode)
             .children(self.agent_chips(fit != Fit::Wide, cx))
+            .children(self.subagents_chip(fit, cx))
             .child(info);
         div().flex().flex_col().child(self.banners(cx)).child(self.drop_zone("composer-drop", px(26.), card, cx)).child(under)
     }

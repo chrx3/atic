@@ -748,6 +748,10 @@ pub struct Configs {
     /// configuración de antes no trae el campo y queda en `Orchestrator`.
     #[serde(default)]
     pub model_prefs: ModelPrefs,
+    /// Qué hacer cuando un subagente pide trabajar en una carpeta fuera del proyecto
+    /// (`OutsideFolders`): una configuración de antes no trae el campo y pregunta, como siempre.
+    #[serde(default)]
+    pub outside_folders: OutsideFolders,
     /// Las cuentas extra por proveedor (`AgentAccount`). La de siempre es
     /// implícita y no sale en la lista.
     #[serde(default)]
@@ -793,13 +797,60 @@ impl SplitPick {
 }
 
 /// Los chips de la fila bajo la caja que se pueden esconder (Apariencia), con su nombre.
-pub const STATUS_CHIPS: [(&str, &str); 5] = [
+pub const STATUS_CHIPS: [(&str, &str); 6] = [
     ("agents", "pill.code.settingsM3.chipAgents"),
     ("remote", "pill.code.settingsM3.chipRemote"),
+    ("subagents", "pill.code.settingsM3.chipSubagents"),
     ("usage", "pill.code.settingsM3.chipUsage"),
     ("branch", "pill.code.settingsM3.chipBranch"),
     ("duration", "pill.code.settingsM3.chipDuration"),
 ];
+
+/// Qué hacer cuando un subagente delega con `cwd` fuera del proyecto (Ajustes y
+/// el panel «Subagentes»). `Ask` es lo de siempre: la tarjeta de aprobación.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutsideFolders {
+    /// Preguntarle al usuario, con la tarjeta de permiso.
+    #[default]
+    Ask,
+    /// Permitirlo en esta conversación sin preguntar (como decir «Permitir» en la tarjeta).
+    Allow,
+    /// Rechazarlo con un error claro para el agente.
+    Deny,
+}
+
+impl OutsideFolders {
+    pub const ALL: [OutsideFolders; 3] = [OutsideFolders::Ask, OutsideFolders::Allow, OutsideFolders::Deny];
+}
+
+/// Lo que se hace con una carpeta fuera del proyecto, ya decidido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutsideAction {
+    /// La tarjeta de aprobación de siempre.
+    Ask,
+    /// Dejarla a esta conversación sin preguntar.
+    Allow,
+    /// Rechazarla: el ajuste es `Deny`.
+    Deny,
+    /// Rechazarla siempre: es una carpeta sensible, haya el ajuste que haya.
+    Sensitive,
+}
+
+impl OutsideFolders {
+    /// Decide sobre una carpeta fuera del proyecto: lo sensible se rechaza
+    /// siempre; el resto sigue este ajuste. Pura, para probarla sin disco ni UI.
+    pub fn action(self, sensitive: bool) -> OutsideAction {
+        if sensitive {
+            return OutsideAction::Sensitive;
+        }
+        match self {
+            OutsideFolders::Ask => OutsideAction::Ask,
+            OutsideFolders::Allow => OutsideAction::Allow,
+            OutsideFolders::Deny => OutsideAction::Deny,
+        }
+    }
+}
 
 /// Cómo avisa Atic Code (`notify.rs`) cuando no se está mirando la conversación.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,6 +1497,28 @@ mod tests {
         assert_eq!(chosen.subagent_limit(), 10);
         let absurd: Configs = serde_json::from_str(r#"{ "by_workspace": {}, "subagent_limit": 500 }"#).unwrap();
         assert_eq!(absurd.subagent_limit(), MAX_SUBAGENT_LIMIT);
+    }
+
+    #[test]
+    fn las_carpetas_fuera_del_proyecto_preguntan_salvo_que_se_elija_otra_cosa() {
+        // Un JSON viejo sin el campo carga con el ajuste de siempre: preguntar.
+        let viejo: Configs = serde_json::from_str(r#"{ "by_workspace": {} }"#).unwrap();
+        assert_eq!(viejo.outside_folders, OutsideFolders::Ask);
+        assert_eq!(Configs::default().outside_folders, OutsideFolders::Ask);
+        // Los tres valores van y vuelven del JSON con su nombre de siempre.
+        for (valor, nombre) in [(OutsideFolders::Ask, "ask"), (OutsideFolders::Allow, "allow"), (OutsideFolders::Deny, "deny")] {
+            let saved = serde_json::to_value(valor).unwrap();
+            assert_eq!(saved, json!(nombre));
+            assert_eq!(serde_json::from_value::<OutsideFolders>(saved).unwrap(), valor);
+        }
+        // Sin lo sensible, manda el ajuste.
+        assert_eq!(OutsideFolders::Ask.action(false), OutsideAction::Ask);
+        assert_eq!(OutsideFolders::Allow.action(false), OutsideAction::Allow);
+        assert_eq!(OutsideFolders::Deny.action(false), OutsideAction::Deny);
+        // Lo sensible se rechaza siempre, haya lo que haya.
+        for valor in OutsideFolders::ALL {
+            assert_eq!(valor.action(true), OutsideAction::Sensitive, "{valor:?}");
+        }
     }
 
     #[test]

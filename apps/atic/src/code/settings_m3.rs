@@ -314,6 +314,14 @@ impl CodeView {
         cx.notify();
     }
 
+    /// Qué hacer al delegar con `cwd` fuera del proyecto: a `outside_folders` y a disco.
+    /// Lo cambian Ajustes y el panel «Subagentes» (`subagents_panel.rs`).
+    pub(super) fn set_outside_folders(&mut self, valor: super::config::OutsideFolders, cx: &mut Context<Self>) {
+        self.configs.outside_folders = valor;
+        self.configs.save();
+        cx.notify();
+    }
+
     /// El modo de modelos de los subagentes (Ajustes → General): a `model_prefs` y a disco.
     pub(super) fn set_model_mode(&mut self, mode: super::config::ModelMode, cx: &mut Context<Self>) {
         self.configs.model_prefs.mode = mode;
@@ -584,6 +592,19 @@ impl CodeView {
                     .child(tr("pill.code.settingsM3.autonomyWarn")),
             );
         }
+        let outside_values = super::config::OutsideFolders::ALL;
+        let outside_labels = [
+            tr("pill.code.subagents.outsideAsk"),
+            tr("pill.code.subagents.outsideAllow"),
+            tr("pill.code.subagents.outsideDeny"),
+        ];
+        let current_outside = outside_values.iter().position(|v| *v == self.configs.outside_folders).unwrap_or(0);
+        let outside_folders = {
+            let view = view.clone();
+            SegmentedButtons::new("outside-folders-settings", outside_labels.iter().map(|l| Segment::label(*l)).collect::<Vec<_>>(), current_outside).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_outside_folders(outside_values[index], cx));
+            })
+        };
         let delegation = ListGroup::new()
             .title(tr("pill.code.settingsM3.delegationTitle"))
             .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
@@ -591,6 +612,10 @@ impl CodeView {
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("model-mode-row", tr("pill.code.settingsM3.modelPrefs.mode")).description(tr("pill.code.settingsM3.modelPrefs.modeDesc")),
                 model_mode,
+            ))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("outside-folders-row", tr("pill.code.subagents.outsideTitle")).description(tr("pill.code.subagents.outsideDesc")),
+                outside_folders,
             ));
         div().flex().flex_col().gap(px(16.)).child(permissions).child(delegation).child(self.model_prefs_section(cx))
     }

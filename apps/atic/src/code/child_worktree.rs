@@ -736,6 +736,104 @@ pub fn cleanup_orphans(orphans: Vec<(String, PathBuf)>, keep_paths: &HashSet<Pat
     report
 }
 
+/// Lo que ocupan los worktrees administrados y cuánto sigue sin fusionar:
+/// para el panel «Subagentes». Se calcula en segundo plano, nunca al dibujar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagedStats {
+    /// Cuántos worktrees de hijos hay bajo la carpeta administrada.
+    pub count: usize,
+    /// Cuánto ocupan en disco, en bytes (sin seguir enlaces).
+    pub bytes: u64,
+    /// Cuántos tienen trabajo sin fusionar (cambios sin commitear o commits
+    /// que no están en ninguna otra rama).
+    pub unmerged: usize,
+    /// La carpeta administrada, para abrirla desde el panel.
+    pub root: Option<PathBuf>,
+}
+
+/// Recorre `dir` sumando el tamaño de sus archivos, sin seguir enlaces.
+/// Bloqueante: córrelo fuera del hilo de la interfaz.
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pila = vec![dir.to_path_buf()];
+    while let Some(actual) = pila.pop() {
+        let Ok(entradas) = std::fs::read_dir(&actual) else {
+            continue;
+        };
+        for entrada in entradas.flatten() {
+            let Ok(tipo) = entrada.file_type() else {
+                continue;
+            };
+            if tipo.is_symlink() {
+                continue;
+            } else if tipo.is_dir() {
+                pila.push(entrada.path());
+            } else if tipo.is_file() {
+                total += entrada.metadata().map(|meta| meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+/// ¿Este worktree administrado tiene trabajo sin fusionar? La misma regla que
+/// `limpiar_managed` al cerrarlo: cambios sin commitear o una punta que no
+/// está integrada en ninguna otra rama.
+fn worktree_pending(key: &str, path: &Path) -> bool {
+    let Some(limpieza) = orphan_limpieza(key, path) else {
+        return false;
+    };
+    let Some(rama) = limpieza.branch.as_deref() else {
+        return false;
+    };
+    let base = limpieza.base.as_deref().unwrap_or("HEAD");
+    let Ok(status) = worktrees::status(path, base) else {
+        return false;
+    };
+    if status.dirty {
+        return true;
+    }
+    if worktrees::branch_merged(&limpieza.repo, rama).unwrap_or(false) {
+        return false;
+    }
+    match limpieza.base.as_deref() {
+        Some(_) => status.ahead > 0,
+        None => worktrees::unmerged_commits(&limpieza.repo, rama).unwrap_or(0) > 0,
+    }
+}
+
+/// Cuántos worktrees hay, cuánto ocupan y cuántos esperan fusión. Bloqueante
+/// (disco y git): córrelo fuera del hilo de la interfaz.
+pub fn managed_stats() -> ManagedStats {
+    let Some(root) = managed_root() else {
+        return ManagedStats::default();
+    };
+    let mut stats = ManagedStats { root: Some(root.clone()), ..Default::default() };
+    let Ok(repos) = std::fs::read_dir(&root) else {
+        return stats;
+    };
+    for repo in repos.flatten() {
+        if repo.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(repo.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if child.file_type().is_ok_and(|kind| !kind.is_dir()) {
+                continue;
+            }
+            let key = child.file_name().to_string_lossy().into_owned();
+            stats.count += 1;
+            stats.bytes += dir_bytes(&child.path());
+            if worktree_pending(&key, &child.path()) {
+                stats.unmerged += 1;
+            }
+        }
+    }
+    stats
+}
+
 /// Worktrees administrados cuyo hijo ya no está abierto: `(clave, ruta)`.
 /// Solo detecta y ordena; no borra nada: los marca para el usuario.
 pub fn prune_orphans(live: &HashSet<String>) -> Vec<(String, PathBuf)> {

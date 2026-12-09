@@ -703,6 +703,14 @@ pub const OUTSIDE_TOOL: &str = "AticDelegateOutside";
 const OUTSIDE_PREFIX: &str = "atic-outside-";
 static OUTSIDE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Una carpeta fuera del proyecto que necesita decisión antes de delegar:
+/// preguntarle al usuario (`Ask`) o dejársela a la conversación sin preguntar
+/// (`Allow`, el ajuste «Carpetas fuera del proyecto»).
+enum OutsideNeed {
+    Ask(String, u64, PathBuf),
+    Allow(String, PathBuf),
+}
+
 /// Una delegación fuera del proyecto que espera la respuesta del usuario.
 pub struct OutsideAsk {
     body: Value,
@@ -1784,9 +1792,11 @@ impl CodeView {
     }
 
     /// El `cwd` pedido por una conversación, si queda fuera de su proyecto: quién pide, su
-    /// proyecto y la carpeta, para preguntarle al usuario; o el error si es una que nunca se
-    /// da. `None` si no pidió carpeta, no existe (lo dice el camino normal) o está permitida.
-    fn outside_folder(&self, caller: &Caller, request: &DelegateBody) -> Option<Result<(String, u64, PathBuf), HubFault>> {
+    /// proyecto y la carpeta, para preguntarle al usuario (`Ask`) o dejársela sin preguntar
+    /// (`Allow`, según el ajuste «Carpetas fuera del proyecto»); o el error si es una que
+    /// nunca se da (sensible, o el ajuste es rechazar). `None` si no pidió carpeta, no
+    /// existe (lo dice el camino normal) o está permitida.
+    fn outside_folder(&self, caller: &Caller, request: &DelegateBody) -> Option<Result<OutsideNeed, HubFault>> {
         let Caller::Session(key) = caller else {
             return None;
         };
@@ -1800,13 +1810,19 @@ impl CodeView {
         if cwd_allowed(&real, &roots) {
             return None;
         }
-        if sensitive_dir(&real, crate::paths::home().as_deref()) {
-            return Some(Err(bad_request(format!(
+        let sensitive = sensitive_dir(&real, crate::paths::home().as_deref());
+        match self.configs.outside_folders.action(sensitive) {
+            super::config::OutsideAction::Sensitive => Some(Err(bad_request(format!(
                 "la carpeta «{}» guarda datos delicados del sistema o del usuario: Atic no delega ahí. Pídelo sin `cwd` o en una carpeta de trabajo",
                 real.display()
-            ))));
+            )))),
+            super::config::OutsideAction::Deny => Some(Err(bad_request(format!(
+                "la carpeta «{}» está fuera del proyecto de esta conversación y el ajuste de Atic es no delegar fuera del proyecto: pídelo sin `cwd` o en una carpeta del proyecto",
+                real.display()
+            )))),
+            super::config::OutsideAction::Ask => Some(Ok(OutsideNeed::Ask(key.clone(), chat.workspace, real))),
+            super::config::OutsideAction::Allow => Some(Ok(OutsideNeed::Allow(key.clone(), real))),
         }
-        Some(Ok((key.clone(), chat.workspace, real)))
     }
 
     /// Le pregunta al usuario, con una tarjeta de permiso en la conversación que delega, si
@@ -2457,7 +2473,7 @@ impl CodeView {
 
     fn hub_delegate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
         let original = body.clone();
-        let request: DelegateBody = match parse(body) {
+        let mut request: DelegateBody = match parse(body) {
             Ok(request) => request,
             Err(fault) => {
                 let _ = reply.send(Err(fault));
@@ -2468,11 +2484,19 @@ impl CodeView {
             let _ = reply.send(Err(bad_request("falta `text`: el encargo para el subagente")));
             return;
         }
-        // Una carpeta fuera del proyecto: se le pregunta al usuario y el hijo arranca si acepta.
+        // Una carpeta fuera del proyecto: se le pregunta al usuario y el hijo arranca si acepta
+        // (`Ask`); con el ajuste en permitir, queda en esta conversación sin preguntar, como
+        // la rama «Permitir» de `answer_outside` (el hijo pregunta antes de actuar).
         match self.outside_folder(caller, &request) {
-            Some(Ok((parent, workspace, dir))) => {
+            Some(Ok(OutsideNeed::Ask(parent, workspace, dir))) => {
                 self.ask_outside(OutsideAsk { body: original, caller: caller.clone(), parent, workspace, dir }, &request, reply, cx);
                 return;
+            }
+            Some(Ok(OutsideNeed::Allow(parent, dir))) => {
+                if !self.outside_grants.iter().any(|(key, granted)| *key == parent && *granted == dir) {
+                    self.outside_grants.push((parent, dir));
+                }
+                request.permission_mode = Some("default".to_string());
             }
             Some(Err(fault)) => {
                 let _ = reply.send(Err(fault));
