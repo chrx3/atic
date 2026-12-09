@@ -463,7 +463,8 @@ impl Overlay {
         // llegaban a GPUI. Se repone la vista.
         let (untitled, gpui_view) = (window.clone(), view.clone());
         later(move || {
-            untitled.setStyleMask(untitled.styleMask() & !NSWindowStyleMask::Titled);
+            untitled.setStyleMask(untitled.styleMask() & !NSWindowStyleMask::Titled & !NSWindowStyleMask::Resizable);
+            lock_size(&untitled);
             // En todos los escritorios y sobre apps a pantalla completa (lo de
             // GPUI), y además quieta en Mission Control y fuera de ⌘`.
             untitled.setCollectionBehavior(
@@ -596,7 +597,9 @@ impl Overlay {
         let window = self.window.clone();
         later(move || {
             let frame = window.frameRectForContentRect(to_appkit(&target));
+            unlock_size(&window);
             window.setFrame_display(frame, true);
+            lock_size(&window);
         });
     }
 
@@ -667,6 +670,21 @@ pub(crate) fn prepare_mirror(window: &Window, target: RECT) {
         ns.setFrame_display(frame, true);
         ns.orderFrontRegardless();
     });
+}
+
+/// macOS dejaba agarrar la ventana de la pill por el borde y achicarla
+/// (como una ventana normal), y el notch se veía recortado mientras tanto.
+/// Con el mínimo y el máximo en su tamaño actual nadie puede cambiarlo a
+/// mano; `cover` los suelta para moverla y los vuelve a fijar.
+fn lock_size(window: &NSWindow) {
+    let size = window.frame().size;
+    window.setMinSize(size);
+    window.setMaxSize(size);
+}
+
+fn unlock_size(window: &NSWindow) {
+    window.setMinSize(NSSize::new(0.0, 0.0));
+    window.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
 }
 
 /// `CGEventSourceKeyState` con `kCGEventSourceStateCombinedSessionState`.
