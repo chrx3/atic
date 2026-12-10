@@ -490,10 +490,10 @@ impl super::CodeView {
         cx.notify();
     }
 
-    /// Deja el chat `key`, recién marcado como hecho: pasa a otro chat abierto que no esté
-    /// hecho (el del mismo proyecto primero, el más recién usado) o, si no hay, a una
-    /// conversación nueva; y cierra el hecho, salvo que su agente siga trabajando (cerrarlo lo
-    /// cortaría: queda abierto en segundo plano y en la repisa).
+    /// Deja el chat `key`, recién marcado como hecho o pospuesto: pasa a otro chat abierto que
+    /// no esté hecho ni pospuesto (el del mismo proyecto primero, el más recién usado) o, si no
+    /// hay, a una conversación nueva; y cierra el dejado, salvo que su agente siga trabajando
+    /// (cerrarlo lo cortaría: queda abierto en segundo plano y en la repisa).
     pub(super) fn leave_settled_chat(&mut self, key: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         if self.active.as_deref() != Some(key.as_str()) {
             return;
@@ -503,7 +503,7 @@ impl super::CodeView {
             .chats
             .iter()
             .filter(|c| c.key != key && c.delegation.is_none())
-            .filter(|c| !c.session_id.as_deref().is_some_and(|s| self.marks.is_settled(s) || self.marks.subagent_parent(s).is_some()))
+            .filter(|c| !c.session_id.as_deref().is_some_and(|s| self.marks.is_settled(s) || self.is_snoozed(s) || self.marks.subagent_parent(s).is_some()))
             .max_by_key(|c| (Some(c.workspace) == workspace, c.used_at))
             .map(|c| c.key.clone());
         match next {
@@ -549,6 +549,10 @@ impl super::CodeView {
         let now = now_secs();
         let before = self.marks.snapshot();
         self.marks.snooze(session, now + secs, now);
+        // Igual que al marcarla hecha: si es la que está a la vista, se deja y se cierra.
+        if let Some(chat) = self.chats.iter().find(|c| c.session_id.as_deref() == Some(session) && self.active.as_deref() == Some(c.key.as_str())) {
+            self.leave_settled = Some(chat.key.clone());
+        }
         self.toast_undo(crate::i18n::t("pill.code.sidebar.snoozedToast"), before, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_secs(secs)).await;
