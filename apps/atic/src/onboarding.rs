@@ -675,8 +675,10 @@ fn spot(task: u8, taken: (f32, f32, f32, f32), at: (f32, f32), (dx, dy): (f32, f
 /// El cuerpo de un paso, entrando con un fundido y una subida corta (antes
 /// cambiaba de golpe). El id lleva el paso: solo se anima al cambiar de paso.
 /// `reduced`: el movimiento reducido (`MotionSettings`, sincronizado con el sistema).
+/// Sin `min_h_0`: si el paso no cabe, mide lo que mide y el contenido se desplaza
+/// (con su barra) en vez de cortarse; si cabe, crece y el pie queda abajo.
 fn step_enter(body: AnyElement, step: Step, reduced: bool) -> AnyElement {
-    let el = div().flex_1().min_h_0().flex().flex_col().child(body);
+    let el = div().flex_1().flex().flex_col().child(body);
     if reduced {
         return el.into_any_element();
     }
@@ -3537,6 +3539,8 @@ impl Render for Onboarding {
         let side = self.asking.is_some();
         #[cfg(not(target_os = "macos"))]
         let side = false;
+        // Un scroll por paso: cada uno empieza arriba.
+        let scroll = window.use_keyed_state(SharedString::from(format!("onb-scroll-{:?}", self.step)), cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
         let body = match self.step {
             Step::Hola => self.hola(cx),
             #[cfg(target_os = "macos")]
@@ -3579,17 +3583,27 @@ impl Render for Onboarding {
             )
             .child(
                 div()
-                    .id("onb-content")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
-                    .px(px(if side { 22. } else { GUTTER }))
-                    .pb(px(22.))
                     .flex()
                     .flex_col()
-                    .gap(px(18.))
-                    .when(!side && self.only.is_none(), |el| el.child(self.dots(window, cx)))
-                    .child(step_enter(body, self.step, gpui_m3::MotionSettings::get(cx).reduced)),
+                    .child(
+                        div()
+                            .id("onb-content")
+                            .track_scroll(&scroll)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(if side { 22. } else { GUTTER }))
+                            .pb(px(22.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(18.))
+                            .when(!side && self.only.is_none(), |el| el.child(self.dots(window, cx)))
+                            .child(step_enter(body, self.step, gpui_m3::MotionSettings::get(cx).reduced)),
+                    )
+                    .child(gpui_m3::Scrollbar::new("onb-scrollbar", scroll)),
             )
             .children(m3_scope)
     }
