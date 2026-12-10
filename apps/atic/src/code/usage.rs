@@ -18,6 +18,8 @@ use super::CodeView;
 pub enum Pop {
     Usage,
     Agents,
+    /// Los ajustes de subagentes (`subagents_panel.rs`).
+    Subagents,
     Remote,
 }
 
@@ -420,6 +422,9 @@ impl CodeView {
         if pop == Pop::Agents {
             self.start_agent_clock(cx);
         }
+        if pop == Pop::Subagents {
+            self.ensure_subagent_stats(cx);
+        }
         cx.notify();
     }
 
@@ -664,17 +669,19 @@ impl CodeView {
         let selected = match pop {
             Pop::Usage => 0,
             Pop::Agents => 1,
-            Pop::Remote => 2,
+            Pop::Subagents => 2,
+            Pop::Remote => 3,
         };
         let agents_label = if working > 0 { format!("{} ({working})", tr("pill.code.usage.agents")) } else { tr("pill.code.usage.agents").to_string() };
         let set_tab = cx.listener(move |view, tab: &usize, _, cx| {
             view.show_pop(match *tab {
                 1 => Pop::Agents,
-                2 => Pop::Remote,
+                2 => Pop::Subagents,
+                3 => Pop::Remote,
                 _ => Pop::Usage,
             }, cx);
         });
-        let mut tabs = vec![IconTab::new("gauge", tr("pill.code.usage.title")), IconTab::new("layers", agents_label)];
+        let mut tabs = vec![IconTab::new("gauge", tr("pill.code.usage.title")), IconTab::new("layers", agents_label), IconTab::new("sliders", tr("pill.code.subagents.chip"))];
         if remote {
             tabs.push(IconTab::new("plug", tr("pill.code.usage.tabRemote")));
         }
@@ -684,11 +691,15 @@ impl CodeView {
             .gap(px(8.))
             .child(div().flex_1().min_w(px(0.)).child(IconTabs::new("usage-tabs", tabs, selected).on_change(move |tab, window, cx| set_tab(&tab, window, cx))))
             .child(Self::close_button("pop-close", cx));
-        let width = if pop == Pop::Agents { 420. } else { 380. };
+        let width = if matches!(pop, Pop::Agents | Pop::Subagents) { 420. } else { 380. };
         let mut menu = Menu::new("usage-pop").width(width).max_h(px(520.)).origin(Corner::BottomRight).pin_to_anchor(true).content_key(pop as u64).header(header);
+        if pop == Pop::Subagents {
+            return self.subagents_settings(menu, cx).into_any_element();
+        }
         for item in match pop {
             Pop::Usage => self.usage_items(cx),
             Pop::Agents => self.agents_items(cx),
+            Pop::Subagents => Vec::new(),
             Pop::Remote => self.remote_items(cx),
         } {
             menu = menu.item(item);

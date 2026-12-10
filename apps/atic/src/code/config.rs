@@ -797,10 +797,9 @@ impl SplitPick {
 }
 
 /// Los chips de la fila bajo la caja que se pueden esconder (Apariencia), con su nombre.
-pub const STATUS_CHIPS: [(&str, &str); 6] = [
+pub const STATUS_CHIPS: [(&str, &str); 5] = [
     ("agents", "pill.code.settingsM3.chipAgents"),
     ("remote", "pill.code.settingsM3.chipRemote"),
-    ("subagents", "pill.code.settingsM3.chipSubagents"),
     ("usage", "pill.code.settingsM3.chipUsage"),
     ("branch", "pill.code.settingsM3.chipBranch"),
     ("duration", "pill.code.settingsM3.chipDuration"),

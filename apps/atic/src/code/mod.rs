@@ -198,8 +198,6 @@ pub enum Menu {
     Mode,
     /// El proyecto, desde la pantalla de inicio.
     Project,
-    /// El panel rápido «Subagentes» del chip bajo la caja.
-    Subagents,
 }
 
 /// Una capa flotante que se cerró con un clic fuera de ella (ver `note_dismiss`).

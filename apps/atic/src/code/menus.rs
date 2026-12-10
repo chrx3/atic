@@ -187,7 +187,6 @@ impl CodeView {
             }
             (Menu::Project, _) => (point(at.x - px(20.), at.y + px(22.)), Corner::TopLeft, true),
             // El panel «Subagentes» abre sobre su chip, a la izquierda.
-            (Menu::Subagents, _) => (point(at.x - px(18.), at.y - px(22.)), Corner::BottomLeft, false),
             _ => (point(at.x - px(18.), at.y - px(22.)), Corner::BottomLeft, false),
         };
         let content = match (menu, expressive) {
@@ -200,7 +199,6 @@ impl CodeView {
             (Menu::Actions, true) => self.agent_menu(self.menu_sub, hacia_abajo, lista_h, cx),
             (Menu::Mode, true) => self.mode_menu_m3(cx),
             (Menu::Project, _) => self.project_menu_m3(cx),
-            (Menu::Subagents, _) => self.subagents_panel(cx),
         };
         // Formal y Glass entraban de golpe (y salían con fundido): entran desde su ancla, como
         // los de Expressive.

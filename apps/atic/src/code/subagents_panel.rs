@@ -1,8 +1,8 @@
-//! El chip «Subagentes» bajo la caja de texto y su panel rápido (`Menu::Subagents`):
-//! orquestación (modelo, tope y quién contesta los permisos), las carpetas fuera
-//! del proyecto con las ya permitidas en esta conversación, y las carpetas de los
-//! worktrees de subagentes. Reutiliza los mismos ajustes y guardado que Ajustes
-//! (`set_model_mode`, `set_subagent_limit`, `set_orchestrator_decides`,
+//! La pestaña «Subagentes» del panel de agentes (`Pop::Subagents`, el mismo del chip
+//! de agentes bajo la caja): orquestación (modelo, tope y quién contesta los permisos),
+//! las carpetas fuera del proyecto con las ya permitidas en esta conversación, y las
+//! carpetas de los worktrees de subagentes. Reutiliza los mismos ajustes y guardado que
+//! Ajustes (`set_model_mode`, `set_subagent_limit`, `set_orchestrator_decides`,
 //! `set_outside_folders` en `settings_m3.rs`): sin estado propio de configuración.
 //!
 //! Nada continuo aquí: los resortes de los controles se asientan solos y el
@@ -11,40 +11,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Corner, FontWeight, Point, Pixels};
-use gpui_m3::{Button, ButtonSize, Chip, Icon, IconButton, Segment, SegmentedButtons, Switch};
+use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight};
+use gpui_m3::{Button, ButtonSize, Icon, IconButton, Segment, SegmentedButtons, Switch};
 
 use super::config::{ModelMode, OutsideFolders, MAX_SUBAGENT_LIMIT};
-use super::split::Fit;
 use super::CodeView;
 use crate::i18n::{t as tr, tf};
-
-/// El texto del chip según lo que hay en vuelo y el ancho que queda (`Fit`):
-/// con algo trabajando o en cola lo dice; si no, solo «Subagentes». Angosto
-/// cede el texto y muestra solo el número; muy angosto y sin nada en vuelo, el
-/// chip entero se va. Pura, para probarla sin UI.
-pub(super) fn subagents_chip_label(working: usize, queued: usize, fit: Fit) -> Option<String> {
-    let estado = if working > 0 {
-        Some(tf("pill.code.subagents.working", &[("n", &working)]))
-    } else if queued > 0 {
-        Some(tf("pill.code.subagents.queued", &[("n", &queued)]))
-    } else {
-        None
-    };
-    match fit {
-        Fit::Wide => Some(estado.unwrap_or_else(|| tr("pill.code.subagents.chip").to_string())),
-        Fit::Narrow => Some(match (working, queued) {
-            (n, _) if n > 0 => n.to_string(),
-            (_, n) if n > 0 => n.to_string(),
-            _ => tr("pill.code.subagents.chip").to_string(),
-        }),
-        Fit::Tight => match (working, queued) {
-            (n, _) if n > 0 => Some(n.to_string()),
-            (_, n) if n > 0 => Some(n.to_string()),
-            _ => None,
-        },
-    }
-}
 
 /// Un tamaño en bytes como «12,3 MB» abreviado («1.2 MB»): para la línea de carpetas.
 pub(super) fn format_bytes(bytes: u64) -> String {
@@ -63,60 +35,9 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 }
 
 impl CodeView {
-    /// Cuántos subagentes de la conversación activa trabajan y cuántos esperan un cupo.
-    fn subagent_counts(&self) -> (usize, usize) {
-        let Some(chat) = self.active_chat() else {
-            return (0, 0);
-        };
-        let working = self.busy_children(&chat.key);
-        let queued = self
-            .queued_children
-            .iter()
-            .filter(|(key, _)| self.chats.iter().any(|c| &c.key == key && c.delegation.as_ref().is_some_and(|d| d.parent == chat.key)))
-            .count();
-        (working, queued)
-    }
-
-    /// El chip «Subagentes» de la fila bajo la caja: a la derecha de Remote Control.
-    /// Clic abre el panel rápido anclado al chip; si el usuario lo escondió en
-    /// Apariencia (`subagents`), no sale.
-    pub(super) fn subagents_chip(&self, fit: Fit, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if !self.configs.status_shown("subagents") {
-            return Vec::new();
-        }
-        let (working, queued) = self.subagent_counts();
-        let Some(label) = subagents_chip_label(working, queued, fit) else {
-            return Vec::new();
-        };
-        let open = self.menu.is_some_and(|(menu, _)| menu == super::Menu::Subagents);
-        vec![
-            div()
-                .id("status-subagents-wrap")
-                .flex_none()
-                .tooltip(crate::hover::tip(tr("pill.code.subagents.tip")))
-                .child(
-                    Chip::new("status-subagents", label)
-                        .icon("layers")
-                        .open(open)
-                        .pulse_icon(false)
-                        .tone(if working > 0 { gpui_m3::Tone::Primary } else { gpui_m3::Tone::Secondary })
-                        .on_click(cx.listener(|view, event: &ClickEvent, _, cx| view.toggle_subagents_menu(event.position(), cx))),
-                )
-                .into_any_element(),
-        ]
-    }
-
-    /// Abre o cierra el panel; al abrirlo se lanza (una vez) el cálculo de carpetas.
-    fn toggle_subagents_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.toggle_menu(super::Menu::Subagents, at, cx);
-        if self.menu.is_some_and(|(menu, _)| menu == super::Menu::Subagents) {
-            self.ensure_subagent_stats(cx);
-        }
-    }
-
     /// Calcula cuántos worktrees hay, cuánto ocupan y cuántos esperan fusión, en
     /// segundo plano y cacheado: el dibujo nunca toca el disco.
-    fn ensure_subagent_stats(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_subagent_stats(&mut self, cx: &mut Context<Self>) {
         if self.sub_stats_loading {
             return;
         }
@@ -172,11 +93,10 @@ impl CodeView {
         cx.notify();
     }
 
-    /// El panel rápido «Subagentes»: tres secciones y los enlaces a Ajustes abajo.
-    pub(super) fn subagents_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// La pestaña «Subagentes» del panel: tres secciones y los enlaces a Ajustes abajo.
+    pub(super) fn subagents_settings(&self, mut menu: gpui_m3::Menu, cx: &mut Context<Self>) -> gpui_m3::Menu {
         let scheme = *gpui_m3::Theme::of(cx);
         let view = cx.weak_entity();
-        let mut menu = gpui_m3::Menu::new("subagents-panel").width(360.).max_h(px(560.)).origin(Corner::BottomLeft).pin_to_anchor(true);
 
         // --- Orquestar ---
         menu = menu.section(tr("pill.code.subagents.orchestrateTitle"));
@@ -224,7 +144,7 @@ impl CodeView {
                                     .text()
                                     .size(ButtonSize::Small)
                                     .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                        view.menu = None;
+                                        view.pop = None;
                                         view.open_settings_at("agents", None, cx);
                                     })),
                             ),
@@ -431,15 +351,15 @@ impl CodeView {
                 .px(px(6.))
                 .py(px(6.))
                 .child(footer_row("subagents-open-settings-sub", tr("pill.code.subagents.settingsSubagents"), scheme.on_surface, cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.menu = None;
+                    view.pop = None;
                     view.open_settings_at("agents", None, cx);
                 })))
                 .child(footer_row("subagents-open-settings-general", tr("pill.code.subagents.settingsGeneral"), scheme.on_surface, cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.menu = None;
+                    view.pop = None;
                     view.open_settings_at("general", None, cx);
                 }))),
         );
-        menu.into_any_element()
+        menu
     }
 }
 
@@ -469,22 +389,6 @@ fn grant_remove_id(index: usize) -> gpui::SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn el_chip_dice_cuanto_trabaja_o_espera_y_cede_con_poco_ancho() {
-        // Ancho normal: el estado en palabras, o solo «Subagentes» si no hay nada.
-        assert_eq!(subagents_chip_label(3, 0, Fit::Wide), Some(tf("pill.code.subagents.working", &[("n", &3)])));
-        assert_eq!(subagents_chip_label(0, 1, Fit::Wide), Some(tf("pill.code.subagents.queued", &[("n", &1)])));
-        assert_eq!(subagents_chip_label(0, 0, Fit::Wide), Some(tr("pill.code.subagents.chip").to_string()));
-        // Trabajando manda sobre la cola.
-        assert_eq!(subagents_chip_label(2, 5, Fit::Wide), Some(tf("pill.code.subagents.working", &[("n", &2)])));
-        // Angosto: solo el número cuando hay estado.
-        assert_eq!(subagents_chip_label(3, 0, Fit::Narrow), Some("3".to_string()));
-        assert_eq!(subagents_chip_label(0, 2, Fit::Narrow), Some("2".to_string()));
-        // Muy angosto: el número si hay estado; si no, el chip se va entero.
-        assert_eq!(subagents_chip_label(1, 0, Fit::Tight), Some("1".to_string()));
-        assert_eq!(subagents_chip_label(0, 0, Fit::Tight), None);
-    }
 
     #[test]
     fn los_tamanos_se_abrevian() {
