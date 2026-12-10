@@ -623,14 +623,16 @@ impl CodeView {
         let content = match &open.body {
             Body::Editor(editor) if open.preview && is_markdown(&open.path) => {
                 let text = editor.read(cx).text();
-                div()
+                let scroll = self.scroll_for(format!("md-preview-{}", open.path.display()));
+                let preview = div()
                     .id("md-preview")
+                    .track_scroll(&scroll)
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .p(px(16.))
-                    .child(super::view::markdown_live(&format!("md-preview-{}", open.path.display()), &text, false, self.path_lookup(false), cx))
-                    .into_any_element()
+                    .child(super::view::markdown_live(&format!("md-preview-{}", open.path.display()), &text, false, self.path_lookup(false), cx));
+                super::view::with_scrollbar(preview, "md-preview-bar", scroll).into_any_element()
             }
             Body::Editor(editor) => div()
                 .flex_1()

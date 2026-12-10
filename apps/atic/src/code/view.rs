@@ -4579,7 +4579,7 @@ impl CodeView {
                     .min_h(px(0.))
                     .flex()
                     .flex_col()
-                    .child(self.changes_list(cx))
+                    .child(with_scrollbar(self.changes_list(cx), "changes-bar", self.scroll_for("changes")))
                     .children(masks.into_iter().flatten())
                     .into_any_element()
             }
@@ -4710,6 +4710,7 @@ impl CodeView {
     fn files(&mut self, roots: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.file_search.read(cx).text().trim().to_string();
         let body = if query.is_empty() { self.file_tree(roots, window, cx).into_any_element() } else { self.file_results(&query, roots.len() > 1, cx) };
+        let body = with_scrollbar(body, if query.is_empty() { "explorer-bar" } else { "file-results-bar" }, self.scroll_for(if query.is_empty() { "explorer" } else { "file-results" }));
         let this = cx.weak_entity();
         let ignored = gpui_m3::Switch::new("tree-ignored", self.tree_state.show_ignored()).on_toggle(move |on, _, cx| {
             let _ = this.update(cx, |view, _| view.set_show_ignored(on));
@@ -4734,7 +4735,7 @@ impl CodeView {
     }
 
     fn file_results(&self, query: &str, several: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().id("file-results").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(12.)).flex().flex_col();
+        let mut list = div().id("file-results").track_scroll(&self.scroll_for("file-results")).flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(12.)).flex().flex_col();
         let Some((_, index)) = self.file_index.as_ref() else {
             return list.child(div().p(px(10.)).text_size(px(13.)).text_color(muted()).child(crate::i18n::t("pill.code.view.searching"))).into_any_element();
         };
@@ -4828,7 +4829,7 @@ impl CodeView {
                 row.dir && row.open && !rows.get(i + 1).is_some_and(|next| next.depth > row.depth)
             })
             .collect();
-        let mut list = div().id("explorer").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(12.));
+        let mut list = div().id("explorer").track_scroll(&self.scroll_for("explorer")).flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(12.));
         if rows.is_empty() {
             list = list.child(
                 div().p(px(10.)).text_size(px(13.)).text_color(muted()).child(crate::i18n::t("pill.code.view.addFolderHint")),
@@ -5021,7 +5022,7 @@ impl CodeView {
     }
 
     fn changes_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div().id("changes").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(LIST_PAD)).pb(px(12.)).flex().flex_col().gap(px(10.));
+        let mut list = div().id("changes").track_scroll(&self.scroll_for("changes")).flex_1().min_h(px(0.)).overflow_y_scroll().px(px(LIST_PAD)).pb(px(12.)).flex().flex_col().gap(px(10.));
         let total = self.changed_files();
         let added: usize = self.repos.iter().flat_map(|r| &r.files).map(|f| f.added).sum();
         let removed: usize = self.repos.iter().flat_map(|r| &r.files).map(|f| f.removed).sum();
@@ -5483,6 +5484,11 @@ impl CodeView {
         )
     }
 
+    /// El scroll de la lista `key`, el mismo cuadro tras cuadro (`with_scrollbar`).
+    pub(super) fn scroll_for(&self, key: impl Into<SharedString>) -> gpui::ScrollHandle {
+        self.scrolls.borrow_mut().entry(key.into()).or_insert_with(gpui::ScrollHandle::new).clone()
+    }
+
     fn doc_body(&self) -> impl IntoElement {
         const LINE_H: f32 = 20.0;
         let doc = self.doc.as_ref().expect("visor abierto");
@@ -5495,19 +5501,24 @@ impl CodeView {
             // «Mostrar todo». Se interpreta una vez por cambio del archivo.
             let diff = doc_diff(doc, lines);
             let name = file_name(&doc.path);
-            return body.child(
+            let scroll = self.scroll_for(format!("code-doc-diff-{}", doc.id));
+            return body.flex().flex_col().child(with_scrollbar(
                 div()
                     .id(("code-doc-diff", doc.id as usize))
+                    .track_scroll(&scroll)
                     .size_full()
                     .overflow_y_scroll()
                     .p(px(10.))
                     .child(gpui_m3::DiffView::from_diff(("code-doc-diff-view", doc.id as usize), diff).path(name).show_all_label(super::tools::show_all).fold_label(super::tools::folded).nav(true)),
-            );
+                ("code-doc-diff-bar", doc.id as usize),
+                scroll,
+            ));
         }
         let lines = doc.lines.clone();
         let syntax = super::highlight::doc_syntax(&doc.lines, &doc.path);
         let gutter = lines.len().max(1).to_string().len() as f32 * 8.0 + 24.0;
-        body.child(
+        let scroll = self.doc_scrolls.borrow_mut().entry(doc.id as usize).or_insert_with(gpui::UniformListScrollHandle::new).clone();
+        body.relative().child(
             gpui::uniform_list(("code-doc", doc.id as usize), lines.len(), move |range, _, cx| {
                 // Los colores del resaltado, solo de las filas a la vista.
                 let palette = gpui_m3::SyntaxPalette::of(cx);
@@ -5537,9 +5548,18 @@ impl CodeView {
                     })
                     .collect()
             })
+            .track_scroll(scroll.clone())
             .size_full(),
         )
+        .child(gpui_m3::Scrollbar::new(("code-doc-bar", doc.id as usize), scroll))
     }
+}
+
+/// `list`, que ya se desplaza con `scroll` (su `track_scroll`), con la barra de gpui-m3
+/// encima a la derecha. El envoltorio toma el lugar de la lista en la columna: crece y se
+/// encoge como ella.
+pub(super) fn with_scrollbar(list: impl IntoElement, id: impl Into<gpui::ElementId>, scroll: gpui::ScrollHandle) -> Div {
+    div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(list).child(gpui_m3::Scrollbar::new(id, scroll))
 }
 
 /// El color del ícono según el tipo de archivo (los de la referencia, que pinta el

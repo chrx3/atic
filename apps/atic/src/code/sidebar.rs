@@ -438,16 +438,16 @@ impl CodeView {
             .child(crate::glide::indicator_marked(self.side_glide(cx), crate::glide::Look { fill, radius: 15., edge: None }))
             .child(top)
             .child(nav)
-            .child(self.with_shelf_float(&self.side_floats.list, scroll, cx).flex_1().min_h(px(0.)))
-            .children(bottom.map(|shelves| self.with_shelf_float(&self.side_floats.dock, shelf_dock("side-shelves", shelves).track_scroll(self.side_floats.dock.scroll()), cx).flex_none()))
+            .child(self.with_shelf_float(&self.side_floats.list, "side-scroll-bar", scroll, cx).flex_1().min_h(px(0.)))
+            .children(bottom.map(|shelves| self.with_shelf_float(&self.side_floats.dock, "side-shelves-bar", shelf_dock("side-shelves", shelves).track_scroll(self.side_floats.dock.scroll()), cx).flex_none()))
             .child(div().p(px(8.)).child(self.side_profile(cx)))
             .child(resize)
             .into_any_element()
     }
 
     /// Una lista con scroll de la barra con, encima, la cabecera pegada de la repisa abierta
-    /// cuya cabecera quedó arriba, fuera de la vista. Un clic la pliega.
-    fn with_shelf_float(&self, float: &super::shelf_float::ShelfFloat, list: gpui::Stateful<Div>, cx: &mut Context<Self>) -> Div {
+    /// cuya cabecera quedó arriba, fuera de la vista. Un clic la pliega. Y su barra de scroll.
+    fn with_shelf_float(&self, float: &super::shelf_float::ShelfFloat, bar_id: &'static str, list: gpui::Stateful<Div>, cx: &mut Context<Self>) -> Div {
         let folding = float.clone();
         let on_fold = cx.listener(move |view, _: &ClickEvent, _, cx| {
             let Some((key, snoozed)) = folding.fold() else { return };
@@ -455,7 +455,14 @@ impl CodeView {
             set.remove(&key);
             cx.notify();
         });
-        div().relative().flex().flex_col().child(list).child(float.check()).children(float.bar(on_fold, cx))
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(list)
+            .child(float.check())
+            .children(float.bar(on_fold, cx))
+            .child(gpui_m3::Scrollbar::new(bar_id, float.scroll().clone()))
     }
 
     /// Las claves de las conversaciones que están en una vista dividida (la de ahora o una
@@ -2180,8 +2187,10 @@ impl CodeView {
         } else {
             None
         };
-        div()
+        let scroll = self.scroll_for("history");
+        let page = div()
             .id("history")
+            .track_scroll(&scroll)
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -2206,8 +2215,8 @@ impl CodeView {
                             el.child(div().p(px(16.)).text_center().text_color(muted).child(text))
                         }
                     }),
-            )
-            .into_any_element()
+            );
+        super::view::with_scrollbar(page, "history-bar", scroll).into_any_element()
     }
 
     fn history_row(&self, workspace: u64, info: SessionInfo, space: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

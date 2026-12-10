@@ -909,6 +909,11 @@ pub struct CodeView {
     /// Cuándo apareció cada tanda de herramientas plegable (`tools::tool_group`): una que se
     /// cierra en vivo se muestra abierta un instante y se pliega con resorte.
     group_folds: std::cell::RefCell<HashMap<String, std::time::Instant>>,
+    /// El scroll de cada lista con barra (`view::with_scrollbar`), por clave: la barra lo
+    /// lee y lo mueve, así que tiene que ser el mismo cuadro tras cuadro.
+    scrolls: std::cell::RefCell<HashMap<gpui::SharedString, gpui::ScrollHandle>>,
+    /// Lo mismo para el visor de archivos, que es una `uniform_list`, por archivo abierto.
+    doc_scrolls: std::cell::RefCell<HashMap<usize, gpui::UniformListScrollHandle>>,
     /// El mensaje recién copiado en Formal y Glass (su fila y una vuelta, para que «Copiado»
     /// se borre solo después del último clic).
     copied: Option<(usize, u64)>,
@@ -1799,6 +1804,8 @@ impl CodeView {
             expanded: HashSet::new(),
             queue_open: HashSet::new(),
             group_folds: Default::default(),
+            scrolls: Default::default(),
+            doc_scrolls: Default::default(),
             copied: None,
             widths: Cell::default(),
             perm_focus: Default::default(),

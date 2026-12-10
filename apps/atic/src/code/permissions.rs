@@ -862,7 +862,9 @@ impl CodeView {
         };
         // La vista previa del comando con tope de alto y scroll propio: un script largo no debe
         // mandar los botones fuera de la vista. Un comando corto se ve igual que siempre.
-        let preview = div().id(id("preview")).max_h(px(PREVIEW_MAX_HEIGHT)).overflow_y_scroll().child(super::view::tool_input(&tool));
+        let scroll = self.scroll_for(id("preview"));
+        let preview = div().id(id("preview")).track_scroll(&scroll).max_h(px(PREVIEW_MAX_HEIGHT)).overflow_y_scroll().child(super::view::tool_input(&tool));
+        let preview = div().relative().child(preview).child(gpui_m3::Scrollbar::new(id("preview-bar"), scroll));
         let mut body = vec![preview.into_any_element(), notes.into_any_element()];
         if first {
             body.push(self.perm_feedback.clone().into_any_element());
@@ -929,8 +931,10 @@ impl CodeView {
             cx.listener(move |view, _: &ClickEvent, _, cx| view.save_plan(plan.clone(), cx))
         };
         let id = |name: &str| SharedString::from(format!("plan-{name}-{request}"));
+        let scroll = self.scroll_for(id("body"));
         let body = div()
             .id(id("body"))
+            .track_scroll(&scroll)
             .max_h(px(380.))
             .overflow_y_scroll()
             .px(px(12.))
@@ -939,6 +943,7 @@ impl CodeView {
             .bg(t().editor)
             .text_color(t().text)
             .child(plan_md);
+        let body = div().relative().child(body).child(gpui_m3::Scrollbar::new(id("bar"), scroll));
         let actions = div()
             .flex()
             .flex_wrap()
