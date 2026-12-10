@@ -137,7 +137,9 @@ pub(super) fn clip_tip(text: &str) -> String {
         if i > 0 {
             out.push('\n');
         }
-        let room = MAX_CHARS - out.chars().count();
+        // Con una línea que llenó el tope justo, el salto de línea lo pasa:
+        // sin `saturating_sub` la resta se desbordaba y la pill se caía.
+        let room = MAX_CHARS.saturating_sub(out.chars().count());
         if line.chars().count() > room {
             out.extend(line.chars().take(room));
             cut = true;
@@ -869,6 +871,9 @@ mod tests {
         assert!(r.ends_with('\u{2026}'));
         let ocho = (0..8).map(|_| "a").collect::<Vec<_>>().join("\n");
         assert_eq!(clip_tip(&ocho), ocho);
+        // Una línea que llena el tope justo y otra después: antes la pill se caía.
+        let lleno = format!("{}\nsigue", "x".repeat(600));
+        assert!(clip_tip(&lleno).ends_with('\u{2026}'));
     }
 
     #[test]
