@@ -403,13 +403,20 @@ impl Render for SettingsView {
             && f32::from(window.viewport_size().width) >= SIDEBAR_MIN_W;
         let section = self.section;
 
+        // Un scroll por sección: al cambiar, la nueva empieza arriba (antes
+        // heredaba el desplazamiento de la anterior y saltaba al entrar).
+        let scroll = window
+            .use_keyed_state(SharedString::from(format!("settings-scroll-{}", section.id())), cx, |_, _| {
+                gpui::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
         let content = div()
-            // Un scroll por sección: al cambiar, la nueva empieza arriba (antes
-            // heredaba el desplazamiento de la anterior y saltaba al entrar).
             .id(SharedString::from(format!("settings-content-{}", section.id())))
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .px(px(GUTTER))
             .pt(px(if wide { 10. } else { 4. }))
             .pb(px(GUTTER))
@@ -451,6 +458,20 @@ impl Render for SettingsView {
                     .child(self.body(cx))
                     .map(|el| enter(el, self.entered, window, cx)),
             );
+        // La barra flota sobre el contenido: sin ella no se notaba que había
+        // más abajo.
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(content)
+            .child(gpui_m3::Scrollbar::new(
+                SharedString::from(format!("settings-scrollbar-{}", section.id())),
+                scroll,
+            ));
 
         let nav: Vec<_> = Section::ALL
             .iter()

@@ -243,20 +243,31 @@ impl CodeView {
             .child(div().pl(px(26.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).child(div().rounded_full().bg(scheme.surface_container_highest).child(self.settings_search.clone())))
             .child(div().h(px(1.)).mx(px(26.)).bg(scheme.outline_variant))
             .child(
+                // La barra flota sobre el contenido: sin ella no se notaba que
+                // había más abajo.
                 div()
-                    .id("settings-content")
-                    .track_scroll(&self.settings_scroll)
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .pl(px(26.))
-                    .pr(px(22.))
-                    .pt(px(14.))
-                    .pb(px(24.))
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
-                    .child(content),
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .track_scroll(&self.settings_scroll)
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .pl(px(26.))
+                            .pr(px(22.))
+                            .pt(px(14.))
+                            .pb(px(24.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.))
+                            .child(content),
+                    )
+                    .child(gpui_m3::Scrollbar::new("settings-scrollbar", self.settings_scroll.clone())),
             );
         Dialog::new("settings")
             .exit(progress)

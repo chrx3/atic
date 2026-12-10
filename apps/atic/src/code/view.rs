@@ -2952,8 +2952,11 @@ impl CodeView {
             let label = file_name(std::path::Path::new(&file));
             let open = cx.listener(move |view, _: &ClickEvent, _, cx| view.open_attached(&file, cx));
             row = row.child(
+                // Un nombre largo (los de WhatsApp) se salía de la burbuja: se corta
+                // con puntos suspensivos.
                 gpui_m3::Chip::new(SharedString::from(format!("attached-chip-{key}-{index}-{n}")), label)
                     .leading(svg().path("icons/file.svg").size(px(16.)).text_color(muted()))
+                    .max_w(px(320.))
                     .on_click(open),
             );
         }
