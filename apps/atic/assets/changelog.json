@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.7.15",
+      "date": "2026-12-10",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Atic Code muestra tus subagentes en un chip con un panel rápido para seguirlos",
+          "en": "Atic Code shows your subagents in a chip with a quick panel to follow them"
+        },
+        {
+          "kind": "new",
+          "es": "Puedes enlazar computadores en redes distintas con un código de invitación corto",
+          "en": "You can pair computers on different networks with a short invite code"
+        },
+        {
+          "kind": "improved",
+          "es": "Ajustes, los menús y la paleta muestran una barra de desplazamiento que puedes arrastrar",
+          "en": "Settings, menus and the palette show a scrollbar you can drag"
+        },
+        {
+          "kind": "improved",
+          "es": "Al posponer un chat se cierra y pasas a otro, como al marcarlo hecho",
+          "en": "Snoozing a chat closes it and moves you to another, like marking it done"
+        },
+        {
+          "kind": "fixed",
+          "es": "Seleccionar texto en tablas y en cursiva o negrita ya no se salta letras, y los bloques de código se desplazan hacia el lado",
+          "en": "Selecting text in tables and in italics or bold no longer skips letters, and code blocks scroll sideways"
+        },
+        {
+          "kind": "fixed",
+          "es": "La pill ya no se cierra con comandos largos en una herramienta, y el notch ya no se achica al arrastrar su borde",
+          "en": "The pill no longer closes on long tool commands, and the notch no longer shrinks when you drag its edge"
+        }
+      ]
+    },
+    {
       "version": "0.7.14",
       "date": "2026-12-07",
       "items": [
