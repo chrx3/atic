@@ -139,8 +139,9 @@ fn read(id: &str, rec: Option<&Recording>) -> Reading {
 
 impl Render for MeetingsNotch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text_scroll = window.use_keyed_state("meet-notch-text", cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
         if let Some(s) = crate::pill_look::content_scheme() {
-            return self.render_m3(s, window, cx).into_any_element();
+            return self.render_m3(s, text_scroll, window, cx).into_any_element();
         }
         let palette = crate::Palette::dark();
         let ink = Ink { text: palette.text, muted: palette.muted, faint: gpui::rgb(0x8f8f86).into() };
@@ -215,15 +216,21 @@ impl Render for MeetingsNotch {
                 )
                 .child(
                     div()
-                        .id("meet-notch-text")
-                        .h(px(READ_H))
-                        .px(px(SIDE))
-                        .overflow_y_scroll()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(ink.muted)
-                        .whitespace_normal()
-                        .child(SharedString::from(r.text.clone())),
+                        .relative()
+                        .child(
+                            div()
+                                .id("meet-notch-text")
+                                .track_scroll(&text_scroll)
+                                .h(px(READ_H))
+                                .px(px(SIDE))
+                                .overflow_y_scroll()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(ink.muted)
+                                .whitespace_normal()
+                                .child(SharedString::from(r.text.clone())),
+                        )
+                        .child(gpui_m3::Scrollbar::new("meet-notch-bar", text_scroll.clone()).mode(gpui_m3::ScrollbarMode::Transient)),
                 )
                 .into_any_element(),
             None => {
@@ -811,7 +818,7 @@ fn body_m3(studio: &Entity<Studio>, scheme: Scheme, open: super::pill::OpenMeeti
 }
 
 impl MeetingsNotch {
-    fn render_m3(&mut self, s: Scheme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_m3(&mut self, s: Scheme, text_scroll: gpui::ScrollHandle, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reading = self.reading.is_some();
 
         let band = div()
@@ -882,9 +889,10 @@ impl MeetingsNotch {
                             .child(chip_m3(r.kind, kind_tone, &s)),
                     )
                     .child(
-                        div().h(px(READ_H)).rounded(px(16.)).bg(s.surface_container_high).overflow_hidden().child(
+                        div().relative().h(px(READ_H)).rounded(px(16.)).bg(s.surface_container_high).overflow_hidden().child(
                             div()
                                 .id("meet-notch-text")
+                                .track_scroll(&text_scroll)
                                 .size_full()
                                 .p(px(12.))
                                 .overflow_y_scroll()
@@ -892,7 +900,7 @@ impl MeetingsNotch {
                                 .text_color(s.on_surface)
                                 .whitespace_normal()
                                 .child(SharedString::from(r.text.clone())),
-                        ),
+                        ).child(gpui_m3::Scrollbar::new("meet-notch-bar", text_scroll.clone()).mode(gpui_m3::ScrollbarMode::Transient)),
                     )
                     .into_any_element()
             }

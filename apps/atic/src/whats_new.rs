@@ -357,8 +357,10 @@ impl Render for WhatsNew {
                     .child(crate::i18n::tf("pill.whatsNew.installed", &[("version", &installed)])),
             );
 
+        let scroll = window.use_keyed_state("whats-new-scroll", cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
         let content = div()
             .id("whats-new-scroll")
+            .track_scroll(&scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -436,7 +438,16 @@ impl Render for WhatsNew {
             .font_family(crate::theme::font())
             .text_color(hsla(TEXT))
             .child(top)
-            .child(content)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(content)
+                    .child(gpui_m3::Scrollbar::new("whats-new-bar", scroll)),
+            )
             .child(footer)
             .child(crate::glass_pieces::commit(crate::theme::is_light()))
             .children(m3_scope)

@@ -367,7 +367,9 @@ fn remove_key<V: ConfigPane>(view: &mut V, kind: SecretKind, cx: &mut Context<V>
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let options_scroll = window.use_keyed_state("model-options-scroll", cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
+        let scroll = window.use_keyed_state("meetings-settings-scroll", cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
         let cfg = &self.cfg;
         let p = provider(&cfg.summary_backend);
 
@@ -609,6 +611,7 @@ impl Render for SettingsView {
             let current = cfg.summary_model.trim().to_string();
             let mut options = div()
                 .id("model-options")
+                .track_scroll(&options_scroll)
                 .max_h(px(264.))
                 .overflow_y_scroll()
                 .flex()
@@ -631,7 +634,7 @@ impl Render for SettingsView {
                 )));
             }
             summary = summary.child(
-                menu_list().child(options).child(
+                menu_list().child(div().relative().child(options).child(gpui_m3::Scrollbar::new("model-options-bar", options_scroll))).child(
                     div()
                         .flex()
                         .items_center()
@@ -706,12 +709,13 @@ impl Render for SettingsView {
                 }
             }));
         if self.embedded {
-            return root.child(sections);
+            return root.child(sections).into_any_element();
         }
 
-        root
+        let root = root
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .child(
                 div()
                     .w_full()
@@ -753,7 +757,8 @@ impl Render for SettingsView {
                             .child(t("pill.meetingsSettings.subtitle")),
                     )
                     .child(sections),
-            )
+            );
+        div().relative().size_full().child(root).child(gpui_m3::Scrollbar::new("meetings-settings-bar", scroll)).into_any_element()
     }
 }
 

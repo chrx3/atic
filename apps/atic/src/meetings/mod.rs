@@ -881,7 +881,8 @@ impl MeetingsView {
                             div().absolute().top(px(-cut)).left_0().right_0().bottom_0().child(column),
                         ),
                     )
-                    .children(sticky),
+                    .children(sticky)
+                    .child(gpui_m3::Scrollbar::new("meetings-list-bar", self.search.scroll.clone())),
             )
             .children(self.drop_veil(cx))
     }
@@ -1101,6 +1102,7 @@ impl MeetingsView {
                         })
                         .child(body),
                 )
+                .child(gpui_m3::Scrollbar::new("meeting-detail-bar", self.detail_scroll.clone()))
                 // La reunión que sale, encima y desvaneciéndose, donde estaba su scroll.
                 .children(ghost.map(|(opacity, ghost)| {
                     div()

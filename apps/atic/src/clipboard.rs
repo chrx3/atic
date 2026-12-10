@@ -1889,15 +1889,25 @@ impl Render for ClipboardPanel {
                 .flex_col()
                 .children(self.render_strip(cx))
                 .when(!self.rows.is_empty(), |el| {
+                    // En el notch, la barra aparece solo mientras te desplazas.
                     el.child(
-                        list(
-                            self.list.clone(),
-                            cx.processor(|panel, row: usize, _, cx| {
-                                panel.render_row(row, chrono::Local::now(), cx)
-                            }),
-                        )
-                        .w_full()
-                        .flex_1(),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                list(
+                                    self.list.clone(),
+                                    cx.processor(|panel, row: usize, _, cx| {
+                                        panel.render_row(row, chrono::Local::now(), cx)
+                                    }),
+                                )
+                                .w_full()
+                                .flex_1(),
+                            )
+                            .child(gpui_m3::Scrollbar::new("clipboard-bar", self.list.clone()).mode(gpui_m3::ScrollbarMode::Transient)),
                     )
                 })
                 .into_any_element()
