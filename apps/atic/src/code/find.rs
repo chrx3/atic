@@ -99,7 +99,7 @@ impl CodeView {
             self.find = Some(Find::new(key));
             self.find_field.update(cx, |field, cx| field.set_text("", cx));
         }
-        self.find_field.update(cx, |field, _| field.focus(window));
+        self.find_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 

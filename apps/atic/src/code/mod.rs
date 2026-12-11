@@ -1295,7 +1295,7 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<CodeView>>
         kind: gpui::WindowKind::Normal,
         ..Default::default()
     };
-    let handle = cx.open_window(options, |window, cx| {
+    let handle = cx.open_window_sync(options, |window, cx| {
         crate::kit::chrome::setup(window);
         cx.new(|cx| CodeView::new(window, cx))
     })?;
@@ -1632,7 +1632,7 @@ impl CodeView {
         let composer = new_composer("", cx);
         let t = style::t();
         let focus = cx.focus_handle();
-        composer.read(cx).focus_handle(cx).focus(window);
+        composer.read(cx).focus_handle(cx).focus(window, cx);
         let menu_filter = cx.new(|cx| gpui_m3::TextField::new(cx).compact().placeholder(crate::i18n::t("pill.code.mod.filterActions")).icon("search"));
         cx.subscribe_in(&menu_filter, window, |view: &mut Self, _, event: &gpui_m3::TextFieldEvent, window, cx| {
             match event {
@@ -3720,7 +3720,7 @@ impl CodeView {
     }
 
     fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.read(cx).focus_handle(cx).focus(window);
+        self.composer.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     pub(crate) fn select_chat(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {

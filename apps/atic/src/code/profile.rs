@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Corner, Entity, MouseButton, PathPromptOptions, Pixels, Point,
+    anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Anchor, Entity, MouseButton, PathPromptOptions, Pixels, Point,
     RenderImage, SharedString, Window,
 };
 use gpui_m3::{Avatar, Button, ButtonSize, Dialog, IconButton, ImageCropper, ImageCropperEvent, Kbd, Popover, ShapeName};
@@ -204,7 +204,7 @@ impl CodeView {
         let name = self.profile_name();
         self.profile_field.update(cx, |field, cx| field.set_text(name, cx));
         self.sync_name_supporting(cx);
-        self.profile_field.read(cx).focus(window);
+        self.profile_field.update(cx, |field, cx| field.focus(window, cx));
         self.profile_card = Some(at);
         cx.notify();
     }
@@ -243,7 +243,7 @@ impl CodeView {
             cx.notify();
         })
         .detach();
-        cropper.read(cx).focus(window);
+        cropper.update(cx, |field, cx| field.focus(window, cx));
         self.cropper = Some(cropper);
         cx.notify();
     }
@@ -372,7 +372,7 @@ impl CodeView {
         // El botón del lápiz dice qué foto cambia: la que hay o agregar una.
         let edit_tip: SharedString = if has_photo { tr("pill.code.profile.changePhoto") } else { tr("pill.code.profile.addPhoto") }.into();
         let mut card = Popover::new("profile-card")
-            .origin(Corner::BottomLeft)
+            .origin(Anchor::BottomLeft)
             .width(px(300.))
             .padding(px(18.))
             .radius(px(28.))
@@ -457,13 +457,13 @@ impl CodeView {
                     .child(
                         anchored()
                             .position(point(at.x - px(24.), at.y - px(22.)))
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .snap_to_window_with_margin(px(8.))
                             .child(
                                 div()
                                     .id("profile-card-wrap")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(shown.shrink(Corner::BottomLeft, card)),
+                                    .child(shown.shrink(Anchor::BottomLeft, card)),
                             ),
                     ),
             )

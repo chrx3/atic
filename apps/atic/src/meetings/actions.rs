@@ -559,10 +559,10 @@ impl MeetingsView {
         }
         if self.ops.menu.is_some() {
             if !handle.is_focused(window) {
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
         } else if handle.is_focused(window) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -830,7 +830,7 @@ impl MeetingsView {
             input.set_text(title, cx);
             input
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.ops.rename = Some((id, input));
         self.ops.menu = None;
         cx.notify();
@@ -840,7 +840,7 @@ impl MeetingsView {
         let Some((id, input)) = self.ops.rename.take() else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
         let Some(title) = pipeline::clean_title(input.read(cx).text()) else {
             return;
@@ -876,7 +876,7 @@ impl MeetingsView {
 
     fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ops.rename.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -1120,7 +1120,7 @@ impl MeetingsView {
                 area.set_text(&body, cx);
                 area
             });
-            window.focus(&area.focus_handle(cx));
+            window.focus(&area.focus_handle(cx), cx);
             view.ops.edit = Some(Edit { id, area, previous: summary });
             cx.notify();
         });
@@ -1130,7 +1130,7 @@ impl MeetingsView {
         let Some(edit) = self.ops.edit.take() else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let body = edit.area.read(cx).text().to_string();
         let unchanged = edit.previous.as_ref().is_some_and(|s| s.body.trim_end() == body.trim_end());
         let (Some(paths), Some(title)) = (
@@ -1166,7 +1166,7 @@ impl MeetingsView {
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ops.edit.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -1179,19 +1179,19 @@ impl MeetingsView {
         };
         if self.ops.mail.as_ref().is_some_and(|m| m.id == id) {
             self.ops.mail = None;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
             return;
         }
         let input = cx.new(|cx| TextInput::new(t("pill.meetings.actions.recipientsPlaceholder"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.ops.mail = Some(Mail { id, input, error: None, sending: false });
         cx.notify();
     }
 
     fn close_mail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ops.mail.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }

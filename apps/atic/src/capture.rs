@@ -1964,7 +1964,7 @@ impl CaptureView {
                             div().absolute().right(px(0.)).bottom(px(side + 12.)).child(
                                 gpui::deferred(
                                     gpui::anchored()
-                                        .anchor(gpui::Corner::BottomRight)
+                                        .anchor(gpui::Anchor::BottomRight)
                                         .snap_to_window_with_margin(px(8.))
                                         .child(menu),
                                 )
@@ -3326,7 +3326,7 @@ impl crate::Pill {
             overlay.set_passthrough(false);
             overlay.set_focusable(true);
         }
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         #[cfg(target_os = "macos")]
         if let Some(origin) = self.overlay.as_ref().and_then(|overlay| overlay.origin()) {
             self.mirrors = crate::spread::Mirrors::open(&view, origin, cx);

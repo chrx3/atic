@@ -18,11 +18,11 @@ mod sys {
     pub(in super::super) type Shown = gpui::SurfaceSource;
 
     pub(in super::super) fn key_of(frame: &Raw) -> Key {
-        gpui::SurfaceSource::from(frame.0.clone())
+        crate::platform::video_surface(&frame.0)
     }
 
     pub(in super::super) fn render(composer: &mut Composer, frame: &Raw, decor: &Decor) -> Result<Shown, String> {
-        composer.render(&frame.0, decor).map(gpui::SurfaceSource::from)
+        composer.render(&frame.0, decor).map(|buffer| crate::platform::video_surface(&buffer))
     }
 
     pub(in super::super) fn shown_el(shown: Shown) -> gpui::Surface {
@@ -30,7 +30,7 @@ mod sys {
     }
 
     pub(in super::super) fn raw_el(frame: &Raw) -> Option<gpui::Surface> {
-        Some(gpui::surface(frame.0.clone()))
+        Some(gpui::surface(crate::platform::video_surface(&frame.0)))
     }
 }
 

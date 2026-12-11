@@ -1080,7 +1080,7 @@ impl CodeView {
                         }
                         // El clic deja el foco en la fila: se pasa al campo para escribir de una.
                         if entry.other[q] {
-                            focus_field.read(cx).focus(window);
+                            focus_field.update(cx, |field, cx| field.focus(window, cx));
                         }
                         cx.notify();
                     }),

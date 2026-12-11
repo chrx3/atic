@@ -6,7 +6,7 @@
 use crate::i18n::{t, tf};
 use std::path::{Path, PathBuf};
 
-use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, Context, Corner, Div, Hsla, ScrollHandle, SharedString, Window};
+use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, Context, Anchor, Div, Hsla, ScrollHandle, SharedString, Window};
 use gpui_m3::{match_ranges, rank_mentions, Chip, Icon, Kbd, Menu, MenuItem, Scheme, SuggestionNav};
 
 use super::files::{self, Indexed};
@@ -531,7 +531,7 @@ impl CodeView {
         let mut menu = Menu::new("mention-list")
             .width(((bounds.size.width / px(1.)).min(460.) - 16.).max(280.))
             .max_h(px(320.))
-            .origin(Corner::BottomLeft)
+            .origin(Anchor::BottomLeft)
             .pin_to_anchor(true);
         // La fila resaltada se mantiene visible al moverse con ↑/↓: el scroll
         // la sigue (`mention_move` y el puntero piden `scroll_to_item`).
@@ -648,7 +648,7 @@ impl CodeView {
             deferred(
                 anchored()
                     .position(point(bounds.left() + px(8.), bounds.top() - px(8.)))
-                    .anchor(Corner::BottomLeft)
+                    .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(8.))
                     .child(shown.shrink(gpui_m3::PopDirection::Up, menu)),
             )

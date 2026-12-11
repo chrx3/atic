@@ -554,12 +554,14 @@ impl crate::Pill {
                     offset: point(px(0.), px(10.)),
                     blur_radius: px(28.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
                 BoxShadow {
                     color: gpui::black().opacity(0.35 * t),
                     offset: point(px(0.), px(2.)),
                     blur_radius: px(6.),
                     spread_radius: px(0.),
+                    inset: false,
                 },
             ]);
         let photo = div()

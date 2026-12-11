@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use atic_capture::Frame;
 use gpui::{
-    anchored, deferred, div, prelude::*, px, relative, AnyElement, App, ClickEvent, ClipboardItem, Context, Corner, Entity,
+    anchored, deferred, div, prelude::*, px, relative, AnyElement, App, ClickEvent, ClipboardItem, Context, Anchor, Entity,
     EventEmitter, Focusable, MouseButton, SharedString, Subscription, Window,
 };
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
@@ -571,7 +571,7 @@ impl TextExtract {
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.open_menu(side, cx)));
         let menu = open.then(|| {
             deferred(
-                anchored().anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .id(("text-lang-menu", side as usize))
                         .mt(px(4.))
@@ -593,7 +593,7 @@ impl TextExtract {
     }
 
     fn menu(&self, side: Side, _: &gpui_m3::Scheme, cx: &mut Context<Self>) -> gpui_m3::Menu {
-        let mut menu = gpui_m3::Menu::new(("text-lang-list", side as usize)).width(220.).max_h(px(320.)).origin(Corner::TopLeft).stagger(false);
+        let mut menu = gpui_m3::Menu::new(("text-lang-list", side as usize)).width(220.).max_h(px(320.)).origin(Anchor::TopLeft).stagger(false);
         let current = match side {
             Side::Source => self.from.as_deref(),
             Side::Target => Some(self.to.as_str()),

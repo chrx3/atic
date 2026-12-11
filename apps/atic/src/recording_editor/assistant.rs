@@ -890,7 +890,7 @@ pub(super) fn on_key(assistant: &Entity<Assistant>, event: &KeyDownEvent, window
     }
     match event.keystroke.key.as_str() {
         "enter" => assistant.update(cx, |view, cx| view.send(cx)),
-        "escape" => window.focus(editor_focus),
+        "escape" => window.focus(editor_focus, cx),
         _ => {}
     }
     true

@@ -36,7 +36,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Application, AssetSource, Bounds, Context, SharedString, Window,
+    div, point, prelude::*, px, size, App, AssetSource, Bounds, Context, SharedString, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 use serde_json::{json, Value};
@@ -439,7 +439,7 @@ fn window_check() -> ! {
     }
     // gpui puede terminar el proceso sin volver (sin Metal, por ejemplo).
     write_report(false, Some("ventana"));
-    Application::new().with_assets(crate::Assets).run(|cx: &mut App| {
+    gpui_platform::application().with_assets(crate::Assets).run(|cx: &mut App| {
         let started = Instant::now();
         let Some(display) = cx.primary_display() else {
             let status = if listed("PILL_SELFTEST_EXIGE", "ventana") { "falla" } else { "omitido" };
@@ -461,7 +461,7 @@ fn window_check() -> ! {
             ..Default::default()
         };
         let mut overlay_ok = false;
-        let opened = cx.open_window(options, |window, cx| {
+        let opened = cx.open_window_sync(options, |window, cx| {
             let overlay = crate::win::Overlay::attach(window);
             if let Some(overlay) = &overlay {
                 overlay.exclude_from_capture(true);

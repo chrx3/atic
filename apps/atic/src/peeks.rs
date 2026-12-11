@@ -995,10 +995,12 @@ fn page_marks(page: &crate::flip_board::PageGlance, (w, h): (f32, f32), text: Hs
                         )
                     })
                     .collect();
-                let options = lyon::tessellation::StrokeOptions::default()
-                    .with_line_width(1.3)
-                    .with_line_cap(lyon::tessellation::LineCap::Round)
-                    .with_line_join(lyon::tessellation::LineJoin::Round);
+                let options = gpui::StrokeOptions {
+        line_width: 1.3,
+        line_cap: gpui::LineCap::Round,
+        line_join: gpui::LineJoin::Round,
+        ..Default::default()
+    };
                 let mut builder = gpui::PathBuilder::stroke(px(1.3))
                     .with_style(gpui::PathStyle::Stroke(options));
                 builder.add_polygon(&screen, false);
@@ -1466,7 +1468,7 @@ impl Pill {
     /// Dos dedos de lado sobre el vistazo: pasa de página, una por gesto
     /// (la inercia que sigue no pasa otra). `true` si el gesto era para el
     /// carrusel: así no despliega Ahora suena. La rueda del mouse no cuenta.
-    pub(crate) fn peek_swipe(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn peek_swipe(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) -> bool {
         let gpui::ScrollDelta::Pixels(delta) = event.delta else {
             return false;
         };
@@ -4815,7 +4817,7 @@ impl Pill {
             .h(px(h))
             .relative()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(move |pill, event: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |pill, event: &gpui::ScrollEvent, _, cx| {
                 if pill.reel_wheel(kind, event) {
                     cx.stop_propagation();
                     cx.notify();
@@ -4934,7 +4936,7 @@ impl Pill {
     /// (no sigue al carrusel de vistazos ni al despliegue): la rueda del mouse
     /// siempre; el trackpad, si empezó sobre él y va de lado (uno vertical, o
     /// la inercia de uno que empezó afuera, sigue de largo).
-    fn reel_wheel(&mut self, kind: ReelKind, event: &gpui::ScrollWheelEvent) -> bool {
+    fn reel_wheel(&mut self, kind: ReelKind, event: &gpui::ScrollEvent) -> bool {
         let now = Instant::now();
         let (count, hero) = self.reel_count(kind);
         let max = reel_max(hero, count);
@@ -6232,7 +6234,7 @@ fn rgb_text(color: u32) -> String {
 /// Números tabulares (`tnum`): el tiempo, los porcentajes y los contadores no
 /// bailan de ancho al cambiar.
 pub(crate) fn tabular<E: gpui::Styled>(mut el: E) -> E {
-    el.text_style().get_or_insert_with(Default::default).font_features =
+    el.text_style().font_features =
         Some(gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
     el
 }

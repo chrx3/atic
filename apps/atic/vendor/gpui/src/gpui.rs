@@ -1,26 +1,42 @@
 #![doc = include_str!("../README.md")]
-#![deny(missing_docs)]
+#![warn(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
-#![allow(clippy::collapsible_else_if)] // False positives in platform specific code
-#![allow(unused_mut)] // False positives in platform specific code
+
+pub extern crate accesskit;
+pub extern crate http_client;
+#[cfg(any(test, feature = "test-support"))]
+pub extern crate proptest;
+/// Subsecond entry points for hot-patching callbacks outside GPUI's render boundaries.
+#[cfg(all(
+    feature = "hot-reload",
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "ios"
+    )
+))]
+pub extern crate subsecond;
 
 extern crate self as gpui;
+
+pub mod colors;
+pub mod prelude;
+pub mod profiler;
 
 #[macro_use]
 mod action;
 mod app;
-
 mod arena;
 mod asset_cache;
 mod assets;
 mod bounds_tree;
 mod color;
-/// The default colors used by GPUI.
-pub mod colors;
 mod element;
 mod elements;
 mod executor;
 mod geometry;
+mod gestures;
 mod global;
 mod input;
 mod inspector;
@@ -28,36 +44,121 @@ mod interactive;
 mod key_dispatch;
 mod keymap;
 mod path_builder;
+mod path_winding;
 mod platform;
-pub mod prelude;
+mod platform_scheduler;
 mod scene;
-mod shared_string;
 mod shared_uri;
+mod spring;
 mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
 mod tab_stop;
 mod taffy;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test;
 mod text_system;
 mod util;
 mod view;
 mod window;
 
-#[cfg(doc)]
-pub mod _ownership_and_data_flow;
+#[cfg(feature = "profiler")]
+mod debug_overlay;
+#[cfg(feature = "profiler")]
+pub use debug_overlay::*;
+
+#[cfg(gpui_hot_reload)]
+mod hot_reload;
+#[cfg(any(
+    test,
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    feature = "test-support",
+    feature = "bench-support"
+))]
+pub mod queue;
+
+#[cfg(any(test, feature = "bench-support"))]
+pub mod randomized_element_tree;
+
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+mod bench;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+mod seeds;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use seeds::calculate_seeds;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test;
+#[cfg(any(test, feature = "test-support"))]
+pub use test::*;
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]
 pub mod private {
     pub use anyhow;
+    #[cfg(feature = "bench-support")]
+    pub use criterion;
     pub use inventory;
+    pub use rand;
     pub use schemars;
     pub use serde;
     pub use serde_json;
 }
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
+
+pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
+pub use action::*;
+pub use anyhow::Result;
+pub use app::*;
+pub use asset_cache::*;
+pub use assets::*;
+pub use color::*;
+pub use element::*;
+pub use elements::*;
+pub use executor::*;
+pub use geometry::*;
+pub use gestures::*;
+pub use global::*;
+pub use gpui_macros::{
+    AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
+};
+pub use gpui_shared_string::*;
+pub use gpui_util::arc_cow::ArcCow;
+pub use input::*;
+pub use inspector::*;
+pub use interactive::*;
+pub use keymap::*;
+pub use path_builder::*;
+pub(crate) use path_winding::*;
+pub use platform::*;
+pub use profiler::*;
+pub use refineable::*;
+pub use scene::*;
+pub use shared_uri::*;
+pub use spring::*;
+pub use style::*;
+pub use styled::*;
+pub use subscription::*;
+pub use svg_renderer::*;
+pub use taffy::{AvailableSpace, LayoutId};
+pub use text_system::*;
+pub use util::{FutureExt, Timeout};
+pub use view::*;
+pub use window::*;
+
+#[cfg(not(target_family = "wasm"))]
+pub use pollster::block_on;
+
+pub(crate) use arena::*;
+pub(crate) use platform_scheduler::PlatformScheduler;
+pub(crate) use tab_stop::*;
+
+use std::{any::Any, future::Future};
+
+use key_dispatch::*;
 
 mod seal {
     /// A mechanism for restricting implementations of a trait to only those in GPUI.
@@ -65,71 +166,19 @@ mod seal {
     pub trait Sealed {}
 }
 
-pub use action::*;
-pub use anyhow::Result;
-pub use app::*;
-pub(crate) use arena::*;
-pub use asset_cache::*;
-pub use assets::*;
-pub use color::*;
-pub use ctor::ctor;
-pub use element::*;
-pub use elements::*;
-pub use executor::*;
-pub use geometry::*;
-pub use global::*;
-pub use gpui_macros::{AppContext, IntoElement, Render, VisualContext, register_action, test};
-pub use http_client;
-pub use input::*;
-pub use inspector::*;
-pub use interactive::*;
-use key_dispatch::*;
-pub use keymap::*;
-pub use path_builder::*;
-pub use platform::*;
-pub use refineable::*;
-pub use scene::*;
-pub use shared_string::*;
-pub use shared_uri::*;
-pub use smol::Timer;
-pub use style::*;
-pub use styled::*;
-pub use subscription::*;
-use svg_renderer::*;
-pub(crate) use tab_stop::*;
-pub use taffy::{AvailableSpace, LayoutId};
-#[cfg(any(test, feature = "test-support"))]
-pub use test::*;
-pub use text_system::*;
-#[cfg(any(test, feature = "test-support"))]
-pub use util::smol_timeout;
-pub use util::{FutureExt, Timeout, arc_cow::ArcCow};
-pub use view::*;
-pub use window::*;
-
-use std::{any::Any, borrow::BorrowMut, future::Future};
-use taffy::TaffyLayoutEngine;
-
 /// The context trait, allows the different contexts in GPUI to be used
 /// interchangeably for certain operations.
 pub trait AppContext {
-    /// The result type for this context, used for async contexts that
-    /// can't hold a direct reference to the application context.
-    type Result<T>;
-
     /// Create a new entity in the app context.
     #[expect(
         clippy::wrong_self_convention,
         reason = "`App::new` is an ubiquitous function for creating entities"
     )]
-    fn new<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Self::Result<Entity<T>>;
+    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T>;
 
     /// Reserve a slot for a entity to be inserted later.
     /// The returned [Reservation] allows you to obtain the [EntityId] for the future entity.
-    fn reserve_entity<T: 'static>(&mut self) -> Self::Result<Reservation<T>>;
+    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T>;
 
     /// Insert a new entity in the app context based on a [Reservation] previously obtained from [`reserve_entity`].
     ///
@@ -138,35 +187,43 @@ pub trait AppContext {
         &mut self,
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Self::Result<Entity<T>>;
+    ) -> Entity<T>;
 
     /// Update a entity in the app context.
+    #[track_caller]
     fn update_entity<T, R>(
         &mut self,
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> Self::Result<R>
+    ) -> R
     where
         T: 'static;
 
     /// Update a entity in the app context.
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> Self::Result<GpuiBorrow<'a, T>>
+    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
     where
         T: 'static;
 
     /// Read a entity from the app context.
-    fn read_entity<T, R>(
-        &self,
-        handle: &Entity<T>,
-        read: impl FnOnce(&T, &App) -> R,
-    ) -> Self::Result<R>
+    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
         T: 'static;
 
     /// Update a window for the given handle.
+    #[track_caller]
     fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T;
+
+    /// Run `f` against the entity's *current* window — the most recently
+    /// rendered window that referenced the entity. Returns `None` if the
+    /// entity has no current window or that window is unavailable. See
+    /// [`App::with_window`] for the underlying lookup.
+    fn with_window<R>(
+        &mut self,
+        entity_id: EntityId,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R>;
 
     /// Read a window off of the application context.
     fn read_window<T, R>(
@@ -183,7 +240,7 @@ pub trait AppContext {
         R: Send + 'static;
 
     /// Read a global from this app context
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> Self::Result<R>
+    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global;
 }
@@ -202,6 +259,9 @@ impl<T: 'static> Reservation<T> {
 /// This trait is used for the different visual contexts in GPUI that
 /// require a window to be present.
 pub trait VisualContext: AppContext {
+    /// The result type for window operations.
+    type Result<T>;
+
     /// Returns the handle of the window associated with this context.
     fn window_handle(&self) -> AnyWindowHandle;
 
@@ -253,7 +313,7 @@ pub trait BorrowAppContext {
 
 impl<C> BorrowAppContext for C
 where
-    C: BorrowMut<App>,
+    C: std::borrow::BorrowMut<App>,
 {
     fn set_global<G: Global>(&mut self, global: G) {
         self.borrow_mut().set_global(global)
@@ -276,24 +336,6 @@ where
     {
         self.borrow_mut().default_global::<G>();
         self.update_global(f)
-    }
-}
-
-/// A flatten equivalent for anyhow `Result`s.
-pub trait Flatten<T> {
-    /// Convert this type into a simple `Result<T>`.
-    fn flatten(self) -> Result<T>;
-}
-
-impl<T> Flatten<T> for Result<Result<T>> {
-    fn flatten(self) -> Result<T> {
-        self?
-    }
-}
-
-impl<T> Flatten<T> for Result<T> {
-    fn flatten(self) -> Result<T> {
-        self
     }
 }
 

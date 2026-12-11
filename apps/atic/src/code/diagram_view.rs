@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, hsla, img, px, ClickEvent, Context, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Point, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::view::icon_button;
@@ -280,7 +280,7 @@ impl CodeView {
                         }
                     }),
                 )
-                .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, window, cx| {
+                .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
                     let dy = f32::from(event.delta.pixel_delta(px(40.)).y);
                     if dy.abs() < 0.5 {
                         return;

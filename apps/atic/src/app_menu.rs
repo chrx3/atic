@@ -88,9 +88,7 @@ mod mac {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                 if crate::i18n::english() != english {
                     english = crate::i18n::english();
-                    if cx.update(set_menus).is_err() {
-                        break;
-                    }
+                    cx.update(set_menus);
                 }
             }
         })
@@ -101,6 +99,7 @@ mod mac {
         cx.set_menus(vec![
             Menu {
                 name: "Atic".into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action(t("pill.appMenu.settings"), OpenSettings),
                     MenuItem::separator(),
@@ -115,6 +114,7 @@ mod mac {
             },
             Menu {
                 name: t("pill.appMenu.edit").into(),
+                disabled: false,
                 items: vec![
                     MenuItem::os_action(t("pill.appMenu.undo"), Undo, OsAction::Undo),
                     MenuItem::os_action(t("pill.appMenu.redo"), Redo, OsAction::Redo),
@@ -127,6 +127,7 @@ mod mac {
             },
             Menu {
                 name: t("pill.appMenu.go").into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action(t("tray.consoles"), OpenCode),
                     MenuItem::action(t("pill.tray.meetings"), OpenMeetings),
@@ -134,6 +135,7 @@ mod mac {
             },
             Menu {
                 name: t("pill.appMenu.window").into(),
+                disabled: false,
                 items: vec![
                     MenuItem::action(t("pill.appMenu.minimize"), Minimize),
                     MenuItem::action(t("pill.appMenu.zoom"), Zoom),

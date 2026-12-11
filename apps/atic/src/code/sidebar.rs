@@ -8,7 +8,7 @@
 
 use crate::i18n::tf;
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Corner, Corners, Div, ElementId, FontWeight, KeyDownEvent,
+    anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Anchor, Corners, Div, ElementId, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
 };
 use gpui_m3::interaction::{focus_ring, focusable, keyboard_focus, use_focus};
@@ -76,8 +76,8 @@ fn arrow_keys(event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::App) {
         return;
     }
     match event.keystroke.key.as_str() {
-        "up" => window.focus_prev(),
-        "down" => window.focus_next(),
+        "up" => window.focus_prev(cx),
+        "down" => window.focus_next(cx),
         _ => return,
     }
     cx.stop_propagation();
@@ -133,7 +133,7 @@ pub(super) fn ago(time: f64) -> String {
 /// El aro del destino de soltar: una pista que no depende solo del color de fondo. Es una sombra
 /// sin desenfoque, así que no mueve nada al aparecer.
 fn drop_ring() -> Vec<gpui::BoxShadow> {
-    vec![gpui::BoxShadow { color: t().accent, offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.5) }]
+    vec![gpui::BoxShadow { color: t().accent, offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.5), inset: false }]
 }
 
 fn section(label: &'static str, action: impl IntoElement) -> Div {
@@ -658,7 +658,7 @@ impl CodeView {
             .shadow(super::view::float_shadow())
             .truncate()
             .child(name);
-        Some(deferred(anchored().position(point(at.x + px(14.), at.y + px(10.))).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(chip)).with_priority(3).into_any_element())
+        Some(deferred(anchored().position(point(at.x + px(14.), at.y + px(10.))).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(chip)).with_priority(3).into_any_element())
     }
 
     /// Una carpeta se soltó en otro lugar de la lista de carpetas: se guarda el orden.
@@ -869,7 +869,7 @@ impl CodeView {
         self.renaming_group = Some(id);
         self.space_rename_had_focus = false;
         self.space_rename_field.update(cx, |field, cx| field.set_text(name, cx));
-        self.space_rename_field.read(cx).focus(window);
+        self.space_rename_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -2607,7 +2607,7 @@ impl CodeView {
             }
         }
         let menu = gpui_m3::Menu::new("session-menu")
-            .origin(Corner::TopLeft)
+            .origin(Anchor::TopLeft)
             .width(230.)
             .item(MenuItem::new("session-open", crate::i18n::t("pill.code.sidebar.open")).icon("chevron-right").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 view.session_menu = None;
@@ -2657,11 +2657,11 @@ impl CodeView {
                         )
                     })
                     .child(
-                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(point(at.x, at.y)).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .id("session-menu-card")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(shown.shrink(Corner::TopLeft, menu)),
+                                .child(shown.shrink(Anchor::TopLeft, menu)),
                         ),
                     ),
             )
@@ -2677,7 +2677,7 @@ impl CodeView {
         let leaving = shown.leaving;
         let favorite = self.configs.favorites.contains(&id);
         let mut menu = gpui_m3::Menu::new("space-menu")
-            .origin(Corner::TopLeft)
+            .origin(Anchor::TopLeft)
             .width(220.)
             .item(MenuItem::new("space-rename", crate::i18n::t("pill.code.sidebar.rename")).icon("pen").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 view.space_menu = None;
@@ -2749,11 +2749,11 @@ impl CodeView {
                         )
                     })
                     .child(
-                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(point(at.x, at.y)).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .id("space-menu-card")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(shown.shrink(Corner::TopLeft, menu)),
+                                .child(shown.shrink(Anchor::TopLeft, menu)),
                         ),
                     ),
             )
@@ -2768,7 +2768,7 @@ impl CodeView {
         let (id, at) = shown.value;
         let leaving = shown.leaving;
         let menu = gpui_m3::Menu::new("group-menu")
-            .origin(Corner::TopLeft)
+            .origin(Anchor::TopLeft)
             .width(220.)
             .item(MenuItem::new("group-rename", crate::i18n::t("pill.code.sidebar.rename")).icon("pen").on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 view.group_menu = None;
@@ -2799,11 +2799,11 @@ impl CodeView {
                         )
                     })
                     .child(
-                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(point(at.x, at.y)).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .id("group-menu-card")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(shown.shrink(Corner::TopLeft, menu)),
+                                .child(shown.shrink(Anchor::TopLeft, menu)),
                         ),
                     ),
             )
@@ -2820,7 +2820,7 @@ impl CodeView {
         self.renaming_space = Some(id);
         self.space_rename_had_focus = false;
         self.space_rename_field.update(cx, |field, cx| field.set_text(name, cx));
-        self.space_rename_field.read(cx).focus(window);
+        self.space_rename_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -2871,7 +2871,7 @@ impl CodeView {
         self.new_space = Some(Vec::new());
         self.editing_space = None;
         self.space_name_field.update(cx, |field, cx| field.set_text("", cx));
-        self.space_name_field.read(cx).focus(window);
+        self.space_name_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
         // Lo que hay en VS Code y Cursor se busca aparte: lee varios archivos.
         cx.spawn(async move |this, cx| {
@@ -2889,7 +2889,7 @@ impl CodeView {
         self.new_space = Some(imported.folders);
         self.editing_space = None;
         self.space_name_field.update(cx, |field, cx| field.set_text(&imported.name, cx));
-        self.space_name_field.read(cx).focus(window);
+        self.space_name_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -2902,7 +2902,7 @@ impl CodeView {
         self.new_space = Some(folders);
         self.editing_space = Some(id);
         self.space_name_field.update(cx, |field, cx| field.set_text(&name, cx));
-        self.space_name_field.read(cx).focus(window);
+        self.space_name_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -3135,7 +3135,7 @@ impl CodeView {
         let t = t();
         let content = if super::view::expressive() { self.appearance_tab(cx) } else { self.appearance_tab_flat(cx) };
         let card = gpui_m3::Popover::new("style-menu")
-            .origin(Corner::BottomLeft)
+            .origin(Anchor::BottomLeft)
             .width(px(500.))
             .padding(px(18.))
             .radius(px(28.))
@@ -3170,13 +3170,13 @@ impl CodeView {
                     .child(
                         anchored()
                             .position(point(at.x - px(16.), at.y + px(18.)))
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .snap_to_window_with_margin(px(8.))
                             .child(
                                 div()
                                     .id("style-menu-wrap")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(shown.shrink(Corner::BottomLeft, card)),
+                                    .child(shown.shrink(Anchor::BottomLeft, card)),
                             ),
                     ),
             )
@@ -3191,7 +3191,7 @@ impl CodeView {
         self.rename_in_header = false;
         self.rename_had_focus = false;
         self.rename_field.update(cx, |field, cx| field.set_text(title, cx));
-        self.rename_field.read(cx).focus(window);
+        self.rename_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 

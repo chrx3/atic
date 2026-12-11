@@ -404,15 +404,15 @@ impl MeetingsView {
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = &self.search.input {
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
         }
     }
 
     /// Si se estaba escribiendo en el buscador, el foco vuelve a la lista
     /// (sin borrar lo buscado): así Espacio vuelve a ser ▶.
-    pub(super) fn leave_search(&self, window: &mut Window, cx: &App) {
+    pub(super) fn leave_search(&self, window: &mut Window, cx: &mut App) {
         if self.search.input.as_ref().is_some_and(|i| i.focus_handle(cx).is_focused(window)) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -442,9 +442,9 @@ impl MeetingsView {
             .key_context(SEARCH_CONTEXT)
             .on_action(cx.listener(|v, _: &ClearSearch, window, cx| {
                 v.clear_search_text(cx);
-                window.focus(&v.focus);
+                window.focus(&v.focus, cx);
             }))
-            .on_action(cx.listener(|v, _: &LeaveSearch, window, _| window.focus(&v.focus)))
+            .on_action(cx.listener(|v, _: &LeaveSearch, window, cx| window.focus(&v.focus, cx)))
             .flex_1()
             .min_w_0()
             .h(px(if expressive.is_some() { 48. } else { FIELD_H }))
@@ -501,7 +501,7 @@ impl MeetingsView {
                     t("pill.meetings.search.clear"),
                     cx.listener(|v, _: &ClickEvent, window, cx| {
                         v.clear_search_text(cx);
-                        window.focus(&v.focus);
+                        window.focus(&v.focus, cx);
                     }),
                 ))
             });
@@ -570,7 +570,7 @@ impl MeetingsView {
                         .size(gpui_m3::ButtonSize::Small)
                         .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
                             v.clear_search_text(cx);
-                            window.focus(&v.focus);
+                            window.focus(&v.focus, cx);
                         })),
                 ),
             )

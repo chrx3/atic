@@ -15,7 +15,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, div, fill, img, point, prelude::*, px, size, svg, App, Bounds, ClickEvent, Context, Div, Hsla, ObjectFit, RenderImage, ScrollWheelEvent, SharedString, Stateful, Window};
+use gpui::{canvas, div, fill, img, point, prelude::*, px, size, svg, App, Bounds, ClickEvent, Context, Div, Hsla, ObjectFit, RenderImage, ScrollEvent, SharedString, Stateful, Window};
 
 use super::palette::{Ed, T_SMALL};
 use super::{Grab, Item, RecordingEditor, LEVELS_PER_SEC};
@@ -905,7 +905,7 @@ impl RecordingEditor {
 
     /// La rueda sobre la línea de tiempo: con ⌘ o Ctrl hace zoom alrededor del puntero;
     /// si no, desplaza (el gesto horizontal, Shift o la rueda vertical sola).
-    pub(super) fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    pub(super) fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(bounds) = self.lanes.get() else { return };
         let width = f32::from(bounds.size.width);
         let delta = event.delta.pixel_delta(px(WHEEL_LINE));

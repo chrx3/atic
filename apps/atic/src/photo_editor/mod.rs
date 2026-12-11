@@ -959,7 +959,7 @@ impl Render for StylePanel {
             .cursor(CursorStyle::Arrow)
             // Lo que pasa en el panel no dibuja en la Pizarra ni la mueve.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(header);
         match (self.mode, self.text.clone()) {
             (Mode::Text, Some(text)) => panel.child(div().flex_1().min_h_0().flex().flex_col().px(px(GUTTER - 4.0)).pb(px(GUTTER - 4.0)).child(text)),

@@ -1054,11 +1054,13 @@ fn stroke_arc(
             gpui::point(px(cx + r * a.cos()), px(cy + r * a.sin()))
         })
         .collect();
-    let cap = if caps { lyon::tessellation::LineCap::Round } else { lyon::tessellation::LineCap::Butt };
-    let options = lyon::tessellation::StrokeOptions::default()
-        .with_line_width(width)
-        .with_line_cap(cap)
-        .with_line_join(lyon::tessellation::LineJoin::Round);
+    let cap = if caps { gpui::LineCap::Round } else { gpui::LineCap::Butt };
+    let options = gpui::StrokeOptions {
+        line_width: width,
+        line_cap: cap,
+        line_join: gpui::LineJoin::Round,
+        ..Default::default()
+    };
     let mut builder = gpui::PathBuilder::stroke(px(width)).with_style(gpui::PathStyle::Stroke(options));
     builder.add_polygon(&points, false);
     if let Ok(path) = builder.build() {

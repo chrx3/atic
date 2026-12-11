@@ -6,7 +6,7 @@
 
 use crate::i18n::tf;
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, svg, AnyElement, ClickEvent, Context, Corner, Div, FontWeight,
+    anchored, deferred, div, point, prelude::*, px, svg, AnyElement, ClickEvent, Context, Anchor, Div, FontWeight,
     MouseButton, SharedString, Stateful,
 };
 use serde_json::json;
@@ -169,7 +169,7 @@ impl CodeView {
             (Menu::Model, Some(bounds)) if expressive => {
                 let arriba = f32::from(bounds.top());
                 lista_h = (arriba - FIXED_H).clamp(MIN_LIST_H, MENU_MAX_H);
-                (point(at.x + px(6.), bounds.top() - px(8.)), Corner::BottomLeft, false)
+                (point(at.x + px(6.), bounds.top() - px(8.)), Anchor::BottomLeft, false)
             }
             (Menu::Model | Menu::Actions, Some(bounds)) => {
                 let alto = f32::from(window.viewport_size().height);
@@ -180,14 +180,14 @@ impl CodeView {
                 let espacio = if hacia_abajo { abajo } else { arriba };
                 lista_h = (espacio - FIXED_H).clamp(MIN_LIST_H, MENU_MAX_H);
                 if hacia_abajo {
-                    (point(bounds.left(), bounds.bottom() + px(8.)), Corner::TopLeft, true)
+                    (point(bounds.left(), bounds.bottom() + px(8.)), Anchor::TopLeft, true)
                 } else {
-                    (point(bounds.left(), bounds.top() - px(8.)), Corner::BottomLeft, false)
+                    (point(bounds.left(), bounds.top() - px(8.)), Anchor::BottomLeft, false)
                 }
             }
-            (Menu::Project, _) => (point(at.x - px(20.), at.y + px(22.)), Corner::TopLeft, true),
+            (Menu::Project, _) => (point(at.x - px(20.), at.y + px(22.)), Anchor::TopLeft, true),
             // El panel «Subagentes» abre sobre su chip, a la izquierda.
-            _ => (point(at.x - px(18.), at.y - px(22.)), Corner::BottomLeft, false),
+            _ => (point(at.x - px(18.), at.y - px(22.)), Anchor::BottomLeft, false),
         };
         let content = match (menu, expressive) {
             // Formal y Glass tienen el mismo menú de acciones que Expressive, con sus
@@ -673,7 +673,7 @@ impl CodeView {
     fn project_menu_m3(&self, cx: &mut Context<Self>) -> AnyElement {
         let query = self.project_filter.read(cx).text().trim().to_string();
         let rows = self.project_rows(&query);
-        let mut menu = gpui_m3::Menu::new("menu-project").width(320.).max_h(px(MENU_MAX_H)).origin(Corner::TopLeft).pin_to_anchor(true);
+        let mut menu = gpui_m3::Menu::new("menu-project").width(320.).max_h(px(MENU_MAX_H)).origin(Anchor::TopLeft).pin_to_anchor(true);
         // El buscador va fijo arriba: solo la lista se desplaza.
         let search = div()
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| view.project_filter_key(event, cx)))
@@ -911,7 +911,7 @@ impl CodeView {
         use gpui_m3::MenuItem;
         let scheme = *gpui_m3::Theme::of(cx);
         let risky = "bypassPermissions";
-        let mut menu = gpui_m3::Menu::new("menu-mode").width(MENU_W).origin(Corner::BottomLeft).pin_to_anchor(true);
+        let mut menu = gpui_m3::Menu::new("menu-mode").width(MENU_W).origin(Anchor::BottomLeft).pin_to_anchor(true);
         if self.current_agent().is_some() {
             // Un agente ACP: sus modos, en el orden del agente.
             let mut entries = Vec::new();

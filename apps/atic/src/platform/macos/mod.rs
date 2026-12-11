@@ -45,6 +45,17 @@ pub mod popup_menu;
 pub mod segmented;
 pub mod window_list;
 
+/// Un cuadro de video (`CVPixelBuffer` de `core-video`, como lo entrega `atic-capture`)
+/// para `gpui::surface`, que en GPUI 0.3 recibe el de objc2. Es el mismo objeto: solo
+/// se retiene una vez más, sin copiar el cuadro.
+pub fn video_surface<T: core_foundation::base::TCFType>(buffer: &T) -> gpui::SurfaceSource {
+    let pointer = buffer.as_CFTypeRef() as *mut objc2_core_video::CVPixelBuffer;
+    let pointer = std::ptr::NonNull::new(pointer).expect("CVPixelBuffer nulo");
+    // SAFETY: `buffer` es un CVPixelBuffer vivo; `retain` suma la referencia que
+    // suelta el `CFRetained`.
+    gpui::SurfaceSource::from(unsafe { objc2_core_foundation::CFRetained::retain(pointer) })
+}
+
 /// El nombre de una app por su pid (el de `NSRunningApplication`) o, si no
 /// tiene, por su identificador de paquete.
 pub fn running_name(pid: i32, bundle: Option<&str>) -> String {

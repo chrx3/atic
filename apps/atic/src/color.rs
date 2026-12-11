@@ -422,7 +422,7 @@ impl ColorView {
 
     fn toggle_rose(&mut self, _: &ToggleRose, window: &mut Window, cx: &mut Context<Self>) {
         if self.rose.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         } else {
             self.open_rose(self.under_cursor().unwrap_or(0xE5484D), window, cx);
         }
@@ -980,7 +980,7 @@ impl crate::spread::Spread for ColorView {
                         if let Some(color) = view.under_cursor() {
                             view.set_rose_color(color, cx);
                         }
-                        window.focus(&view.focus);
+                        window.focus(&view.focus, cx);
                     } else {
                         // Leído en el punto del clic, no lo último que llegó.
                         view.cursor = shifted(event.position, shift);
@@ -1065,7 +1065,7 @@ impl crate::Pill {
             overlay.set_passthrough(false);
             overlay.set_focusable(true);
         }
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         // En macOS la ventana no pasa a las otras pantallas: espejos ahí.
         #[cfg(target_os = "macos")]
         {

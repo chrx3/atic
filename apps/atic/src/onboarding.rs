@@ -1263,7 +1263,7 @@ fn open_at(only: Option<Step>, cx: &mut App) {
         kind: WindowKind::Normal,
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| Onboarding::new(path, only, window, cx))
     });
@@ -1581,7 +1581,7 @@ impl Onboarding {
         }
         self.recording = Some(index);
         crate::platform::hotkeys::set_paused(true);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1640,7 +1640,7 @@ impl Onboarding {
             TOUR.store(0, Ordering::Relaxed);
             self.tour_started = false;
             // Para que Esc llegue y salte el tour.
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -1649,7 +1649,7 @@ impl Onboarding {
     fn start_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         TOUR.store(0, Ordering::Relaxed);
         self.tour_started = true;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 

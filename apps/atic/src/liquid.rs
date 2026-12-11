@@ -21,13 +21,13 @@ pub struct Silhouette {
 
 impl Silhouette {
     pub fn new() -> Self {
-        let style = PathStyle::Fill(FillOptions::default().with_fill_rule(FillRule::NonZero));
+        let style = PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero });
         Self {
             builder: PathBuilder::fill().with_style(style),
         }
     }
 
-    pub fn build(self) -> Option<Path<Pixels>> {
+    pub fn build(self) -> Option<Path> {
         self.builder.build().ok()
     }
 
@@ -243,7 +243,7 @@ fn signed_area(points: &[(f32, f32)]) -> f32 {
 }
 
 /// Elipse rellena suelta, para los ojos de la marca.
-pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path<Pixels>> {
+pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
     if rx <= 0.05 || ry <= 0.05 {
         return None;
     }

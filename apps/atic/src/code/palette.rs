@@ -199,7 +199,7 @@ impl CodeView {
             palette.set_commands(list, cx);
             palette.reset(cx);
         });
-        self.palette.read(cx).focus(window, cx);
+        self.palette.update(cx, |palette, cx| palette.focus(window, cx));
         self.palette_open = true;
         cx.notify();
     }

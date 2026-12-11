@@ -16,7 +16,7 @@ use atic_core::Recording;
 use chrono::Local;
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, svg, Animation, AnimationExt, AnyElement,
-    ClickEvent, Context, Corner, ElementId, SharedString,
+    ClickEvent, Context, Anchor, ElementId, SharedString,
 };
 
 use super::data::Source;
@@ -491,7 +491,7 @@ impl MeetingsView {
             .child(
                 deferred(
                     anchored()
-                        .anchor(Corner::TopLeft)
+                        .anchor(Anchor::TopLeft)
                         .offset(point(px(PEEK_GAP), px(-4.)))
                         .snap_to_window_with_margin(px(16.))
                         .child(card),

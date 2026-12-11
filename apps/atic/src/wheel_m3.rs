@@ -524,7 +524,7 @@ impl WheelPaint {
         for item in &self.items {
             let bounds = square(item.center, item.side);
             let corners = Corners::all(px(item.side / 2.0));
-            window.paint_shadows(bounds, corners.clone(), &item.shadow);
+            window.paint_drop_shadows(bounds, corners.clone(), &item.shadow);
             window.paint_quad(gpui::fill(bounds, item.color).corner_radii(corners.clone()));
             if item.layer.a > 0.003 {
                 window.paint_quad(gpui::fill(bounds, item.layer).corner_radii(corners));
@@ -534,7 +534,7 @@ impl WheelPaint {
         if core.color.a <= 0.01 {
             return;
         }
-        window.paint_shadows(square(core.center, core.side), Corners::all(px(core.radius)), &core.shadow);
+        window.paint_drop_shadows(square(core.center, core.side), Corners::all(px(core.radius)), &core.shadow);
         let points: Vec<_> = core
             .points
             .iter()

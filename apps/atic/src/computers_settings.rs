@@ -537,7 +537,7 @@ impl Render for ComputersPane {
         // Cuando el otro muestra su código, el campo toma el foco (una vez).
         let asking = status.pairing.as_ref().is_some_and(|(_, asking)| *asking);
         if asking && !self.asked {
-            self.code.read(cx).focus_handle(cx).focus(window);
+            self.code.read(cx).focus_handle(cx).focus(window, cx);
         }
         self.asked = asking;
 

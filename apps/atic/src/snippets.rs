@@ -637,15 +637,15 @@ impl SnippetsPanel {
         match tab {
             Tab::Bloc => {
                 self.load_pad_into_area(cx);
-                window.focus(&self.area.focus_handle(cx));
+                window.focus(&self.area.focus_handle(cx), cx);
             }
             Tab::Tareas => {
                 self.tasks = crate::tasks::Tasks::load();
-                window.focus(&self.new_task.focus_handle(cx));
+                window.focus(&self.new_task.focus_handle(cx), cx);
             }
             _ => {
                 self.reload(cx);
-                window.focus(&self.search.focus_handle(cx));
+                window.focus(&self.search.focus_handle(cx), cx);
             }
         }
         cx.notify();
@@ -1125,7 +1125,7 @@ impl SnippetsPanel {
             .border_1()
             .border_color(edge)
             .cursor_text()
-            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| window.focus(&panel.new_task.focus_handle(cx))))
+            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| window.focus(&panel.new_task.focus_handle(cx), cx)))
             .child(svg().path(crate::icons::themed("icons/plus.svg")).size(px(14.)).flex_none().text_color(muted))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).child(self.new_task.clone()))
             .child(

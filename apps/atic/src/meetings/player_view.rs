@@ -17,7 +17,7 @@ use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, size, svg, Animation, AnimationExt, App,
     Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase, ElementId, Font, FontWeight, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollWheelEvent, SharedString, TextRun, Window,
+    ScrollEvent, SharedString, TextRun, Window,
 };
 
 use super::player::{self, Files, Player, Track};
@@ -468,7 +468,7 @@ impl MeetingsView {
         }
         // Que quede a un tercio desde arriba.
         let target = (offset.y - (block.top() - view.top() - view.size.height / 3.0))
-            .clamp(-max.height, px(0.));
+            .clamp(-max.y, px(0.));
         let step = (target - offset.y) * 0.3;
         let y = if step.abs() < px(1.) { target } else { offset.y + step };
         if y == offset.y {
@@ -507,8 +507,8 @@ impl MeetingsView {
     }
 
     /// Para el área con scroll del detalle: la rueda suelta el seguimiento.
-    pub(super) fn player_wheel(&self, cx: &mut Context<Self>) -> Box<dyn Fn(&ScrollWheelEvent, &mut Window, &mut App)> {
-        Box::new(cx.listener(|v, _: &ScrollWheelEvent, _, _| v.player.wheel_at = Some(Instant::now())))
+    pub(super) fn player_wheel(&self, cx: &mut Context<Self>) -> Box<dyn Fn(&ScrollEvent, &mut Window, &mut App)> {
+        Box::new(cx.listener(|v, _: &ScrollEvent, _, _| v.player.wheel_at = Some(Instant::now())))
     }
 
     // --- Transcripción --------------------------------------------------------------
@@ -1267,9 +1267,9 @@ fn paint_globe(globe: &Globe, x: Pixels, wave: Bounds<Pixels>, bar: Option<Bound
             .corner_radii(px(if said.is_some() { 12. } else { 10. })),
     );
     let text_at = point(origin.x + px(PAD_X), origin.y + px(PAD_Y));
-    let _ = time_line.paint(text_at, px(LINE_H), window, cx);
+    let _ = time_line.paint(text_at, px(LINE_H), gpui::TextAlign::Left, None, window, cx);
     if let Some(said) = said {
-        let _ = said.paint(point(text_at.x, text_at.y + px(LINE_H)), px(LINE_H), window, cx);
+        let _ = said.paint(point(text_at.x, text_at.y + px(LINE_H)), px(LINE_H), gpui::TextAlign::Left, None, window, cx);
     }
 }
 

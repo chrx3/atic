@@ -1955,7 +1955,7 @@ impl Render for LauncherPanel {
                                 range.map(|row| panel.render_emoji_row(row, cx)).collect::<Vec<_>>()
                             }),
                         )
-                        .track_scroll(self.emoji_scroll.clone())
+                        .track_scroll(&self.emoji_scroll)
                         .w_full()
                         .flex_1(),
                     )
@@ -2010,7 +2010,7 @@ impl Render for LauncherPanel {
                             range.map(|i| panel.render_row(i, cx)).collect::<Vec<_>>()
                         }),
                     )
-                    .track_scroll(self.scroll.clone())
+                    .track_scroll(&self.scroll)
                     .w_full()
                     .flex_1(),
                 )

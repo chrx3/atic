@@ -25,8 +25,8 @@ const PROVIDER_COL_W: f32 = 220.;
 
 /// La esquina del menú junto a la caja de texto, desde la que crece al abrirse: abajo a la
 /// izquierda si abre hacia arriba, arriba a la izquierda si abre hacia abajo.
-fn menu_origin(below: bool) -> gpui::Corner {
-    if below { gpui::Corner::TopLeft } else { gpui::Corner::BottomLeft }
+fn menu_origin(below: bool) -> gpui::Anchor {
+    if below { gpui::Anchor::TopLeft } else { gpui::Anchor::BottomLeft }
 }
 pub(super) const TABS: [(&str, &str); 6] =
     [("clip", "pill.code.agentMenu.tabContext"), ("cpu", "pill.code.agentMenu.tabModel"), ("palette", "pill.code.agentMenu.tabCustomize"), ("plug", "pill.code.agentMenu.tabIntegrations"), ("history", "pill.code.agentMenu.tabSession"), ("shield", "pill.code.agentMenu.tabAccount")];

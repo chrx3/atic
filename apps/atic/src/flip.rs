@@ -472,7 +472,7 @@ impl Render for FlipView {
             self.paper.update(cx, |paper, _| paper.sync(origin, size, radius, env));
             if !self.paper_focused && !self.closing {
                 self.paper_focused = true;
-                window.focus(&self.paper.focus_handle(cx));
+                window.focus(&self.paper.focus_handle(cx), cx);
             }
             let m3_scope = crate::theme::scope_m3(cx);
             let coach = crate::coach::overlay(&GUIDE, window, cx);
@@ -663,7 +663,7 @@ impl crate::Pill {
             overlay.set_passthrough(false);
             overlay.set_focusable(true);
         }
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         self.flip_target = target;
         self.flip = Some(view.clone());
         // Si la tarjeta no llega a dibujarse, se cancela sin esconder nada: la
@@ -700,7 +700,7 @@ impl crate::Pill {
                 // Atic se activa (como al abrir Ajustes).
                 #[cfg(target_os = "macos")]
                 crate::win::bring_to_front(window);
-                window.focus(&view.focus_handle(cx));
+                window.focus(&view.focus_handle(cx), cx);
             }
         };
         take(self, &view, window, cx);

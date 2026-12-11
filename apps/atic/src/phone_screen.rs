@@ -104,11 +104,11 @@ pub fn open_window(link: VideoLink, cx: &mut App) -> anyhow::Result<WindowHandle
         kind: gpui::WindowKind::Normal,
         ..Default::default()
     };
-    let handle = cx.open_window(options, |window, cx| {
+    let handle = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| {
             let view = PhoneScreen::new(link, cx);
-            window.focus(&view.focus);
+            window.focus(&view.focus, cx);
             cx.observe_window_activation(window, |view, window, cx| {
                 if !window.is_window_active() {
                     view.flush_text();
@@ -513,7 +513,7 @@ impl Render for PhoneScreen {
         let shown: Option<gpui::AnyElement> = match &self.image {
             Some(Shown::Image(image)) => Some(img(image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain).into_any_element()),
             #[cfg(target_os = "macos")]
-            Some(Shown::Surface(frame)) => Some(gpui::surface(frame.0.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain).into_any_element()),
+            Some(Shown::Surface(frame)) => Some(gpui::surface(crate::platform::video_surface(&frame.0)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain).into_any_element()),
             None => None,
         };
         // El celular giró: la ventana toma la forma del cuadro (vertical, del alto de un
@@ -573,7 +573,7 @@ impl Render for PhoneScreen {
                     .relative()
                     .children(shown)
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                        window.focus(&view.focus);
+                        window.focus(&view.focus, cx);
                         if let Some((x, y)) = view.position(event.position) {
                             view.pointer = Some((x, y)); view.pressed = true;
                             view.send(InputEvent::PointerTo { x, y });
@@ -594,7 +594,7 @@ impl Render for PhoneScreen {
                             }
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, _, _| {
+                    .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
                         if let Some((x, y)) = view.position(event.position) {
                             view.send(InputEvent::PointerTo { x, y });
                             if view.scroll == (0., 0.) { view.scroll_at = Instant::now(); }

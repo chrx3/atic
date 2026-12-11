@@ -29,7 +29,7 @@ use futures::StreamExt;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardEntry, Context, DispatchPhase, Entity, EntityInputHandler,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, HitboxBehavior, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, UTF16Selection, WeakEntity,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, UTF16Selection, WeakEntity,
     Window,
 };
 use serde::{Deserialize, Serialize};
@@ -619,7 +619,7 @@ impl Terminals {
         };
         self.active = Some(DEVICES_ID);
         self.shown = true;
-        view.read(cx).focus_handle(cx).focus(window);
+        view.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -632,7 +632,7 @@ impl Terminals {
         if self.tabs.is_empty() {
             self.hide(cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -707,7 +707,7 @@ impl Terminals {
         // La grilla se vuelve a medir en su lugar nuevo.
         self.body.set(None);
         cx.emit(TerminalEvent::Dock(dock));
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -739,7 +739,7 @@ impl Terminals {
         let inside = self.shown() && self.body.get().is_some_and(|bounds| bounds.contains(&point));
         if inside {
             self.paste_text(text);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             cx.notify();
         }
         inside
@@ -753,7 +753,7 @@ impl Terminals {
             return;
         }
         self.paste_text(&quoted_paths(&paths));
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -864,7 +864,7 @@ impl Terminals {
         });
         self.active = Some(id);
         self.shown = true;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
         Ok(())
     }
@@ -883,7 +883,7 @@ impl Terminals {
             self.active = self.tabs.last().map(|tab| tab.id);
         }
         self.shown = true;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
         Ok(())
     }
@@ -966,7 +966,7 @@ impl Terminals {
         if self.tabs.is_empty() && self.devices.is_none() {
             self.hide(cx);
         } else if self.shown {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -974,7 +974,7 @@ impl Terminals {
     /// Pone la pestaña a la vista (y el panel, si estaba oculto) con el foco.
     pub(super) fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal(id, cx);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
     }
 
     /// Lo mismo, sin tocar el foco (al cerrar otra pestaña del panel derecho).
@@ -993,7 +993,7 @@ impl Terminals {
             self.active = self.tabs.last().map(|tab| tab.id);
         }
         self.shown = true;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1019,7 +1019,7 @@ impl Terminals {
         self.editing = Some(id);
         self.rename_had_focus = false;
         self.rename_field.update(cx, |field, cx| field.set_text(label, cx));
-        self.rename_field.read(cx).focus(window);
+        self.rename_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -1345,7 +1345,7 @@ impl Terminals {
                     crate::agent_prompts::register(&token, cli, tab.console.writer());
                 }
                 self.marks_rev += 1;
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
                 cx.notify();
             }
             Err(error) => cx.emit(TerminalEvent::Error(tf("pill.code.terminal.openFailed", &[("error", &error)]))),
@@ -1381,7 +1381,7 @@ impl Terminals {
         self.find_current = 0;
         self.marks_rev += 1;
         self.find_field.update(cx, |field, cx| field.set_text("", cx));
-        self.find_field.read(cx).focus(window);
+        self.find_field.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 
@@ -1707,7 +1707,7 @@ impl Terminals {
         }
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let cell = self.cell(window);
         let dy = f32::from(event.delta.pixel_delta(px(cell.h)).y);
         // Ctrl+rueda: zoom.
@@ -1894,7 +1894,7 @@ impl Terminals {
                     })),
             );
         }
-        let corner = if self.dock == Dock::Bottom { gpui::Corner::BottomLeft } else { gpui::Corner::TopLeft };
+        let corner = if self.dock == Dock::Bottom { gpui::Anchor::BottomLeft } else { gpui::Anchor::TopLeft };
         // Crece desde la esquina junto al botón, hacia donde abre.
         let menu = menu.origin(corner);
         Some(
@@ -1956,7 +1956,7 @@ impl Terminals {
             );
         Some(
             gpui::deferred(
-                gpui::anchored().position(at).anchor(gpui::Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                gpui::anchored().position(at).anchor(gpui::Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .occlude()
                         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -2134,7 +2134,7 @@ impl Render for Terminals {
         self.commit_rename_on_blur(window, cx);
         // Se cerró la búsqueda con Esc: el foco vuelve a la terminal.
         if std::mem::take(&mut self.find_refocus) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         // Lo que pidió Dispositivos (instalar algo): en una pestaña, a la vista.
         if let Some((command, title)) = self.pending_run.take() {
@@ -2246,7 +2246,7 @@ impl Render for Terminals {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             this.term_menu = None;
                             // Cmd+clic (Ctrl+clic fuera de macOS) abre el enlace.
                             if crate::keymap::primary_held(&event.modifiers)
@@ -2276,7 +2276,7 @@ impl Render for Terminals {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             // Como el izquierdo, pero sin selección local.
                             if !event.modifiers.shift {
                                 let cell = this.cell(window);
@@ -2294,7 +2294,7 @@ impl Render for Terminals {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             this.selecting = None;
                             // Con el mouse pedido, el derecho va al programa (con
                             // Mayús sale el menú igual).
@@ -2354,7 +2354,7 @@ impl Render for Terminals {
                             }
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(Self::scroll))
+                    .on_scroll(cx.listener(Self::scroll))
                     // Archivos e imágenes soltados (del Explorador o del portapapeles de Atic).
                     .drag_over::<ExternalPaths>(|el, _, _, _| el.bg(style::t().hover))
                     .on_drop(cx.listener(Self::drop_paths))

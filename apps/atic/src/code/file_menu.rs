@@ -5,7 +5,7 @@
 use crate::i18n::{t, tf};
 use std::path::{Path, PathBuf};
 
-use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Corner, Entity, MouseButton, Pixels, Point, Window};
+use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Anchor, Entity, MouseButton, Pixels, Point, Window};
 use gpui_m3::{Button, Dialog, MenuItem};
 
 use super::file_ops::{self, Removed};
@@ -137,7 +137,7 @@ impl CodeView {
                 cx.notify();
             }))
         };
-        let mut menu = gpui_m3::Menu::new("file-menu").width(250.).origin(Corner::TopLeft);
+        let mut menu = gpui_m3::Menu::new("file-menu").width(250.).origin(Anchor::TopLeft);
         if !dir {
             let open = path.clone();
             menu = menu.item(item("file-open", t("pill.code.fileMenu.open"), "file", Box::new(move |view, _, cx| view.open_doc(open.clone(), false, cx))));
@@ -226,12 +226,12 @@ impl CodeView {
                         )
                     })
                     .child(
-                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(point(at.x, at.y)).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .id("file-menu-card")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .child(shown.shrink(Corner::TopLeft, menu)),
+                                .child(shown.shrink(Anchor::TopLeft, menu)),
                         ),
                     ),
             )
@@ -316,7 +316,7 @@ impl CodeView {
                 gpui_m3::TextFieldEvent::Changed(_) => {}
             })
             .detach();
-            field.read(cx).focus(window);
+            field.update(cx, |field, cx| field.focus(window, cx));
             field
         });
         self.file_menu = None;

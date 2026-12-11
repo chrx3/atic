@@ -54,7 +54,7 @@ pub fn open(png: Arc<Vec<u8>>, cx: &mut App) {
         kind: WindowKind::Normal,
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| TextWindow::new(png, cx))
     });

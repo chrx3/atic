@@ -487,7 +487,7 @@ impl CodeView {
             return;
         }
         if let Some(Body::Editor(editor)) = self.tabs.current().map(|f| &f.body) {
-            editor.read(cx).focus(window);
+            editor.update(cx, |field, cx| field.focus(window, cx));
         }
     }
 
@@ -548,7 +548,7 @@ impl CodeView {
             gpui_m3::TextFieldEvent::Changed(_) => {}
         })
         .detach();
-        field.read(cx).focus(window);
+        field.update(cx, |field, cx| field.focus(window, cx));
         self.tabs.goto = Some(field);
         cx.notify();
     }

@@ -436,14 +436,6 @@ struct Anchor {
     child: Option<AnyElement>,
 }
 
-impl IntoElement for Anchor {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Anchor {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -783,7 +775,7 @@ pub fn overlay(guide: &'static Guide, window: &mut Window, cx: &mut App) -> Opti
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(layer)
         .child(card_box);
     Some(deferred(root).with_priority(PRIORITY).into_any_element())

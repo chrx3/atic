@@ -260,7 +260,7 @@ impl PhoneSetup {
             input.set_text(name, cx);
             input
         });
-        input.read(cx).focus_handle(cx).focus(window);
+        input.read(cx).focus_handle(cx).focus(window, cx);
         self.renaming = Some((device_id, input));
         cx.notify();
     }

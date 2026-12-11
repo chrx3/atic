@@ -312,11 +312,11 @@ impl Render for CodeView {
         self.load_missing_history(cx);
         self.sync_find(cx);
         if std::mem::take(&mut self.focus_menu_filter) {
-            self.menu_filter.read(cx).focus(window);
+            self.menu_filter.update(cx, |field, cx| field.focus(window, cx));
         }
         // Ajustes recién abiertos: su buscador toma el foco una sola vez.
         if self.settings_open && std::mem::take(&mut self.settings_focus_search) {
-            self.settings_search.read(cx).focus(window);
+            self.settings_search.update(cx, |field, cx| field.focus(window, cx));
         }
         if let Some(key) = self.leave_settled.take() {
             self.leave_settled_chat(key, window, cx);
@@ -377,7 +377,7 @@ impl Render for CodeView {
         if let Some(id) = self.perm_autofocus.borrow_mut().take() {
             let handle = self.perm_focus.borrow().get(&id).cloned();
             if let (Some(handle), false) = (handle, self.composer_focused || self.perm_typing) {
-                handle.focus(window);
+                handle.focus(window, cx);
                 self.perm_autofocused.borrow_mut().insert(id);
             }
         }
@@ -691,6 +691,7 @@ pub(super) fn float_shadow() -> Vec<gpui::BoxShadow> {
         offset: gpui::point(px(0.), px(12.)),
         blur_radius: px(32.),
         spread_radius: px(0.),
+        inset: false,
     }]
 }
 
@@ -1402,7 +1403,7 @@ impl CodeView {
                     .child(div().flex_none().w(px(chrome::LIGHTS_W)).h_full())
                     // El logo y el nombre también mueven la ventana: son la barra de título.
                     // Con la barra angosta, el nombre se recorta: la lupa y plegar no se salen.
-                    .child(div().min_w(px(0.)).flex_shrink().flex().items_center().gap(px(10.)).h_full()
+                    .child(div().min_w(px(0.)).flex_shrink(1.).flex().items_center().gap(px(10.)).h_full()
                         .child(div().flex_none().child(chrome::logo(20.0)))
                         .child(div().min_w(px(0.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Atic Code")))
                     .child(div().flex_1())
@@ -1699,11 +1700,11 @@ impl CodeView {
                 .group("header-title")
                 .max_w(px(420.))
                 .min_w(px(0.))
-                .flex_shrink()
+                .flex_shrink(1.)
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(div().min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().min_w(px(0.)).flex_shrink(1.).truncate().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(chrome::no_drag(
                     div()
                         .id("header-rename")
@@ -1722,7 +1723,7 @@ impl CodeView {
                 ))
                 .into_any_element()
         } else {
-            div().max_w(px(420.)).min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).child(title).into_any_element()
+            div().max_w(px(420.)).min_w(px(0.)).flex_shrink(1.).truncate().font_weight(FontWeight::SEMIBOLD).child(title).into_any_element()
         };
         let header = div()
             .relative()
@@ -2231,7 +2232,7 @@ impl CodeView {
             .gap(px(10.))
             .pl(px(if ctx.fit == Fit::Wide { 22. } else { 14. }))
             .child(chrome::drag_backdrop(chrome::top_inset(t.gap)))
-            .child(div().min_w(px(0.)).flex_shrink().truncate().font_weight(FontWeight::SEMIBOLD).text_color(muted()).child(title))
+            .child(div().min_w(px(0.)).flex_shrink(1.).truncate().font_weight(FontWeight::SEMIBOLD).text_color(muted()).child(title))
             .child(div().flex_1())
             // Se cierra al presionar: el panel se enfoca con ese mismo mouse down (en la captura)
             // y, al enfocarse, su encabezado pasa a ser el principal, así que el clic ya no
@@ -3963,7 +3964,7 @@ impl CodeView {
                             .h(px(32.))
                             .px(px(10.))
                             .min_w(px(0.))
-                            .flex_shrink()
+                            .flex_shrink(1.)
                             .overflow_hidden()
                             .flex()
                             .items_center()
@@ -4383,7 +4384,7 @@ impl CodeView {
         .when_some(last_turn, |el, turn| {
             el.child(
                 pill("status-turn")
-                    .flex_shrink()
+                    .flex_shrink(1.)
                     .min_w(px(0.))
                     .tooltip(crate::hover::tip_text(turn.clone().into()))
                     .child(svg().path("icons/history.svg").size(px(13.)).flex_none().text_color(muted()))
@@ -5547,7 +5548,7 @@ impl CodeView {
                     })
                     .collect()
             })
-            .track_scroll(scroll.clone())
+            .track_scroll(&scroll)
             .size_full(),
         )
         .child(gpui_m3::Scrollbar::new(("code-doc-bar", doc.id as usize), scroll))
@@ -5595,7 +5596,7 @@ fn tree_keys(
     // funcionan justo después de clicar, sin tener que llegar con Tab.
     let (_, handle, _) = gpui_m3::interaction::use_focus(focus_id, window, cx);
     gpui_m3::interaction::keyboard_focus(el, focus_id, gpui::Corners::all(px(radius)), false, window, cx)
-        .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&handle))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&handle, cx))
         .on_key_down(cx.listener(
         move |view, event: &gpui::KeyDownEvent, window, cx| {
             // Cmd+Retroceso (Ctrl en el resto) elimina lo enfocado, tras confirmar.
@@ -5645,9 +5646,9 @@ fn tree_keys(
                         cx.notify();
                     }
                     if key == "up" {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                 }
                 "left" if dir && open => {
@@ -6088,7 +6089,7 @@ fn redraw_at(at: std::time::Instant, window: &mut Window, cx: &mut gpui::App) {
         cx.spawn(async move |cx| {
             timer.await;
             DONE_TIMERS.with(|timers| timers.borrow_mut().remove(&(view, at)));
-            cx.update(|cx| cx.notify(view)).ok();
+            cx.update(|cx| cx.notify(view));
         })
         .detach();
     }

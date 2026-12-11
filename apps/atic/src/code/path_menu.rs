@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Corner, MouseButton, Pixels, Point, Window};
+use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, App, ClickEvent, ClipboardItem, Context, Anchor, MouseButton, Pixels, Point, Window};
 use gpui_m3::{Menu, MenuItem};
 
 use super::file_menu;
@@ -103,7 +103,7 @@ impl CodeView {
                 cx.notify();
             }))
         };
-        let mut menu = Menu::new("chat-target-menu").width(250.).origin(Corner::TopLeft);
+        let mut menu = Menu::new("chat-target-menu").width(250.).origin(Anchor::TopLeft);
         match kind {
             ChatTargetKind::Link { url } => {
                 let open = url.clone();
@@ -224,12 +224,12 @@ impl CodeView {
                         )
                     })
                     .child(
-                        anchored().position(point(at.x, at.y)).anchor(Corner::TopLeft).snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(point(at.x, at.y)).anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .id("chat-target-menu-card")
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .child(shown.shrink(Corner::TopLeft, menu)),
+                                .child(shown.shrink(Anchor::TopLeft, menu)),
                         ),
                     ),
             )

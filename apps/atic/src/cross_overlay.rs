@@ -515,7 +515,7 @@ pub(crate) fn open_popup<V: Render + 'static>(
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    match cx.open_window(options, |window, cx| {
+    match cx.open_window_sync(options, |window, cx| {
         #[cfg(target_os = "macos")]
         {
             let target = crate::win::RECT {

@@ -418,7 +418,7 @@ impl Tip {
         use gpui_m3::theme::type_scale::{TypeScaleExt, LABEL_SMALL};
         // En una fila flex el texto no baja de su ancho natural: sin `min_w(0)` no envuelve
         // y se sale del globito por la derecha.
-        div().flex().items_center().gap(px(6.)).child(div().min_w(px(0.)).flex_shrink().child(self.0.clone())).children(self.1.clone().map(|key| {
+        div().flex().items_center().gap(px(6.)).child(div().min_w(px(0.)).flex_shrink(1.).child(self.0.clone())).children(self.1.clone().map(|key| {
             div()
                 .flex_none()
                 .px(px(4.))
@@ -490,14 +490,6 @@ impl HoverFx {
     /// se realza con la misma transición.
     pub fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
-        self
-    }
-}
-
-impl IntoElement for HoverFx {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
         self
     }
 }

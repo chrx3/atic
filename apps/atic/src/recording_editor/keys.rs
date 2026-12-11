@@ -127,9 +127,9 @@ impl RecordingEditor {
     pub(super) fn step_focus(&mut self, dir: i8, window: &mut Window, cx: &mut Context<Self>) {
         self.kbd_nav = true;
         if dir >= 0 {
-            window.focus_next();
+            window.focus_next(cx);
         } else {
-            window.focus_prev();
+            window.focus_prev(cx);
         }
         cx.notify();
     }
@@ -176,7 +176,7 @@ impl RecordingEditor {
                         cx.stop_propagation();
                     }
                     // Esc devuelve el teclado al editor; la tecla sigue su camino (suelta lo elegido).
-                    Some(KeyAction::Leave) => window.focus(&view.focus),
+                    Some(KeyAction::Leave) => window.focus(&view.focus, cx),
                     None => {}
                 }
             }))
@@ -235,7 +235,7 @@ impl RecordingEditor {
             .collect();
         let mut card_bg = if pal.glass { pal.bg } else { pal.panel };
         card_bg.a = 1.0;
-        let shadow = gpui::BoxShadow { color: gpui::black().opacity(SHADOW_ALPHA), offset: gpui::point(px(0.), px(10.)), blur_radius: px(30.), spread_radius: px(0.) };
+        let shadow = gpui::BoxShadow { color: gpui::black().opacity(SHADOW_ALPHA), offset: gpui::point(px(0.), px(10.)), blur_radius: px(30.), spread_radius: px(0.), inset: false };
         let header = div()
             .flex_none()
             .flex()

@@ -199,7 +199,7 @@ pub fn open(path: PathBuf, cx: &mut App) {
         kind: WindowKind::Normal,
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| RecordingEditor::new(path, source, title, player, track, cursor_drawn, window, cx))
     });
@@ -659,7 +659,7 @@ impl RecordingEditor {
         let export_ui = ExportUi::new(&pal, cx);
         let style_ui = StyleUi::new(&pal, cx);
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         // Las miniaturas, en otro hilo (decodificar cuadros sueltos tarda).
         let thumbs_of = source.clone();
         cx.spawn(async move |view, cx| {
@@ -917,7 +917,7 @@ impl RecordingEditor {
             let value = self.project.texts.get(i).map(|t| t.text.clone()).unwrap_or_default();
             self.text_field.update(cx, |field, cx| field.set_text(value, cx));
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -1071,7 +1071,7 @@ impl RecordingEditor {
         self.born = Some((Item::Text(i), Instant::now()));
         self.select(Some(Item::Text(i)), window, cx);
         let field = self.text_field.read(cx).focus_handle(cx);
-        window.focus(&field);
+        window.focus(&field, cx);
     }
 
     fn add_speed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1196,7 +1196,7 @@ impl RecordingEditor {
                 self.text_field.update(cx, |field, cx| field.set_text(value, cx));
             }
             // Si el foco quedó en un campo de un elemento que ya no está, vuelve al editor.
-            _ => window.focus(&self.focus),
+            _ => window.focus(&self.focus, cx),
         }
         self.refresh(cx);
     }
@@ -1325,7 +1325,7 @@ impl RecordingEditor {
         self.press_x = f32::from(event.position.x);
         self.armed = true;
         // Un deslizador o una pestaña que quedó enfocado no debe comerse las flechas del cabezal.
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if let Some(bounds) = self.lanes.get() {
             let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
             let y = f32::from(event.position.y) - f32::from(bounds.origin.y);
@@ -1585,7 +1585,7 @@ impl RecordingEditor {
         // Escribiendo un color en hex (¡la A es un dígito!): ningún atajo se dispara.
         if self.style_ui.editing(window, cx) {
             if event.keystroke.key == "escape" || event.keystroke.key == "enter" {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 cx.stop_propagation();
             } else if let Some(dir) = keys::tab_step(&event.keystroke.key, &event.keystroke.modifiers) {
                 self.step_focus(dir, window, cx);
@@ -1599,7 +1599,7 @@ impl RecordingEditor {
         if self.text_field.read(cx).focus_handle(cx).is_focused(window) {
             if matches!(self.selected, Some(Item::Text(_))) {
                 if event.keystroke.key == "escape" || event.keystroke.key == "enter" {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     cx.stop_propagation();
                 } else if let Some(dir) = keys::tab_step(&event.keystroke.key, &event.keystroke.modifiers) {
                     // Tab saca el foco del campo hacia el control siguiente (o el anterior, con Shift).
@@ -1608,7 +1608,7 @@ impl RecordingEditor {
                 }
                 return;
             }
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         // Tab recorre los controles; «?» abre la hoja de atajos.
         if let Some(dir) = keys::tab_step(&event.keystroke.key, &event.keystroke.modifiers) {
@@ -2739,7 +2739,7 @@ impl Render for RecordingEditor {
             .id("editor-lanes")
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| view.press(event, window, cx)))
-            .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, _, cx| view.wheel(event, cx)))
+            .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, cx| view.wheel(event, cx)))
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                 let next = if event.pressed_button.is_some() { None } else { view.hover_time(event.position) };
                 if next != view.hover_t {

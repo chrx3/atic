@@ -121,7 +121,7 @@ impl ShortcutsPane {
     fn start(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.recording = Some(index);
         hotkeys::set_paused(true);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 

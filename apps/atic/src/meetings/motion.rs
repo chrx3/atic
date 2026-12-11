@@ -72,7 +72,7 @@ pub(super) fn slide_in(id: impl Into<ElementId>, dx: f32, rise: f32, el: impl In
     div()
         .flex()
         .flex_col()
-        .flex_grow()
+        .flex_grow(1.)
         .relative()
         .child(el)
         .with_animation(

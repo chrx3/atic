@@ -44,7 +44,7 @@ use gpui::{
     actions, canvas, div, img, prelude::*, px, rgb, svg, Animation, AnimationExt, AnyElement, App, Entity,
     Bounds, ClickEvent,
     Context, EventEmitter, FocusHandle, Focusable, Hsla, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollWheelEvent, SharedString, Window,
+    MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window,
 };
 
 use crate::clipboard::BAND_H;
@@ -877,7 +877,7 @@ impl SystemPanel {
                         panel.set(key, value, cx);
                     }),
                 )
-                .on_scroll_wheel(cx.listener(move |panel, event: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |panel, event: &ScrollEvent, _, cx| {
                     let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
                     if dy != 0.0 {
                         let current = panel.value_of(key).unwrap_or(0.0);
@@ -1022,7 +1022,7 @@ impl SystemPanel {
                         panel.set(key, value, cx);
                     }),
                 )
-                .on_scroll_wheel(cx.listener(move |panel, event: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |panel, event: &ScrollEvent, _, cx| {
                     let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
                     if dy != 0.0 {
                         let current = panel.value_of(key).unwrap_or(0.0);
@@ -1513,7 +1513,7 @@ impl SystemPanel {
             .cursor_text()
             .on_click({
                 let search = self.search.clone();
-                move |_, window, cx| window.focus(&search.focus_handle(cx))
+                move |_, window, cx| window.focus(&search.focus_handle(cx), cx)
             })
             .child(svg().path("icons/search.svg").size(px(13.)).text_color(muted))
             .child(div().flex_1().min_w_0().text_size(px(12.)).child(self.search.clone()))
@@ -2475,7 +2475,7 @@ impl SystemPanel {
         if self.tab != Some(Tab::Procs) {
             self.pick_tab(Tab::Procs, cx);
         }
-        window.focus(&self.search.focus_handle(cx));
+        window.focus(&self.search.focus_handle(cx), cx);
     }
 }
 

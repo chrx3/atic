@@ -1,33 +1,34 @@
-diff -ru --strip-trailing-cr a/src/app.rs b/src/app.rs
---- a/src/app.rs	2026-12-04 11:31:36
-+++ b/src/app.rs	2026-12-04 11:31:36
-@@ -795,13 +795,17 @@
-         &mut self,
-         callback: impl FnOnce(&mut App) -> R,
-     ) -> (R, FxHashSet<EntityId>) {
--        let accessed_entities_start = self.entities.accessed_entities.borrow().clone();
-+        // Atic: collect into an empty set and merge it back afterwards. Diffing against the
-+        // set from before missed every entity the frame had already read (the parent view, for
-+        // one), so a cached view did not know it depended on them.
-+        let outer = mem::take(&mut *self.entities.accessed_entities.borrow_mut());
-         let result = callback(self);
--        let accessed_entities_end = self.entities.accessed_entities.borrow().clone();
--        let entities_accessed_in_callback = accessed_entities_end
--            .difference(&accessed_entities_start)
--            .copied()
--            .collect::<FxHashSet<EntityId>>();
-+        let entities_accessed_in_callback =
-+            mem::replace(&mut *self.entities.accessed_entities.borrow_mut(), outer);
-+        self.entities
-+            .accessed_entities
-+            .borrow_mut()
-+            .extend(entities_accessed_in_callback.iter().copied());
-         (result, entities_accessed_in_callback)
+diff -ruN --strip-trailing-cr a/gpui/src/app.rs b/gpui/src/app.rs
+--- a/gpui/src/app.rs	2026-12-11 17:06:57
++++ b/gpui/src/app.rs	2026-12-11 17:06:57
+@@ -128,6 +128,12 @@
+ impl std::error::Error for AppBorrowError {}
+ 
+ impl AppCell {
++    /// Atic: whether the App is borrowed right now, without taking a borrow (which would
++    /// overwrite `borrow_origin`).
++    pub(crate) fn is_borrowed(&self) -> bool {
++        self.app.try_borrow_mut().is_err()
++    }
++
+     #[doc(hidden)]
+     #[track_caller]
+     pub fn borrow(&self) -> AppRef<'_> {
+@@ -1783,7 +1789,10 @@
+         })
      }
  
-diff -ru --strip-trailing-cr a/src/color.rs b/src/color.rs
---- a/src/color.rs	2026-12-04 11:31:36
-+++ b/src/color.rs	2026-12-04 11:31:36
+-    pub(crate) fn open_window_sync<V: 'static + Render>(
++    /// Atic: [`Self::open_window`] without the trip through the executor. The pill opens its
++    /// windows inside an update and uses the handle right away (native level, focus, position),
++    /// as it did with GPUI 0.2.
++    pub fn open_window_sync<V: 'static + Render>(
+         &mut self,
+         options: crate::WindowOptions,
+         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+diff -ruN --strip-trailing-cr a/gpui/src/color.rs b/gpui/src/color.rs
+--- a/gpui/src/color.rs	2026-12-11 17:06:57
++++ b/gpui/src/color.rs	2026-12-11 17:06:57
 @@ -10,14 +10,25 @@
      hash::{Hash, Hasher},
  };
@@ -54,1202 +55,168 @@ diff -ru --strip-trailing-cr a/src/color.rs b/src/color.rs
      let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
      Rgba { r, g, b, a }
  }
-diff -ru --strip-trailing-cr a/src/platform/mac/metal_atlas.rs b/src/platform/mac/metal_atlas.rs
---- a/src/platform/mac/metal_atlas.rs	2026-12-04 11:31:36
-+++ b/src/platform/mac/metal_atlas.rs	2026-12-04 11:31:36
-@@ -22,8 +22,16 @@
-         }))
+diff -ruN --strip-trailing-cr a/gpui/src/keymap/binding.rs b/gpui/src/keymap/binding.rs
+--- a/gpui/src/keymap/binding.rs	2026-12-11 17:06:57
++++ b/gpui/src/keymap/binding.rs	2026-12-11 17:06:57
+@@ -32,7 +32,8 @@
+     /// Constructs a static keybinding with explicit modifiers. Panics on parse error.
+     ///
+     /// Use [`Self::load`] for dynamic input or to resolve `secondary-` using the host OS.
+-    pub fn new<A: Action>(keystrokes: &'static str, action: A, context: Option<&str>) -> Self {
++    // Atic: `&str` instead of `&'static str`; the pill builds its bindings from user settings.
++    pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Self {
+         let context_predicate =
+             context.map(|context| KeyBindingContextPredicate::parse(context).unwrap().into());
+         Self::load_internal(
+diff -ruN --strip-trailing-cr a/gpui/src/platform/keystroke.rs b/gpui/src/platform/keystroke.rs
+--- a/gpui/src/platform/keystroke.rs	2026-12-11 17:06:57
++++ b/gpui/src/platform/keystroke.rs	2026-12-11 17:06:57
+@@ -117,7 +117,8 @@
+     /// Syntax: `[ctrl-][alt-][shift-][cmd-][fn-]key[->key_char]`.
+     /// The `key_char` suffix is used for generating test events.
+     /// Use [`Self::parse_with_os`] for dynamic input or the `secondary-` alias.
+-    pub fn parse(source: &'static str) -> std::result::Result<Self, InvalidKeystrokeError> {
++    // Atic: `&str` instead of `&'static str` (see `KeyBinding::new`).
++    pub fn parse(source: &str) -> std::result::Result<Self, InvalidKeystrokeError> {
+         Self::parse_internal(source, None)
      }
  
--    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> metal::Texture {
--        self.0.lock().texture(id).metal_texture.clone()
-+    /// `None` si la textura ya se soltó (`remove`) y un cuadro armado antes
-+    /// todavía la nombra: ese sprite se salta en vez de botar la app.
-+    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> Option<metal::Texture> {
-+        let lock = self.0.lock();
-+        let textures = match id.kind {
-+            AtlasTextureKind::Monochrome => &lock.monochrome_textures,
-+            AtlasTextureKind::Polychrome => &lock.polychrome_textures,
-+        };
-+        let texture = textures.textures.get(id.index as usize)?.as_ref()?;
-+        Some(texture.metal_texture.clone())
-     }
- }
- 
-diff -ru --strip-trailing-cr a/src/platform/mac/metal_renderer.rs b/src/platform/mac/metal_renderer.rs
---- a/src/platform/mac/metal_renderer.rs	2026-12-04 11:31:36
-+++ b/src/platform/mac/metal_renderer.rs	2026-12-04 11:31:36
-@@ -25,7 +25,13 @@
- use objc::{self, msg_send, sel, sel_impl};
- use parking_lot::Mutex;
- 
--use std::{cell::Cell, ffi::c_void, mem, ptr, sync::Arc};
-+use std::{
-+    cell::Cell,
-+    ffi::c_void,
-+    mem, ptr,
-+    sync::Arc,
-+    time::{Duration, Instant},
-+};
- 
- // Exported to metal
- pub(crate) type PointF = crate::Point<f32>;
-@@ -37,6 +43,12 @@
- // Use 4x MSAA, all devices support it.
- // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
- const PATH_SAMPLE_COUNT: u32 = 4;
-+// Atic: the drawable grows from the top left to what the scene paints,
-+// snapped to this many device pixels so an animation doesn't rebuild the
-+// drawables every frame.
-+const CROP_STEP: i32 = 64;
-+// Atic: the path textures are freed after this long without paths.
-+const PATH_TEXTURES_IDLE: Duration = Duration::from_secs(5);
- 
- pub type Context = Arc<Mutex<InstanceBufferPool>>;
- pub type Renderer = MetalRenderer;
-@@ -117,6 +129,16 @@
-     path_intermediate_texture: Option<metal::Texture>,
-     path_intermediate_msaa_texture: Option<metal::Texture>,
-     path_sample_count: u32,
-+    // Atic: a transparent window as big as the screen that only shows a small
-+    // pill kept full-screen drawables and path textures (over 200 MB on a
-+    // Retina display). The layer still covers the view, but its drawable only
-+    // reaches the right and bottom edges of what the scene paints (`crop`),
-+    // shown at the top left without scaling (`kCAGravityTopLeft`): a frame
-+    // presented late lands in its place, never stretched.
-+    full_size: Size<DevicePixels>,
-+    crop: Size<DevicePixels>,
-+    path_textures_used: Option<Instant>,
-+    memoryless_msaa: bool,
- }
- 
- #[repr(C)]
-@@ -144,7 +166,10 @@
-         layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-         layer.set_opaque(false);
-         layer.set_maximum_drawable_count(3);
-+        // Apple GPUs resolve the MSAA texture on chip: it needs no memory.
-+        let memoryless_msaa = device.supports_family(metal::MTLGPUFamily::Apple1);
-         unsafe {
-+            let _: () = msg_send![&*layer, setContentsGravity: super::ns_string("topLeft")];
-             let _: () = msg_send![&*layer, setAllowsNextDrawableTimeout: NO];
-             let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
-             let _: () = msg_send![
-@@ -274,6 +299,10 @@
-             path_intermediate_texture: None,
-             path_intermediate_msaa_texture: None,
-             path_sample_count: PATH_SAMPLE_COUNT,
-+            full_size: Size::default(),
-+            crop: Size::default(),
-+            path_textures_used: None,
-+            memoryless_msaa,
+diff -ruN --strip-trailing-cr a/gpui/src/scene.rs b/gpui/src/scene.rs
+--- a/gpui/src/scene.rs	2026-12-11 17:06:57
++++ b/gpui/src/scene.rs	2026-12-11 17:06:57
+@@ -128,6 +128,74 @@
          }
      }
  
-@@ -296,23 +325,69 @@
-     }
- 
-     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
--        let size = NSSize {
--            width: size.width.0 as f64,
--            height: size.height.0 as f64,
-+        // Atic: the drawable and the path textures follow the crop, set on
-+        // the next draw.
-+        if self.full_size != size {
-+            self.full_size = size;
-+            self.crop = Size::default();
-+        }
-+    }
-+
-+    // Atic: sizes the drawable to reach what this scene paints.
-+    fn update_crop(&mut self, scene: &Scene) {
-+        let full = self.full_size;
-+        let (right, bottom) = scene_extent(scene).unwrap_or((1., 1.));
-+        let snap = |v: f32, max: i32| {
-+            ((v.ceil() as i32 + CROP_STEP - 1).div_euclid(CROP_STEP) * CROP_STEP).clamp(1, max)
-         };
-+        let target = size(
-+            DevicePixels(snap(right, full.width.0)),
-+            DevicePixels(snap(bottom, full.height.0)),
-+        );
-+        let current = self.crop;
-+        let area = |s: Size<DevicePixels>| s.width.0 as i64 * s.height.0 as i64;
-+        // Keep a drawable that still holds the scene unless it is much bigger.
-+        if current.width >= target.width
-+            && current.height >= target.height
-+            && area(current) <= 2 * area(target)
-+        {
-+            return;
-+        }
-+        self.crop = target;
-+        // Atic: always three drawables, even as big as the screen (~20 MB
-+        // each on Retina). With two, activating the app right after another
-+        // one hides (the flip, the board from the notch) held both for a
-+        // second: `nextDrawable` timed out, the animation was skipped and the
-+        // last frame stayed on screen.
-         unsafe {
--            let _: () = msg_send![
--                self.layer(),
--                setDrawableSize: size
--            ];
-+            let size = NSSize::new(target.width.0 as f64, target.height.0 as f64);
-+            let _: () = msg_send![self.layer(), setDrawableSize: size];
-         }
--        let device_pixels_size = Size {
--            width: DevicePixels(size.width as i32),
--            height: DevicePixels(size.height as i32),
--        };
--        self.update_path_intermediate_textures(device_pixels_size);
-     }
- 
-+    // Atic: path textures only exist while the window draws paths.
-+    fn update_path_textures(&mut self, scene: &Scene, viewport_size: Size<DevicePixels>) {
-+        if scene.paths.is_empty() {
-+            if self
-+                .path_textures_used
-+                .is_some_and(|used| used.elapsed() > PATH_TEXTURES_IDLE)
-+            {
-+                self.path_textures_used = None;
-+                self.path_intermediate_texture = None;
-+                self.path_intermediate_msaa_texture = None;
-+            }
-+            return;
-+        }
-+        self.path_textures_used = Some(Instant::now());
-+        let fits = self.path_intermediate_texture.as_ref().is_some_and(|texture| {
-+            texture.width() == viewport_size.width.0 as u64
-+                && texture.height() == viewport_size.height.0 as u64
-+        });
-+        if !fits {
-+            self.update_path_intermediate_textures(viewport_size);
-+        }
-+    }
-+
-     fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
-         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
-@@ -334,7 +409,11 @@
-         if self.path_sample_count > 1 {
-             let mut msaa_descriptor = texture_descriptor;
-             msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
--            msaa_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-+            msaa_descriptor.set_storage_mode(if self.memoryless_msaa {
-+                metal::MTLStorageMode::Memoryless
-+            } else {
-+                metal::MTLStorageMode::Private
-+            });
-             msaa_descriptor.set_sample_count(self.path_sample_count as _);
-             self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
-         } else {
-@@ -351,12 +430,13 @@
-     }
- 
-     pub fn draw(&mut self, scene: &Scene) {
-+        if self.full_size.width.0 <= 0 || self.full_size.height.0 <= 0 {
-+            return;
-+        }
-+        self.update_crop(scene);
-         let layer = self.layer.clone();
--        let viewport_size = layer.drawable_size();
--        let viewport_size: Size<DevicePixels> = size(
--            (viewport_size.width.ceil() as i32).into(),
--            (viewport_size.height.ceil() as i32).into(),
--        );
-+        let viewport_size = self.crop;
-+        self.update_path_textures(scene, viewport_size);
-         let drawable = if let Some(drawable) = layer.next_drawable() {
-             drawable
-         } else {
-@@ -931,7 +1011,9 @@
-             return false;
-         }
- 
--        let texture = self.sprite_atlas.metal_texture(texture_id);
-+        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
-+            return true;
-+        };
-         let texture_size = size(
-             DevicePixels(texture.width() as i32),
-             DevicePixels(texture.height() as i32),
-@@ -996,7 +1078,9 @@
-         }
-         align_offset(instance_offset);
- 
--        let texture = self.sprite_atlas.metal_texture(texture_id);
-+        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
-+            return true;
-+        };
-         let texture_size = size(
-             DevicePixels(texture.width() as i32),
-             DevicePixels(texture.height() as i32),
-@@ -1288,6 +1372,71 @@
-     device
-         .new_render_pipeline_state(&descriptor)
-         .expect("could not create render pipeline state")
-+}
-+
-+// Atic: how far right and down the scene paints, in device pixels, or `None`
-+// when it paints nothing.
-+fn scene_extent(scene: &Scene) -> Option<(f32, f32)> {
-+    let mut extent: Option<(f32, f32)> = None;
-+    let mut add = |bounds: Bounds<ScaledPixels>| {
-+        if bounds.size.width.0 <= 0. || bounds.size.height.0 <= 0. {
-+            return;
-+        }
-+        let (x, y) = (
-+            bounds.origin.x.0 + bounds.size.width.0,
-+            bounds.origin.y.0 + bounds.size.height.0,
-+        );
-+        extent = Some(extent.map_or((x, y), |(r, b)| (r.max(x), b.max(y))));
-+    };
-+    for shadow in &scene.shadows {
-+        if shadow.color.is_transparent() {
-+            continue;
-+        }
-+        // The shader draws the blur this far out.
-+        let bounds = shadow.bounds.dilate(ScaledPixels(3. * shadow.blur_radius.0));
-+        add(bounds.intersect(&shadow.content_mask.bounds));
-+    }
-+    for quad in &scene.quads {
-+        let border = quad.border_widths;
-+        let has_border = !quad.border_color.is_transparent()
-+            && (border.top.0 > 0. || border.right.0 > 0. || border.bottom.0 > 0. || border.left.0 > 0.);
-+        if quad.background.is_transparent() && !has_border {
-+            continue;
-+        }
-+        add(quad.bounds.intersect(&quad.content_mask.bounds));
-+    }
-+    for path in &scene.paths {
-+        add(path.clipped_bounds());
-+    }
-+    for underline in &scene.underlines {
-+        if !underline.color.is_transparent() {
-+            add(underline.bounds.intersect(&underline.content_mask.bounds));
-+        }
-+    }
-+    for sprite in &scene.monochrome_sprites {
-+        let m = sprite.transformation.rotation_scale;
-+        let t = sprite.transformation.translation;
-+        let b = sprite.bounds;
-+        let (x0, y0) = (b.origin.x.0, b.origin.y.0);
-+        let (x1, y1) = (x0 + b.size.width.0, y0 + b.size.height.0);
-+        let (mut right, mut bottom) = (f32::MIN, f32::MIN);
-+        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-+            right = right.max(m[0][0] * x + m[0][1] * y + t[0]);
-+            bottom = bottom.max(m[1][0] * x + m[1][1] * y + t[1]);
-+        }
-+        add(Bounds {
-+            origin: point(ScaledPixels(right - 1.), ScaledPixels(bottom - 1.)),
-+            size: size(ScaledPixels(1.), ScaledPixels(1.)),
-+        });
-+    }
-+    for sprite in &scene.polychrome_sprites {
-+        add(sprite.bounds.intersect(&sprite.content_mask.bounds));
-+    }
-+    for surface in &scene.surfaces {
-+        add(surface.bounds.intersect(&surface.content_mask.bounds));
-+    }
-+    // Antialiased edges reach a pixel past the bounds.
-+    extent.map(|(right, bottom)| (right + 2., bottom + 2.))
- }
- 
- // Align to multiples of 256 make Metal happy.
-diff -ru --strip-trailing-cr a/src/platform/mac/platform.rs b/src/platform/mac/platform.rs
---- a/src/platform/mac/platform.rs	2026-12-04 11:31:36
-+++ b/src/platform/mac/platform.rs	2026-12-04 11:31:36
-@@ -970,6 +970,13 @@
-                 return;
-             }
- 
-+            // Atic: en la franja del borde de una ventana redimensionable el cursor es de
-+            // AppKit (el de redimensionar). GPUI lo fija en cada cuadro y lo pisaba con el
-+            // suyo (Arrow casi siempre): el cursor parpadeaba entre los dos.
-+            if mouse_in_window_resize_edge() {
++    /// Atic: how far right and down this scene paints, in device pixels, or `None` when it
++    /// paints nothing. The Mac renderer sizes its drawable to it: the pill's transparent
++    /// window covers the screen but only paints a small part of it.
++    pub fn painted_extent(&self) -> Option<(f32, f32)> {
++        let mut extent: Option<(f32, f32)> = None;
++        let mut add = |bounds: Bounds<ScaledPixels>| {
++            if bounds.size.width.0 <= 0. || bounds.size.height.0 <= 0. {
 +                return;
 +            }
-+
-             let new_cursor: id = match style {
-                 CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
-                 CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
-@@ -1326,6 +1333,73 @@
-     }
- }
- 
-+/// Atic: cuánto entra en la ventana la franja donde AppKit redimensiona desde un borde, y
-+/// cuánto de cada borde ocupa una esquina (ahí la zona de AppKit es más ancha).
-+const RESIZE_EDGE: f64 = 4.;
-+const RESIZE_CORNER: f64 = 10.;
-+
-+/// Atic: ¿está el mouse en la franja del borde de una ventana de esta app que se puede
-+/// redimensionar (y no está en pantalla completa)? Ahí el cursor lo pone AppKit. Decide la
-+/// ventana de más arriba bajo el mouse, sin contar las que dejan pasar el mouse (la de la
-+/// pill cubre la pantalla así); la de la pill no es redimensionable: no la toca.
-+fn mouse_in_window_resize_edge() -> bool {
-+    use cocoa::foundation::{NSPoint, NSRect};
-+    const RESIZABLE: NSUInteger = 1 << 3;
-+    const FULL_SCREEN: NSUInteger = 1 << 14;
-+    unsafe {
-+        let point: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-+        let app = NSApplication::sharedApplication(nil);
-+        // Las ventanas de esta app en pantalla, de adelante hacia atrás.
-+        let numbers: id = msg_send![class!(NSWindow), windowNumbersWithOptions: 0 as NSUInteger];
-+        if numbers == nil {
-+            return false;
-+        }
-+        for at in 0..numbers.count() {
-+            let number: NSInteger = msg_send![numbers.objectAtIndex(at), integerValue];
-+            let window: id = msg_send![app, windowWithWindowNumber: number];
-+            if window == nil {
++            let (x, y) = (
++                bounds.origin.x.0 + bounds.size.width.0,
++                bounds.origin.y.0 + bounds.size.height.0,
++            );
++            extent = Some(extent.map_or((x, y), |(r, b)| (r.max(x), b.max(y))));
++        };
++        for shadow in &self.shadows {
++            if shadow.color.is_transparent() {
 +                continue;
 +            }
-+            let ignores: BOOL = msg_send![window, ignoresMouseEvents];
-+            if ignores == YES {
++            // The shader draws the blur this far out.
++            let bounds = shadow.bounds.dilate(ScaledPixels(3. * shadow.blur_radius.0));
++            add(bounds.intersect(&shadow.content_mask.bounds));
++        }
++        for quad in &self.quads {
++            let border = quad.border_widths;
++            let has_border = !quad.border_color.is_transparent()
++                && (border.top.0 > 0.
++                    || border.right.0 > 0.
++                    || border.bottom.0 > 0.
++                    || border.left.0 > 0.);
++            if quad.background.is_transparent() && !has_border {
 +                continue;
 +            }
-+            let frame: NSRect = msg_send![window, frame];
-+            let rect = (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
-+            if !in_rect(around(rect), (point.x, point.y)) {
-+                continue;
-+            }
-+            let mask: NSUInteger = msg_send![window, styleMask];
-+            return mask & RESIZABLE != 0 && mask & FULL_SCREEN == 0 && in_resize_edge(rect, (point.x, point.y));
++            add(quad.bounds.intersect(&quad.content_mask.bounds));
 +        }
-+        false
-+    }
-+}
-+
-+/// Atic: ¿cae `point` dentro de `frame` (x, y, ancho, alto)?
-+fn in_rect(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
-+    let (x, y, width, height) = frame;
-+    point.0 >= x && point.0 <= x + width && point.1 >= y && point.1 <= y + height
-+}
-+
-+/// Atic: `frame` con la franja de AppKit, que también sale unos px por fuera del borde.
-+fn around(frame: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-+    let (x, y, width, height) = frame;
-+    (x - RESIZE_EDGE, y - RESIZE_EDGE, width + 2. * RESIZE_EDGE, height + 2. * RESIZE_EDGE)
-+}
-+
-+/// Atic: ¿cae `point` en la franja del borde de `frame` (por dentro o por fuera), o en el
-+/// cuadrado de una esquina?
-+fn in_resize_edge(frame: (f64, f64, f64, f64), point: (f64, f64)) -> bool {
-+    if !in_rect(around(frame), point) {
-+        return false;
-+    }
-+    let (x, y, width, height) = frame;
-+    let horizontal = (point.0 - x).min(x + width - point.0);
-+    let vertical = (point.1 - y).min(y + height - point.1);
-+    horizontal <= RESIZE_EDGE || vertical <= RESIZE_EDGE || (horizontal <= RESIZE_CORNER && vertical <= RESIZE_CORNER)
-+}
-+
- fn try_clipboard_image(pasteboard: id, format: ImageFormat) -> Option<ClipboardItem> {
-     let mut ut_type: UTType = format.into();
- 
-@@ -1699,6 +1773,20 @@
-             platform.read_from_clipboard(),
-             Some(ClipboardItem::new_string(text_from_other_app.to_string()))
-         );
-+    }
-+
-+    #[test]
-+    fn atic_franja_de_redimension_del_borde() {
-+        // Una ventana de 800×600 en (100, 100), en coordenadas de pantalla de AppKit.
-+        let frame = (100., 100., 800., 600.);
-+        assert!(!in_resize_edge(frame, (500., 400.)), "el centro es de GPUI");
-+        assert!(in_resize_edge(frame, (102., 400.)), "a 2 px del borde izquierdo");
-+        assert!(in_resize_edge(frame, (500., 698.)), "a 2 px del borde de arriba");
-+        assert!(in_resize_edge(frame, (898., 400.)), "a 2 px del borde derecho");
-+        assert!(in_resize_edge(frame, (97., 400.)), "un poco por fuera también es de AppKit");
-+        assert!(!in_resize_edge(frame, (108., 400.)), "a 8 px de un solo borde ya es de GPUI");
-+        assert!(in_resize_edge(frame, (108., 108.)), "en la esquina la franja es más ancha");
-+        assert!(!in_resize_edge(frame, (50., 400.)), "lejos de la ventana");
-     }
- 
-     fn build_platform() -> MacPlatform {
-diff -ru --strip-trailing-cr a/src/platform/mac/window.rs b/src/platform/mac/window.rs
---- a/src/platform/mac/window.rs	2026-12-04 11:31:36
-+++ b/src/platform/mac/window.rs	2026-12-04 11:31:36
-@@ -308,6 +308,10 @@
-             window_will_exit_fullscreen as extern "C" fn(&Object, Sel, id),
-         );
-         decl.add_method(
-+            sel!(windowDidExitFullScreen:),
-+            window_did_exit_fullscreen as extern "C" fn(&Object, Sel, id),
-+        );
-+        decl.add_method(
-             sel!(windowDidMove:),
-             window_did_move as extern "C" fn(&Object, Sel, id),
-         );
-@@ -449,11 +453,40 @@
-                 let mut close_button_frame: CGRect = msg_send![close_button, frame];
-                 let mut min_button_frame: CGRect = msg_send![min_button, frame];
-                 let mut zoom_button_frame: CGRect = msg_send![zoom_button, frame];
-+
-+                // Atic: with a `y` below the native titlebar (taller custom bars),
-+                // the buttons fell outside their container (`NSTitlebarContainerView`)
-+                // and AppKit clipped them: no traffic lights, or only half of them,
-+                // and clicks missed. Grow the container to fit them, centered
-+                // (as Electron does for `trafficLightPosition`).
-+                let button_height = px(close_button_frame.size.height as f32);
-+                let titlebar_height =
-+                    titlebar_height.max(traffic_light_position.y * 2. + button_height);
-+                let titlebar_view: id = msg_send![close_button, superview];
-+                let container: id = if titlebar_view.is_null() {
-+                    nil
-+                } else {
-+                    msg_send![titlebar_view, superview]
-+                };
-+                if !container.is_null() {
-+                    let window_frame = NSWindow::frame(self.native_window);
-+                    let mut container_frame: CGRect = msg_send![container, frame];
-+                    let height: f64 = titlebar_height.into();
-+                    container_frame.size.height = height;
-+                    container_frame.origin.y = window_frame.size.height - height;
-+                    let _: () = msg_send![container, setFrame: container_frame];
-+                    // The `NSTitlebarView` inside fills the container.
-+                    let mut view_frame: CGRect = msg_send![titlebar_view, frame];
-+                    view_frame.origin = CGPoint::new(0., 0.);
-+                    view_frame.size.height = height;
-+                    let _: () = msg_send![titlebar_view, setFrame: view_frame];
-+                }
-+
-                 let mut origin = point(
-                     traffic_light_position.x,
-                     titlebar_height
-                         - traffic_light_position.y
--                        - px(close_button_frame.size.height as f32),
-+                        - button_height,
-                 );
-                 let button_spacing =
-                     px((min_button_frame.origin.x - close_button_frame.origin.x) as f32);
-@@ -484,7 +517,18 @@
-                 return;
-             }
-         }
--        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
-+        // Fuera de toda pantalla (al reacomodarse, al despertar o al
-+        // desbloquear) se sigue la pantalla principal: si no, la ventana se
-+        // quedaba sin display link hasta un `windowDidChangeScreen` que podía
-+        // no llegar, y en pantalla quedaba un cuadro viejo.
-+        let mut screen = unsafe { self.native_window.screen() };
-+        if screen.is_null() {
-+            screen = unsafe { NSScreen::mainScreen(nil) };
++        for path in &self.paths {
++            add(path.bounds.intersect(&path.paint.content_mask.bounds));
 +        }
-+        if screen.is_null() {
-+            return;
-+        }
-+        let display_id = unsafe { display_id_for_screen(screen) };
-         if let Some(mut display_link) =
-             DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
-         {
-@@ -771,6 +815,10 @@
-             native_view,
-             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize
-             ];
-+            // Atic: the drawable can be smaller than the view (it only covers
-+            // what the scene paints, see `MetalRenderer::update_crop`). Pin it
-+            // to the top left, unscaled, instead of stretching it.
-+            let _: () = msg_send![native_view, setLayerContentsPlacement: 11isize];
- 
-             content_view.addSubview_(native_view.autorelease());
-             native_window.makeFirstResponder_(native_view);
-@@ -1621,9 +1669,55 @@
- }
- 
- extern "C" fn handle_key_equivalent(this: &Object, _: Sel, native_event: id) -> BOOL {
-+    // Atic: con el foco en otra vista nativa de la ventana (una vista web), las teclas
-+    // especiales son suyas. AppKit pasa flechas y atajos por `performKeyEquivalent:` de
-+    // toda la jerarquía, y GPUI los tomaba: las flechas se escribían como caracteres en
-+    // la página y Cmd+C no le llegaba.
-+    if unsafe { native_focus_elsewhere(this) } {
-+        return NO;
-+    }
-     handle_key_event(this, native_event, true)
- }
- 
-+/// Atic: el primer respondedor de la ventana es otra vista (no la de GPUI ni la ventana).
-+unsafe fn native_focus_elsewhere(this: &Object) -> bool {
-+    unsafe {
-+        let me = this as *const Object as id;
-+        let window: id = msg_send![this, window];
-+        if window == nil {
-+            return false;
-+        }
-+        let responder: id = msg_send![window, firstResponder];
-+        if responder == nil || responder == me || responder == window {
-+            return false;
-+        }
-+        let is_view: BOOL = msg_send![responder, isKindOfClass: class!(NSView)];
-+        is_view == YES
-+    }
-+}
-+
-+/// Atic: un clic en la vista de GPUI le devuelve el foco del teclado si no lo tiene:
-+/// lo tenía otra vista nativa (una vista web), o quedó en la ventana misma (al quitar
-+/// una vista web que lo tenía). Si no, el teclado seguía yendo a la página o a nadie.
-+unsafe fn reclaim_focus_on_press(this: &Object, native_event: id) {
-+    unsafe {
-+        let kind: u64 = msg_send![native_event, type];
-+        // NSEventTypeLeftMouseDown, RightMouseDown y OtherMouseDown.
-+        if !matches!(kind, 1 | 3 | 25) {
-+            return;
-+        }
-+        let me = this as *const Object as id;
-+        let window: id = msg_send![this, window];
-+        if window == nil {
-+            return;
-+        }
-+        let responder: id = msg_send![window, firstResponder];
-+        if responder != me {
-+            let _: BOOL = msg_send![window, makeFirstResponder: me];
-+        }
-+    }
-+}
-+
- extern "C" fn handle_key_down(this: &Object, _: Sel, native_event: id) {
-     handle_key_event(this, native_event, false);
- }
-@@ -1775,6 +1869,7 @@
- }
- 
- extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
-+    unsafe { reclaim_focus_on_press(this, native_event) };
-     let window_state = unsafe { get_window_state(this) };
-     let weak_window_state = Arc::downgrade(&window_state);
-     let mut lock = window_state.as_ref().lock();
-@@ -1953,6 +2048,13 @@
-     }
- }
- 
-+// Atic: AppKit lays the titlebar out again when leaving fullscreen (and
-+// `window_did_resize` came while still fullscreen): put the traffic lights back.
-+extern "C" fn window_did_exit_fullscreen(this: &Object, _: Sel, _: id) {
-+    let window_state = unsafe { get_window_state(this) };
-+    window_state.as_ref().lock().move_traffic_light();
-+}
-+
- pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {
-     unsafe { NSProcessInfo::processInfo(nil).isOperatingSystemAtLeastVersion(version) }
- }
-@@ -1988,10 +2090,15 @@
-     // in theory, we're not supposed to invoke this method manually but it balances out
-     // the spurious `becomeKeyWindow` event and helps us work around that bug.
-     if selector == sel!(windowDidBecomeKey:) && !is_active {
-+        // Atic: `resignKeyWindow` re-enters this handler synchronously with
-+        // `windowDidResignKey:`; release the state lock first or the main
-+        // thread deadlocks on the same (non-reentrant) mutex.
-+        let native_window = lock.native_window;
-+        drop(lock);
-         unsafe {
--            let _: () = msg_send![lock.native_window, resignKeyWindow];
--            return;
-+            let _: () = msg_send![native_window, resignKeyWindow];
-         }
-+        return;
-     }
- 
-     let executor = lock.executor.clone();
-diff -ru --strip-trailing-cr a/src/platform/windows/directx_atlas.rs b/src/platform/windows/directx_atlas.rs
---- a/src/platform/windows/directx_atlas.rs	2026-12-04 11:31:36
-+++ b/src/platform/windows/directx_atlas.rs	2026-12-04 11:31:36
-@@ -47,10 +47,10 @@
-     pub(crate) fn get_texture_view(
-         &self,
-         id: AtlasTextureId,
--    ) -> [Option<ID3D11ShaderResourceView>; 1] {
-+    ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-         let lock = self.0.lock();
--        let tex = lock.texture(id);
--        tex.view.clone()
-+        let tex = lock.texture(id)?;
-+        Some(tex.view.clone())
-     }
- 
-     pub(crate) fn handle_device_lost(
-@@ -85,7 +85,9 @@
-             let tile = lock
-                 .allocate(size, key.texture_kind())
-                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
--            let texture = lock.texture(tile.texture_id);
-+            let texture = lock
-+                .texture(tile.texture_id)
-+                .ok_or_else(|| anyhow::anyhow!("atlas texture missing after allocate"))?;
-             texture.upload(&lock.device_context, tile.bounds, &bytes);
-             lock.tiles_by_key.insert(key.clone(), tile.clone());
-             Ok(Some(tile))
-@@ -233,12 +235,14 @@
-         }
-     }
- 
--    fn texture(&self, id: AtlasTextureId) -> &DirectXAtlasTexture {
-+    /// `None` si la textura ya se liberó (o el dispositivo se perdió) mientras
-+    /// la escena todavía la nombraba.
-+    fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
-         let textures = match id.kind {
-             crate::AtlasTextureKind::Monochrome => &self.monochrome_textures,
-             crate::AtlasTextureKind::Polychrome => &self.polychrome_textures,
-         };
--        textures[id.index as usize].as_ref().unwrap()
-+        textures.textures.get(id.index as usize)?.as_ref()
-     }
- }
- 
-diff -ru --strip-trailing-cr a/src/platform/windows/directx_renderer.rs b/src/platform/windows/directx_renderer.rs
---- a/src/platform/windows/directx_renderer.rs	2026-12-04 11:31:36
-+++ b/src/platform/windows/directx_renderer.rs	2026-12-04 11:31:36
-@@ -1,6 +1,7 @@
- use std::{
-     mem::ManuallyDrop,
-     sync::{Arc, OnceLock},
-+    time::{Duration, Instant},
- };
- 
- use ::util::ResultExt;
-@@ -30,6 +31,8 @@
- const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
- // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
- const PATH_MULTISAMPLE_COUNT: u32 = 4;
-+/// How long the path textures stay alive without paths.
-+const PATH_TEXTURES_IDLE: Duration = Duration::from_secs(5);
- 
- pub(crate) struct FontInfo {
-     pub gamma_ratios: [f32; 4],
-@@ -45,6 +48,7 @@
-     pipelines: DirectXRenderPipelines,
-     direct_composition: Option<DirectComposition>,
-     font_info: &'static FontInfo,
-+    atlas_miss: bool,
- }
- 
- /// Direct3D objects
-@@ -63,11 +67,11 @@
-     render_target: ManuallyDrop<ID3D11Texture2D>,
-     render_target_view: [Option<ID3D11RenderTargetView>; 1],
- 
--    // Path intermediate textures (with MSAA)
--    path_intermediate_texture: ID3D11Texture2D,
--    path_intermediate_srv: [Option<ID3D11ShaderResourceView>; 1],
--    path_intermediate_msaa_texture: ID3D11Texture2D,
--    path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
-+    // Path intermediate textures (with MSAA): created on the first path and
-+    // released after PATH_TEXTURES_IDLE without paths. At window size, they
-+    // weigh five times the back buffer.
-+    path_textures: Option<PathTextures>,
-+    paths_drawn_at: Instant,
- 
-     // Cached window size and viewport
-     width: u32,
-@@ -75,6 +79,27 @@
-     viewport: [D3D11_VIEWPORT; 1],
- }
- 
-+struct PathTextures {
-+    texture: ID3D11Texture2D,
-+    srv: [Option<ID3D11ShaderResourceView>; 1],
-+    msaa_texture: ID3D11Texture2D,
-+    msaa_view: [Option<ID3D11RenderTargetView>; 1],
-+}
-+
-+impl PathTextures {
-+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-+        let (texture, srv) = create_path_intermediate_texture(device, width, height)?;
-+        let (msaa_texture, msaa_view) =
-+            create_path_intermediate_msaa_texture_and_view(device, width, height)?;
-+        Ok(Self {
-+            texture,
-+            srv,
-+            msaa_texture,
-+            msaa_view,
-+        })
-+    }
-+}
-+
- struct DirectXRenderPipelines {
-     shadow_pipeline: PipelineState<Shadow>,
-     quad_pipeline: PipelineState<Quad>,
-@@ -164,6 +189,7 @@
-             pipelines,
-             direct_composition,
-             font_info: Self::get_font_info(),
-+            atlas_miss: false,
-         })
-     }
- 
-@@ -171,6 +197,10 @@
-         self.atlas.clone()
-     }
- 
-+    pub(crate) fn take_atlas_miss(&mut self) -> bool {
-+        std::mem::take(&mut self.atlas_miss)
-+    }
-+
-     fn pre_draw(&self) -> Result<()> {
-         update_buffer(
-             &self.devices.device_context,
-@@ -274,6 +304,7 @@
-         self.globals = globals;
-         self.pipelines = pipelines;
-         self.direct_composition = direct_composition;
-+        self.atlas_miss = false;
- 
-         unsafe {
-             self.devices
-@@ -284,6 +315,7 @@
-     }
- 
-     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
-+        self.atlas_miss = false;
-         self.pre_draw()?;
-         for batch in scene.batches() {
-             match batch {
-@@ -312,6 +344,12 @@
-                     scene.polychrome_sprites.len(),
-                     scene.surfaces.len(),))?;
-         }
-+        if scene.paths.is_empty()
-+            && self.resources.path_textures.is_some()
-+            && self.resources.paths_drawn_at.elapsed() > PATH_TEXTURES_IDLE
-+        {
-+            self.resources.path_textures = None;
-+        }
-         self.present()
-     }
- 
-@@ -400,18 +438,25 @@
-             return Ok(());
-         }
- 
-+        if self.resources.path_textures.is_none() {
-+            self.resources.path_textures = Some(PathTextures::new(
-+                &self.devices.device,
-+                self.resources.width,
-+                self.resources.height,
-+            )?);
-+        }
-+        self.resources.paths_drawn_at = Instant::now();
-+        let textures = self.resources.path_textures.as_ref().unwrap();
-+
-         // Clear intermediate MSAA texture
-         unsafe {
--            self.devices.device_context.ClearRenderTargetView(
--                self.resources.path_intermediate_msaa_view[0]
--                    .as_ref()
--                    .unwrap(),
--                &[0.0; 4],
--            );
-+            self.devices
-+                .device_context
-+                .ClearRenderTargetView(textures.msaa_view[0].as_ref().unwrap(), &[0.0; 4]);
-             // Set intermediate MSAA texture as render target
-             self.devices
-                 .device_context
--                .OMSetRenderTargets(Some(&self.resources.path_intermediate_msaa_view), None);
-+                .OMSetRenderTargets(Some(&textures.msaa_view), None);
-         }
- 
-         // Collect all vertices and sprites for a single draw call
-@@ -443,9 +488,9 @@
-         // Resolve MSAA to non-MSAA intermediate texture
-         unsafe {
-             self.devices.device_context.ResolveSubresource(
--                &self.resources.path_intermediate_texture,
-+                &textures.texture,
-                 0,
--                &self.resources.path_intermediate_msaa_texture,
-+                &textures.msaa_texture,
-                 0,
-                 RENDER_TARGET_FORMAT,
-             );
-@@ -492,9 +537,12 @@
-         )?;
- 
-         // Draw the sprites with the path texture
-+        let Some(textures) = self.resources.path_textures.as_ref() else {
-+            return Ok(());
-+        };
-         self.pipelines.path_sprite_pipeline.draw_with_texture(
-             &self.devices.device_context,
--            &self.resources.path_intermediate_srv,
-+            &textures.srv,
-             &self.resources.viewport,
-             &self.globals.global_params_buffer,
-             &self.globals.sampler,
-@@ -534,7 +582,11 @@
-             &self.devices.device_context,
-             sprites,
-         )?;
--        let texture_view = self.atlas.get_texture_view(texture_id);
-+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-+            log::warn!("atlas: textura monocroma liberada, se omite el lote");
-+            self.atlas_miss = true;
-+            return Ok(());
-+        };
-         self.pipelines.mono_sprites.draw_with_texture(
-             &self.devices.device_context,
-             &texture_view,
-@@ -558,7 +610,11 @@
-             &self.devices.device_context,
-             sprites,
-         )?;
--        let texture_view = self.atlas.get_texture_view(texture_id);
-+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-+            log::warn!("atlas: textura policroma liberada, se omite el lote");
-+            self.atlas_miss = true;
-+            return Ok(());
-+        };
-         self.pipelines.poly_sprites.draw_with_texture(
-             &self.devices.device_context,
-             &texture_view,
-@@ -671,25 +727,16 @@
-             )?
-         };
- 
--        let (
--            render_target,
--            render_target_view,
--            path_intermediate_texture,
--            path_intermediate_srv,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            viewport,
--        ) = create_resources(devices, &swap_chain, width, height)?;
-+        let (render_target, render_target_view, viewport) =
-+            create_resources(devices, &swap_chain, width, height)?;
-         set_rasterizer_state(&devices.device, &devices.device_context)?;
- 
-         Ok(ManuallyDrop::new(Self {
-             swap_chain,
-             render_target,
-             render_target_view,
--            path_intermediate_texture,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            path_intermediate_srv,
-+            path_textures: None,
-+            paths_drawn_at: Instant::now(),
-             viewport,
-             width,
-             height,
-@@ -703,21 +750,12 @@
-         width: u32,
-         height: u32,
-     ) -> Result<()> {
--        let (
--            render_target,
--            render_target_view,
--            path_intermediate_texture,
--            path_intermediate_srv,
--            path_intermediate_msaa_texture,
--            path_intermediate_msaa_view,
--            viewport,
--        ) = create_resources(devices, &self.swap_chain, width, height)?;
-+        let (render_target, render_target_view, viewport) =
-+            create_resources(devices, &self.swap_chain, width, height)?;
-         self.render_target = render_target;
-         self.render_target_view = render_target_view;
--        self.path_intermediate_texture = path_intermediate_texture;
--        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
--        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
--        self.path_intermediate_srv = path_intermediate_srv;
-+        // Recreated at the new size with the next path.
-+        self.path_textures = None;
-         self.viewport = viewport;
-         Ok(())
-     }
-@@ -790,7 +828,9 @@
- impl DirectComposition {
-     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-         let comp_device = get_comp_device(dxgi_device)?;
--        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
-+        // Bajo las ventanas hijas: la vista previa de la pill (WebView2) es una, y
-+        // con `true` el lienzo la tapaba entera.
-+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-         let comp_visual = unsafe { comp_device.CreateVisual() }?;
- 
-         Ok(Self {
-@@ -1084,28 +1124,12 @@
- ) -> Result<(
-     ManuallyDrop<ID3D11Texture2D>,
-     [Option<ID3D11RenderTargetView>; 1],
--    ID3D11Texture2D,
--    [Option<ID3D11ShaderResourceView>; 1],
--    ID3D11Texture2D,
--    [Option<ID3D11RenderTargetView>; 1],
-     [D3D11_VIEWPORT; 1],
- )> {
-     let (render_target, render_target_view) =
-         create_render_target_and_its_view(swap_chain, &devices.device)?;
--    let (path_intermediate_texture, path_intermediate_srv) =
--        create_path_intermediate_texture(&devices.device, width, height)?;
--    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
--        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
-     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
--    Ok((
--        render_target,
--        render_target_view,
--        path_intermediate_texture,
--        path_intermediate_srv,
--        path_intermediate_msaa_texture,
--        path_intermediate_msaa_view,
--        viewport,
--    ))
-+    Ok((render_target, render_target_view, viewport))
- }
- 
- #[inline]
-@@ -1386,7 +1410,9 @@
-     Ok(())
- }
- 
--const BUFFER_COUNT: usize = 3;
-+// Two, not three: the pill's window covers the whole screen and every buffer
-+// is a texture of that size.
-+const BUFFER_COUNT: usize = 2;
- 
- pub(crate) mod shader_resources {
-     use anyhow::Result;
-diff -ru --strip-trailing-cr a/src/platform/windows/events.rs b/src/platform/windows/events.rs
---- a/src/platform/windows/events.rs	2026-12-04 11:31:36
-+++ b/src/platform/windows/events.rs	2026-12-04 11:31:36
-@@ -448,7 +448,15 @@
-         button: MouseButton,
-         lparam: LPARAM,
-     ) -> Option<isize> {
--        unsafe { SetCapture(handle) };
-+        unsafe {
-+            // Un clic en GPUI le devuelve el teclado a la ventana si lo tenía una hija
-+            // (la vista previa de la pill, WebView2): si no, se seguía escribiendo ahí.
-+            let focus = GetFocus();
-+            if !focus.is_invalid() && focus != handle && IsChild(handle, focus).as_bool() {
-+                SetFocus(Some(handle)).log_err();
-+            }
-+            SetCapture(handle)
-+        };
-         let mut lock = self.state.borrow_mut();
-         let Some(mut func) = lock.callbacks.input.take() else {
-             return Some(1);
-@@ -1189,18 +1197,37 @@
-         let devices = lparam.0 as *const DirectXDevices;
-         let devices = unsafe { &*devices };
-         lock.renderer.handle_device_lost(&devices);
-+        // Atic: la próxima pintura debe rehacer las vistas cacheadas (incluso si la
-+        // ventana estaba minimizada cuando llegó WM_GPUI_FORCE_UPDATE_WINDOW).
-+        lock.needs_force_render = true;
-+        lock.atlas_missed_last_frame = false;
-         Some(0)
-     }
- 
-     #[inline]
-     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
--        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
-+        let mut state = self.state.borrow_mut();
-+        if force_render {
-+            state.needs_force_render = true;
-+        }
-+        let mut request_frame = state.callbacks.request_frame.take()?;
-+        let force_render = std::mem::take(&mut state.needs_force_render);
-+        drop(state);
-         request_frame(RequestFrameOptions {
-             require_presentation: false,
-             force_render,
-         });
--        self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
-+        let needs_another_frame = {
-+            let mut state = self.state.borrow_mut();
-+            state.callbacks.request_frame = Some(request_frame);
-+            state.needs_force_render
-+        };
-         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-+        if needs_another_frame {
-+            unsafe {
-+                let _ = RedrawWindow(Some(handle), None, None, RDW_INVALIDATE);
++        for underline in &self.underlines {
++            if !underline.color.is_transparent() {
++                add(underline.bounds.intersect(&underline.content_mask.bounds));
 +            }
 +        }
-         Some(0)
-     }
- 
-diff -ru --strip-trailing-cr a/src/platform/windows/window.rs b/src/platform/windows/window.rs
---- a/src/platform/windows/window.rs	2026-12-04 11:31:36
-+++ b/src/platform/windows/window.rs	2026-12-04 11:31:36
-@@ -49,6 +49,8 @@
-     pub hovered: bool,
- 
-     pub renderer: DirectXRenderer,
-+    pub needs_force_render: bool,
-+    pub atlas_missed_last_frame: bool,
- 
-     pub click_state: ClickState,
-     pub current_cursor: Option<HCURSOR>,
-@@ -136,6 +138,8 @@
-             system_key_handled,
-             hovered,
-             renderer,
-+            needs_force_render: false,
-+            atlas_missed_last_frame: false,
-             click_state,
-             current_cursor,
-             nc_button_pressed,
-@@ -842,7 +846,15 @@
-     }
- 
-     fn draw(&self, scene: &Scene) {
--        self.0.state.borrow_mut().renderer.draw(scene).log_err();
-+        let mut state = self.0.state.borrow_mut();
-+        state.renderer.draw(scene).log_err();
-+        let missed = state.renderer.take_atlas_miss();
-+        let state = &mut *state;
-+        record_atlas_miss(
-+            missed,
-+            &mut state.atlas_missed_last_frame,
-+            &mut state.needs_force_render,
-+        );
-     }
- 
-     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-@@ -1358,9 +1370,27 @@
-     }
- }
- 
-+/// Atic: si un cuadro omitió sprites porque sus texturas ya no estaban en el atlas,
-+/// agenda un solo redibujo completo (`needs_force_render`) para volver a subirlas,
-+/// evitando entrar en bucle si el siguiente cuadro vuelve a fallar.
-+fn record_atlas_miss(
-+    missed: bool,
-+    missed_last_frame: &mut bool,
-+    needs_force_render: &mut bool,
-+) {
-+    if missed {
-+        if !*missed_last_frame {
-+            *missed_last_frame = true;
-+            *needs_force_render = true;
++        for sprite in &self.monochrome_sprites {
++            add(sprite
++                .transformation
++                .transform_bounds(sprite.bounds)
++                .intersect(&sprite.content_mask.bounds));
 +        }
-+    } else {
-+        *missed_last_frame = false;
++        for sprite in &self.subpixel_sprites {
++            add(sprite
++                .transformation
++                .transform_bounds(sprite.bounds)
++                .intersect(&sprite.content_mask.bounds));
++        }
++        for sprite in &self.polychrome_sprites {
++            add(sprite.bounds.intersect(&sprite.content_mask.bounds));
++        }
++        for surface in &self.surfaces {
++            add(surface.bounds.intersect(&surface.content_mask.bounds));
++        }
++        for native_view in &self.native_views {
++            add(native_view.bounds);
++        }
++        // Antialiased edges reach a pixel past the bounds.
++        extent.map(|(right, bottom)| (right + 2., bottom + 2.))
 +    }
-+}
 +
- #[cfg(test)]
- mod tests {
--    use super::ClickState;
-+    use super::{ClickState, record_atlas_miss};
-     use crate::{DevicePixels, MouseButton, point};
-     use std::time::Duration;
- 
-@@ -1409,5 +1439,32 @@
-             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
-             1
-         );
-+    }
-+
-+    #[test]
-+    fn test_record_atlas_miss_recovers_once_without_looping() {
-+        let mut missed_last_frame = false;
-+        let mut needs_force_render = false;
-+
-+        // 1. Primer miss: marca ambos flags para recuperar en el siguiente cuadro.
-+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
-+        assert!(missed_last_frame);
-+        assert!(needs_force_render);
-+
-+        // 2. Segundo miss consecutivo tras consumir `needs_force_render`: no cicla.
-+        needs_force_render = false;
-+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
-+        assert!(missed_last_frame);
-+        assert!(!needs_force_render);
-+
-+        // 3. Cuadro sano: limpia `missed_last_frame`.
-+        record_atlas_miss(false, &mut missed_last_frame, &mut needs_force_render);
-+        assert!(!missed_last_frame);
-+        assert!(!needs_force_render);
-+
-+        // 4. Nuevo miss posterior: vuelve a activar `needs_force_render`.
-+        record_atlas_miss(true, &mut missed_last_frame, &mut needs_force_render);
-+        assert!(missed_last_frame);
-+        assert!(needs_force_render);
+     pub fn len(&self) -> usize {
+         self.paint_operations.len()
      }
- }
-diff -ru --strip-trailing-cr a/src/view.rs b/src/view.rs
---- a/src/view.rs	2026-12-04 11:31:36
-+++ b/src/view.rs	2026-12-04 11:31:36
-@@ -210,6 +210,9 @@
-                         && element_state.cache_key.content_mask == content_mask
-                         && element_state.cache_key.text_style == text_style
-                         && !window.dirty_views.contains(&self.entity_id())
-+                        && element_state
-+                            .accessed_entities
-+                            .is_disjoint(&window.notified_entities)
-                         && !window.refreshing
-                     {
-                         let prepaint_start = window.prepaint_index();
-diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
---- a/src/window.rs	2026-12-04 11:31:36
-+++ b/src/window.rs	2026-12-04 11:31:36
-@@ -706,6 +706,7 @@
-     accessed_element_states_index: usize,
+diff -ruN --strip-trailing-cr a/gpui/src/view.rs b/gpui/src/view.rs
+--- a/gpui/src/view.rs	2026-12-11 17:06:57
++++ b/gpui/src/view.rs	2026-12-11 17:06:57
+@@ -547,6 +547,9 @@
+                     && element_state.cache_key.text_style == text_style
+                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
+                     && !window.dirty_views.contains(&entity_id)
++                    && element_state
++                        .accessed_entities
++                        .is_disjoint(&window.notified_entities)
+                     && !window.refreshing
+                 {
+                     let prepaint_start = window.prepaint_index();
+diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
+--- a/gpui/src/window.rs	2026-12-11 17:06:57
++++ b/gpui/src/window.rs	2026-12-11 17:06:57
+@@ -1098,6 +1098,7 @@
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
+     painted_images_index: usize,
 +    window_control_hitboxes_index: usize,
  }
  
  impl Frame {
-@@ -848,6 +849,9 @@
+@@ -1557,6 +1558,9 @@
      pub(crate) tooltip_bounds: Option<TooltipBounds>,
-     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
      pub(crate) dirty_views: FxHashSet<EntityId>,
 +    /// Atic: every entity notified since the last frame (views and models). A cached view
 +    /// that read any of them while rendering is drawn again (see `AnyView::prepaint`).
 +    pub(crate) notified_entities: FxHashSet<EntityId>,
-     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
-     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
-     default_prevented: bool,
-@@ -1022,7 +1026,25 @@
-             let needs_present = needs_present.clone();
-             let next_frame_callbacks = next_frame_callbacks.clone();
-             let last_input_timestamp = last_input_timestamp.clone();
-+            let force_render_pending = Cell::new(false);
-             move |request_frame_options| {
-+                // Atic: a forced render (e.g. after DirectX device lost) must survive
-+                // an `app_busy` skip and bypass cached views so glyphs and sprites get
-+                // re-uploaded to the fresh atlas.
-+                if request_frame_options.force_render {
-+                    force_render_pending.set(true);
-+                }
-+                // Atic: AppKit asks for a frame synchronously (`windowDidBecomeKey:`,
-+                // `displayLayer:`) also when another window changes inside an update,
-+                // e.g. closing one makes the next one key. The App is borrowed then:
-+                // every update below failed ("RefCell already borrowed") and the
-+                // next-frame callbacks taken here were lost, freezing what waited on
-+                // them. Skip this frame instead: the window stays dirty and the display
-+                // link draws it on the next vsync, callbacks included.
+     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
+     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
+     focus_lost_path: SmallVec<[FocusId; 8]>,
+@@ -2234,6 +2238,15 @@
+                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
+                     return;
+                 }
++                // Atic: AppKit also asks for a frame synchronously (`windowDidBecomeKey:`,
++                // `displayLayer:`) when another window changes inside an update, e.g. closing
++                // one makes the next one key. The App is borrowed then and every update below
++                // fails ("RefCell already borrowed"). Skip this frame: the window stays dirty
++                // and the display link draws it on the next vsync.
 +                if app_busy(&cx) {
++                    deferred_force_render |= request_frame_options.force_render;
 +                    return;
 +                }
-+                let force_render = force_render_pending.replace(false);
-                 let next_frame_callbacks = next_frame_callbacks.take();
-                 if !next_frame_callbacks.is_empty() {
-                     handle
-@@ -1041,10 +1063,13 @@
-                     || (active.get()
-                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
- 
--                if invalidator.is_dirty() || request_frame_options.force_render {
-+                if invalidator.is_dirty() || force_render {
-                     measure("frame duration", || {
-                         handle
-                             .update(&mut cx, |_, window, cx| {
-+                                if force_render {
-+                                    window.refreshing = true;
-+                                }
-                                 let arena_clear_needed = window.draw(cx);
-                                 window.present();
-                                 // drop the arena elements after present to reduce latency
-@@ -1067,33 +1092,23 @@
+                 // Take the deferred flag first: `||` short-circuits, and leaving
+                 // the flag set when this request already forces a render would
+                 // force a second, redundant render on the next frame.
+@@ -2460,21 +2473,11 @@
          }));
          platform_window.on_resize(Box::new({
              let mut cx = cx.to_async();
 -            move |_, _| {
 -                handle
 -                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+-                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
 -                    .log_err();
 -            }
 +            move |_, _| update_window_or_defer(handle, &mut cx, |window, cx| window.bounds_changed(cx))
@@ -1259,18 +226,14 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
 -            move || {
 -                handle
 -                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
 -                    .log_err();
 -            }
 +            move || update_window_or_defer(handle, &mut cx, |window, cx| window.bounds_changed(cx))
          }));
-         platform_window.on_appearance_changed(Box::new({
-             let mut cx = cx.to_async();
--            move || {
--                handle
--                    .update(&mut cx, |_, window, cx| window.appearance_changed(cx))
--                    .log_err();
--            }
-+            move || update_window_or_defer(handle, &mut cx, |window, cx| window.appearance_changed(cx))
+         platform_window.on_display_changed(Box::new({
+             let cx = cx.to_async();
+@@ -2518,9 +2521,11 @@
          }));
          platform_window.on_active_status_change(Box::new({
              let mut cx = cx.to_async();
@@ -1279,21 +242,29 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
 -                    .update(&mut cx, |_, window, cx| {
 +            move |_| {
 +                update_window_or_defer(handle, &mut cx, |window, cx| {
-+                        // Atic: read the state when the update runs (it may be
-+                        // deferred), not the value captured in the callback.
++                        // Atic: read the state when the update runs (it may be deferred),
++                        // not the value captured in the callback.
 +                        let active = window.platform_window.is_active();
                          window.active.set(active);
-                         window.modifiers = window.platform_window.modifiers();
-                         window.capslock = window.platform_window.capslock();
-@@ -1106,19 +1121,16 @@
+                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
+                             SystemWindowTabController::sync_tab_group(cx, tabs);
+@@ -2536,14 +2541,7 @@
                          window.refresh();
  
                          SystemWindowTabController::update_last_active(cx, window.handle.id);
+-                    })
+-                    .with_context(|| {
+-                        format!(
+-                            "handling active status change for window {:?}",
+-                            handle.window_id()
+-                        )
 -                    })
 -                    .log_err();
 +                })
              }
          }));
+         platform_window.on_visibility_change(Box::new({
+@@ -2565,18 +2563,10 @@
          platform_window.on_hover_status_change(Box::new({
              let mut cx = cx.to_async();
              move |active| {
@@ -1301,6 +272,12 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
 -                    .update(&mut cx, |_, window, _| {
 -                        window.hovered.set(active);
 -                        window.refresh();
+-                    })
+-                    .with_context(|| {
+-                        format!(
+-                            "handling hover status change for window {:?}",
+-                            handle.window_id()
+-                        )
 -                    })
 -                    .log_err();
 +                update_window_or_defer(handle, &mut cx, move |window, _| {
@@ -1310,28 +287,15 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
              }
          }));
          platform_window.on_input({
-@@ -1231,6 +1243,7 @@
+@@ -2761,6 +2751,7 @@
              next_tooltip_id: TooltipId::default(),
              tooltip_bounds: None,
              dirty_views: FxHashSet::default(),
 +            notified_entities: FxHashSet::default(),
-             focus_listeners: SubscriberSet::new(),
-             focus_lost_listeners: SubscriberSet::new(),
-             default_prevented: true,
-@@ -1270,8 +1283,11 @@
- }
- 
- #[derive(Clone, Debug, Default, PartialEq, Eq)]
--pub(crate) struct DispatchEventResult {
-+/// Lo que pasó con un evento despachado a mano ([`Window::dispatch_event`]).
-+pub struct DispatchEventResult {
-+    /// Nadie detuvo la propagación.
-     pub propagate: bool,
-+    /// Alguien pidió que no se haga lo de siempre.
-     pub default_prevented: bool,
- }
- 
-@@ -1997,6 +2013,8 @@
+             focus_listeners: SingleSubscriberSet::new(),
+             focus_lost_listeners: SingleSubscriberSet::new(),
+             focus_lost_path: SmallVec::new(),
+@@ -4378,6 +4369,8 @@
  
      fn invalidate_entities(&mut self) {
          let mut views = self.invalidator.take_views();
@@ -1340,15 +304,15 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
          for entity in views.drain() {
              self.mark_view_dirty(entity);
          }
-@@ -2287,6 +2305,7 @@
-             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+@@ -4860,6 +4853,7 @@
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
+             painted_images_index: self.next_frame.painted_images.len(),
 +            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
          }
      }
  
-@@ -2319,6 +2338,14 @@
+@@ -4900,6 +4894,14 @@
              &self.rendered_frame.tab_stops.insertion_history
                  [range.start.tab_handle_index..range.end.tab_handle_index],
          );
@@ -1363,37 +327,38 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
  
          self.text_system
              .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-@@ -2430,7 +2457,9 @@
+@@ -5018,7 +5020,8 @@
          result
      }
  
 -    pub(crate) fn with_element_opacity<R>(
-+    /// Multiply the opacity of everything painted inside `f` by `opacity`. This method should
-+    /// only be called as part of element drawing.
++    /// Atic: public, as in GPUI 0.2 (`code/spinners.rs` paints under an opacity).
 +    pub fn with_element_opacity<R>(
          &mut self,
          opacity: Option<f32>,
          f: impl FnOnce(&mut Self) -> R,
-@@ -2542,7 +2571,7 @@
+@@ -5110,8 +5113,9 @@
+ 
      /// Obtain the current element opacity. This method should only be called during the
      /// prepaint phase of element drawing.
++    /// Atic: public, as in GPUI 0.2.
      #[inline]
 -    pub(crate) fn element_opacity(&self) -> f32 {
 +    pub fn element_opacity(&self) -> f32 {
          self.invalidator.debug_assert_paint_or_prepaint();
          self.element_opacity
      }
-@@ -5099,5 +5128,33 @@
-         border_widths: (1.).into(),
-         border_color: border_color.into(),
-         border_style,
+@@ -12429,5 +12433,33 @@
+             }
+         })
+         .expect("closed inspector has no bookkeeping and no style overrides");
 +    }
 +}
 +
 +/// Atic: the App is borrowed right now (the platform re-entered GPUI from inside
 +/// an update), so `update` on it would fail.
 +fn app_busy(cx: &crate::AsyncApp) -> bool {
-+    cx.app.upgrade().is_some_and(|app| app.try_borrow_mut().is_err())
++    cx.app.upgrade().is_some_and(|app| app.is_borrowed())
 +}
 +
 +/// Atic: runs `f` now or, when the App is already borrowed (the platform
@@ -1417,3 +382,232 @@ diff -ru --strip-trailing-cr a/src/window.rs b/src/window.rs
 +        handle.update(cx, |_, window, cx| f(window, cx)).log_err();
      }
  }
+diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platform_macos/src/window.rs
+--- a/gpui_platform_macos/src/window.rs	2026-12-11 17:06:57
++++ b/gpui_platform_macos/src/window.rs	2026-12-11 17:06:57
+@@ -895,7 +895,13 @@
+                 if let Some(existing) = frame_source.as_mut() {
+                     existing.stop();
+                 }
+-                let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
++                let mut screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
++                // Atic: off every screen (while displays are rearranged, on wake or unlock),
++                // follow the main screen. Otherwise the window had no display link until a
++                // `windowDidChangeScreen` that might never come, and a stale frame stayed up.
++                if screen.is_null() {
++                    screen = unsafe { msg_send![class!(NSScreen), mainScreen] };
++                }
+                 let Some(display_id) = display_id_for_screen(screen) else {
+                     // AppKit can temporarily report no screen while displays are being reconfigured.
+                     return;
+@@ -1283,6 +1289,10 @@
+             native_view,
+             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
+             ];
++            // Atic: the drawable can be smaller than the view (it only covers what the scene
++            // paints, see `MetalRenderer::update_crop`). Pin it to the top left, unscaled,
++            // instead of stretching it (`NSViewLayerContentsPlacementTopLeft`).
++            let _: () = msg_send![native_view, setLayerContentsPlacement: 11isize];
+ 
+             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
+             let _: () = msg_send![content_view, addSubview: native_view];
+@@ -2896,6 +2906,13 @@
+     if native_views::is_routing_key_equivalent(&unsafe { get_window_state(this) }) {
+         return Bool::NO;
+     }
++    // Atic: with the focus in another native view of the window that GPUI doesn't manage
++    // (Atic Code's web preview), special keys are its own. AppKit offers arrows and shortcuts
++    // to `performKeyEquivalent:` of the whole hierarchy, and GPUI took them: arrows were
++    // typed into the page as characters and Cmd+C never reached it.
++    if unsafe { native_focus_elsewhere(this) } {
++        return Bool::NO;
++    }
+     let handled = handle_key_event(this, native_event, true);
+     // A handled key equivalent never reaches `keyDown:`, so draw for it here.
+     if handled.as_bool() {
+@@ -2904,6 +2921,46 @@
+     handled
+ }
+ 
++/// Atic: the window's first responder is another view (not GPUI's, nor the window).
++unsafe fn native_focus_elsewhere(this: &AnyObject) -> bool {
++    unsafe {
++        let me = this as *const AnyObject as *mut AnyObject;
++        let window: *mut AnyObject = msg_send![this, window];
++        if window.is_null() {
++            return false;
++        }
++        let responder: *mut AnyObject = msg_send![window, firstResponder];
++        if responder.is_null() || responder == me || responder == window {
++            return false;
++        }
++        let is_view: Bool = msg_send![responder, isKindOfClass: class!(NSView)];
++        is_view.as_bool()
++    }
++}
++
++/// Atic: a click in GPUI's view takes the keyboard back when another native view had it (a
++/// web view), or when it was left on the window itself (after removing a web view that had
++/// it). Otherwise the keys kept going to the page, or nowhere.
++unsafe fn reclaim_focus_on_press(this: &AnyObject, kind: NSEventType) {
++    if !matches!(
++        kind,
++        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
++    ) {
++        return;
++    }
++    unsafe {
++        let me = this as *const AnyObject as *mut AnyObject;
++        let window: *mut AnyObject = msg_send![this, window];
++        if window.is_null() {
++            return;
++        }
++        let responder: *mut AnyObject = msg_send![window, firstResponder];
++        if responder != me {
++            let _: Bool = msg_send![window, makeFirstResponder: me];
++        }
++    }
++}
++
+ extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+     handle_key_event(this, native_event, false);
+     draw_after_input(this);
+@@ -3131,6 +3188,7 @@
+ }
+ 
+ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
++    unsafe { reclaim_focus_on_press(this, msg_send![native_event, type]) };
+     let window_state = unsafe { get_window_state(this) };
+     let weak_window_state = Rc::downgrade(&window_state);
+     let mut lock = window_state.as_ref().lock();
+diff -ruN --strip-trailing-cr a/gpui_platform_apple/src/metal_renderer.rs b/gpui_platform_apple/src/metal_renderer.rs
+--- a/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 17:06:57
++++ b/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 17:06:57
+@@ -45,6 +45,9 @@
+ /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
+ const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
+ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
++// Atic: the drawable grows from the top left to what the scene paints, snapped to this many
++// device pixels so an animation doesn't resize the drawables every frame.
++const CROP_STEP: i32 = 64;
+ 
+ pub type Context = Arc<Mutex<InstanceBufferPool>>;
+ pub type Renderer = MetalRenderer;
+@@ -147,6 +150,13 @@
+     /// rendering headlessly without reading pixels back.
+     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
++    // Atic: a transparent window as big as the screen that only shows a small pill kept
++    // full-screen drawables (about 20 MB each on a Retina display, three of them). The
++    // layer still covers the view, but its drawable only reaches the right and bottom
++    // edges of what the scene paints (`crop`), shown at the top left without scaling
++    // (`kCAGravityTopLeft`): a frame presented late lands in its place, never stretched.
++    full_size: Size<DevicePixels>,
++    crop: Size<DevicePixels>,
+ }
+ 
+ impl MetalRenderer {
+@@ -203,6 +213,9 @@
+         #[cfg(all(feature = "test-support", debug_assertions))]
+         layer.setFramebufferOnly(false);
+         layer.setNeedsDisplayOnBoundsChange(true);
++        // Atic: the drawable can be smaller than the layer (see `MetalRenderer::update_crop`).
++        // SAFETY: an extern constant of Core Animation.
++        layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityTopLeft });
+         // UIKit sizes a view's backing layer itself; only AppKit-hosted
+         // layers need to track their superlayer's bounds.
+         #[cfg(target_os = "macos")]
+@@ -412,6 +425,8 @@
+             core_video_texture_cache,
+             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+             headless_render_target: None,
++            full_size: Size::default(),
++            crop: Size::default(),
+         })
+     }
+ 
+@@ -442,11 +457,37 @@
+     }
+ 
+     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+-        if let Some(layer) = &self.layer {
+-            layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
++        // Atic: the drawable follows the crop, set on the next draw.
++        if self.full_size != size {
++            self.full_size = size;
++            self.crop = Size::default();
+         }
+     }
+ 
++    // Atic: sizes the drawable to reach what this scene paints.
++    fn update_crop(&mut self, layer: &CAMetalLayer, scene: &Scene) {
++        let full = self.full_size;
++        let (right, bottom) = scene.painted_extent().unwrap_or((1., 1.));
++        let snap = |v: f32, max: i32| {
++            ((v.ceil() as i32 + CROP_STEP - 1).div_euclid(CROP_STEP) * CROP_STEP).clamp(1, max)
++        };
++        let target = size(
++            DevicePixels(snap(right, full.width.0)),
++            DevicePixels(snap(bottom, full.height.0)),
++        );
++        let current = self.crop;
++        let area = |s: Size<DevicePixels>| s.width.0 as i64 * s.height.0 as i64;
++        // Keep a drawable that still holds the scene unless it is much bigger.
++        if current.width >= target.width
++            && current.height >= target.height
++            && area(current) <= 2 * area(target)
++        {
++            return;
++        }
++        self.crop = target;
++        layer.setDrawableSize(CGSize::new(target.width.0 as f64, target.height.0 as f64));
++    }
++
+     pub fn update_transparency(&mut self, transparent: bool) {
+         self.opaque = !transparent;
+         if let Some(layer) = &self.layer {
+@@ -475,6 +516,10 @@
+             self.shows_native_views = shows_native_views;
+             layer.setOpaque(self.opaque && !shows_native_views);
+         }
++        if self.full_size.width.0 <= 0 || self.full_size.height.0 <= 0 {
++            return;
++        }
++        self.update_crop(&layer, scene);
+         let Some(drawable) = layer.nextDrawable() else {
+             log::error!(
+                 "failed to retrieve next drawable, drawable size: {:?}",
+diff -ruN --strip-trailing-cr a/gpui_platform_windows/src/events.rs b/gpui_platform_windows/src/events.rs
+--- a/gpui_platform_windows/src/events.rs	2026-12-11 17:06:57
++++ b/gpui_platform_windows/src/events.rs	2026-12-11 17:06:57
+@@ -486,7 +486,15 @@
+         button: MouseButton,
+         lparam: LPARAM,
+     ) -> Option<isize> {
+-        unsafe { SetCapture(handle) };
++        unsafe {
++            // Atic: a click in GPUI takes the keyboard back to the window when a child had it
++            // (the pill's web preview, WebView2): otherwise typing kept going there.
++            let focus = GetFocus();
++            if !focus.is_invalid() && focus != handle && IsChild(handle, focus).as_bool() {
++                SetFocus(Some(handle)).log_err();
++            }
++            SetCapture(handle)
++        };
+ 
+         let Some(mut func) = self.state.callbacks.input.take() else {
+             return Some(1);
+diff -ruN --strip-trailing-cr a/gpui_renderer_d3d11/src/directx_renderer.rs b/gpui_renderer_d3d11/src/directx_renderer.rs
+--- a/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 17:06:57
++++ b/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 17:06:57
+@@ -1765,7 +1765,9 @@
+     Ok(())
+ }
+ 
+-const BUFFER_COUNT: usize = 3;
++// Atic: two buffers instead of three. The pill's transparent window covers the screen, and
++// each buffer is screen-sized (about 8 MB at 1920×1080).
++const BUFFER_COUNT: usize = 2;
+ 
+ pub(crate) mod shader_resources {
+     use anyhow::Result;

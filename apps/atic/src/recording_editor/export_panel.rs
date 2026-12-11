@@ -686,7 +686,7 @@ impl RecordingEditor {
         match event.keystroke.key.as_str() {
             "escape" => {
                 if !self.export_busy() {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     self.export_ui.open = false;
                     cx.notify();
                 }
@@ -727,6 +727,7 @@ impl RecordingEditor {
             offset: gpui::point(px(0.), px(0.)),
             blur_radius: px(0.),
             spread_radius: px(super::PULSE_SPREAD * pulse),
+            inset: false,
         };
         div().flex_none().rounded(px(pal.r_chip.min(super::BUTTON / 2.0))).shadow(vec![ring]).child(button).into_any_element()
     }
@@ -795,6 +796,7 @@ impl RecordingEditor {
             offset: gpui::point(px(0.), px(10.)),
             blur_radius: px(30.),
             spread_radius: px(0.),
+            inset: false,
         };
         // La tarjeta entra con un fundido y un leve ascenso (GPUI no escala un `div`).
         let lift_px = self.fluid.lift(card_in, fluid::CARD_RISE);

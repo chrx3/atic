@@ -137,7 +137,7 @@ pub fn open(paths: Vec<PathBuf>, attach: AttachFn, cx: &mut App) {
         is_minimizable: false,
         ..Default::default()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|_| DropSheet { paths, actions, targets, attach, backdrop: None })
     });

@@ -8,7 +8,7 @@ use gpui::{
     actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -187,7 +187,7 @@ pub struct TextArea {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     /// Una `WrappedLine` por línea lógica, con su byte inicial en `content`.
-    layout: Vec<(usize, WrappedLine)>,
+    layout: Vec<(usize, std::rc::Rc<WrappedLine>)>,
     bounds: Option<Bounds<Pixels>>,
     line_height: Pixels,
     scroll_y: Pixels,
@@ -662,7 +662,7 @@ impl TextArea {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(self.line_height).y;
         self.scroll_y -= delta;
         self.clamp_scroll();
@@ -885,17 +885,9 @@ struct AreaElement {
 }
 
 struct PrepaintState {
-    lines: Vec<(usize, WrappedLine)>,
+    lines: Vec<(usize, std::rc::Rc<WrappedLine>)>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
-}
-
-impl IntoElement for AreaElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl gpui::Element for AreaElement {
@@ -992,12 +984,12 @@ impl gpui::Element for AreaElement {
             .unwrap_or_default();
         // Cada línea lógica empieza tras el `\n` de la anterior.
         let mut start = 0;
-        let lines: Vec<(usize, WrappedLine)> = shaped
+        let lines: Vec<(usize, std::rc::Rc<WrappedLine>)> = shaped
             .into_iter()
             .map(|line| {
                 let at = start;
                 start += line.len() + 1;
-                (at, line)
+                (at, std::rc::Rc::new(line))
             })
             .collect();
 
@@ -1177,7 +1169,7 @@ impl Render for TextArea {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(AreaElement { input: cx.entity() })
     }
 }

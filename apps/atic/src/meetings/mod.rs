@@ -318,7 +318,7 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<WindowHandle<MeetingsView>> {
         kind: gpui::WindowKind::Normal,
         ..Default::default()
     };
-    Ok(cx.open_window(options, |window, cx| {
+    Ok(cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| MeetingsView::new(window, cx))
     })?)
@@ -410,7 +410,7 @@ fn list_width(window_w: f32) -> f32 {
 impl MeetingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         // Al volver a la ventana se relee: Atic puede haber grabado o resumido
         // algo mientras tanto.
         cx.observe_window_activation(window, |view, window, cx| {
@@ -590,7 +590,7 @@ impl MeetingsView {
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             self.refresh_summary_ready();
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
             return;
         }
@@ -602,11 +602,12 @@ impl MeetingsView {
             settings::SettingsEvent::Close => {
                 this.settings = None;
                 this.refresh_summary_ready();
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 cx.notify();
             }
         });
-        window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx));
+        let handle = gpui::Focusable::focus_handle(view.read(cx), cx);
+            window.focus(&handle, cx);
         self.settings = Some((view, subscription));
         cx.notify();
     }
@@ -1063,7 +1064,7 @@ impl MeetingsView {
             div()
                 .flex()
                 .flex_col()
-                .flex_grow()
+                .flex_grow(1.)
                 .relative()
                 .top(px(frame.rise))
                 .opacity(frame.opacity)
@@ -1092,7 +1093,7 @@ impl MeetingsView {
                         .flex_col()
                         .overflow_y_scroll()
                         .track_scroll(&self.detail_scroll)
-                        .on_scroll_wheel(self.player_wheel(cx))
+                        .on_scroll(self.player_wheel(cx))
                         // El corte del scroll queda sobre el panel, no contra su borde.
                         .mb(px(14.))
                         .px(px(24.))

@@ -199,7 +199,7 @@ impl MeetingsView {
         }
         self.set_tab(Tab::Transcript, cx);
         if let Some((input, _)) = &self.find.input {
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
             return;
         }
         let input = cx.new(|cx| TextInput::new(t("page.meetings.searchTranscriptAria"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
@@ -207,7 +207,7 @@ impl MeetingsView {
             v.sync_find(cx);
             cx.notify();
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.find.input = Some((input, changed));
         cx.notify();
     }
@@ -216,7 +216,7 @@ impl MeetingsView {
         if self.find.input.take().is_some() {
             self.find.hits.clear();
             self.find.key = None;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -301,7 +301,7 @@ impl MeetingsView {
             if y >= view.top() + margin && y <= view.bottom() - margin * 2. {
                 return;
             }
-            let target = (offset.y - (y - view.top() - view.size.height / 3.0)).clamp(-max.height, px(0.));
+            let target = (offset.y - (y - view.top() - view.size.height / 3.0)).clamp(-max.y, px(0.));
             scroll.set_offset(point(offset.x, target));
             window.refresh();
         })

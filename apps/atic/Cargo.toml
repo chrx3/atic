@@ -11,7 +11,9 @@ publish = false
 [workspace]
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
+# El backend de cada sistema (Metal o DirectX), que en 0.3 salió de `gpui`.
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 anyhow = "1"
 raw-window-handle = "0.6"
 # Liquid Glass de Atic Code: Acrylic o Mica de Windows 11 (`code/backdrop.rs`).
@@ -80,17 +82,17 @@ tonic = { version = "0.12", default-features = false, features = ["transport", "
 prost = "0.13"
 # El Vector2 de Windows.UI.Composition (ya viene con `windows`).
 windows-numerics = "0.2"
-tiny-skia = "0.11"
+tiny-skia = "0.12"
 # Los contornos de las letras del texto de la Pizarra (ya viene con resvg).
 ttf-parser = "0.25"
 # Reconocer datos sensibles en el texto de una captura (ya venía en el árbol).
 regex = "1"
 # Los emojis a color de la Pizarra (Segoe UI Emoji): usvg arma el texto con
 # sus capas de color y resvg lo pinta. Los mismos de gpui.
-usvg = { version = "0.45", default-features = false, features = ["text"] }
-resvg = { version = "0.45", default-features = false, features = ["text"] }
+usvg = { version = "0.49", default-features = false, features = ["text"] }
+resvg = { version = "0.49", default-features = false, features = ["text"] }
 # Los componentes de Material 3 Expressive de Atic Code (`code/`), solo para
-# ese estilo. Misma gpui 0.2.2; pasará a git cuando esté publicada.
+# ese estilo. Misma gpui 0.3.0; pasará a git cuando esté publicada.
 gpui-m3 = { path = "../../../gpui-m3", features = ["frame-stats", "mermaid"] }
 # El índice de archivos de Atic Code respetando `.gitignore` (el mismo de
 # la referencia); sus dependencias ya estaban en el lock.
@@ -113,10 +115,10 @@ transcribe-rs = { version = "0.3.11", default-features = false, features = ["onn
 [target.'cfg(target_os = "macos")'.dependencies]
 # Apple Color Emoji guarda los emojis como imágenes (`sbix`): resvg necesita
 # leer imágenes para pintarlos en la Pizarra.
-resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "raster-images"] }
 # Xcode 26 ya no trae el compilador de Metal (hay que bajarlo aparte): GPUI
 # compila sus shaders al arrancar en vez de en `build.rs`.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 # Red de Sistema → Rendimiento (`getifaddrs`); la misma que ya trae el árbol.
 libc = "0.2"
 # La capa `platform/macos/`: las mismas versiones que ya trae GPUI.
@@ -153,6 +155,17 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
+] }
+# `gpui::surface` (0.3) recibe el búfer de objc2; `atic-capture` entrega el de
+# `core-video`. `video_surface` pasa de uno al otro sin copiar el cuadro. Las
+# tres ya vienen con GPUI o con `atic-capture`.
+core-foundation = "0.10"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -268,6 +281,10 @@ incremental = false
 [profile.dev.package.gpui]
 debug-assertions = false
 
+# En GPUI 0.3 el renderer de DirectX es su propio crate: lo mismo para él.
+[profile.dev.package.gpui_renderer_d3d11]
+debug-assertions = false
+
 # Lo que va en el instalador: más lento de compilar, más rápido de correr y
 # más chico. Sin `panic = "abort"`: un hilo que entra en pánico hoy muere
 # solo, y con abort se llevaría la pill entera.
@@ -278,7 +295,12 @@ codegen-units = 1
 # baja varios MB y los pánicos siguen nombrando sus funciones.
 strip = "debuginfo"
 
-# GPUI 0.2.2 con tres arreglos de macOS (ver `vendor/PATCHES.md`). Vale para
+# GPUI 0.3.0 con arreglos de Atic (ver `vendor/PATCHES.md`). Vale para
 # todo el grafo, también para `../gpui-m3`: este es el workspace raíz.
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
+# En 0.3 lo de cada sistema salió de `gpui` a sus propios crates: también llevan arreglos.
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

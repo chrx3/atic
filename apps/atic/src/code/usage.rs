@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Corner, FontWeight, MouseButton, SharedString};
+use gpui::{anchored, deferred, div, point, prelude::*, px, AnyElement, ClickEvent, Context, Anchor, FontWeight, MouseButton, SharedString};
 use gpui_m3::{Chip, Icon, IconButton, IconTab, IconTabs, LinearProgress, Menu, MorphDot, DotShape, Ring, Switch};
 use serde_json::{json, Value};
 
@@ -633,13 +633,13 @@ impl CodeView {
                     .child(
                         anchored()
                             .position(point(bounds.right(), bounds.top() - px(8.)))
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .snap_to_window_with_margin(px(8.))
                             .child(
                                 div()
                                     .id("pop-card")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(shown.shrink(Corner::BottomRight, content)),
+                                    .child(shown.shrink(Anchor::BottomRight, content)),
                             ),
                     )
                     // El popover va diferido, después de la capa de indicadores de la
@@ -692,7 +692,7 @@ impl CodeView {
             .child(div().flex_1().min_w(px(0.)).child(IconTabs::new("usage-tabs", tabs, selected).on_change(move |tab, window, cx| set_tab(&tab, window, cx))))
             .child(Self::close_button("pop-close", cx));
         let width = if matches!(pop, Pop::Agents | Pop::Subagents) { 420. } else { 380. };
-        let mut menu = Menu::new("usage-pop").width(width).max_h(px(520.)).origin(Corner::BottomRight).pin_to_anchor(true).content_key(pop as u64).header(header);
+        let mut menu = Menu::new("usage-pop").width(width).max_h(px(520.)).origin(Anchor::BottomRight).pin_to_anchor(true).content_key(pop as u64).header(header);
         if pop == Pop::Subagents {
             return self.subagents_settings(menu, cx).into_any_element();
         }

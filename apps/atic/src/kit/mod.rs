@@ -367,7 +367,7 @@ pub(crate) fn paint_grid(
             &row.runs,
             Some(px(cw)),
         );
-        let _ = line.paint(point(px(origin.0), px(y)), px(lh), window, cx);
+        let _ = line.paint(point(px(origin.0), px(y)), px(lh), gpui::TextAlign::Left, None, window, cx);
         for &(col, color) in &row.underlines {
             window.paint_quad(gpui::fill(
                 Bounds::new(
@@ -438,7 +438,7 @@ pub(crate) fn paint_grid(
             let line = window.text_system().shape_line(marked.clone().into(), px(font_size), &runs, None);
             let x = origin.0 + col.min(grid.cols) as f32 * cw;
             let y = origin.1 + row as f32 * lh;
-            let _ = line.paint(point(px(x), px(y)), px(lh), window, cx);
+            let _ = line.paint(point(px(x), px(y)), px(lh), gpui::TextAlign::Left, None, window, cx);
             window.paint_quad(gpui::fill(
                 Bounds::new(point(px(x), px(y + baseline + 2. * z)), size(px(cw.max(8.)), px(z.max(1.0)))),
                 console::term(look.cursor),

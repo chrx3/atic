@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::{
     canvas, div, img, prelude::*, px, App, Bounds, ClickEvent, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollWheelEvent, SharedString, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollEvent, SharedString, Window,
 };
 
 use super::devices::{self, Android, Ios, Missing, Running};
@@ -532,7 +532,7 @@ impl DevicesView {
             })
             // El mouse es un dedo: apoyar, arrastrar y levantar; la rueda desplaza.
             .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                view.focus.focus(window);
+                view.focus.focus(window, cx);
                 if let Some((x, y)) = view.device_point(event.position) {
                     view.send(Input::Touch { x, y, down: true });
                     if let Some(live) = view.live.as_mut() {
@@ -557,7 +557,7 @@ impl DevicesView {
                     }
                 }
             }))
-            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, _| {
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, _| {
                 let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
                 let clicks = (-dy / 20.).round() as i32;
                 if clicks != 0 {
@@ -621,7 +621,7 @@ impl DevicesView {
                             .size(gpui_m3::ButtonSize::Small)
                             .disabled(stopping || running.is_some_and(|r| r.grpc.is_none()))
                             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                                view.focus.focus(window);
+                                view.focus.focus(window, cx);
                                 view.start(&name, cx);
                             }))
                             .into_any_element(),

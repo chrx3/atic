@@ -439,7 +439,7 @@ fn wavy_arc(
     (from, to): (f32, f32),
     width: f32,
     phase: Option<f32>,
-) -> Option<gpui::Path<gpui::Pixels>> {
+) -> Option<gpui::Path> {
     use std::f32::consts::{FRAC_PI_2, TAU};
     let (from, to) = (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0));
     if to - from <= 0.001 {

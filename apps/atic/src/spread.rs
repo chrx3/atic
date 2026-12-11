@@ -35,7 +35,7 @@ impl<V: Spread> Render for Mirror<V> {
         // llegando a la vista.
         div()
             .size_full()
-            .on_any_mouse_down(move |_, window, _| window.focus(&focus))
+            .on_any_mouse_down(move |_, window, cx| window.focus(&focus, cx))
             .child(content)
     }
 }
@@ -78,7 +78,7 @@ impl Mirrors {
                 ..Default::default()
             };
             let view = view.clone();
-            let opened = cx.open_window(options, |window, cx| {
+            let opened = cx.open_window_sync(options, |window, cx| {
                 #[cfg(target_os = "macos")]
                 crate::win::prepare_mirror(window, target);
                 #[cfg(not(target_os = "macos"))]

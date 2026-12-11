@@ -507,7 +507,7 @@ impl CodeView {
         let has_target = !target.is_empty();
         let target_el = div()
             .id(SharedString::from(format!("{}-target", tool.id)))
-            .flex_shrink()
+            .flex_shrink(1.)
             .min_w(px(0.))
             .truncate()
             .font_family(mono)

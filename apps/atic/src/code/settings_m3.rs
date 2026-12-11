@@ -1433,22 +1433,22 @@ pub(super) fn style_swatch(style: Style) -> AnyElement {
             .rounded(px(6.))
             .bg(hex(0x0e0f11))
             .child(block(hex(0x1a1c20), 3.))
-            .child(div().h_full().flex_grow().rounded(px(3.)).bg(hex(0x131417)).border_t_2().border_color(hex(0x4c8dff)))
+            .child(div().h_full().flex_grow(1.).rounded(px(3.)).bg(hex(0x131417)).border_t_2().border_color(hex(0x4c8dff)))
             .child(block(hex(0x1a1c20), 3.))
             .into_any_element(),
         Style::Expressive => base
             .rounded(px(14.))
             .bg(hex(0xf3edf7))
             .child(div().h_full().w(px(18.)).rounded(px(8.)).bg(hex(0xeaddff)))
-            .child(div().h_full().flex_grow().rounded(px(8.)).bg(hex(0xfef7ff)))
+            .child(div().h_full().flex_grow(1.).rounded(px(8.)).bg(hex(0xfef7ff)))
             .child(div().h_full().flex().items_end().child(div().size(px(24.)).rounded(px(12.)).bg(hex(0x6750a4))))
             .into_any_element(),
         Style::Glass => base
             .rounded(px(12.))
             .bg(hex(0x1b1442))
-            .child(div().h_full().flex_grow().rounded(px(6.)).bg(gpui::white().opacity(0.16)))
-            .child(div().h_full().flex_grow().rounded(px(6.)).bg(gpui::white().opacity(0.16)))
-            .child(div().h_full().flex_grow().rounded(px(6.)).bg(gpui::white().opacity(0.16)))
+            .child(div().h_full().flex_grow(1.).rounded(px(6.)).bg(gpui::white().opacity(0.16)))
+            .child(div().h_full().flex_grow(1.).rounded(px(6.)).bg(gpui::white().opacity(0.16)))
+            .child(div().h_full().flex_grow(1.).rounded(px(6.)).bg(gpui::white().opacity(0.16)))
             .into_any_element(),
     }
 }

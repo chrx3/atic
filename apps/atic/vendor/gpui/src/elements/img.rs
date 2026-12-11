@@ -1,34 +1,46 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SMOOTH_SVG_SCALE_FACTOR, SharedString, SharedUri, StyleRefinement, Styled, SvgSize, Task,
-    Window, px, swap_rgba_pa_to_bgra,
+    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
+    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
+    decode_webp_image, px,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Result, anyhow};
 
-use futures::{AsyncReadExt, Future};
-use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageBuffer, ImageError, ImageFormat, Rgba,
-    codecs::{gif::GifDecoder, webp::WebPDecoder},
+use futures::{AsyncReadExt as _, Future};
+use gpui_scheduler::Instant;
+use gpui_util::ResultExt;
+use http_client::{
+    AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
+    http::header::CONTENT_LENGTH,
 };
-use smallvec::SmallVec;
+use image::{ImageError, ImageFormat};
 use std::{
     fs,
-    io::{self, Cursor},
+    io::{self, Read as _},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use thiserror::Error;
-use util::ResultExt;
 
 use super::{Stateful, StatefulInteractiveElement};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
+
+const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+/// Covers the whole request, from sending it to reading the last byte of the body.
+/// The app's `HttpClient` enforces it.
+const REMOTE_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+
+/// The error only keeps the first line of a failure response body.
+const MAX_ERROR_BODY_BYTES: u64 = 1024; // 1 KiB
 
 /// A type alias to the resource loader that the `img()` element uses.
 ///
@@ -50,7 +62,7 @@ pub enum ImageSource {
 }
 
 fn is_uri(uri: &str) -> bool {
-    http_client::Uri::from_str(uri).is_ok()
+    url::Url::from_str(uri).is_ok()
 }
 
 impl From<SharedUri> for ImageSource {
@@ -160,13 +172,15 @@ pub trait StyledImage: Sized {
         self
     }
 
-    /// Set the object fit for the image.
+    /// Set a fallback function that will be invoked to render an error view should
+    /// the image fail to load.
     fn with_fallback(mut self, fallback: impl Fn() -> AnyElement + 'static) -> Self {
         self.image_style().fallback = Some(Box::new(fallback));
         self
     }
 
-    /// Set the object fit for the image.
+    /// Set a fallback function that will be invoked to render a view while the image
+    /// is still being loaded.
     fn with_loading(mut self, loading: impl Fn() -> AnyElement + 'static) -> Self {
         self.image_style().loading = Some(Box::new(loading));
         self
@@ -292,7 +306,7 @@ impl Element for Img {
                 })
             });
 
-            let frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
+            let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
                 global_id,
@@ -310,30 +324,43 @@ impl Element for Img {
                         cx,
                     ) {
                         Some(Ok(data)) => {
-                            if let Some(state) = &mut state {
-                                let frame_count = data.frame_count();
-                                if frame_count > 1 {
-                                    let current_time = Instant::now();
-                                    if let Some(last_frame_time) = state.last_frame_time {
-                                        let elapsed = current_time - last_frame_time;
-                                        let frame_duration =
-                                            Duration::from(data.delay(state.frame_index));
+                            let frame_count = data.frame_count();
+                            let max_frame_index = frame_count.saturating_sub(1);
 
-                                        if elapsed >= frame_duration {
-                                            state.frame_index =
-                                                (state.frame_index + 1) % frame_count;
-                                            state.last_frame_time =
-                                                Some(current_time - (elapsed - frame_duration));
+                            if let Some(state) = &mut state {
+                                state.frame_index = state.frame_index.min(max_frame_index);
+                                if frame_count > 1 && !cx.reduce_motion() {
+                                    if window.is_window_active() {
+                                        let current_time = Instant::now();
+                                        if let Some(last_frame_time) = state.last_frame_time {
+                                            let elapsed = current_time - last_frame_time;
+                                            let frame_duration =
+                                                Duration::from(data.delay(state.frame_index));
+
+                                            if elapsed >= frame_duration {
+                                                state.frame_index =
+                                                    (state.frame_index + 1) % frame_count;
+                                                state.last_frame_time =
+                                                    Some(current_time - (elapsed - frame_duration));
+                                            }
+                                        } else {
+                                            state.last_frame_time = Some(current_time);
                                         }
                                     } else {
-                                        state.last_frame_time = Some(current_time);
+                                        state.last_frame_time = None;
                                     }
+                                } else {
+                                    state.last_frame_time = None;
                                 }
                                 state.started_loading = None;
+                                frame_index = state.frame_index;
                             }
 
                             let image_size = data.render_size(frame_index);
-                            style.aspect_ratio = Some(image_size.width / image_size.height);
+
+                            if style.aspect_ratio.is_none() {
+                                style.aspect_ratio = Some(image_size.width / image_size.height);
+                            }
 
                             if let Length::Auto = style.size.width {
                                 style.size.width = match style.size.height {
@@ -363,7 +390,11 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some() && data.frame_count() > 1 {
+                            if global_id.is_some()
+                                && data.frame_count() > 1
+                                && window.is_window_active()
+                                && !cx.reduce_motion()
+                            {
                                 window.request_animation_frame();
                             }
                         }
@@ -464,16 +495,17 @@ impl Element for Img {
                     window,
                     cx,
                 ) {
+                    if data.frame_count() == 0 {
+                        return;
+                    }
                     let new_bounds = self
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
-                    let corner_radii = style
-                        .corner_radii
-                        .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(new_bounds.size);
+                    let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
+                            bounds,
                             new_bounds,
                             corner_radii,
                             data,
@@ -498,14 +530,6 @@ impl Styled for Img {
 impl InteractiveElement for Img {
     fn interactivity(&mut self) -> &mut Interactivity {
         &mut self.interactivity
-    }
-}
-
-impl IntoElement for Img {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -562,6 +586,17 @@ impl ImageSource {
             ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
         }
     }
+
+    /// Check whether this image source is present in the asset system (loading
+    /// or loaded), without fetching it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_asset_cached(&self, cx: &App) -> bool {
+        match self {
+            ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
+            ImageSource::Custom(_) | ImageSource::Render(_) => false,
+            ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -599,25 +634,9 @@ impl Asset for ImageAssetLoader {
         let asset_source = cx.asset_source().clone();
         async move {
             let bytes = match source.clone() {
-                Resource::Path(uri) => fs::read(uri.as_ref())?,
+                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
                 Resource::Uri(uri) => {
-                    let mut response = client
-                        .get(uri.as_ref(), ().into(), true)
-                        .await
-                        .with_context(|| format!("loading image asset from {uri:?}"))?;
-                    let mut body = Vec::new();
-                    response.body_mut().read_to_end(&mut body).await?;
-                    if !response.status().is_success() {
-                        let mut body = String::from_utf8_lossy(&body).into_owned();
-                        let first_line = body.lines().next().unwrap_or("").trim_end();
-                        body.truncate(first_line.len());
-                        return Err(ImageCacheError::BadStatus {
-                            uri,
-                            status: response.status(),
-                            body,
-                        });
-                    }
-                    body
+                    fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
                 }
                 Resource::Embedded(path) => {
                     let data = asset_source.load(&path).ok().flatten();
@@ -631,85 +650,124 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
-            let data = if let Ok(format) = image::guess_format(&bytes) {
+            if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
-                    ImageFormat::Gif => {
-                        let decoder = GifDecoder::new(Cursor::new(&bytes))?;
-                        let mut frames = SmallVec::new();
-
-                        for frame in decoder.into_frames() {
-                            let mut frame = frame?;
-                            // Convert from RGBA to BGRA.
-                            for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
-                            }
-                            frames.push(frame);
-                        }
-
-                        frames
-                    }
-                    ImageFormat::WebP => {
-                        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
-
-                        if decoder.has_animation() {
-                            let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-                            let mut frames = SmallVec::new();
-
-                            for frame in decoder.into_frames() {
-                                let mut frame = frame?;
-                                // Convert from RGBA to BGRA.
-                                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                    pixel.swap(0, 2);
-                                }
-                                frames.push(frame);
-                            }
-
-                            frames
-                        } else {
-                            let mut data = DynamicImage::from_decoder(decoder)?.into_rgba8();
-
-                            // Convert from RGBA to BGRA.
-                            for pixel in data.chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
-                            }
-
-                            SmallVec::from_elem(Frame::new(data), 1)
-                        }
-                    }
-                    _ => {
-                        let mut data =
-                            image::load_from_memory_with_format(&bytes, format)?.into_rgba8();
-
-                        // Convert from RGBA to BGRA.
-                        for pixel in data.chunks_exact_mut(4) {
-                            pixel.swap(0, 2);
-                        }
-
-                        SmallVec::from_elem(Frame::new(data), 1)
-                    }
+                    ImageFormat::Gif => decode_gif_image(&bytes)?,
+                    ImageFormat::WebP => decode_webp_image(&bytes)?,
+                    _ => decode_static_image(&bytes, format)?,
                 };
 
-                RenderImage::new(data)
+                Ok(Arc::new(RenderImage::new(data)))
             } else {
-                let pixmap =
-                    // TODO: Can we make svgs always rescale?
-                    svg_renderer.render_pixmap(&bytes, SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR))?;
-
-                let mut buffer =
-                    ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
-
-                for pixel in buffer.chunks_exact_mut(4) {
-                    swap_rgba_pa_to_bgra(pixel);
-                }
-
-                let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
-                image.scale_factor = SMOOTH_SVG_SCALE_FACTOR;
-                image
-            };
-
-            Ok(Arc::new(data))
+                svg_renderer
+                    .render_single_frame(&bytes, 1.0)
+                    .map_err(Into::into)
+            }
         }
     }
+}
+
+fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "image file {} exceeds the limit of {max_bytes} bytes",
+                path.display()
+            ),
+        )
+    };
+
+    // Opening a named pipe can block forever, so check the file type first.
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("image path {} is not a regular file", path.display()),
+        )
+        .into());
+    }
+    if metadata.len() > max_bytes {
+        return Err(too_large().into());
+    }
+
+    // The file can grow after the metadata check, so cap the read too.
+    let file = fs::File::open(path)?;
+    let bytes = read_at_most(file, max_bytes, metadata.len() as usize)?.ok_or_else(too_large)?;
+    Ok(bytes)
+}
+
+/// Returns `None` if `reader` holds more than `max_bytes`. Reads at most one byte past the limit.
+fn read_at_most(
+    reader: impl io::Read,
+    max_bytes: u64,
+    capacity: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(capacity);
+    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+}
+
+async fn fetch_remote_image(
+    client: Arc<dyn HttpClient>,
+    uri: &SharedUri,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ImageCacheError> {
+    use anyhow::Context as _;
+
+    let too_large = || {
+        ImageCacheError::from(anyhow!(
+            "image at {uri} exceeds the limit of {max_bytes} bytes"
+        ))
+    };
+
+    let request = Request::get(uri.as_ref())
+        .follow_redirects(RedirectPolicy::FollowAll)
+        .timeout(REMOTE_IMAGE_TIMEOUT)
+        .body(AsyncBody::default())
+        .with_context(|| format!("building image request for {uri:?}"))?;
+    let mut response = client
+        .send(request)
+        .await
+        .with_context(|| format!("loading image asset from {uri:?}"))?;
+
+    if !response.status().is_success() {
+        let mut body = Vec::new();
+        response
+            .body_mut()
+            .take(MAX_ERROR_BODY_BYTES)
+            .read_to_end(&mut body)
+            .await?;
+        let mut body = String::from_utf8_lossy(&body).into_owned();
+        let first_line = body.lines().next().unwrap_or("").trim_end();
+        body.truncate(first_line.len());
+        return Err(ImageCacheError::BadStatus {
+            uri: uri.clone(),
+            status: response.status(),
+            body,
+        });
+    }
+
+    // The header can be missing or wrong, so the capped read below still enforces the limit.
+    let content_length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if content_length.is_some_and(|length| length > max_bytes) {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .take(max_bytes + 1)
+        .read_to_end(&mut body)
+        .await?;
+    if body.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(body)
 }
 
 /// An error that can occur when interacting with the image cache.
@@ -763,5 +821,387 @@ impl From<usvg::Error> for ImageCacheError {
 impl From<image::ImageError> for ImageCacheError {
     fn from(value: image::ImageError) -> Self {
         Self::Image(Arc::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use image::{Frame, ImageBuffer, Rgba};
+    use smallvec::SmallVec;
+
+    const TEST_IMG_ID: &str = "test-img";
+
+    fn test_image(frame_count: usize) -> Arc<RenderImage> {
+        let frame = Frame::new(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])));
+        Arc::new(RenderImage::new(SmallVec::from_iter(
+            (0..frame_count).map(|_| frame.clone()),
+        )))
+    }
+
+    fn test_image_with_size(width: u32, height: u32) -> Arc<RenderImage> {
+        let frame = Frame::new(ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0])));
+        Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)))
+    }
+
+    /// Overwrites the cached `frame_index` of the sibling `img` during paint.
+    fn seed_frame_index(frame_index: usize) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.with_global_id(TEST_IMG_ID.into(), |id, window| {
+                    window.with_element_state::<ImgState, _>(id, |state, _| {
+                        let mut state = state.expect("img state should be initialized");
+                        state.frame_index = frame_index;
+                        ((), state)
+                    });
+                });
+            },
+        )
+    }
+
+    #[gpui::test]
+    fn zero_frame_image_does_not_panic_on_paint(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(test_image(0))).into_any_element()
+            });
+    }
+
+    #[gpui::test]
+    fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size_full()
+                .object_fit(ObjectFit::Fill)
+                .into_any_element()
+        });
+        let full_tile_bounds = window.update(|window, _| {
+            window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("fill image should paint a sprite")
+                .tile
+                .bounds
+        });
+
+        window.draw(point(px(10.), px(20.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+
+        let (rendered_bounds, rendered_tile_bounds, scale_factor) = window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("cover image should paint a sprite");
+            (sprite.bounds, sprite.tile.bounds, window.scale_factor())
+        });
+        assert_eq!(
+            rendered_bounds,
+            Bounds {
+                origin: point(px(10.).scale(scale_factor), px(20.).scale(scale_factor)),
+                size: size(px(100.).scale(scale_factor), px(100.).scale(scale_factor)),
+            }
+        );
+        assert_eq!(
+            (
+                rendered_tile_bounds.origin.x.0 - full_tile_bounds.origin.x.0,
+                rendered_tile_bounds.origin.y.0 - full_tile_bounds.origin.y.0,
+                rendered_tile_bounds.size.width.0,
+                rendered_tile_bounds.size.height.0,
+            ),
+            (50, 0, 100, 100),
+        );
+    }
+
+    #[gpui::test]
+    fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+
+        // A portrait image in a square container
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .size(px(100.))
+                .overflow_hidden()
+                .child(
+                    img(ImageSource::Render(test_image_with_size(100, 200)))
+                        .size_full()
+                        .aspect_square()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        });
+
+        let (rendered_bounds, scale_factor) = window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("contained image should paint a sprite");
+            (sprite.bounds, window.scale_factor())
+        });
+
+        // The element stays 100x100, so the image is letterboxed horizontally
+        assert_eq!(
+            rendered_bounds,
+            Bounds {
+                origin: point(px(25.).scale(scale_factor), px(0.).scale(scale_factor)),
+                size: size(px(50.).scale(scale_factor), px(100.).scale(scale_factor)),
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(test_image_with_size(200, 100)))
+                .size_full()
+                .rounded(px(100.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+
+        let (corner_radius, expected_corner_radius) = window.update(|window, _| {
+            (
+                window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .map(|sprite| sprite.corner_radii.top_left),
+                px(50.).scale(window.scale_factor()),
+            )
+        });
+        assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn stale_frame_index_is_clamped_when_image_changes(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+
+        // Assert that a cached frame_index from a previous multi-frame image
+        // does not cause an out-of-bounds panic when the image is replaced
+        // with one that has fewer frames.
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(img(ImageSource::Render(test_image(5))).id(TEST_IMG_ID))
+                .child(seed_frame_index(4))
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(test_image(1)))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+    }
+
+    const CRATE_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    fn io_error_kind(result: Result<Vec<u8>, ImageCacheError>) -> io::ErrorKind {
+        match result {
+            Err(ImageCacheError::Io(error)) => error.kind(),
+            other => panic!("expected an IO error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_image_within_limit_is_read() {
+        let path = Path::new(CRATE_MANIFEST_PATH);
+        let length = fs::metadata(path).expect("manifest should exist").len();
+        let bytes = read_local_image(path, length).expect("file at the limit should be read");
+        assert_eq!(bytes.len() as u64, length);
+    }
+
+    #[test]
+    fn local_image_over_limit_is_rejected() {
+        let path = Path::new(CRATE_MANIFEST_PATH);
+        let length = fs::metadata(path).expect("manifest should exist").len();
+        assert_eq!(
+            io_error_kind(read_local_image(path, length - 1)),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+
+    struct UnreadableReader;
+
+    impl io::Read for UnreadableReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("reader should not be read")
+        }
+    }
+
+    #[test]
+    fn local_read_stops_one_byte_past_the_limit() {
+        let at_limit = io::Cursor::new(vec![0; 16]);
+        let bytes = read_at_most(at_limit, 16, 0).expect("read should succeed");
+        assert_eq!(bytes.map(|bytes| bytes.len()), Some(16));
+
+        let over_limit = io::Cursor::new(vec![0; 17]).chain(UnreadableReader);
+        let bytes = read_at_most(over_limit, 16, 0).expect("read should succeed");
+        assert!(bytes.is_none());
+    }
+
+    #[test]
+    fn local_image_must_be_a_regular_file() {
+        assert_eq!(
+            io_error_kind(read_local_image(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                MAX_LOCAL_IMAGE_BYTES
+            )),
+            io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        assert_eq!(
+            io_error_kind(read_local_image(
+                Path::new("/dev/zero"),
+                MAX_LOCAL_IMAGE_BYTES
+            )),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    mod remote {
+        use super::*;
+        use futures::{AsyncRead, executor::block_on};
+        use http_client::{FakeHttpClient, RequestTimeout, Response};
+        use std::{pin::Pin, task::Poll};
+
+        fn test_uri() -> SharedUri {
+            SharedUri::from("https://example.com/image.png")
+        }
+
+        fn client_with_response(
+            status: u16,
+            content_length: Option<u64>,
+            body: impl Fn() -> AsyncBody + Send + Sync + 'static,
+        ) -> Arc<dyn HttpClient> {
+            let body = Arc::new(body);
+            FakeHttpClient::create(move |_| {
+                let body = body.clone();
+                async move {
+                    let mut response = Response::builder().status(status);
+                    if let Some(content_length) = content_length {
+                        response = response.header(CONTENT_LENGTH, content_length);
+                    }
+                    Ok(response.body(body())?)
+                }
+            })
+        }
+
+        fn assert_too_large(result: Result<Vec<u8>, ImageCacheError>) {
+            match result {
+                Err(ImageCacheError::Other(error)) => {
+                    assert!(error.to_string().contains("exceeds the limit"), "{error}")
+                }
+                other => panic!("expected a size limit error, got {other:?}"),
+            }
+        }
+
+        struct UnreadableBody;
+
+        impl AsyncRead for UnreadableBody {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                panic!("body should not be read")
+            }
+        }
+
+        /// A body that panics if read past `prefix`. A broken read cap then fails the test
+        /// instead of exhausting memory.
+        fn prefix_then_unreadable(prefix: Vec<u8>) -> AsyncBody {
+            AsyncBody::from_reader(futures::AsyncReadExt::chain(
+                futures::io::Cursor::new(prefix),
+                UnreadableBody,
+            ))
+        }
+
+        #[test]
+        fn reading_stops_one_byte_past_the_limit() {
+            let client = client_with_response(200, None, || prefix_then_unreadable(vec![0; 1025]));
+            assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1024)));
+        }
+
+        #[test]
+        fn body_at_limit_is_accepted() {
+            let limit = 16;
+            let client = client_with_response(200, None, move || {
+                AsyncBody::from_reader(futures::io::Cursor::new(vec![0; limit]))
+            });
+            let body = block_on(fetch_remote_image(client, &test_uri(), limit as u64))
+                .expect("body at the limit should be accepted");
+            assert_eq!(body.len(), limit);
+        }
+
+        #[test]
+        fn oversized_content_length_is_rejected_before_reading() {
+            let client =
+                client_with_response(200, Some(1025), || AsyncBody::from_reader(UnreadableBody));
+            assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1024)));
+        }
+
+        #[test]
+        fn failure_status_reports_first_line_of_body() {
+            let client = client_with_response(404, None, || {
+                AsyncBody::from(b"not found\nmore details".as_slice())
+            });
+            match block_on(fetch_remote_image(client, &test_uri(), 1024)) {
+                Err(ImageCacheError::BadStatus { uri, status, body }) => {
+                    assert_eq!(uri, test_uri());
+                    assert_eq!(status.as_u16(), 404);
+                    assert_eq!(body, "not found");
+                }
+                other => panic!("expected a bad status error, got {other:?}"),
+            }
+
+            let client = client_with_response(500, None, || {
+                prefix_then_unreadable(vec![b'a'; MAX_ERROR_BODY_BYTES as usize])
+            });
+            match block_on(fetch_remote_image(client, &test_uri(), 1024)) {
+                Err(ImageCacheError::BadStatus { status, body, .. }) => {
+                    assert_eq!(status.as_u16(), 500);
+                    assert_eq!(body.len() as u64, MAX_ERROR_BODY_BYTES);
+                }
+                other => panic!("expected a bad status error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn remote_image_request_has_timeout() {
+            let timeout = Arc::new(std::sync::Mutex::new(None));
+            let client = FakeHttpClient::create({
+                let timeout = timeout.clone();
+                move |request| {
+                    *timeout.lock().unwrap() =
+                        request.extensions().get::<RequestTimeout>().cloned();
+                    async {
+                        Ok(Response::builder()
+                            .status(200)
+                            .body(AsyncBody::from(vec![0]))?)
+                    }
+                }
+            });
+            block_on(fetch_remote_image(client, &test_uri(), 1024)).unwrap();
+            assert_eq!(
+                *timeout.lock().unwrap(),
+                Some(RequestTimeout(REMOTE_IMAGE_TIMEOUT))
+            );
+        }
     }
 }

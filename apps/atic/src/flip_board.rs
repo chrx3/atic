@@ -20,10 +20,10 @@ use gpui::{
     actions, canvas, div, img, point, prelude::*, px, rgb, svg, Animation, AnimationExt, AnyElement, App, BoxShadow,
     ClipboardEntry, ContentMask, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathBuilder, PathStyle, Pixels, Point, ScrollWheelEvent,
+    MouseUpEvent, ObjectFit, PathBuilder, PathStyle, Pixels, Point, ScrollEvent,
     SharedString, Subscription, Window,
 };
-use lyon::tessellation::{LineCap, LineJoin, StrokeOptions};
+use gpui::{LineCap, LineJoin};
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{ease_smooth_out, lerp, Tween};
@@ -1964,7 +1964,7 @@ impl PaperView {
         self.selected = Some(id.to_string());
         self.group = None;
         self.editor.update(cx, |editor, cx| editor.set_text(&text, cx));
-        window.focus(&self.editor.focus_handle(cx));
+        window.focus(&self.editor.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2001,7 +2001,7 @@ impl PaperView {
                 self.push_undo(before);
             }
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -2322,7 +2322,7 @@ impl PaperView {
             self.blocks.remove(index);
             self.changed(cx);
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
     }
 
     /// Pide confirmar el borrado de lo elegido: dice cuánto y si es todo.
@@ -2530,7 +2530,7 @@ impl PaperView {
 
     // --- Ratón ------------------------------------------------------------
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.export_page.is_some() || self.confirm.is_some() {
             return;
         }
@@ -2744,7 +2744,7 @@ impl PaperView {
                 // Papel vacío: arrastrar dibuja un recuadro que elige lo que
                 // toca; un clic limpio suelta lo elegido.
                 self.stop_editing(window, cx);
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 self.drag = Some(Drag::Marquee {
                     start: event.position,
                     from: paper,
@@ -4833,10 +4833,12 @@ impl PaperView {
 
 /// Un trazo con puntas y uniones redondas.
 fn paint_polyline(window: &mut Window, points: &[Point<Pixels>], width: f32, color: Hsla) {
-    let options = StrokeOptions::default()
-        .with_line_width(width)
-        .with_line_cap(LineCap::Round)
-        .with_line_join(LineJoin::Round);
+    let options = gpui::StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
     let mut builder = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
     builder.add_polygon(points, false);
     if let Ok(path) = builder.build() {
@@ -4850,6 +4852,7 @@ fn shadow(x: f32, y: f32, blur: f32, alpha: f32) -> BoxShadow {
         offset: point(px(x), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
+        inset: false,
     }
 }
 
@@ -5192,7 +5195,7 @@ impl Render for PaperView {
             .on_drop(cx.listener(Self::drop_files))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

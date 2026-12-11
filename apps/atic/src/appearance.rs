@@ -280,7 +280,7 @@ impl Skin {
     }
 
     /// Pinta la piel en la silueta `path`, con el velo encima si hace falta.
-    pub fn paint(self, window: &mut Window, path: gpui::Path<Pixels>, opacity: f32, veil: Option<gpui::Hsla>) {
+    pub fn paint(self, window: &mut Window, path: gpui::Path, opacity: f32, veil: Option<gpui::Hsla>) {
         let (base, over) = self.layers(opacity);
         if over.is_none() && veil.is_none() {
             window.paint_path(path, base);

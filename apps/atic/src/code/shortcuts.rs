@@ -447,7 +447,7 @@ impl CodeView {
             if window.window_handle() != handle {
                 return;
             }
-            let key = event.keystroke.unparse();
+            let key = event.keystroke.unparse(cx.platform_info().os);
             let taken = view.update(cx, |this, cx| this.captured(&key, cx)).unwrap_or(false);
             if taken {
                 cx.stop_propagation();

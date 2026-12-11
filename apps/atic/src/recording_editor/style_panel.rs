@@ -1091,7 +1091,7 @@ impl RecordingEditor {
     /// Se apretó el mouse en la pista: enfoca, salta ahí y empieza el arrastre; el doble clic
     /// restablece el valor por defecto.
     fn slider_press(&mut self, slider: Slider, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.style_ui.slider_focus[slider.index()]);
+        window.focus(&self.style_ui.slider_focus[slider.index()], cx);
         if event.click_count >= 2 {
             self.style_ui.drag = None;
             if self.slider_set(slider, slider.spec().default, cx) {
@@ -1141,7 +1141,7 @@ impl RecordingEditor {
             "end" => spec.range.1,
             // Esc devuelve el teclado al editor; la tecla sigue su camino.
             "escape" => {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 return;
             }
             _ => return,
@@ -1258,7 +1258,7 @@ impl RecordingEditor {
             "home" => Tab::ALL[0],
             "end" => Tab::ALL[TAB_COUNT - 1],
             "escape" => {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 return;
             }
             _ => return,
@@ -1267,7 +1267,7 @@ impl RecordingEditor {
         // Moverse entre pestañas con las flechas es navegar con el teclado: el anillo se muestra.
         self.kbd_nav = true;
         self.style_ui.select_tab(next);
-        window.focus(&self.style_ui.tab_focus[next.index()]);
+        window.focus(&self.style_ui.tab_focus[next.index()], cx);
         cx.notify();
     }
 
@@ -2033,7 +2033,7 @@ impl RecordingEditor {
         // ¿Queda contenido arriba o abajo? Lo dice el desplazamiento del cuadro anterior; si lo que se puede
         // desplazar cambió (otra pestaña, otra tarjeta), se vuelve a dibujar una vez para ponerlo al día.
         let scroll = &self.style_ui.scroll;
-        let (offset, max) = (f32::from(scroll.offset().y), f32::from(scroll.max_offset().height));
+        let (offset, max) = (f32::from(scroll.offset().y), f32::from(scroll.max_offset().y));
         if (max - self.style_ui.last_max.get()).abs() > SCROLL_SLACK {
             self.style_ui.last_max.set(max);
             cx.notify();

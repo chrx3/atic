@@ -136,7 +136,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, rgb, size, svg, App, Application, AssetSource, Bounds,
+    canvas, div, img, point, prelude::*, px, rgb, size, svg, App, AssetSource, Bounds,
     BoxShadow, ClipboardItem, Context, Corners, Entity, Focusable, Hsla, MouseButton,
     MouseDownEvent, MouseUpEvent, SharedString, Subscription, StyledImage, TransformationMatrix, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
@@ -3530,7 +3530,8 @@ impl Pill {
         // de ahora fijada, la nueva se abre a su derecha.
         let entity = Self::tool_entity(tool);
         if self.panel_open && self.pair.is_some_and(|pair| Self::tool_entity(pair) == entity) {
-            window.focus(&self.tool_focus(tool, cx));
+            let handle = self.tool_focus(tool, cx);
+            window.focus(&handle, cx);
             return;
         }
         let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop);
@@ -3592,7 +3593,7 @@ impl Pill {
             overlay.set_focusable(true);
         }
         let focus = self.panel_focus(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -3710,7 +3711,7 @@ impl Pill {
             self.tool_switch = None;
             self.pair_open.set(0.0, now);
         }
-        window.focus(&self.panel_focus(cx));
+        window.focus(&self.panel_focus(cx), cx);
         cx.notify();
     }
 
@@ -3998,7 +3999,7 @@ impl Pill {
                 // Llegó: el foco va al panel que ahora sí está montado.
                 if self.panel_open {
                     let focus = self.panel_focus(cx);
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                 }
             }
             if matches!(self.home, Home::Docked { .. }) {
@@ -4647,7 +4648,7 @@ impl Pill {
     /// cualquier parte (no tiene listas con scroll propio), en las demás
     /// desde la franja de arriba. La inercia del trackpad sigue moviendo, y
     /// cuando para se acomoda hacia donde iba (`settle_scroll`).
-    fn on_scroll(&mut self, event: &gpui::ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.flight.is_some() || self.press.is_some() {
             return;
         }
@@ -4660,6 +4661,11 @@ impl Pill {
             }
             gpui::TouchPhase::Started => self.scroll_released = false,
             gpui::TouchPhase::Moved => {}
+            // Se interrumpió el gesto (otra ventana tomó el mouse): como si terminara.
+            gpui::TouchPhase::Cancelled => {
+                self.scroll_released = true;
+                return;
+            }
         }
         // De lado sobre el vistazo: el carrusel, no el despliegue.
         if !self.scroll_scrub && self.peek_swipe(event, cx) {
@@ -6431,9 +6437,7 @@ async fn paste_into(target: Option<paste::Target>, item: ClipboardItem, cx: &mut
     #[cfg(target_os = "macos")]
     let image_to_terminal = target.is_some_and(paste::is_terminal)
         && item.entries().iter().any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)));
-    if cx.update(|cx| cx.write_to_clipboard(item)).is_err() {
-        return;
-    }
+    cx.update(|cx| cx.write_to_clipboard(item));
     cx.background_executor().timer(PASTE_KEY_DELAY).await;
     // Una imagen en una terminal: ⌃V, que los agentes leen del portapapeles
     // (con ⌘V la terminal solo pega texto y dejaba una «v»).
@@ -6628,6 +6632,7 @@ fn pill_shadow(alpha: f32) -> BoxShadow {
         offset: point(px(0.), px(10.)),
         blur_radius: px(22.),
         spread_radius: px(0.),
+        inset: false,
     }
 }
 
@@ -6673,30 +6678,30 @@ impl Frame {
             _ if self.glass => {}
             PillShape::Tab { edge, rect, block, .. } => {
                 let rect = self.fused.map_or(rect, |notch| geometry::under_notch(&rect, &notch));
-                window.paint_shadows(
+                window.paint_drop_shadows(
                     bounds_of(&grow_outward(&rect, edge, TAB_RADIUS)),
                     Corners::all(px(TAB_RADIUS)),
                     &shadow,
                 );
                 if let Some(block) = block {
-                    window.paint_shadows(bounds_of(&block), Corners::all(px(TAB_RADIUS)), &shadow);
+                    window.paint_drop_shadows(bounds_of(&block), Corners::all(px(TAB_RADIUS)), &shadow);
                 }
             }
-            PillShape::Disc { center } => window.paint_shadows(
+            PillShape::Disc { center } => window.paint_drop_shadows(
                 bounds_of(&Rect::centered(center, DISC_R * 2.0, DISC_R * 2.0)),
                 Corners::all(px(DISC_R)),
                 &shadow,
             ),
         }
         if let Some((x, y, r, alpha)) = self.wheel_shadow {
-            window.paint_shadows(
+            window.paint_drop_shadows(
                 bounds_of(&Rect::centered((x, y), r * 2.0, r * 2.0)),
                 Corners::all(px(r)),
                 &self.tokens.shadow(alpha),
             );
         }
         if let Some(panel) = self.panel.as_ref().filter(|panel| !panel.notch) {
-            window.paint_shadows(
+            window.paint_drop_shadows(
                 bounds_of(&panel.rect),
                 Corners::all(px(PANEL_CORNER)),
                 &shadow,
@@ -6704,7 +6709,7 @@ impl Frame {
         }
 
         if let Some(preview) = &self.preview {
-            window.paint_shadows(
+            window.paint_drop_shadows(
                 bounds_of(&preview.rect),
                 Corners::all(px(PANEL_CORNER)),
                 &self.tokens.shadow(preview.shadow),
@@ -6816,7 +6821,7 @@ impl Frame {
                 // imagen) y con el mismo fundido al entrar; en pausa, en gris.
                 let side = icon.size * 1.3;
                 let bounds = bounds_of(&Rect::centered(icon.center, side, side));
-                let _ = window.paint_image(bounds, Corners::all(px(side * 0.24)), art, 0, self.paused);
+                let _ = window.paint_image(bounds, bounds, Corners::all(px(side * 0.24)), art, 0, self.paused);
                 if icon.color.a < 0.99 {
                     window.paint_quad(
                         gpui::fill(bounds, self.skin.opacity(1.0 - icon.color.a))
@@ -6835,6 +6840,7 @@ impl Frame {
             let _ = window.paint_svg(
                 bounds_of(&Rect::centered(icon.center, icon.size, icon.size)),
                 path,
+                None,
                 TransformationMatrix::unit(),
                 icon.color,
                 cx,
@@ -6866,7 +6872,7 @@ impl Frame {
         match self.art.clone() {
             Some(art) => {
                 // En pausa, en gris.
-                let _ = window.paint_image(bounds, Corners::all(px(corner)), art, 0, self.paused);
+                let _ = window.paint_image(bounds, bounds, Corners::all(px(corner)), art, 0, self.paused);
             }
             None => window.paint_quad(
                 gpui::fill(bounds, self.palette.text.opacity(0.15 * self.live))
@@ -6882,6 +6888,7 @@ impl Frame {
             let _ = window.paint_svg(
                 bounds_of(&Rect::centered(center, icon, icon)),
                 icons::themed("icons/play.svg").into(),
+                None,
                 TransformationMatrix::unit(),
                 self.palette.text.opacity(self.live),
                 cx,
@@ -7018,7 +7025,7 @@ impl Frame {
                 // Óptico: la caja de la línea trae aire bajo la base y el
                 // texto se ve alto junto al punto; baja 1 px a su eje.
                 let _ =
-                    line.paint(point(px(content_x + DOT * k + TEXT_GAP * k), px(y - height / 2.0 + k)), px(height), window, cx);
+                    line.paint(point(px(content_x + DOT * k + TEXT_GAP * k), px(y - height / 2.0 + k)), px(height), gpui::TextAlign::Left, None, window, cx);
                 return;
             }
         }
@@ -7057,7 +7064,7 @@ impl Frame {
                     return;
                 }
                 let height = size * 1.3;
-                let _ = line.paint(point(px(text_x), px(y - height / 2.0 + k)), px(height), window, cx);
+                let _ = line.paint(point(px(text_x), px(y - height / 2.0 + k)), px(height), gpui::TextAlign::Left, None, window, cx);
             }
             _ => {
                 if let Some(center) = self.art_center {
@@ -7227,7 +7234,7 @@ pub(crate) fn paint_face(
     }
 }
 
-pub(crate) fn ring_path(cx: f32, cy: f32, r: f32, width: f32) -> Option<gpui::Path<gpui::Pixels>> {
+pub(crate) fn ring_path(cx: f32, cy: f32, r: f32, width: f32) -> Option<gpui::Path> {
     let mut builder = gpui::PathBuilder::stroke(px(width));
     builder.move_to(point(px(cx + r), px(cy)));
     builder.arc_to(
@@ -7488,7 +7495,7 @@ impl Render for Pill {
                 MouseButton::Left,
                 cx.listener(|pill, _: &MouseUpEvent, window, cx| pill.release(window, cx)),
             )
-            .on_scroll_wheel(cx.listener(|pill, event: &gpui::ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|pill, event: &gpui::ScrollEvent, window, cx| {
                 pill.on_scroll(event, window, cx)
             }))
             .child(
@@ -8399,7 +8406,7 @@ fn main() {
     if !dev::on() {
         updater::spawn();
     }
-    Application::new().with_assets(Assets).run(|cx: &mut App| {
+    gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         cx.on_app_quit(|_| {
             phone::stop();
             computers::stop();
@@ -8468,7 +8475,7 @@ fn main() {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        if let Err(error) = cx.open_window(options, |window, cx| cx.new(|cx| Pill::new(window, cx))) {
+        if let Err(error) = cx.open_window_sync(options, |window, cx| cx.new(|cx| Pill::new(window, cx))) {
             return quit_on_error("no se pudo abrir la ventana de la pill", error, cx);
         }
         #[cfg(target_os = "macos")]

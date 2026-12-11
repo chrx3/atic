@@ -89,14 +89,14 @@ impl MeetingsView {
             input.set_text(old_label.clone(), cx);
             input
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.speakers.editing = Some(Editing { block, me, old_label, input });
         cx.notify();
     }
 
     fn cancel_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.speakers.editing.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -105,7 +105,7 @@ impl MeetingsView {
         let Some(editing) = self.speakers.editing.take() else {
             return;
         };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
         let name = editing.input.read(cx).text().to_string();
         let label = stored_name(editing.me, &name).unwrap_or_else(|| speaker_of(editing.me).label().into());

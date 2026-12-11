@@ -23,7 +23,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathStyle, Pixels, Point,
     RenderImage, SharedString, Subscription, Window,
 };
-use lyon::tessellation::{LineCap, LineJoin, StrokeOptions};
+use gpui::{LineCap, LineJoin};
 
 use crate::capture::{self, Frozen, Saved};
 use crate::hover::{tool_tip as tip, HoverExt, M3Tone};
@@ -1057,10 +1057,12 @@ fn paint_shape(shape: &Shape, offset: (f32, f32), window: &mut Window) {
                 width,
                 closed,
             } => {
-                let options = StrokeOptions::default()
-                    .with_line_width(width)
-                    .with_line_cap(LineCap::Round)
-                    .with_line_join(LineJoin::Round);
+                let options = gpui::StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
                 let mut builder =
                     PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
                 let gpoints: Vec<_> = points.into_iter().map(|p| gpoint(p, offset)).collect();
@@ -2720,7 +2722,7 @@ impl BoardView {
 
     /// La rueda mueve la imagen (si quedó más grande que la ventana); con
     /// Ctrl, acerca o aleja.
-    fn wheel(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(40.0));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         if crate::keymap::primary_held(&event.modifiers) {
@@ -3798,6 +3800,7 @@ fn drop(y: f32, blur: f32, alpha: f32) -> gpui::BoxShadow {
         offset: point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
+        inset: false,
     }
 }
 
@@ -3913,11 +3916,11 @@ impl Render for BoardView {
         self.meter.frame(Instant::now());
         if std::mem::take(&mut self.focus_editor) {
             if let Some(typing) = &self.typing {
-                window.focus(&typing.editor.focus_handle(cx));
+                window.focus(&typing.editor.focus_handle(cx), cx);
             }
         }
         if std::mem::take(&mut self.refocus) && self.typing.is_none() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let viewport = window.viewport_size();
         self.viewport = (f32::from(viewport.width), f32::from(viewport.height));
@@ -4187,7 +4190,7 @@ impl Render for BoardView {
             .on_action(cx.listener(|v, _: &ZoomIn, _, cx| v.zoom_by(1.25, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, _, cx| v.zoom_by(1.0 / 1.25, cx)))
             .on_action(cx.listener(|v, _: &ZoomReset, _, cx| { let base = v.base_scale; v.zoom_to(base, cx) }))
-            .on_scroll_wheel(cx.listener(|v, event: &gpui::ScrollWheelEvent, _, cx| v.wheel(event, cx)))
+            .on_scroll(cx.listener(|v, event: &gpui::ScrollEvent, _, cx| v.wheel(event, cx)))
             .on_action(cx.listener(|v, _: &NudgeLeft, w, cx| v.nudge(-1.0, 0.0, w, cx)))
             .on_action(cx.listener(|v, _: &NudgeRight, w, cx| v.nudge(1.0, 0.0, w, cx)))
             .on_action(cx.listener(|v, _: &NudgeUp, w, cx| v.nudge(0.0, -1.0, w, cx)))
@@ -4205,7 +4208,7 @@ impl Render for BoardView {
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     // Un clic en la foto saca el foco de la pestaña Texto del panel.
                     if view.typing.is_none() && !view.focus.is_focused(window) {
-                        window.focus(&view.focus);
+                        window.focus(&view.focus, cx);
                     }
                     if view.tool == Tool::SelectText && view.typing.is_none() {
                         view.close_armed = None;
@@ -4960,7 +4963,7 @@ impl crate::Pill {
             overlay.set_passthrough(false);
             overlay.set_focusable(true);
         }
-        window.focus(&view.focus_handle(cx));
+        window.focus(&view.focus_handle(cx), cx);
         self.board = Some(view);
         cx.notify();
     }

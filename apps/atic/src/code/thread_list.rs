@@ -48,7 +48,7 @@ const AWAY_FROM_END: f32 = 240.;
 
 /// ¿La lista quedó lejos de su final (se subió a leer)?
 fn far_from_end(state: &ListState) -> bool {
-    let max = state.max_offset_for_scrollbar().height;
+    let max = state.max_offset_for_scrollbar().y;
     let at = -state.scroll_px_offset_for_scrollbar().y;
     f32::from(max - at) > AWAY_FROM_END
 }
@@ -274,7 +274,7 @@ impl CodeView {
             }
             list.away = far_from_end(&list.state);
             // La barra solo si hay por dónde moverse.
-            let bar = (f32::from(list.state.max_offset_for_scrollbar().height) > 1.).then(|| list.bar.clone());
+            let bar = (f32::from(list.state.max_offset_for_scrollbar().y) > 1.).then(|| list.bar.clone());
             (list.state.clone(), list.selection.clone(), marks, active, !list.quote.is_empty(), list.scrub, list.away, bar, list.folds.clone())
         };
         let key = chat.key.clone();
@@ -344,8 +344,8 @@ impl CodeView {
         // Expressive `faint` ya contrasta, y deja al acento destacarse.
         let idle = if tokens.light && tokens.style != Style::Expressive { tokens.muted } else { tokens.faint };
         let scrubbing = scrub.is_some();
-        let lift = || vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.) }];
-        let mut column = div().h(px(marks.len() as f32 * MARK_H)).min_h(px(0.)).flex_shrink().flex().flex_col();
+        let lift = || vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.), inset: false }];
+        let mut column = div().h(px(marks.len() as f32 * MARK_H)).min_h(px(0.)).flex_shrink(1.).flex().flex_col();
         for (n, mark) in marks.iter().enumerate() {
             let on = active == Some(n);
             let snippet: SharedString = match chat.items.get(mark.item) {
@@ -420,7 +420,7 @@ impl CodeView {
         let pill = div()
             .flex()
             .flex_col()
-            .flex_shrink()
+            .flex_shrink(1.)
             .max_h_full()
             .py(px(PILL_PAD_Y))
             .px(px(3.))
@@ -540,7 +540,7 @@ impl CodeView {
                     .bg(tokens.raised)
                     .border_1()
                     .border_color(tokens.border)
-                    .shadow(vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.) }])
+                    .shadow(vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.), inset: false }])
                     .child(
                         div()
                             .id("quote-selection")
@@ -633,7 +633,7 @@ impl CodeView {
                         .bg(tokens.raised)
                         .border_1()
                         .border_color(tokens.border)
-                        .shadow(vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.) }])
+                        .shadow(vec![gpui::BoxShadow { color: tokens.shadow, offset: gpui::point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.), inset: false }])
                         .hover(|el| el.bg(tokens.hover))
                         .text_size(px(12.5))
                         .text_color(tokens.text)
@@ -1000,7 +1000,7 @@ impl CodeView {
         if following {
             // Pasa de «sigue al final» a una posición fija, la misma que se ve ahora.
             let height = state.viewport_bounds().size.height;
-            if f32::from(state.max_offset_for_scrollbar().height) <= 0. {
+            if f32::from(state.max_offset_for_scrollbar().y) <= 0. {
                 return;
             }
             state.scroll_by(-height);
@@ -1249,7 +1249,7 @@ fn settle_thumb(from: (f32, f32), to: (f32, f32), progress: f32) -> (f32, f32) {
 
 /// Cuánto se puede recorrer la lista y cuánto se lleva recorrido, en px.
 fn list_travel(state: &ListState) -> (f32, f32) {
-    let max = f32::from(state.max_offset_for_scrollbar().height);
+    let max = f32::from(state.max_offset_for_scrollbar().y);
     (max, f32::from(-state.scroll_px_offset_for_scrollbar().y).clamp(0., max.max(0.)))
 }
 
