@@ -1726,6 +1726,9 @@ impl Drop for BoardView {
 
 pub struct BoardView {
     frozen: Frozen,
+    /// Lo que tapa el notch arriba (la cámara de las MacBook), en lógico: la
+    /// barra de herramientas baja eso para no quedar debajo. 0 sin notch.
+    top_inset: f32,
     /// Dónde va la imagen dentro del monitor, en lógico: (0, 0) para la
     /// pantalla entera, o donde se tomó una captura para dibujarle encima.
     origin: (f32, f32),
@@ -1945,6 +1948,7 @@ impl BoardView {
         let frozen_scale = frozen.scale;
         Self {
             frozen,
+            top_inset: 0.0,
             origin,
             previous,
             shapes: Vec::new(),
@@ -4394,7 +4398,7 @@ impl Render for BoardView {
                     let top = if below + bar_h + 40.0 < screen_h {
                         below
                     } else {
-                        (offset.1 - bar_h - 40.0).max(8.0)
+                        (offset.1 - bar_h - 40.0).max(8.0 + self.top_inset)
                     };
                     bar.left(px(left))
                         .top(px(top + rise))
@@ -4403,7 +4407,7 @@ impl Render for BoardView {
                         .children(emojis)
                         .children(hint.map(chip))
                 } else {
-                    bar.top(px(rise))
+                    bar.top(px(self.top_inset + rise))
                         .w_full()
                         .child(self.toolbar(false, bar_w, cx))
                         .children(emojis)
@@ -4946,8 +4950,19 @@ impl crate::Pill {
             .unwrap_or_default();
         let prefs = Prefs::load();
         let pending = PENDING.lock().ok().and_then(|mut slot| slot.take());
+        // El notch (físico o el de `PILL_FAKE_NOTCH`) tapa el borde de arriba de la pantalla.
+        let top_inset = self
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.screen())
+            .and_then(|screen| screen.notch)
+            .map_or(0.0, |notch| (notch.bottom - notch.top) as f32);
+        // En Windows el `RECT` viene en píxeles físicos; en macOS, en puntos.
+        #[cfg(windows)]
+        let top_inset = top_inset / window.scale_factor();
         let view = cx.new(|cx| {
             let mut view = BoardView::new(frozen, origin, cursor, previous, prefs, cx);
+            view.top_inset = top_inset;
             if let Some(shapes) = pending {
                 view.restore(shapes, cx);
             }
