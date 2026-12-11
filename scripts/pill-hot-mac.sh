@@ -33,6 +33,12 @@ pkill -a -f '\.app/Contents/MacOS/(atic-pill|pill-gpui)( |$)' 2>/dev/null || tru
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/Library/Caches/atic-gpui-target}"
 # sccache no deja usar el incremental que necesita el hot patch.
 export RUSTC_WRAPPER=""
+# Tras un hot patch, dx deja un `index.html` en la raíz de la .app: con él la
+# firma falla («unsealed contents present in the bundle root») al volver a abrir.
+rm -f "$CARGO_TARGET_DIR/dx/pill-gpui/debug/macos/PillGpui.app/index.html"
+# Sin cambios en la pill, cargo no vuelve a enlazar y dx falla («Missing linker
+# args for fat link»): se fuerza el enlace del crate de la pill (unos segundos).
+touch "$pill/src/main.rs"
 cd "$pill"
 # GPUI solo arma el hot reload con debug_assertions, y `Cargo.toml` se los apaga
 # a gpui (por los shaders de DirectX en Windows). dx compila con el perfil
