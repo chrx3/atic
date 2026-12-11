@@ -1,6 +1,6 @@
 # GPUI parcheado
 
-`vendor/` trae cinco crates de GPUI 0.3.0 de crates.io con arreglos de Atic.
+`vendor/` trae cuatro crates de GPUI 0.3.0 de crates.io con arreglos de Atic.
 Los usa toda la pill (y `../gpui-m3`) por el `[patch.crates-io]` de
 `Cargo.toml`:
 
@@ -9,7 +9,6 @@ Los usa toda la pill (y `../gpui-m3`) por el `[patch.crates-io]` de
 | `gpui` | El framework |
 | `gpui_platform_macos` | Ventanas, eventos y teclado de macOS |
 | `gpui_platform_apple` | El renderer Metal y el texto de Apple |
-| `gpui_platform_windows` | Ventanas y eventos de Windows |
 | `gpui_renderer_d3d11` | El renderer DirectX 11 |
 
 El diff exacto contra los originales está en `vendor/gpui.patch`.
@@ -74,22 +73,18 @@ El diff exacto contra los originales está en `vendor/gpui.patch`.
     principal. Antes se quedaba sin display link hasta un
     `windowDidChangeScreen` que podía no llegar, y en pantalla quedaba un
     cuadro viejo.
-13. **`src/window.rs`, el foco en una vista nativa.** La vista previa de Atic
-    Code pone una vista web (WKWebView, `code/preview.rs`) dentro de la
-    ventana, que GPUI no maneja. Con ella como primer respondedor, GPUI deja
-    pasar las teclas de `performKeyEquivalent:`; y un clic en la vista de GPUI
-    le devuelve el foco.
 
-### `gpui_platform_windows` y `gpui_renderer_d3d11`
+### `gpui_renderer_d3d11`
 
-14. **`gpui_platform_windows/src/events.rs`, el teclado tras un clic.** Un clic
-    en GPUI le devuelve el teclado a la ventana si lo tenía una hija (la
-    WebView2 de la vista previa).
-15. **`gpui_renderer_d3d11/src/directx_renderer.rs`, dos buffers.** La ventana
+13. **`src/directx_renderer.rs`, dos buffers.** La ventana
     de la pill cubre la pantalla; GPUI reservaba tres buffers de ese tamaño. El
     lienzo recortado todavía no está en Windows.
 
 ## Lo que GPUI 0.3 ya trae (se sacó)
+
+Los arreglos de foco con la vista web de la vista previa de Atic Code (macOS y
+Windows) se sacaron: esa vista ya no existe.
+
 
 El candado al cambiar de ventana activa en macOS, los semáforos en barras
 altas y al salir de pantalla completa, la WebView2 debajo del lienzo de
@@ -109,7 +104,7 @@ AppKit manda en el borde. Hay que confirmarlo en la app.
 
 ```bash
 V=<versión>
-for c in gpui gpui_platform_macos gpui_platform_apple gpui_platform_windows gpui_renderer_d3d11; do
+for c in gpui gpui_platform_macos gpui_platform_apple gpui_renderer_d3d11; do
   curl -sSL https://static.crates.io/crates/$c/$c-$V.crate | tar xz -C /tmp
   rm -rf vendor/$c && mkdir vendor/$c
   for f in src resources build.rs README.md LICENSE-APACHE Cargo.toml; do

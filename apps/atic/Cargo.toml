@@ -112,6 +112,11 @@ tauri-winres = "0.3.6"
 # para Mac Intel: ahí no hay Parakeet y el motor local es la voz de macOS.
 transcribe-rs = { version = "0.3.11", default-features = false, features = ["onnx"] }
 
+[features]
+# Hot reload de GPUI 0.3 (solo en debug): `scripts/pill-hot-mac.sh`, con el `dx` de
+# Dioxus 0.7.10. Parcha la pill en caliente al guardar, sin recompilar ni reabrir.
+hot-reload = ["gpui/hot-reload"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Apple Color Emoji guarda los emojis como imágenes (`sbix`): resvg necesita
 # leer imágenes para pintarlos en la Pizarra.
@@ -302,5 +307,4 @@ gpui = { path = "vendor/gpui" }
 # En 0.3 lo de cada sistema salió de `gpui` a sus propios crates: también llevan arreglos.
 gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
-gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

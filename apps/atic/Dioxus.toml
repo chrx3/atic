@@ -1,0 +1,16 @@
+# Lo lee `dx` (Dioxus 0.7.10) en `scripts/pill-hot-mac.sh`: la pill con hot reload.
+# No es parte del build normal (`pill-dev-mac.sh` y los releases no lo usan).
+
+[application]
+name = "pill-gpui"
+
+[bundle]
+# El mismo identificador y la misma firma que la pill de desarrollo
+# (`pill-dev-mac.sh`): macOS la ve como la misma app y conserva los permisos.
+identifier = "com.ciat.atic.pill"
+publisher = "CIAT"
+
+[bundle.macos]
+# Lo genera `pill-hot-mac.sh` desde `macos/Info.plist` (ignorado por git). La firma
+# («Atic Dev») la pide el script con `--codesign`: `dx serve` no lee la de aquí.
+info_plist_path = "macos/Info.hot.plist"

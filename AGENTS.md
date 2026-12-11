@@ -87,6 +87,12 @@ Los tests no actualizan el ejecutable y `cargo check` tampoco. No confundas
 - `bash scripts/pill-dev-mac.sh --watch` recompila y reabre la pill al
   guardar. En debug compila sin sccache para usar el incremental (con sccache
   no se puede); si ya corre en la terminal del usuario, no compiles aparte.
+- `bash scripts/pill-hot-mac.sh`: la pill con hot reload de GPUI (`dx serve
+  --hot-patch`, con el `dx` de Dioxus 0.7.10). Al guardar un archivo de
+  `apps/atic/src` la parcha en caliente sin reabrirla; los cambios en
+  `crates/*`, `../gpui-m3` o en structs piden una compilación completa (dx la
+  hace sola). Misma firma e identificador que `pill-dev-mac.sh`: comparten
+  permisos.
 - Log de la pill: `~/Library/Application Support/com.ciat.atic/logs/pill.<fecha>.log`.
 - Los permisos (Accesibilidad, Monitoreo de entrada, Pantalla, Micrófono)
   quedan a nombre de la `.app` si se firma con la identidad estable de

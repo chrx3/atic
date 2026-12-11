@@ -1,6 +1,6 @@
 diff -ruN --strip-trailing-cr a/gpui/src/app.rs b/gpui/src/app.rs
---- a/gpui/src/app.rs	2026-12-11 17:06:57
-+++ b/gpui/src/app.rs	2026-12-11 17:06:57
+--- a/gpui/src/app.rs	2026-12-11 19:12:51
++++ b/gpui/src/app.rs	2026-12-11 19:12:51
 @@ -128,6 +128,12 @@
  impl std::error::Error for AppBorrowError {}
  
@@ -27,8 +27,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/app.rs b/gpui/src/app.rs
          options: crate::WindowOptions,
          build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 diff -ruN --strip-trailing-cr a/gpui/src/color.rs b/gpui/src/color.rs
---- a/gpui/src/color.rs	2026-12-11 17:06:57
-+++ b/gpui/src/color.rs	2026-12-11 17:06:57
+--- a/gpui/src/color.rs	2026-12-11 19:12:51
++++ b/gpui/src/color.rs	2026-12-11 19:12:51
 @@ -10,14 +10,25 @@
      hash::{Hash, Hasher},
  };
@@ -56,8 +56,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/color.rs b/gpui/src/color.rs
      Rgba { r, g, b, a }
  }
 diff -ruN --strip-trailing-cr a/gpui/src/keymap/binding.rs b/gpui/src/keymap/binding.rs
---- a/gpui/src/keymap/binding.rs	2026-12-11 17:06:57
-+++ b/gpui/src/keymap/binding.rs	2026-12-11 17:06:57
+--- a/gpui/src/keymap/binding.rs	2026-12-11 19:12:51
++++ b/gpui/src/keymap/binding.rs	2026-12-11 19:12:51
 @@ -32,7 +32,8 @@
      /// Constructs a static keybinding with explicit modifiers. Panics on parse error.
      ///
@@ -69,8 +69,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/keymap/binding.rs b/gpui/src/keymap/bin
              context.map(|context| KeyBindingContextPredicate::parse(context).unwrap().into());
          Self::load_internal(
 diff -ruN --strip-trailing-cr a/gpui/src/platform/keystroke.rs b/gpui/src/platform/keystroke.rs
---- a/gpui/src/platform/keystroke.rs	2026-12-11 17:06:57
-+++ b/gpui/src/platform/keystroke.rs	2026-12-11 17:06:57
+--- a/gpui/src/platform/keystroke.rs	2026-12-11 19:12:51
++++ b/gpui/src/platform/keystroke.rs	2026-12-11 19:12:51
 @@ -117,7 +117,8 @@
      /// Syntax: `[ctrl-][alt-][shift-][cmd-][fn-]key[->key_char]`.
      /// The `key_char` suffix is used for generating test events.
@@ -82,8 +82,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/platform/keystroke.rs b/gpui/src/platfo
      }
  
 diff -ruN --strip-trailing-cr a/gpui/src/scene.rs b/gpui/src/scene.rs
---- a/gpui/src/scene.rs	2026-12-11 17:06:57
-+++ b/gpui/src/scene.rs	2026-12-11 17:06:57
+--- a/gpui/src/scene.rs	2026-12-11 19:12:51
++++ b/gpui/src/scene.rs	2026-12-11 19:12:51
 @@ -128,6 +128,74 @@
          }
      }
@@ -160,8 +160,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/scene.rs b/gpui/src/scene.rs
          self.paint_operations.len()
      }
 diff -ruN --strip-trailing-cr a/gpui/src/view.rs b/gpui/src/view.rs
---- a/gpui/src/view.rs	2026-12-11 17:06:57
-+++ b/gpui/src/view.rs	2026-12-11 17:06:57
+--- a/gpui/src/view.rs	2026-12-11 19:12:51
++++ b/gpui/src/view.rs	2026-12-11 19:12:51
 @@ -547,6 +547,9 @@
                      && element_state.cache_key.text_style == text_style
                      && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
@@ -173,8 +173,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/view.rs b/gpui/src/view.rs
                  {
                      let prepaint_start = window.prepaint_index();
 diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
---- a/gpui/src/window.rs	2026-12-11 17:06:57
-+++ b/gpui/src/window.rs	2026-12-11 17:06:57
+--- a/gpui/src/window.rs	2026-12-11 19:12:51
++++ b/gpui/src/window.rs	2026-12-11 19:12:51
 @@ -1098,6 +1098,7 @@
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
@@ -383,8 +383,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
      }
  }
 diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platform_macos/src/window.rs
---- a/gpui_platform_macos/src/window.rs	2026-12-11 17:06:57
-+++ b/gpui_platform_macos/src/window.rs	2026-12-11 17:06:57
+--- a/gpui_platform_macos/src/window.rs	2026-12-11 19:12:51
++++ b/gpui_platform_macos/src/window.rs	2026-12-11 19:12:51
 @@ -895,7 +895,13 @@
                  if let Some(existing) = frame_source.as_mut() {
                      existing.stop();
@@ -411,78 +411,9 @@ diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platfor
  
              let native_view: *mut AnyObject = msg_send![native_view, autorelease];
              let _: () = msg_send![content_view, addSubview: native_view];
-@@ -2896,6 +2906,13 @@
-     if native_views::is_routing_key_equivalent(&unsafe { get_window_state(this) }) {
-         return Bool::NO;
-     }
-+    // Atic: with the focus in another native view of the window that GPUI doesn't manage
-+    // (Atic Code's web preview), special keys are its own. AppKit offers arrows and shortcuts
-+    // to `performKeyEquivalent:` of the whole hierarchy, and GPUI took them: arrows were
-+    // typed into the page as characters and Cmd+C never reached it.
-+    if unsafe { native_focus_elsewhere(this) } {
-+        return Bool::NO;
-+    }
-     let handled = handle_key_event(this, native_event, true);
-     // A handled key equivalent never reaches `keyDown:`, so draw for it here.
-     if handled.as_bool() {
-@@ -2904,6 +2921,46 @@
-     handled
- }
- 
-+/// Atic: the window's first responder is another view (not GPUI's, nor the window).
-+unsafe fn native_focus_elsewhere(this: &AnyObject) -> bool {
-+    unsafe {
-+        let me = this as *const AnyObject as *mut AnyObject;
-+        let window: *mut AnyObject = msg_send![this, window];
-+        if window.is_null() {
-+            return false;
-+        }
-+        let responder: *mut AnyObject = msg_send![window, firstResponder];
-+        if responder.is_null() || responder == me || responder == window {
-+            return false;
-+        }
-+        let is_view: Bool = msg_send![responder, isKindOfClass: class!(NSView)];
-+        is_view.as_bool()
-+    }
-+}
-+
-+/// Atic: a click in GPUI's view takes the keyboard back when another native view had it (a
-+/// web view), or when it was left on the window itself (after removing a web view that had
-+/// it). Otherwise the keys kept going to the page, or nowhere.
-+unsafe fn reclaim_focus_on_press(this: &AnyObject, kind: NSEventType) {
-+    if !matches!(
-+        kind,
-+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
-+    ) {
-+        return;
-+    }
-+    unsafe {
-+        let me = this as *const AnyObject as *mut AnyObject;
-+        let window: *mut AnyObject = msg_send![this, window];
-+        if window.is_null() {
-+            return;
-+        }
-+        let responder: *mut AnyObject = msg_send![window, firstResponder];
-+        if responder != me {
-+            let _: Bool = msg_send![window, makeFirstResponder: me];
-+        }
-+    }
-+}
-+
- extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
-     handle_key_event(this, native_event, false);
-     draw_after_input(this);
-@@ -3131,6 +3188,7 @@
- }
- 
- extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
-+    unsafe { reclaim_focus_on_press(this, msg_send![native_event, type]) };
-     let window_state = unsafe { get_window_state(this) };
-     let weak_window_state = Rc::downgrade(&window_state);
-     let mut lock = window_state.as_ref().lock();
 diff -ruN --strip-trailing-cr a/gpui_platform_apple/src/metal_renderer.rs b/gpui_platform_apple/src/metal_renderer.rs
---- a/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 17:06:57
-+++ b/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 17:06:57
+--- a/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 19:12:51
++++ b/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 19:12:51
 @@ -45,6 +45,9 @@
  /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
  const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
@@ -577,29 +508,9 @@ diff -ruN --strip-trailing-cr a/gpui_platform_apple/src/metal_renderer.rs b/gpui
          let Some(drawable) = layer.nextDrawable() else {
              log::error!(
                  "failed to retrieve next drawable, drawable size: {:?}",
-diff -ruN --strip-trailing-cr a/gpui_platform_windows/src/events.rs b/gpui_platform_windows/src/events.rs
---- a/gpui_platform_windows/src/events.rs	2026-12-11 17:06:57
-+++ b/gpui_platform_windows/src/events.rs	2026-12-11 17:06:57
-@@ -486,7 +486,15 @@
-         button: MouseButton,
-         lparam: LPARAM,
-     ) -> Option<isize> {
--        unsafe { SetCapture(handle) };
-+        unsafe {
-+            // Atic: a click in GPUI takes the keyboard back to the window when a child had it
-+            // (the pill's web preview, WebView2): otherwise typing kept going there.
-+            let focus = GetFocus();
-+            if !focus.is_invalid() && focus != handle && IsChild(handle, focus).as_bool() {
-+                SetFocus(Some(handle)).log_err();
-+            }
-+            SetCapture(handle)
-+        };
- 
-         let Some(mut func) = self.state.callbacks.input.take() else {
-             return Some(1);
 diff -ruN --strip-trailing-cr a/gpui_renderer_d3d11/src/directx_renderer.rs b/gpui_renderer_d3d11/src/directx_renderer.rs
---- a/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 17:06:57
-+++ b/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 17:06:57
+--- a/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 19:12:51
++++ b/gpui_renderer_d3d11/src/directx_renderer.rs	2026-12-11 19:12:51
 @@ -1765,7 +1765,9 @@
      Ok(())
  }

@@ -2906,59 +2906,12 @@ extern "C" fn handle_key_equivalent(
     if native_views::is_routing_key_equivalent(&unsafe { get_window_state(this) }) {
         return Bool::NO;
     }
-    // Atic: with the focus in another native view of the window that GPUI doesn't manage
-    // (Atic Code's web preview), special keys are its own. AppKit offers arrows and shortcuts
-    // to `performKeyEquivalent:` of the whole hierarchy, and GPUI took them: arrows were
-    // typed into the page as characters and Cmd+C never reached it.
-    if unsafe { native_focus_elsewhere(this) } {
-        return Bool::NO;
-    }
     let handled = handle_key_event(this, native_event, true);
     // A handled key equivalent never reaches `keyDown:`, so draw for it here.
     if handled.as_bool() {
         draw_after_input(this);
     }
     handled
-}
-
-/// Atic: the window's first responder is another view (not GPUI's, nor the window).
-unsafe fn native_focus_elsewhere(this: &AnyObject) -> bool {
-    unsafe {
-        let me = this as *const AnyObject as *mut AnyObject;
-        let window: *mut AnyObject = msg_send![this, window];
-        if window.is_null() {
-            return false;
-        }
-        let responder: *mut AnyObject = msg_send![window, firstResponder];
-        if responder.is_null() || responder == me || responder == window {
-            return false;
-        }
-        let is_view: Bool = msg_send![responder, isKindOfClass: class!(NSView)];
-        is_view.as_bool()
-    }
-}
-
-/// Atic: a click in GPUI's view takes the keyboard back when another native view had it (a
-/// web view), or when it was left on the window itself (after removing a web view that had
-/// it). Otherwise the keys kept going to the page, or nowhere.
-unsafe fn reclaim_focus_on_press(this: &AnyObject, kind: NSEventType) {
-    if !matches!(
-        kind,
-        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
-    ) {
-        return;
-    }
-    unsafe {
-        let me = this as *const AnyObject as *mut AnyObject;
-        let window: *mut AnyObject = msg_send![this, window];
-        if window.is_null() {
-            return;
-        }
-        let responder: *mut AnyObject = msg_send![window, firstResponder];
-        if responder != me {
-            let _: Bool = msg_send![window, makeFirstResponder: me];
-        }
-    }
 }
 
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -3188,7 +3141,6 @@ extern "C" fn handle_key_event(
 }
 
 extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
-    unsafe { reclaim_focus_on_press(this, msg_send![native_event, type]) };
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
