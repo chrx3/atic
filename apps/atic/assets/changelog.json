@@ -1,6 +1,32 @@
 {
   "versions": [
     {
+      "version": "0.7.16",
+      "date": "2026-12-11",
+      "items": [
+        {
+          "kind": "improved",
+          "es": "Atic Code muestra barras de desplazamiento en la barra lateral, el historial, los archivos, los cambios y las tarjetas de permiso",
+          "en": "Atic Code shows scrollbars in the sidebar, history, files, changes and permission cards"
+        },
+        {
+          "kind": "improved",
+          "es": "Novedades, Reuniones y el Clipboard también tienen barra de desplazamiento",
+          "en": "What's New, Meetings and the Clipboard also have a scrollbar"
+        },
+        {
+          "kind": "improved",
+          "es": "Los ajustes de subagentes ahora son una pestaña del panel de agentes, sin un chip aparte",
+          "en": "Subagent settings are now a tab in the agents panel, without a separate chip"
+        },
+        {
+          "kind": "fixed",
+          "es": "La bienvenida ya no se corta en ventanas chicas: se desplaza",
+          "en": "The welcome no longer gets cut off in small windows: it scrolls"
+        }
+      ]
+    },
+    {
       "version": "0.7.15",
       "date": "2026-12-10",
       "items": [
