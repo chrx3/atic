@@ -29,7 +29,7 @@ mod space;
 mod servers_view;
 mod space_view;
 #[cfg(windows)]
-mod space_win;
+pub(crate) mod space_win;
 #[cfg(windows)]
 mod win;
 

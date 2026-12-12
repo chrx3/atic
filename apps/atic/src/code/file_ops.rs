@@ -118,11 +118,13 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Removed {
     Trashed,
+    /// Solo fuera de macOS y Windows, que tienen papelera.
+    #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
     Gone,
 }
 
-/// Manda `path` a la papelera (solo macOS, con el Finder) o lo elimina del
-/// todo en el resto: sin crate nuevo no hay papelera segura ahí.
+/// Manda `path` a la papelera (macOS con el Finder, Windows con la Papelera de
+/// reciclaje) o lo elimina del todo en el resto: ahí no hay papelera segura.
 pub fn remove_path(path: &Path) -> Result<Removed, String> {
     #[cfg(target_os = "macos")]
     {
@@ -132,14 +134,21 @@ pub fn remove_path(path: &Path) -> Result<Removed, String> {
         // Si el Finder no pudo, no se borra nada: se avisa.
         return Err(t("pill.code.fileMenu.trashFailed").to_string());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Igual que en macOS: si la Papelera no pudo, no se borra nada.
+        return crate::system::space_win::trash_one(path)
+            .map(|_| Removed::Trashed)
+            .map_err(|_| t("pill.code.fileMenu.trashFailed").to_string());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = path;
         remove_permanent(path).map(|_| Removed::Gone)
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn remove_permanent(path: &Path) -> Result<(), String> {
     let result = if path.is_dir() && !path.is_symlink() {
         std::fs::remove_dir_all(path)
@@ -232,12 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn eliminar_fuera_de_macos_borra_del_todo() {
+    fn eliminar_fuera_de_macos_y_windows_borra_del_todo() {
         let dir = std::env::temp_dir().join(format!("atic-file-del-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/a.txt"), "x").unwrap();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             assert_eq!(remove_path(&dir.join("sub/a.txt")).unwrap(), Removed::Gone);
             assert!(!dir.join("sub/a.txt").exists());

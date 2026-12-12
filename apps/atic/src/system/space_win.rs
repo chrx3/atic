@@ -227,7 +227,7 @@ pub(super) const INSTALLERS: [&str; 5] = [".exe", ".msi", ".msix", ".iso", ".app
 
 /// Manda a la Papelera de reciclaje (se puede deshacer). Si no cabe en ella, Windows avisa
 /// antes de borrarlo para siempre (`FOF_WANTNUKEWARNING`).
-pub(super) fn trash_one(path: &Path) -> Result<(), String> {
+pub(crate) fn trash_one(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
     // Una lista de rutas terminada en doble nulo.

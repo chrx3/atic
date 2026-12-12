@@ -476,7 +476,7 @@ impl CodeView {
         let body: AnyElement = match &op.field {
             Some(field) => div().child(field.clone()).into_any_element(),
             None => {
-                let text = if cfg!(target_os = "macos") {
+                let text = if cfg!(any(target_os = "macos", windows)) {
                     tf("pill.code.fileMenu.deleteBodyTrash", &[("name", &name)])
                 } else {
                     tf("pill.code.fileMenu.deleteBodyGone", &[("name", &name)])
