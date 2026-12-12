@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.8.1",
+      "date": "2026-12-12",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Computadores muestra en pantalla el atajo que estás apretando, con el nombre de cada tecla en los dos teclados",
+          "en": "Computers shows the shortcut you're pressing on screen, with each key's name on both keyboards"
+        },
+        {
+          "kind": "new",
+          "es": "Si Windows no deja usar una ventana de administrador desde otro computador, Atic te avisa qué hacer",
+          "en": "If Windows won't let another computer use an administrator window, Atic tells you what to do"
+        },
+        {
+          "kind": "fixed",
+          "es": "Al dictar con Alt+X ya no se escribe una «x» antes del texto, y el atajo también funciona desde el teclado de otro computador",
+          "en": "Dictating with Alt+X no longer types an “x” first, and the shortcut also works from another computer's keyboard"
+        },
+        {
+          "kind": "improved",
+          "es": "En Windows, el texto leído de la pantalla sale mejor: imágenes grandes, más idiomas y párrafos bien armados",
+          "en": "On Windows, text read from the screen comes out better: large images, more languages and proper paragraphs"
+        },
+        {
+          "kind": "improved",
+          "es": "En Windows, borrar un archivo en Atic Code lo manda a la Papelera de reciclaje, y las tablas copiadas de la pantalla se pegan como tabla",
+          "en": "On Windows, deleting a file in Atic Code sends it to the Recycle Bin, and tables copied from the screen paste as tables"
+        },
+        {
+          "kind": "fixed",
+          "es": "En Windows, pegar espera a que la app esté al frente, las imágenes llegan a Claude Code en la terminal y se avisa si una grabación pierde el audio",
+          "en": "On Windows, pasting waits for the app to come to the front, images reach Claude Code in the terminal, and you're told if a recording loses its audio"
+        }
+      ]
+    },
+    {
       "version": "0.8.0",
       "date": "2026-12-12",
       "items": [
