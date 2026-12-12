@@ -11,7 +11,8 @@
 //! botón del mouse): se come la tecla del atajo cuando sus modificadores están abajo, y
 //! sus repeticiones y su soltar mientras dure. Como una tecla comida no cambia el estado
 //! que lee `GetAsyncKeyState`, el gancho lleva el suyo (`main_down`, `take_pressed`).
-//! Lo que inyecta otra app pasa siempre.
+//! Lo inyectado también cuenta: con el teclado de otro equipo (Computadores), el Alt+X
+//! llega inyectado y tiene que dictar igual que el de este teclado.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Once;
@@ -23,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
     WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -168,8 +169,9 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if code >= 0 {
         let event = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let main = MAIN.load(Ordering::SeqCst);
-        let injected = event.flags.0 & LLKHF_INJECTED.0 != 0;
-        if main != 0 && !injected && event.vkCode == main {
+        // Lo inyectado se atiende igual: el teclado de otro equipo llega así. La tecla de
+        // relleno (`mask_modifier`), lo único que se inyecta desde aquí, nunca es la del atajo.
+        if main != 0 && event.vkCode == main {
             let message = wparam.0 as u32;
             if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
                 let mods = MODS.load(Ordering::SeqCst);
