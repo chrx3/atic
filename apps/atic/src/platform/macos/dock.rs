@@ -31,6 +31,15 @@ enum Badge {
 
 /// Revisa cada segundo si hay ventanas normales y ajusta el Dock.
 pub fn start() {
+    // `Atic Code.app`: una app normal con su ícono fijo, el de Atic con la insignia
+    // del código. Sin sondeo: no tiene otras ventanas.
+    if super::is_code_app() {
+        super::main_thread::run(|| {
+            apply(REGULAR);
+            apply_badge(Badge::Code);
+        });
+        return;
+    }
     super::main_thread::run(|| apply(ACCESSORY));
     let _ = std::thread::Builder::new().name("dock".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
