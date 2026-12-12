@@ -178,6 +178,8 @@ const BIG_GAP: f32 = 4.0;
 const BIG_PAD: f32 = 8.0;
 /// El grosor de la franja con la tira grande abierta: dos filas y su aire.
 const BIG_BAND: f32 = BIG_PAD * 2.0 + BIG_TILE_H * 2.0 + BIG_GAP;
+/// El grosor de la franja en un costado: dos columnas de fichas y su margen.
+const BIG_SIDE_BAND: f32 = BIG_PAD * 2.0 + BIG_TILE_W * 2.0 + BIG_GAP;
 const BIG_ICON: f32 = 24.0;
 /// Desde lo alto de la ficha: el centro del ícono, y donde empieza el nombre.
 const BIG_ICON_Y: f32 = 20.0;
@@ -1341,6 +1343,21 @@ fn big_row_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<(f32, f32)> 
     (0..n).map(|i| (i as f32 * (width + gap), width)).collect()
 }
 
+/// Cuánto de la franja grande se ve con una de `thick` (0..1), de `band` abierta
+/// del todo.
+fn strip_k_of(thick: f32, band: f32) -> f32 {
+    (thick.min(band) / band).clamp(0.0, 1.0)
+}
+
+/// Una ficha de la tira grande en pantalla (`Pill::strip_tile`).
+#[derive(Default)]
+struct StripTile {
+    center: (f32, f32),
+    icon: (f32, f32),
+    label: (f32, f32),
+    size: (f32, f32),
+}
+
 /// El nombre de una ficha de la tira grande, centrado en `center` y recortado
 /// con elipsis a `max_w`.
 struct StripLabel {
@@ -2046,34 +2063,55 @@ impl Pill {
     }
 
     /// ¿Va la tira grande? Con la opción encendida (`pill_strip_large`) y la
-    /// pill acoplada arriba; en un costado y abajo, la compacta de siempre.
+    /// pill acoplada arriba o a un costado (en un costado, dos columnas); abajo,
+    /// la compacta de siempre.
     fn strip_big(&self) -> bool {
-        self.strip_large && matches!(self.home, Home::Docked { edge: Edge::Top, .. })
+        self.strip_large && matches!(self.home, Home::Docked { edge, .. } if edge != Edge::Bottom)
     }
 
-    /// El ancho de una ficha y el hueco entre dos, a lo largo.
+    /// ¿La tira va de pie, en un costado?
+    fn strip_vertical(&self) -> bool {
+        matches!(self.home, Home::Docked { edge, .. } if edge.is_vertical())
+    }
+
+    /// Lo que mide una ficha a lo largo de la tira (en un costado, su alto) y
+    /// el hueco entre dos.
     fn strip_tile_w(&self) -> f32 {
-        if self.strip_big() { BIG_TILE_W } else { TOOL_W }
+        match (self.strip_big(), self.strip_vertical()) {
+            (false, _) => TOOL_W,
+            (true, false) => BIG_TILE_W,
+            (true, true) => BIG_TILE_H,
+        }
     }
 
     fn strip_gap(&self) -> f32 {
         if self.strip_big() { BIG_GAP } else { TOOL_GAP }
     }
 
-    /// Cuántas columnas mide de largo la tira: las fichas de la página más
-    /// larga, o la mitad (redondeada hacia arriba) en dos filas.
+    /// El grosor de la franja con la tira grande abierta del todo: dos filas
+    /// arriba, dos columnas en un costado.
+    fn strip_band_full(&self) -> f32 {
+        if self.strip_vertical() { BIG_SIDE_BAND } else { BIG_BAND }
+    }
+
+    /// Cuántas fichas mide de largo la tira: las de la página más larga, o la
+    /// mitad (redondeada hacia arriba) en dos filas o dos columnas.
     fn strip_cols(&self) -> usize {
         let pages = self.strip_pages();
         if self.strip_big() { pages.div_ceil(2) } else { pages }
     }
 
     /// Dónde cae la ficha `index` de `count`: dónde empieza a lo largo (sin
-    /// ensanche), cuánto mide y en qué fila. En dos filas, la primera lleva
-    /// las que sobran (13 → 7 + 6) y se lee de izquierda a derecha y de arriba
-    /// abajo.
+    /// ensanche), cuánto mide a lo largo y en qué fila. Arriba, la primera fila
+    /// lleva las que sobran (13 → 7 + 6) y se lee de izquierda a derecha y de
+    /// arriba abajo; en un costado van de a dos, de arriba abajo.
     fn strip_cell(&self, index: usize, count: usize) -> (f32, f32, usize) {
         if !self.strip_big() {
             return (index as f32 * (TOOL_W + TOOL_GAP), TOOL_W, 0);
+        }
+        if self.strip_vertical() {
+            let row = index / 2;
+            return (row as f32 * (BIG_TILE_H + BIG_GAP), BIG_TILE_H, row);
         }
         let (row, col) = big_cell(index, count);
         let first_row = count.div_ceil(2);
@@ -2082,22 +2120,41 @@ impl Pill {
         (start, width, row)
     }
 
+    /// Dónde cae la ficha a lo ancho de la franja (desde el borde hacia
+    /// adentro), abierta del todo: dónde empieza y cuánto mide. Arriba, la
+    /// fila; en un costado, la columna o, si sobra una sola al final, las dos.
+    fn strip_cross(&self, index: usize, count: usize) -> (f32, f32) {
+        let Home::Docked { edge, .. } = self.home else {
+            return (0.0, 0.0);
+        };
+        if !edge.is_vertical() {
+            return (Self::strip_row_top(self.strip_cell(index, count).2), BIG_TILE_H);
+        }
+        if index + 1 == count && count % 2 == 1 {
+            return (BIG_PAD, BIG_TILE_W * 2.0 + BIG_GAP);
+        }
+        // Se lee de izquierda a derecha: en el borde derecho la primera
+        // columna es la de adentro.
+        let col = if edge == Edge::Right { 1 - index % 2 } else { index % 2 };
+        (BIG_PAD + col as f32 * (BIG_TILE_W + BIG_GAP), BIG_TILE_W)
+    }
+
     /// Cuánto crece la franja con la tira grande abierta (de 0 a lo que le
-    /// falta a `TAB_THICK` para dos filas). Con un panel abriéndose desde la
-    /// tira se queda en lo que tenía: el contorno solo crece (regla 6).
+    /// falta a `TAB_THICK` para dos filas o columnas). Con un panel abriéndose
+    /// desde la tira se queda en lo que tenía: el contorno solo crece (regla 6).
     fn strip_extra(&self, now: Instant) -> f32 {
         if !self.strip_big() {
             return 0.0;
         }
-        let grown = (BIG_BAND - TAB_THICK) * self.strip.value(now).clamp(0.0, 1.0);
+        let grown = (self.strip_band_full() - TAB_THICK) * self.strip.value(now).clamp(0.0, 1.0);
         if self.panel_open { grown.max(self.notch_from_extra) } else { grown }
     }
 
     /// Cuánto de la franja grande se ve (0..1) con la franja de `thick` de
     /// grosor: las fichas se reparten en lo que hay, así la piel las contiene
     /// mientras crece (fundida, abriéndose, con menos franja que abierta).
-    fn strip_k(thick: f32) -> f32 {
-        (thick.min(BIG_BAND) / BIG_BAND).clamp(0.0, 1.0)
+    fn strip_k(&self, thick: f32) -> f32 {
+        strip_k_of(thick, self.strip_band_full())
     }
 
     /// Lo alto de la ficha de la fila `row`, abierta del todo.
@@ -2105,26 +2162,42 @@ impl Pill {
         BIG_PAD + row as f32 * (BIG_TILE_H + BIG_GAP)
     }
 
-    /// La profundidad del ícono de la ficha `slot` de la tira que se ve; sin
-    /// la tira grande, `compact` (la de siempre).
-    fn strip_slot_depth(&self, slot: usize, now: Instant, compact: f32) -> f32 {
+    /// La ficha `index` de `count` de la tira grande a lo largo en `u` (su
+    /// centro, ya con la apertura) y con la franja de `thick`: su centro en
+    /// pantalla, su tamaño y dónde van el ícono y el nombre. Todo se reparte
+    /// en el grosor que hay (`strip_k`), así la piel contiene siempre las
+    /// fichas.
+    fn strip_tile(&self, index: usize, count: usize, thick: f32, u: f32, open: f32) -> StripTile {
+        let Home::Docked { edge, .. } = self.home else {
+            return StripTile::default();
+        };
+        let k = self.strip_k(thick);
+        let (start, width, _) = self.strip_cell(index, count);
+        let _ = start;
+        let (cross, cross_w) = self.strip_cross(index, count);
+        let center = edge.point(&self.work, u, k * (cross + cross_w / 2.0));
+        let (along_ext, cross_ext) = (width * open.max(0.0), cross_w * k);
+        StripTile {
+            center,
+            // Dentro de la ficha, de arriba abajo en pantalla: ícono, nombre.
+            icon: (center.0, center.1 - (BIG_TILE_H / 2.0 - BIG_ICON_Y) * k),
+            label: (center.0, center.1 + (BIG_LABEL_Y + BIG_LABEL_H / 2.0 - BIG_TILE_H / 2.0) * k),
+            size: if edge.is_vertical() { (cross_ext, along_ext) } else { (along_ext, cross_ext) },
+        }
+    }
+
+    /// El centro del ícono de la ficha `slot` de la tira que se ve; sin la
+    /// tira grande, `compact` (el de siempre: a `along`, a esa profundidad).
+    fn strip_icon_point(&self, slot: usize, now: Instant, compact: (f32, f32)) -> (f32, f32) {
         let PillShape::Tab { thick, .. } = self.shape(now) else {
             return compact;
         };
         if !self.strip_big() {
             return compact;
         }
-        self.strip_icon_depth(self.strip_cell(slot, self.strip_slots().len()).2, thick)
-    }
-
-    /// A qué profundidad (desde el borde) va el centro del ícono de una ficha
-    /// de la fila `row`, con la franja de `thick`.
-    fn strip_icon_depth(&self, row: usize, thick: f32) -> f32 {
-        if self.strip_big() {
-            Self::strip_k(thick) * (Self::strip_row_top(row) + BIG_ICON_Y)
-        } else {
-            thick.min(TAB_THICK) / 2.0
-        }
+        let count = self.strip_slots().len();
+        let u = self.strip_tool_along(slot, now);
+        self.strip_tile(slot, count, thick, u, self.strip.value(now)).icon
     }
 
     /// De qué lado descansa la cara: a la derecha si en el orden elegido del
@@ -2156,6 +2229,7 @@ impl Pill {
             self.face_right = self.rest_face_right(now);
         }
         clipboard::set_mark_right(self.face_right);
+        wheel_m3::set_large(self.strip_large);
     }
 
     /// A lo largo, dónde queda la marca con la tira abierta del todo, en un
@@ -2765,7 +2839,7 @@ impl Pill {
                         .into_iter()
                         .fold(0.0, |open: f32, a| open + (1.0 - open) * a.max(0.0));
                     let (w, h) = (SIDE_W * open, self.drawers_stack(now));
-                    let band = self.rest_band(now) * self.seat_scale(now);
+                    let band = self.rest_band(now) * self.seat_scale(now) + self.strip_extra(now);
                     let block = (w > 1.0 && h > 1.0 && morph <= 0.0).then(|| {
                         geometry::side_block(edge, &self.work, band, self.block_along.value(now), w, h)
                     });
@@ -2934,7 +3008,11 @@ impl Pill {
                 let along = lerp(along, self.strip_mark_slot(start, length), open);
                 let depth = thick.min(self.band_reach(now)) / 2.0;
                 // La tira grande: la cara a la altura de la primera fila.
-                let depth = if self.strip_big() { lerp(depth, self.strip_icon_depth(0, thick) + (BIG_TILE_H / 2.0 - BIG_ICON_Y) * Self::strip_k(thick), open) } else { depth };
+                let depth = if self.strip_big() && !edge.is_vertical() {
+                    lerp(depth, self.strip_k(thick) * (BIG_PAD + BIG_TILE_H / 2.0), open)
+                } else {
+                    depth
+                };
                 let resting = edge.point(&self.work, along, depth);
                 // Con el notch abierto va a la izquierda de la franja de
                 // arriba del panel (el hueco `MARK_GAP` de los buscadores), en
@@ -3243,7 +3321,7 @@ impl Pill {
         // Si no, cruzar los anillos del uso «pasaba» por otras herramientas
         // y cerraba el vistazo.
         let depth = edge.depth_of(&self.work, p);
-        let band = if self.strip_big() { thick.min(BIG_BAND) } else { TAB_THICK };
+        let band = if self.strip_big() { thick.min(self.strip_band_full()) } else { TAB_THICK };
         if depth > band {
             return None;
         }
@@ -3251,12 +3329,24 @@ impl Pill {
         let slots = self.strip_slots();
         let open = self.strip.value(now).max(0.0);
         let layout = self.strip_layout(true, now);
+        if self.strip_big() && edge.is_vertical() {
+            // En un costado, la ficha cuyo rectángulo (con medio hueco de
+            // tolerancia, así entre dos no hay zona muerta) contiene al cursor.
+            let (count, first) = (slots.len(), self.strip_first(now));
+            let found = (0..count).find(|&index| {
+                let u = self.strip_tool_along_in(&layout, first, index, now);
+                let tile = self.strip_tile(index, count, thick, u, open);
+                (p.0 - tile.center.0).abs() <= tile.size.0 / 2.0 + BIG_GAP / 2.0
+                    && (p.1 - tile.center.1).abs() <= tile.size.1 / 2.0 + BIG_GAP / 2.0
+            });
+            return found.and_then(|index| Some((index, *slots.get(index)?)));
+        }
         if self.strip_big() {
             // La fila por la profundidad (el hueco entre las dos cae en la
             // de arriba) y la ficha, entre las de esa fila.
             let count = slots.len();
             let first_row = count.div_ceil(2);
-            let k = Self::strip_k(thick);
+            let k = self.strip_k(thick);
             let second = depth > k * (BIG_PAD + BIG_TILE_H + BIG_GAP / 2.0);
             let (from, to) = if second { (first_row, count) } else { (0, first_row) };
             return pill_look::group_slot_at(&layout[from..to], BIG_GAP, open, along)
@@ -6339,11 +6429,14 @@ impl Pill {
                         let chosen = tokens.chosen.map(|(_, ink)| (ink, self.look.chosen_of(index, now)));
                         IconDraw {
                             path: slot.icon(),
-                            center: edge.point(
-                                &self.work,
-                                self.strip_tool_along_in(&strip_layout, strip_first, index, now) + slide * (1.0 - entered),
-                                self.strip_icon_depth(self.strip_cell(index, count).2, thick),
-                            ),
+                            center: {
+                                let along = self.strip_tool_along_in(&strip_layout, strip_first, index, now) + slide * (1.0 - entered);
+                                if big {
+                                    self.strip_tile(index, count, thick, along, open).icon
+                                } else {
+                                    edge.point(&self.work, along, thick.min(TAB_THICK) / 2.0)
+                                }
+                            },
                             size: if big { BIG_ICON } else { tokens.icon } * scale,
                             // Detener la grabación va en su rojo, como el
                             // reloj del tab. El rebote es solo del tamaño: el
@@ -6377,22 +6470,21 @@ impl Pill {
         let strip_segments: Vec<pill_look::StripSegment> = match pill {
             // La tira grande: cada ficha su propio contenedor, redondo como la
             // piel (el radio de la piel menos el aire que las separa).
-            PillShape::Tab { edge, thick, .. } if reveal > 0.02 && tokens.segment.is_some() && big => {
+            PillShape::Tab { thick, .. } if reveal > 0.02 && tokens.segment.is_some() && big => {
                 let count = self.strip_slots().len();
-                let (k, open) = (Self::strip_k(thick), open.max(0.0));
+                let open = open.max(0.0);
                 strip_layout
                     .iter()
                     .copied()
                     .enumerate()
-                    .filter_map(|(index, (_, width))| {
+                    .filter_map(|(index, _)| {
                         let entered = page_in(index, count);
                         let hover = self.strip_hover[index].value(now).clamp(0.0, 1.0);
                         let press = if self.look.pressed_slot == Some(index) { self.look.press.value } else { 0.0 };
                         let chosen = self.look.chosen_of(index, now);
-                        let (_, _, row) = self.strip_cell(index, count);
                         let along = self.strip_tool_along_in(&strip_layout, strip_first, index, now) + slide * (1.0 - entered);
-                        let center = edge.point(&self.work, along, k * (Self::strip_row_top(row) + BIG_TILE_H / 2.0));
-                        let rect = Rect::centered(center, width * open, BIG_TILE_H * k);
+                        let tile = self.strip_tile(index, count, thick, along, open);
+                        let rect = Rect::centered(tile.center, tile.size.0, tile.size.1);
                         let fit = rect.w.min(rect.h) / 2.0;
                         let radius = (lerp(lerp(BIG_RADIUS, 10.0, press), 18.0, chosen)).min(fit);
                         let color = tokens.segment_color(hover, press, chosen)?.opacity(reveal * entered);
@@ -6456,11 +6548,14 @@ impl Pill {
                 for (index, slot) in switch.from.iter().enumerate() {
                     strip_tools.push(IconDraw {
                         path: slot.icon(),
-                        center: edge.point(
-                            &self.work,
-                            self.strip_tool_along_in(&strip_layout, strip_first, index, now) - slide * gone,
-                            self.strip_icon_depth(self.strip_cell(index, switch.from.len()).2, thick),
-                        ),
+                        center: {
+                            let along = self.strip_tool_along_in(&strip_layout, strip_first, index, now) - slide * gone;
+                            if big {
+                                self.strip_tile(index, switch.from.len(), thick, along, open).icon
+                            } else {
+                                edge.point(&self.work, along, thick.min(TAB_THICK) / 2.0)
+                            }
+                        },
                         size: if big { BIG_ICON } else { tokens.icon } * (0.4 + 0.6 * open.max(0.0)) * (1.0 - 0.2 * gone),
                         color: tokens.off.opacity(reveal * (1.0 - gone)),
                         art: None,
@@ -6473,8 +6568,7 @@ impl Pill {
         // La tira grande: el nombre bajo cada ícono, con su color y su fundido
         // (aparece al final de la apertura, cuando ya hay lugar).
         let strip_labels: Vec<StripLabel> = match pill {
-            PillShape::Tab { edge, thick, .. } if big && reveal > 0.02 => {
-                let k = Self::strip_k(thick);
+            PillShape::Tab { thick, .. } if big && reveal > 0.02 => {
                 let fade = segment(open, 0.6, 0.4);
                 let slots = self.strip_slots();
                 let count = slots.len();
@@ -6483,14 +6577,13 @@ impl Pill {
                     .enumerate()
                     .filter(|_| fade > 0.01)
                     .map(|(index, slot)| {
-                        let (_, _, row) = self.strip_cell(index, count);
                         let along = self.strip_tool_along_in(&strip_layout, strip_first, index, now) + slide * (1.0 - page_in(index, count));
-                        let depth = k * (Self::strip_row_top(row) + BIG_LABEL_Y + BIG_LABEL_H / 2.0);
                         StripLabel {
                             text: slot.label().into(),
-                            center: edge.point(&self.work, along, depth),
+                            center: self.strip_tile(index, count, thick, along, open).label,
                             color: strip_tools[index].color.opacity(fade),
-                            max_w: strip_layout.get(index).map_or(BIG_TILE_W, |cell| cell.1) - 4.0,
+                            // Lo que mide la ficha a lo ancho, con 2 px de aire.
+                            max_w: self.strip_cross(index, count).1 - 4.0,
                         }
                     })
                     .collect()
@@ -8990,7 +9083,10 @@ mod big_strip_tests {
         assert!(BIG_TILE_W - 4.0 > 70.9);
         // La piel nunca queda más alta que la franja: las fichas se reparten en
         // lo que hay.
-        assert_eq!(Pill::strip_k(40.0), 40.0 / BIG_BAND);
-        assert_eq!(Pill::strip_k(500.0), 1.0);
+        assert_eq!(strip_k_of(40.0, BIG_BAND), 40.0 / BIG_BAND);
+        assert_eq!(strip_k_of(500.0, BIG_BAND), 1.0);
+        // En un costado: dos columnas de 78 con su margen.
+        assert_eq!(BIG_SIDE_BAND, 176.0);
+        assert_eq!(strip_k_of(40.0, BIG_SIDE_BAND), 40.0 / BIG_SIDE_BAND);
     }
 }

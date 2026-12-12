@@ -56,6 +56,37 @@ const EDGE_MARGIN: f32 = 8.0;
 /// La última fila a medias junta sus gajos: a lo más esto por el paso justo.
 const TIGHT: f32 = 1.25;
 const ICON: f32 = 24.0;
+/// Con «Tira grande» encendida: gajos de 56 con íconos de 28 y el anillo
+/// proporcional. Los de 48 apenas dejaban distinguir los íconos sin nombre;
+/// el nombre del gajo bajo el cursor sale grande junto a él
+/// (`Pill::wheel_m3_label`).
+const ITEM_LARGE: f32 = 56.0;
+const ICON_LARGE: f32 = 28.0;
+const RING_LARGE: f32 = 92.0;
+/// El tamaño del nombre del gajo bajo el cursor (LABEL_LARGE: 14 px).
+const LABEL_H: f32 = 32.0;
+const LABEL_GAP: f32 = 8.0;
+
+static LARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// La rueda con gajos grandes (la opción «Tira grande»): la pill lo fija en
+/// cada cuadro.
+pub(crate) fn set_large(on: bool) {
+    LARGE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn large() -> bool {
+    LARGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// El lado de un gajo y el de su ícono, con lo que diga `tweaks.json`.
+fn item_base() -> f32 {
+    num("pill.m3.wheel.item", if large() { ITEM_LARGE } else { ITEM })
+}
+
+fn icon_base() -> f32 {
+    num("pill.m3.wheel.icon", if large() { ICON_LARGE } else { ICON })
+}
 const STAGGER_IN_MS: f32 = 35.0;
 const STAGGER_OUT_MS: f32 = 20.0;
 /// El primer gajo sale cuando el núcleo ya va llegando.
@@ -88,8 +119,8 @@ impl Sizes {
     fn current() -> Self {
         Self {
             core: num("pill.m3.wheel.core", CORE),
-            item: num("pill.m3.wheel.item", ITEM),
-            ring: num("pill.m3.wheel.ring", RING),
+            item: item_base(),
+            ring: num("pill.m3.wheel.ring", if large() { RING_LARGE } else { RING }),
             gap: num("pill.m3.wheel.gap", GAP),
         }
     }
@@ -646,8 +677,9 @@ impl crate::Pill {
     ) -> Option<(WheelPaint, Vec<crate::IconDraw>)> {
         let scheme = tokens.scheme.as_ref().filter(|_| on() && self.wheel_visible())?;
         let geometry = self.wheel_m3_geometry(place);
-        let icon = num("pill.m3.wheel.icon", ICON);
-        let item_full = num("pill.m3.wheel.item", ITEM);
+        let icon = icon_base();
+        let item_full = item_base();
+        let big = large();
         let mut items = Vec::new();
         let mut icons = Vec::new();
         // La herramienta abierta, con el ícono más marcado (como en la tira).
@@ -657,7 +689,13 @@ impl crate::Pill {
             items.push(ItemPaint {
                 center: item.center,
                 side: item.side,
-                color: scheme.secondary_container.opacity(item.alpha),
+                // Grande: el gajo bajo el cursor pasa al contenedor primario.
+                color: if big {
+                    gpui_m3::theme::mix(scheme.primary_container, scheme.secondary_container, hover.clamp(0.0, 1.0))
+                } else {
+                    scheme.secondary_container
+                }
+                .opacity(item.alpha),
                 layer: scheme
                     .on_secondary_container
                     .opacity(PillTokens::layer_alpha(hover, 0.0) * item.alpha),
@@ -673,7 +711,12 @@ impl crate::Pill {
                 path: item.slot.icon(),
                 center: item.center,
                 size: icon * item.side / item_full,
-                color: scheme.on_secondary_container.opacity(item.alpha),
+                color: if big {
+                    gpui_m3::theme::mix(scheme.on_primary_container, scheme.on_secondary_container, hover.clamp(0.0, 1.0))
+                } else {
+                    scheme.on_secondary_container
+                }
+                .opacity(item.alpha),
                 art: (item.slot.tool() == Some(crate::MEDIA_TOOL))
                     .then(|| self.media.track().and_then(|t| t.art))
                     .flatten(),
@@ -730,6 +773,7 @@ impl crate::Pill {
     /// junto a la orilla de abajo), justo encima.
     pub(crate) fn wheel_m3_label(&self, now: Instant) -> Option<gpui::AnyElement> {
         use gpui::div;
+        use gpui::prelude::FluentBuilder as _;
         use gpui_m3::theme::type_scale::{self, TypeScaleExt as _};
         const W: f32 = 300.0;
         const H: f32 = 24.0;
@@ -739,15 +783,68 @@ impl crate::Pill {
         let (bg, ink) = PillTokens::current().tooltip?;
         let slots = self.wheel_slots();
         // El que más se encendió: al pasar de un gajo al vecino, el nuevo.
-        let (slot, amount) = slots
+        let (slot_index, slot, amount) = slots
             .iter()
             .enumerate()
-            .filter_map(|(index, slot)| Some((*slot, self.wheel_hover.get(index)?.value(now).clamp(0.0, 1.0))))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .filter(|(_, amount)| *amount > 0.05)?;
+            .filter_map(|(index, slot)| Some((index, *slot, self.wheel_hover.get(index)?.value(now).clamp(0.0, 1.0))))
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .filter(|(.., amount)| *amount > 0.05)?;
         let geometry = self.wheel_m3_geometry(&self.wheel_place(now));
-        let (left, top, right, bottom) = geometry.fan.bounds(num("pill.m3.wheel.core", CORE));
         let work = self.work;
+        if large() {
+            // Grande: el nombre junto al gajo, hacia afuera del núcleo (donde
+            // el cursor lo está mirando) y en LABEL_LARGE: abajo de la rueda
+            // quedaba lejos de lo que se señala.
+            let item = geometry.items.iter().find(|item| item.index == Some(slot_index))?;
+            let (dx, dy) = (item.center.0 - geometry.core.0, item.center.1 - geometry.core.1);
+            let (dx, dy) = if dx.hypot(dy) < 1.0 { (0.0, 1.0) } else { (dx, dy) };
+            let reach = item.side / 2.0 + LABEL_GAP;
+            let (left, top, justify) = if dx.abs() > dy.abs() {
+                // A un lado: pegado al borde del gajo, alineado hacia afuera.
+                let top = item.center.1 - LABEL_H / 2.0;
+                if dx > 0.0 {
+                    (item.center.0 + reach, top, 0)
+                } else {
+                    (item.center.0 - reach - W, top, 2)
+                }
+            } else if dy > 0.0 {
+                (item.center.0 - W / 2.0, item.center.1 + reach, 1)
+            } else {
+                (item.center.0 - W / 2.0, item.center.1 - reach - LABEL_H, 1)
+            };
+            let left = left.min(work.right() - W).max(work.x);
+            let top = top.min(work.bottom() - LABEL_H - 4.0).max(work.y + 4.0);
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(W))
+                    .h(px(LABEL_H))
+                    .flex()
+                    .map(|row| match justify {
+                        0 => row.justify_start(),
+                        2 => row.justify_end(),
+                        _ => row.justify_center(),
+                    })
+                    .opacity(amount)
+                    .font_family(crate::fonts::UI)
+                    .child(
+                        div()
+                            .h(px(LABEL_H))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .rounded(gpui_m3::corner::S)
+                            .bg(bg)
+                            .text_color(ink)
+                            .type_emphasized(type_scale::LABEL_LARGE)
+                            .child(slot.hint()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let (left, top, right, bottom) = geometry.fan.bounds(num("pill.m3.wheel.core", CORE));
         let y = if bottom + 8.0 + H <= work.bottom() - 4.0 { bottom + 8.0 } else { (top - 8.0 - H).max(work.y + 4.0) };
         let x = ((left + right) / 2.0 - W / 2.0).min(work.right() - W).max(work.x);
         Some(
@@ -817,6 +914,22 @@ mod tests {
         let (core_x, core_y) = fan.core;
         assert!(core_x - CORE / 2.0 >= area.x && core_x + CORE / 2.0 <= area.right());
         assert!(core_y - CORE / 2.0 >= area.y && core_y + CORE / 2.0 <= area.bottom());
+    }
+
+    /// Los gajos grandes de «Tira grande» caben igual: lejos de las orillas,
+    /// junto a ellas y en una esquina, de 1 a 15 gajos, sin pisarse ni tapar
+    /// la cara y sin bajar de su lado.
+    #[test]
+    fn los_gajos_grandes_caben_donde_cabian_los_normales() {
+        let sizes = Sizes { core: CORE, item: ITEM_LARGE, ring: RING_LARGE, gap: GAP };
+        let spots = [(720.0, 450.0), (720.0, 20.0), (20.0, 450.0), (1420.0, 450.0), (15.0, 15.0), (1425.0, 885.0)];
+        for at in spots {
+            for count in 1..=15 {
+                let fan = fan(at, (at, FACE_R), &area(), count, sizes);
+                assert_clean(&fan, at, count);
+                assert!(fan.side >= ITEM_LARGE - 2.0 * SHRINK_STEP, "gajos de {} en {at:?} con {count}", fan.side);
+            }
+        }
     }
 
     #[test]
