@@ -105,6 +105,21 @@ cp "$repo/apps/atic/assets/app/icon.icns" "$contents/Resources/AppIcon.icns"
 sed -e "s/@NAME@/Atic/g" -e "s/@ID@/com.ciat.atic/g" -e "s/@VERSION@/$version/g" \
   "$pill/macos/Info.plist" > "$contents/Info.plist"
 printf 'APPL????' > "$contents/PkgInfo"
+# Atic Code como su propia app (ícono en el Dock, Cmd+Tab): el mismo ejecutable,
+# que al ver el identificador `com.ciat.atic.code` abre solo Atic Code. La pill lo
+# abre desde aquí (`platform::open_code_app`).
+code_app="$contents/Helpers/Atic Code.app"
+mkdir -p "$code_app/Contents/MacOS" "$code_app/Contents/Resources/sidecar"
+cp "$contents/MacOS/atic-pill" "$code_app/Contents/MacOS/atic-code"
+cp "$contents/MacOS/atic-mcp" "$code_app/Contents/MacOS/atic-mcp"
+cp "$pill/sidecar/dist/agent.mjs" "$code_app/Contents/Resources/sidecar/agent.mjs"
+cp "$repo/apps/atic/assets/app/icon.icns" "$code_app/Contents/Resources/AppIcon.icns"
+# Una app normal (en el Dock), no una utilidad de la barra de menús como la pill.
+sed -e "s/@NAME@/Atic Code/g" -e "s/@ID@/com.ciat.atic.code/g" -e "s/@VERSION@/$version/g" \
+  -e "s#<string>atic-pill</string>#<string>atic-code</string>#" \
+  -e "/<key>LSUIElement<\/key>/{n;s#<true/>#<false/>#;}" \
+  "$pill/macos/Info.plist" > "$code_app/Contents/Info.plist"
+printf 'APPL????' > "$code_app/Contents/PkgInfo"
 
 identity="${APPLE_SIGNING_IDENTITY:-}"
 if [[ -z "$identity" && -f "$HOME/.tauri/atic-signing-identity" ]]; then
@@ -120,6 +135,10 @@ fi
 echo "→ firmando con «${identity}»"
 codesign --force --options runtime --timestamp=none --sign "$identity" "$contents/MacOS/atic-mcp"
 codesign --force --options runtime --timestamp=none --sign "$identity" "$contents/MacOS/atic-apple"
+# Lo de adentro se firma antes que la app que lo contiene.
+codesign --force --options runtime --timestamp=none --sign "$identity" "$code_app/Contents/MacOS/atic-mcp"
+codesign --force --options runtime --timestamp=none --entitlements "$pill/macos/entitlements.plist" \
+  --sign "$identity" "$code_app"
 codesign --force --options runtime --timestamp=none --entitlements "$pill/macos/entitlements.plist" \
   --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
