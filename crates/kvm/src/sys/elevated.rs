@@ -406,10 +406,6 @@ static LAST_CLIENT: AtomicU64 = AtomicU64::new(0);
 
 /// El ayudante: atiende a la pill hasta que pasa `IDLE_EXIT` sin ella. No vuelve.
 pub fn serve() -> ! {
-    // La pill de desarrollo es un programa de consola: la tarea le abriría una ventana
-    // negra que queda abierta todo el rato. El ayudante no escribe nada: se suelta.
-    // SAFETY: sin precondiciones; sin consola no hace nada.
-    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     if !elevated() {
         // Sin elevar no sirve de nada (abierto a mano con el argumento).
         std::process::exit(2);
