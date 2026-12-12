@@ -458,6 +458,8 @@ fn window_check() -> ! {
             is_minimizable: false,
             display_id: Some(display.id()),
             window_background: WindowBackgroundAppearance::Transparent,
+            // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let mut overlay_ok = false;

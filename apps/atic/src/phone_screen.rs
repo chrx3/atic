@@ -102,6 +102,8 @@ pub fn open_window(link: VideoLink, cx: &mut App) -> anyhow::Result<WindowHandle
         focus: true,
         show: true,
         kind: gpui::WindowKind::Normal,
+        // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let handle = cx.open_window_sync(options, |window, cx| {

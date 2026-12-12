@@ -135,6 +135,8 @@ pub fn open(paths: Vec<PathBuf>, attach: AttachFn, cx: &mut App) {
         kind: WindowKind::Normal,
         is_resizable: false,
         is_minimizable: false,
+        // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let opened = cx.open_window_sync(options, |window, cx| {

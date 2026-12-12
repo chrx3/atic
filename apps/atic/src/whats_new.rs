@@ -159,6 +159,8 @@ pub fn open(cx: &mut App) {
         focus: crate::win::FOCUS_ON_OPEN,
         show: true,
         kind: WindowKind::Normal,
+        // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let opened = cx.open_window_sync(options, |window, cx| {

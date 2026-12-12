@@ -75,6 +75,8 @@ impl Mirrors {
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
+                // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             let view = view.clone();

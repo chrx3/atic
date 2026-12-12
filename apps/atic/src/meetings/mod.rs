@@ -316,6 +316,8 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<WindowHandle<MeetingsView>> {
         focus: crate::win::FOCUS_ON_OPEN,
         show: true,
         kind: gpui::WindowKind::Normal,
+        // Sin el tope de 30 fps de GPUI 0.3 para ventanas inactivas (ver main.rs).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     Ok(cx.open_window_sync(options, |window, cx| {

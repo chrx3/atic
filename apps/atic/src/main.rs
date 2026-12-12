@@ -8473,6 +8473,9 @@ fn main() {
             is_minimizable: false,
             display_id: display.map(|display| display.id()),
             window_background: WindowBackgroundAppearance::Transparent,
+            // GPUI 0.3 baja a 30 fps las ventanas que no son la activa; la pill casi
+            // nunca lo es y sus animaciones se veían a saltos. Como en 0.2: sin tope.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         if let Err(error) = cx.open_window_sync(options, |window, cx| cx.new(|cx| Pill::new(window, cx))) {
