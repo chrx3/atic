@@ -16,8 +16,6 @@ pub use macos::*;
 #[cfg(all(windows, not(test)))]
 mod windows;
 #[cfg(all(windows, not(test)))]
-pub mod elevated;
-#[cfg(all(windows, not(test)))]
 pub use self::windows::*;
 
 #[cfg(any(test, not(any(target_os = "macos", windows))))]

@@ -8718,12 +8718,6 @@ fn preload_secrets() {
 }
 
 fn main() {
-    // El ayudante de administrador de Computadores (`atic_kvm::sys::elevated`): lo abre
-    // una tarea programada con este argumento. No es una pill: atiende su pipe y nada más.
-    #[cfg(windows)]
-    if std::env::args().any(|arg| arg == atic_kvm::sys::elevated::ARG) {
-        atic_kvm::sys::elevated::serve();
-    }
     // `PILL_SELFTEST=arranque`: la autoprueba (`selftest.rs`). Antes del log,
     // del candado y de cerrar la instalada, para correr junto a la pill abierta.
     if let Some(mode) = selftest::requested() {
