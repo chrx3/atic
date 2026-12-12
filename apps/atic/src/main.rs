@@ -1358,6 +1358,19 @@ struct StripTile {
     size: (f32, f32),
 }
 
+/// Dónde empieza y cuánto mide cada una de las `n` filas de la tira grande en un
+/// costado, en un largo de `cols` celdas de `cell` con `gap` entre ellas: se
+/// reparte todo el largo por igual (sin la regla de la ficha doble de arriba:
+/// aquí las dos columnas ya son el doble). Con `n = cols`, una celda cada una.
+fn big_even_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<(f32, f32)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let length = cols as f32 * (cell + gap) - gap;
+    let size = (length - (n as f32 - 1.0) * gap) / n as f32;
+    (0..n).map(|i| (i as f32 * (size + gap), size)).collect()
+}
+
 /// El nombre de una ficha de la tira grande, centrado en `center` y recortado
 /// con elipsis a `max_w`.
 struct StripLabel {
@@ -2110,8 +2123,12 @@ impl Pill {
             return (index as f32 * (TOOL_W + TOOL_GAP), TOOL_W, 0);
         }
         if self.strip_vertical() {
+            // Las filas llenan el largo de la tira: con menos filas que la
+            // página más larga, se estiran en alto por igual.
             let row = index / 2;
-            return (row as f32 * (BIG_TILE_H + BIG_GAP), BIG_TILE_H, row);
+            let rows = count.div_ceil(2);
+            let (start, height) = big_even_cells(rows, self.strip_cols().max(rows), BIG_TILE_H, BIG_GAP)[row];
+            return (start, height, row);
         }
         let (row, col) = big_cell(index, count);
         let first_row = count.div_ceil(2);
@@ -9067,6 +9084,25 @@ mod big_strip_tests {
         // Una sola ficha llena todo.
         assert_fills(&cells(1, 7), 7);
         assert!(cells(0, 7).is_empty());
+    }
+
+    #[test]
+    fn side_rows_share_the_whole_length_evenly() {
+        // Una página llena: una celda por fila.
+        let full = big_even_cells(7, 7, BIG_TILE_H, BIG_GAP);
+        assert!(full.iter().all(|&(_, h)| (h - BIG_TILE_H).abs() < 0.01));
+        // 3 filas (6 fichas) en un largo de 7: cada una ~7/3 de celda de alto.
+        let rows = big_even_cells(3, 7, BIG_TILE_H, BIG_GAP);
+        let length = 7.0 * (BIG_TILE_H + BIG_GAP) - BIG_GAP;
+        assert!(rows.iter().all(|&(_, h)| (h - rows[0].1).abs() < 0.01));
+        assert!(((rows[0].1 + BIG_GAP) / (BIG_TILE_H + BIG_GAP) - 7.0 / 3.0).abs() < 0.01, "{}", rows[0].1);
+        let (start, height) = rows[2];
+        assert!((start + height - length).abs() < 0.01);
+        assert_eq!(rows[0].0, 0.0);
+        for pair in rows.windows(2) {
+            assert!((pair[1].0 - (pair[0].0 + pair[0].1 + BIG_GAP)).abs() < 0.01);
+        }
+        assert!(big_even_cells(0, 7, BIG_TILE_H, BIG_GAP).is_empty());
     }
 
     #[test]
