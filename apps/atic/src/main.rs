@@ -435,8 +435,9 @@ impl Flight {
 /// transform, `Pill::container_shape`), a lo largo del borde de arriba.
 #[derive(Clone, Copy)]
 struct NotchOrigin {
-    /// El centro de la ficha tocada.
+    /// El centro de la ficha tocada y la mitad de su ancho.
     tile: f32,
+    half: f32,
     /// Dónde empezaba y terminaba la tira al tocarla.
     strip: (f32, f32),
 }
@@ -1325,6 +1326,25 @@ fn big_cell(index: usize, count: usize) -> (usize, usize) {
     if index < first_row { (0, index) } else { (1, index - first_row) }
 }
 
+/// Dónde empieza y cuánto mide cada una de las `n` fichas de una fila de la
+/// tira grande, en un largo de `cols` celdas de `cell` con `gap` entre ellas.
+/// La fila llena el largo entero: con `cols` fichas cada una es una celda; si
+/// falta una sola celda, la última ocupa dos; si faltan más, todas se
+/// ensanchan por igual.
+fn big_row_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<(f32, f32)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let length = cols as f32 * (cell + gap) - gap;
+    if n + 1 == cols {
+        return (0..n)
+            .map(|i| (i as f32 * (cell + gap), if i + 1 == n { 2.0 * cell + gap } else { cell }))
+            .collect();
+    }
+    let width = (length - (n as f32 - 1.0) * gap) / n as f32;
+    (0..n).map(|i| (i as f32 * (width + gap), width)).collect()
+}
+
 /// El nombre de una ficha de la tira grande, centrado en `center` y recortado
 /// con elipsis a `max_w`.
 struct StripLabel {
@@ -2048,7 +2068,10 @@ impl Pill {
             return (index as f32 * (TOOL_W + TOOL_GAP), TOOL_W, 0);
         }
         let (row, col) = big_cell(index, count);
-        (col as f32 * (BIG_TILE_W + BIG_GAP), BIG_TILE_W, row)
+        let first_row = count.div_ceil(2);
+        let n = if row == 0 { first_row } else { count - first_row };
+        let (start, width) = big_row_cells(n, self.strip_cols().max(n), BIG_TILE_W, BIG_GAP)[col];
+        (start, width, row)
     }
 
     /// Cuánto crece la franja con la tira grande abierta (de 0 a lo que le
@@ -2829,7 +2852,7 @@ impl Pill {
             c0 = c0.min(lerp(origin.strip.0, p0, morph));
             c1 = c1.max(lerp(origin.strip.1, p1, morph));
         }
-        let half = self.strip_tile_w() / 2.0;
+        let half = origin.half;
         let tile = origin.tile.clamp(c0 + half, (c1 - half).max(c0 + half));
         let k0 = lerp(tile - half, p0, morph).max(c0);
         let k1 = lerp(tile + half, p1, morph).min(c1);
@@ -2855,8 +2878,10 @@ impl Pill {
             return None;
         };
         let (index, _) = self.cursor.and_then(|c| self.strip_slot_at(c, now))?;
+        let half = self.strip_cell(index, self.strip_slots().len()).1 / 2.0;
         Some(NotchOrigin {
             tile: self.strip_tool_along(index, now),
+            half,
             strip: (rect.x, rect.right()),
         })
     }
@@ -6454,7 +6479,7 @@ impl Pill {
                             text: slot.label().into(),
                             center: edge.point(&self.work, along, depth),
                             color: strip_tools[index].color.opacity(fade),
-                            max_w: BIG_TILE_W - 4.0,
+                            max_w: strip_layout.get(index).map_or(BIG_TILE_W, |cell| cell.1) - 4.0,
                         }
                     })
                     .collect()
@@ -8891,6 +8916,53 @@ mod big_strip_tests {
         // Par: mitad y mitad; una sola ficha: una fila.
         assert_eq!((big_cell(3, 6), big_cell(2, 6)), ((1, 0), (0, 2)));
         assert_eq!(big_cell(0, 1), (0, 0));
+    }
+
+    fn cells(n: usize, cols: usize) -> Vec<(f32, f32)> {
+        big_row_cells(n, cols, BIG_TILE_W, BIG_GAP)
+    }
+
+    /// Cada fila termina justo donde termina el largo de la tira.
+    fn assert_fills(row: &[(f32, f32)], cols: usize) {
+        let length = cols as f32 * (BIG_TILE_W + BIG_GAP) - BIG_GAP;
+        let (start, width) = row[row.len() - 1];
+        assert!((start + width - length).abs() < 0.01, "{start} + {width} != {length}");
+        assert_eq!(row[0].0, 0.0);
+        for pair in row.windows(2) {
+            assert!((pair[1].0 - (pair[0].0 + pair[0].1 + BIG_GAP)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_full_row_keeps_one_cell_per_tile() {
+        // 12 → 6 + 6 en 6 columnas: nada cambia.
+        let row = cells(6, 6);
+        assert!(row.iter().all(|&(_, width)| width == BIG_TILE_W));
+        assert_eq!(row[2].0, 2.0 * (BIG_TILE_W + BIG_GAP));
+        assert_fills(&row, 6);
+    }
+
+    #[test]
+    fn with_one_cell_missing_the_last_tile_takes_two() {
+        // 13 → 7 + 6 en 7 columnas: la segunda fila termina con «Más» doble.
+        assert_eq!(cells(7, 7).iter().filter(|(_, w)| *w != BIG_TILE_W).count(), 0);
+        let row = cells(6, 7);
+        assert!(row[..5].iter().all(|&(_, width)| width == BIG_TILE_W));
+        assert_eq!(row[5].1, 2.0 * BIG_TILE_W + BIG_GAP);
+        assert_fills(&row, 7);
+    }
+
+    #[test]
+    fn a_short_page_spreads_its_tiles_over_the_whole_length() {
+        // 6 en un largo de 7 columnas (3 + 3): cada ficha ~7/3 de celda.
+        let row = cells(3, 7);
+        let width = row[0].1;
+        assert!(row.iter().all(|&(_, w)| (w - width).abs() < 0.01));
+        assert!((width / (BIG_TILE_W + BIG_GAP) - 7.0 / 3.0).abs() < 0.05, "{width}");
+        assert_fills(&row, 7);
+        // Una sola ficha llena todo.
+        assert_fills(&cells(1, 7), 7);
+        assert!(cells(0, 7).is_empty());
     }
 
     #[test]
