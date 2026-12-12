@@ -4192,5 +4192,7 @@
  "pill.home.groupApp": "Atic",
  "pill.home.settings": "Settings",
  "pill.home.empty": "Nothing with that name",
- "pill.home.hintHover": "Hover the notch to open the strip"
+ "pill.home.hintHover": "Hover the notch to open the strip",
+ "pill.settings.stripLarge": "Large strip",
+ "pill.settings.stripLargeHint": "Two rows with bigger icons and each tool's name, along the top. Turn it off for the compact one-row, icons-only strip. On a side edge the strip is always compact."
 }

@@ -818,7 +818,7 @@ impl Pill {
     pub(crate) fn drawers_area(&self, now: Instant) -> Option<Rect> {
         match self.shape(now) {
             PillShape::Tab { block: Some(block), .. } => Some(block),
-            PillShape::Tab { edge, rect, .. } if !edge.is_vertical() => Some(edge.beyond_band(&rect, TAB_THICK)),
+            PillShape::Tab { edge, rect, .. } if !edge.is_vertical() => Some(edge.beyond_band(&rect, TAB_THICK + self.strip_extra(now))),
             _ => None,
         }
     }

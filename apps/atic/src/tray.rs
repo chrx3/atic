@@ -2193,7 +2193,11 @@ impl Pill {
             if self.tab_size.quiet {
                 out.extend(self.quiet_dots(edge, mark, strip, now));
             } else if let (true, Some(slot), Some((glyph, n))) = (strip > 0.6, slot, self.tray.chips.right) {
-                let icon = edge.point(&self.work, self.strip_tool_along(slot, now), edge.depth_of(&self.work, mark));
+                let icon = edge.point(
+                    &self.work,
+                    self.strip_tool_along(slot, now),
+                    self.strip_slot_depth(slot, now, edge.depth_of(&self.work, mark)),
+                );
                 let center = (icon.0 + 9.0, icon.1 - 8.0);
                 out.push(badge_element(center, glyph, n, segment(strip, 0.6, 0.4)));
             }

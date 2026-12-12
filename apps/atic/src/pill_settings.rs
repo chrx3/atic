@@ -51,8 +51,8 @@ impl Render for PillPane {
         let Some(handle) = pill(cx) else {
             return no_pill().into_any_element();
         };
-        let Ok((lyrics, quiet, resizing, (width, height), customized)) = handle.read(cx).map(|pill| {
-            (pill.media.show_lyrics(), pill.quiet_on(), pill.resizing_tab(), pill.tab_scale(), pill.tab_customized())
+        let Ok((lyrics, quiet, resizing, (width, height), customized, large)) = handle.read(cx).map(|pill| {
+            (pill.media.show_lyrics(), pill.quiet_on(), pill.resizing_tab(), pill.tab_scale(), pill.tab_customized(), pill.strip_large)
         })
         else {
             return no_pill().into_any_element();
@@ -84,6 +84,19 @@ impl Render for PillPane {
                         let _ = handle.update(cx, |pill, window, cx| pill.open_customize(window, cx));
                     },
                 )),
+            ))
+            .child(switch_row(
+                "pill-strip-large",
+                t("pill.settings.stripLarge"),
+                t("pill.settings.stripLargeHint"),
+                large,
+                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                    if let Some((path, cfg)) = pane.config.as_mut() {
+                        *cfg = save_config(path, |cfg| cfg.pill_strip_large = !large);
+                    }
+                    let _ = handle.update(cx, |pill, _, cx| pill.set_strip_large(!large, cx));
+                    cx.notify();
+                }),
             ))
             .child(switch_row(
                 "pill-lyrics",

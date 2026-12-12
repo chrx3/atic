@@ -4192,5 +4192,7 @@
  "pill.home.groupApp": "Atic",
  "pill.home.settings": "Ajustes",
  "pill.home.empty": "Nada con ese nombre",
- "pill.home.hintHover": "Pasa el mouse por el notch para abrir la tira"
+ "pill.home.hintHover": "Pasa el mouse por el notch para abrir la tira",
+ "pill.settings.stripLarge": "Tira grande",
+ "pill.settings.stripLargeHint": "Dos filas con íconos más grandes y el nombre de cada herramienta, arriba. Apágala para la tira compacta de una fila, solo con íconos. En un costado la tira siempre es compacta."
 }

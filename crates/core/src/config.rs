@@ -404,6 +404,12 @@ pub struct Config {
     /// El texto del agente («Pensando…», lo que está haciendo) junto a su
     /// logo en la pill. Apagado queda solo el logo.
     pub pill_agent_text: bool,
+    /// La tira que se abre al pasar el mouse por el notch, arriba, en grande:
+    /// dos filas con íconos más grandes y el nombre de cada herramienta. Apagada
+    /// es la compacta de siempre (una fila, solo íconos). En un costado la tira
+    /// siempre es compacta. Un campo que falta en `config.json` cuenta como
+    /// encendido.
+    pub pill_strip_large: bool,
     /// La pill es la app nativa (GPUI): Atic no crea su overlay ni registra
     /// atajos globales, y deja esas herramientas a la pill. Se aplica al
     /// reiniciar Atic.
@@ -521,6 +527,7 @@ impl Default for Config {
             pill_more_tools: Vec::new(),
             pill_lyrics: true,
             pill_agent_text: true,
+            pill_strip_large: true,
             native_pill: false,
             ssh_hosts: Vec::new(),
             coach_seen: Vec::new(),
@@ -627,6 +634,7 @@ struct ConfigFile {
     pill_more_tools: Option<Vec<String>>,
     pill_lyrics: Option<bool>,
     pill_agent_text: Option<bool>,
+    pill_strip_large: Option<bool>,
     native_pill: Option<bool>,
     ssh_hosts: Option<Vec<SshHost>>,
     coach_seen: Option<Vec<String>>,
@@ -758,6 +766,7 @@ impl Default for ConfigFile {
             pill_more_tools: None,
             pill_lyrics: None,
             pill_agent_text: None,
+            pill_strip_large: None,
             native_pill: None,
             ssh_hosts: None,
             coach_seen: None,
@@ -1049,6 +1058,7 @@ impl From<ConfigFile> for Config {
             pill_more_tools: pill_more,
             pill_lyrics: f.pill_lyrics.unwrap_or(true),
             pill_agent_text: f.pill_agent_text.unwrap_or(true),
+            pill_strip_large: f.pill_strip_large.unwrap_or(true),
             native_pill: f.native_pill.unwrap_or(false),
             ssh_hosts: f.ssh_hosts.unwrap_or_default(),
             coach_seen: f.coach_seen.unwrap_or_default(),
@@ -1175,6 +1185,17 @@ mod tests {
         assert_eq!(cfg.pill_tools, vec!["captures", "dictation"]);
         // `dictation` ya está en el anillo: no puede volver a salir en el submenú.
         assert_eq!(cfg.pill_more_tools, vec!["board"]);
+    }
+
+    #[test]
+    fn the_big_strip_is_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().pill_strip_large);
+        // Una config de antes del campo la ve encendida.
+        let missing: Config = serde_json::from_str::<ConfigFile>("{}").unwrap().into();
+        assert!(missing.pill_strip_large);
+        let json = r#"{ "pill_strip_large": false }"#;
+        let cfg: Config = serde_json::from_str::<ConfigFile>(json).unwrap().into();
+        assert!(!cfg.pill_strip_large);
     }
 
     #[test]

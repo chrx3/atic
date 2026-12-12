@@ -553,7 +553,7 @@ impl Pill {
         at.into_iter()
             .map(|slot| {
                 let along = self.strip_tool_along_in(&layout, first, slot, now);
-                let icon = edge.point(&self.work, along, edge.depth_of(&self.work, mark));
+                let icon = edge.point(&self.work, along, self.strip_slot_depth(slot, now, edge.depth_of(&self.work, mark)));
                 let (x, y) = (icon.0 + 8.0, icon.1 - 8.0);
                 div()
                     .absolute()
