@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atic · que se entienda solo</title>
+<style>
+:root{
+  --notch:#000;
+  --desk:#262b3a;
+  --desk-2:#2f3548;
+  --menubar:rgba(20,24,34,.72);
+  --surface:#111412;
+  --tile:rgba(255,255,255,.08);
+  --tile-hover:rgba(255,255,255,.14);
+  --sel:#a6d2c2;
+  --on-sel:#0d1f18;
+  --sec-container:#2f3d35;
+  --on-sec:#cfe9de;
+  --text:#eceeea;
+  --muted:#b6beb9;
+  --faint:#8b938e;
+  --outline:#3e4843;
+  --primary:#9fd3bf;
+  --page:#15171c;
+  --card:#1c1f26;
+  --ease:cubic-bezier(.2,0,0,1);
+  --spring:cubic-bezier(.34,1.3,.64,1);
+}
+*{box-sizing:border-box}
+html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body{margin:0;background:var(--page);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
+.wrap{max-width:1240px;margin:0 auto;padding:56px 32px 96px}
+h1,h2{text-wrap:balance;margin:0}
+p{text-wrap:pretty}
+h1{font-size:40px;line-height:1.1;letter-spacing:-.025em;font-weight:700}
+.lede{color:var(--muted);font-size:18px;max-width:64ch;margin:16px 0 0}
+nav.ideas{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 0}
+nav.ideas a{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 14px;border-radius:18px;background:var(--card);color:var(--text);text-decoration:none;font-size:14px;transition:background-color .15s var(--ease)}
+nav.ideas a:hover{background:#262a33}
+nav.ideas b{font-variant-numeric:tabular-nums;color:var(--primary);font-weight:600}
+section.scene{margin-top:72px}
+.scene-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.scene h2{font-size:26px;letter-spacing:-.02em;line-height:1.2}
+.scene .why{color:var(--muted);margin:8px 0 0;max-width:70ch}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:20px}
+@media (max-width:1100px){.pair{grid-template-columns:1fr}}
+.col-label{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin:0 0 10px}
+.col-label .dot{width:8px;height:8px;border-radius:4px;background:var(--faint)}
+.col-label.after .dot{background:var(--primary)}
+.col-label.after{color:var(--text)}
+.try{font-size:13px;color:var(--faint);margin:10px 2px 0}
+.try kbd,.kbd{font:600 12px/1 -apple-system,system-ui,sans-serif;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.08);color:var(--muted)}
+
+/* ---------- escritorio ---------- */
+.desk{position:relative;height:320px;border-radius:16px;overflow:hidden;background:
+  radial-gradient(120% 80% at 80% 110%,#4a3a52 0,transparent 55%),
+  radial-gradient(90% 70% at 10% 100%,#24465a 0,transparent 60%),
+  linear-gradient(180deg,var(--desk-2),var(--desk));
+  box-shadow:0 0 0 1px rgba(255,255,255,.06),0 18px 40px -18px rgba(0,0,0,.6);user-select:none}
+.desk.tall{height:470px}
+.menubar{position:absolute;inset:0 0 auto 0;height:30px;background:var(--menubar);backdrop-filter:blur(20px);display:flex;align-items:center;justify-content:space-between;padding:0 14px;font-size:13px;color:#e9ebf2}
+.menubar .l{display:flex;gap:16px;font-weight:600}
+.menubar .l span+span{font-weight:400;opacity:.85}
+.menubar .r{display:flex;gap:14px;opacity:.85;font-variant-numeric:tabular-nums}
+.camera{position:absolute;top:0;left:50%;width:180px;height:32px;margin-left:-90px;background:var(--notch);border-radius:0 0 12px 12px;z-index:3}
+.skin{position:absolute;top:0;left:50%;background:var(--notch);z-index:2;
+  width:var(--w,300px);height:var(--h,32px);margin-left:calc(var(--w,300px) / -2);
+  border-radius:0 0 var(--r,14px) var(--r,14px);
+  transition:width .34s var(--ease),height .34s var(--ease),margin-left .34s var(--ease),border-radius .34s var(--ease)}
+.face{position:absolute;top:2px;z-index:4;width:28px;height:28px;border-radius:8px;background:url(cara.png) center/46px no-repeat;
+  left:calc(50% + 100px);transition:left .34s var(--ease),top .34s var(--ease),transform .2s var(--ease)}
+.face.btn{cursor:pointer}
+.face.btn:active{transform:scale(.96)}
+.face.nod{animation:nod .7s var(--spring)}
+@keyframes nod{0%{transform:none}30%{transform:translateY(2px) scale(1.12)}60%{transform:translateY(-1px) scale(.98)}100%{transform:none}}
+.desk-window{position:absolute;left:6%;right:6%;top:90px;bottom:-20px;border-radius:12px;background:rgba(18,20,27,.55);box-shadow:0 0 0 1px rgba(255,255,255,.05)}
+.desk-window::before{content:"";position:absolute;left:14px;top:12px;width:52px;height:12px;background:
+  radial-gradient(circle 6px at 6px 6px,#ff5f57 98%,transparent),radial-gradient(circle 6px at 26px 6px,#febc2e 98%,transparent),radial-gradient(circle 6px at 46px 6px,#28c840 98%,transparent)}
+.desk-window::after{content:"";position:absolute;left:24px;right:40%;top:46px;height:10px;border-radius:5px;background:rgba(255,255,255,.07);box-shadow:0 22px 0 rgba(255,255,255,.05),0 44px 0 rgba(255,255,255,.04),-0px 66px 0 rgba(255,255,255,.04)}
+
+/* ---------- tira ---------- */
+.strip{position:absolute;top:34px;left:50%;z-index:4;display:flex;gap:2px;transform:translateX(-50%);
+  opacity:0;pointer-events:none;transition:opacity .18s var(--ease),transform .34s var(--ease)}
+.on .strip{opacity:1;pointer-events:auto}
+.open-home .strip{opacity:0;pointer-events:none}
+.tile{position:relative;width:44px;height:36px;border-radius:12px;background:var(--tile);display:grid;place-items:center;color:var(--text);
+  transition:background-color .15s var(--ease),width .3s var(--ease),height .3s var(--ease)}
+.tile:hover{background:var(--tile-hover)}
+.tile.sel{background:var(--sel);color:var(--on-sel);width:60px}
+.tile svg{width:20px;height:20px;fill:currentColor}
+.tile .lbl{position:absolute;bottom:6px;left:0;right:0;text-align:center;font-size:10.5px;line-height:1;font-weight:500;color:var(--muted);
+  white-space:nowrap;opacity:0;transition:opacity .2s var(--ease)}
+.named .tile .lbl{position:static;display:block;margin-top:5px}
+.named .tile{display:flex;flex-direction:column;align-items:center;justify-content:center}
+.named .tile{width:auto;min-width:64px;padding:0 10px 14px;height:54px}
+.named .tile .lbl{opacity:1}
+.named .tile.sel .lbl{color:var(--on-sel)}
+.tip{position:absolute;top:calc(100% + 8px);left:50%;transform:translateX(-50%);background:#e9ede9;color:#17201b;font-size:12px;font-weight:500;padding:5px 9px;border-radius:8px;
+  white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s var(--ease)}
+.tile:hover .tip{opacity:1;transition-delay:.35s}
+.named .tile:hover .tip{opacity:0}
+
+/* ---------- panel de inicio ---------- */
+.home{position:absolute;top:34px;left:50%;z-index:5;width:580px;transform:translateX(-50%) translateY(-6px);opacity:0;pointer-events:none;
+  transition:opacity .2s var(--ease),transform .34s var(--ease)}
+.open-home .home{opacity:1;transform:translateX(-50%);pointer-events:auto}
+.home .search{display:flex;align-items:center;gap:10px;height:44px;padding:0 14px;border-radius:22px;background:rgba(255,255,255,.08);color:var(--muted)}
+.home .search svg{width:20px;height:20px;fill:currentColor;flex:none}
+.home input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--text);font:inherit;font-size:15px}
+.home input::placeholder{color:var(--faint)}
+.home .group{margin-top:14px}
+.home h3{margin:0 4px 8px;font-size:12px;font-weight:600;color:var(--faint);letter-spacing:.01em}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.item{display:flex;align-items:center;gap:10px;min-height:48px;padding:6px 10px 6px 6px;border-radius:16px;background:rgba(255,255,255,.05);color:var(--text);cursor:pointer;border:0;font:inherit;text-align:left;
+  transition:background-color .15s var(--ease),transform .12s var(--ease)}
+.item:hover,.item.kb{background:rgba(255,255,255,.11)}
+.item:active{transform:scale(.96)}
+.item .ic{width:36px;height:36px;border-radius:12px;display:grid;place-items:center;background:var(--sec-container);color:var(--on-sec);flex:none}
+.item .ic svg{width:20px;height:20px;fill:currentColor}
+.item .t{min-width:0;display:flex;flex-direction:column}
+.item .n{font-size:13.5px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .k{font-size:11.5px;color:var(--faint);font-variant-numeric:tabular-nums;line-height:1.3}
+.home .foot{margin-top:14px;padding:10px 12px;border-radius:14px;background:rgba(159,211,191,.08);color:var(--muted);font-size:12.5px;display:flex;gap:16px;flex-wrap:wrap}
+.home .foot b{color:var(--text);font-weight:600}
+.empty-q{display:none;color:var(--faint);font-size:13px;padding:14px 6px}
+.toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%) translateY(8px);background:#e9ede9;color:#17201b;font-size:13px;font-weight:500;padding:8px 14px;border-radius:12px;opacity:0;pointer-events:none;z-index:9;transition:opacity .18s var(--ease),transform .25s var(--ease)}
+.toast.show{opacity:1;transform:translateX(-50%)}
+
+/* ---------- pistas ---------- */
+.zone{position:absolute;top:0;left:50%;width:520px;height:110px;margin-left:-260px;border-radius:0 0 60px 60px;z-index:1}
+.show-zone .zone{outline:1px dashed rgba(159,211,191,.35);outline-offset:-1px}
+.hint{position:absolute;top:44px;left:50%;z-index:6;transform:translateX(-50%) translateY(-4px);display:flex;align-items:center;gap:12px;padding:10px 10px 10px 14px;border-radius:16px;background:#e9ede9;color:#17201b;font-size:13.5px;
+  box-shadow:0 10px 30px -10px rgba(0,0,0,.6);opacity:0;pointer-events:none;transition:opacity .2s var(--ease),transform .3s var(--ease)}
+.hint::before{content:"";position:absolute;top:-6px;left:calc(50% + 114px);width:12px;height:12px;background:#e9ede9;transform:rotate(45deg);border-radius:2px}
+.hint.show{opacity:1;transform:translateX(-50%);pointer-events:auto}
+.hint button{border:0;height:30px;padding:0 12px;border-radius:15px;background:#17201b;color:#e9ede9;font:600 12.5px/1 inherit;font-family:inherit;cursor:pointer;transition:transform .12s var(--ease)}
+.hint button:active{transform:scale(.96)}
+.hint .step{font-size:11.5px;color:#4b5a52;font-variant-numeric:tabular-nums}
+.peek{position:absolute;top:34px;left:50%;transform:translateX(-50%);z-index:5;width:440px;padding:14px;border-radius:0 0 24px 24px;background:#000;opacity:0;transition:opacity .2s var(--ease)}
+.peek.show{opacity:1}
+.peek .row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.peek .ttl{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px}
+.peek .ttl svg{width:18px;height:18px;fill:var(--primary)}
+.chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:13px;background:rgba(159,211,191,.14);color:var(--on-sec);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+.peek .body{margin-top:12px;height:70px;border-radius:16px;background:var(--sec-container)}
+
+/* ---------- atajos ---------- */
+.sheet{position:absolute;top:40px;left:50%;z-index:6;width:min(92%,640px);transform:translateX(-50%) scale(.98);opacity:0;pointer-events:none;
+  padding:6px 14px 14px;
+  transition:opacity .15s var(--ease),transform .25s var(--ease)}
+.holding .sheet{opacity:1;transform:translateX(-50%)}
+.sheet .grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.sheet .item{cursor:default}
+.sheet .item:active{transform:none}
+.sheet h3{margin:0 4px 10px;font-size:12px;font-weight:600;color:var(--faint)}
+.hold{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:7;height:40px;padding:0 16px;border-radius:20px;border:0;background:var(--sel);color:var(--on-sel);font:600 13.5px/1 inherit;font-family:inherit;cursor:pointer;transition:transform .12s var(--ease)}
+.hold:active{transform:translateX(-50%) scale(.96)}
+.settings-list{position:absolute;left:8%;right:8%;top:96px;border-radius:16px;background:#1d2027;padding:10px;font-size:13px}
+.settings-list .r{display:flex;justify-content:space-between;align-items:center;height:36px;padding:0 10px;border-radius:10px;color:var(--muted)}
+.settings-list .r:nth-child(odd){background:rgba(255,255,255,.03)}
+.settings-list .r span:last-child{font-variant-numeric:tabular-nums;color:var(--text)}
+.settings-list .cap{font-size:11.5px;color:var(--faint);padding:0 10px 8px}
+
+/* ---------- vacíos ---------- */
+.ph{position:absolute;top:34px;left:50%;transform:translateX(-50%);z-index:5;width:460px;padding:14px 16px 16px;border-radius:0 0 28px 28px;background:#000}
+.ph .head{display:flex;align-items:center;justify-content:space-between}
+.ph .head .ttl{display:flex;align-items:center;gap:8px;font-weight:700;font-size:17px}
+.ph .head .ttl svg{width:18px;height:18px;fill:var(--primary)}
+.ph .hint-r{font-size:12px;color:var(--faint)}
+.bigcard{margin-top:12px;display:flex;align-items:center;gap:14px;padding:18px;border-radius:20px;background:var(--sec-container)}
+.blob{width:52px;height:52px;border-radius:40%;background:var(--sel);display:grid;place-items:center;color:var(--on-sel)}
+.blob svg{width:24px;height:24px;fill:currentColor}
+.bigcard b{display:block;font-size:15px}
+.bigcard span{color:var(--muted);font-size:13px}
+.ph .bottom{margin-top:44px;display:flex;justify-content:space-between;align-items:center}
+.pill-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px;border-radius:17px;border:0;background:var(--sel);color:var(--on-sel);font:600 13px/1 inherit;font-family:inherit;cursor:pointer;transition:transform .12s var(--ease),background-color .15s var(--ease)}
+.pill-btn:active{transform:scale(.96)}
+.pill-btn svg{width:16px;height:16px;fill:currentColor}
+.pill-btn.ghost{background:rgba(255,255,255,.08);color:var(--text)}
+.dots{display:flex;gap:6px;align-items:center}
+.dots i{width:6px;height:6px;border-radius:3px;background:#555}
+.dots i.on{width:16px;background:#ddd}
+.steps{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:8px}
+.steps li{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:16px;background:rgba(255,255,255,.05);font-size:13.5px}
+.steps .n{width:26px;height:26px;border-radius:13px;display:grid;place-items:center;background:var(--sec-container);color:var(--on-sec);font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;flex:none}
+.steps small{display:block;color:var(--faint);font-size:12px}
+.calm{margin-top:12px;display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.05)}
+.calm .check{width:28px;height:28px;border-radius:14px;background:rgba(159,211,191,.16);display:grid;place-items:center;color:var(--primary)}
+.calm .check svg{width:18px;height:18px;fill:currentColor}
+.calm b{font-size:14px}
+.calm span{display:block;color:var(--faint);font-size:12.5px}
+.kinds{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+
+/* ---------- controles de la página ---------- */
+.seg{display:inline-flex;padding:3px;border-radius:12px;background:var(--card);gap:2px}
+.seg button{height:30px;padding:0 12px;border-radius:9px;border:0;background:transparent;color:var(--muted);font:500 13px/1 inherit;font-family:inherit;cursor:pointer;transition:background-color .15s var(--ease),color .15s var(--ease)}
+.seg button[aria-pressed=true]{background:#2c3039;color:var(--text)}
+.range{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.range input{accent-color:var(--primary);width:160px}
+.range output{font-variant-numeric:tabular-nums;color:var(--text);min-width:4ch}
+.order{margin-top:72px;display:grid;grid-template-columns:1.2fr 1fr;gap:20px}
+@media (max-width:1000px){.order{grid-template-columns:1fr}}
+.box{background:var(--card);border-radius:20px;padding:24px}
+.box h2{font-size:20px}
+.box ol,.box ul{margin:14px 0 0;padding-left:20px;color:var(--muted)}
+.box li{margin:6px 0}
+.box li b{color:var(--text)}
+.reveal{opacity:0;transform:translateY(8px);animation:in .5s var(--ease) forwards}
+@keyframes in{to{opacity:1;transform:none}}
+.reveal:nth-child(2){animation-delay:.08s}.reveal:nth-child(3){animation-delay:.16s}
+@media (prefers-reduced-motion:reduce){*{transition-duration:0s!important;animation:none!important}.reveal{opacity:1;transform:none}}
+:focus-visible{outline:3px solid var(--primary);outline-offset:2px}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-music_note" viewBox="0 -960 960 960"><path d="M400-120q-66 0-113-47t-47-113q0-66 47-113t113-47q23 0 42.5 5.5T480-418v-382q0-17 11.5-28.5T520-840h160q17 0 28.5 11.5T720-800v80q0 17-11.5 28.5T680-680H560v400q0 66-47 113t-113 47Z"/></symbol><symbol id="i-smartphone" viewBox="0 -960 960 960"><path d="M280-40q-33 0-56.5-23.5T200-120v-720q0-33 23.5-56.5T280-920h400q33 0 56.5 23.5T760-840v720q0 33-23.5 56.5T680-40H280Zm0-120v40h400v-40H280Zm0-80h400v-480H280v480Zm0-560h400v-40H280v40Zm0 0v-40 40Zm0 640v40-40Z"/></symbol><symbol id="i-smart_toy" viewBox="0 -960 960 960"><path d="M160-360q-50 0-85-35t-35-85q0-50 35-85t85-35v-80q0-33 23.5-56.5T240-760h120q0-50 35-85t85-35q50 0 85 35t35 85h120q33 0 56.5 23.5T800-680v80q50 0 85 35t35 85q0 50-35 85t-85 35v160q0 33-23.5 56.5T720-120H240q-33 0-56.5-23.5T160-200v-160Zm200-80q25 0 42.5-17.5T420-500q0-25-17.5-42.5T360-560q-25 0-42.5 17.5T300-500q0 25 17.5 42.5T360-440Zm240 0q25 0 42.5-17.5T660-500q0-25-17.5-42.5T600-560q-25 0-42.5 17.5T540-500q0 25 17.5 42.5T600-440ZM360-280h240q17 0 28.5-11.5T640-320q0-17-11.5-28.5T600-360H360q-17 0-28.5 11.5T320-320q0 17 11.5 28.5T360-280Zm-120 80h480v-480H240v480Zm240-240Z"/></symbol><symbol id="i-tune" viewBox="0 -960 960 960"><path d="M480-120q-17 0-28.5-11.5T440-160v-160q0-17 11.5-28.5T480-360q17 0 28.5 11.5T520-320v40h280q17 0 28.5 11.5T840-240q0 17-11.5 28.5T800-200H520v40q0 17-11.5 28.5T480-120Zm-320-80q-17 0-28.5-11.5T120-240q0-17 11.5-28.5T160-280h160q17 0 28.5 11.5T360-240q0 17-11.5 28.5T320-200H160Zm160-160q-17 0-28.5-11.5T280-400v-40H160q-17 0-28.5-11.5T120-480q0-17 11.5-28.5T160-520h120v-40q0-17 11.5-28.5T320-600q17 0 28.5 11.5T360-560v160q0 17-11.5 28.5T320-360Zm160-80q-17 0-28.5-11.5T440-480q0-17 11.5-28.5T480-520h320q17 0 28.5 11.5T840-480q0 17-11.5 28.5T800-440H480Zm160-160q-17 0-28.5-11.5T600-640v-160q0-17 11.5-28.5T640-840q17 0 28.5 11.5T680-800v40h120q17 0 28.5 11.5T840-720q0 17-11.5 28.5T800-680H680v40q0 17-11.5 28.5T640-600Zm-480-80q-17 0-28.5-11.5T120-720q0-17 11.5-28.5T160-760h320q17 0 28.5 11.5T520-720q0 17-11.5 28.5T480-680H160Z"/></symbol><symbol id="i-edit_note" viewBox="0 -960 960 960"><path d="M200-400q-17 0-28.5-11.5T160-440q0-17 11.5-28.5T200-480h200q17 0 28.5 11.5T440-440q0 17-11.5 28.5T400-400H200Zm0-160q-17 0-28.5-11.5T160-600q0-17 11.5-28.5T200-640h360q17 0 28.5 11.5T600-600q0 17-11.5 28.5T560-560H200Zm0-160q-17 0-28.5-11.5T160-760q0-17 11.5-28.5T200-800h360q17 0 28.5 11.5T600-760q0 17-11.5 28.5T560-720H200Zm320 520v-66q0-8 3-15.5t9-13.5l209-208q9-9 20-13t22-4q12 0 23 4.5t20 13.5l37 37q8 9 12.5 20t4.5 22q0 11-4 22.5T863-380L655-172q-6 6-13.5 9t-15.5 3h-66q-17 0-28.5-11.5T520-200Zm300-223-37-37 37 37ZM580-220h38l121-122-18-19-19-18-122 121v38Zm141-141-19-18 37 37-18-19Z"/></symbol><symbol id="i-brush" viewBox="0 -960 960 960"><path d="M240-120q-45 0-89-22t-71-58q26 0 53-20.5t27-59.5q0-50 35-85t85-35q50 0 85 35t35 85q0 66-47 113t-113 47Zm0-80q33 0 56.5-23.5T320-280q0-17-11.5-28.5T280-320q-17 0-28.5 11.5T240-280q0 23-5.5 42T220-202q5 2 10 2h10Zm230-160L360-470l358-358q11-11 27.5-11.5T774-828l54 54q12 12 12 28t-12 28L470-360Zm-190 80Z"/></symbol><symbol id="i-graphic_eq" viewBox="0 -960 960 960"><path d="M280-280v-400q0-17 11.5-28.5T320-720q17 0 28.5 11.5T360-680v400q0 17-11.5 28.5T320-240q-17 0-28.5-11.5T280-280Zm160 160v-720q0-17 11.5-28.5T480-880q17 0 28.5 11.5T520-840v720q0 17-11.5 28.5T480-80q-17 0-28.5-11.5T440-120ZM120-440v-80q0-17 11.5-28.5T160-560q17 0 28.5 11.5T200-520v80q0 17-11.5 28.5T160-400q-17 0-28.5-11.5T120-440Zm480 160v-400q0-17 11.5-28.5T640-720q17 0 28.5 11.5T680-680v400q0 17-11.5 28.5T640-240q-17 0-28.5-11.5T600-280Zm160-160v-80q0-17 11.5-28.5T800-560q17 0 28.5 11.5T840-520v80q0 17-11.5 28.5T800-400q-17 0-28.5-11.5T760-440Z"/></symbol><symbol id="i-code" viewBox="0 -960 960 960"><path d="m193-479 155 155q11 11 11 28t-11 28q-11 11-28 11t-28-11L108-452q-6-6-8.5-13T97-480q0-8 2.5-15t8.5-13l184-184q12-12 28.5-12t28.5 12q12 12 12 28.5T349-635L193-479Zm574-2L612-636q-11-11-11-28t11-28q11-11 28-11t28 11l184 184q6 6 8.5 13t2.5 15q0 8-2.5 15t-8.5 13L668-268q-12 12-28 11.5T612-269q-12-12-12-28.5t12-28.5l155-155Z"/></symbol><symbol id="i-screenshot_region" viewBox="0 -960 960 960"><path d="M280-280h80q17 0 28.5 11.5T400-240q0 17-11.5 28.5T360-200H240q-17 0-28.5-11.5T200-240v-120q0-17 11.5-28.5T240-400q17 0 28.5 11.5T280-360v80Zm0-400v80q0 17-11.5 28.5T240-560q-17 0-28.5-11.5T200-600v-120q0-17 11.5-28.5T240-760h120q17 0 28.5 11.5T400-720q0 17-11.5 28.5T360-680h-80Zm400 0h-80q-17 0-28.5-11.5T560-720q0-17 11.5-28.5T600-760h120q17 0 28.5 11.5T760-720v120q0 17-11.5 28.5T720-560q-17 0-28.5-11.5T680-600v-80Zm0 480h-80q-17 0-28.5-11.5T560-240q0-17 11.5-28.5T600-280h80v-80q0-17 11.5-28.5T720-400q17 0 28.5 11.5T760-360v80h80q17 0 28.5 11.5T880-240q0 17-11.5 28.5T840-200h-80v80q0 17-11.5 28.5T720-80q-17 0-28.5-11.5T680-120v-80Z"/></symbol><symbol id="i-mouse" viewBox="0 -960 960 960"><path d="M480-80q-116 0-198-82t-82-198v-240q0-116 82-198t198-82q116 0 198 82t82 198v240q0 116-82 198T480-80Zm40-520h160q0-72-45.5-127T520-796v196Zm-240 0h160v-196q-69 14-114.5 69T280-600Zm200 440q83 0 141.5-58.5T680-360v-160H280v160q0 83 58.5 141.5T480-160Zm0-360Zm40-80Zm-80 0Zm40 80Z"/></symbol><symbol id="i-more_horiz" viewBox="0 -960 960 960"><path d="M240-400q-33 0-56.5-23.5T160-480q0-33 23.5-56.5T240-560q33 0 56.5 23.5T320-480q0 33-23.5 56.5T240-400Zm240 0q-33 0-56.5-23.5T400-480q0-33 23.5-56.5T480-560q33 0 56.5 23.5T560-480q0 33-23.5 56.5T480-400Zm240 0q-33 0-56.5-23.5T640-480q0-33 23.5-56.5T720-560q33 0 56.5 23.5T800-480q0 33-23.5 56.5T720-400Z"/></symbol><symbol id="i-content_paste" viewBox="0 -960 960 960"><path d="M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v80q0 17-11.5 28.5T640-640H320q-17 0-28.5-11.5T280-680v-80h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z"/></symbol><symbol id="i-colorize" viewBox="0 -960 960 960"><path d="M120-160v-117q0-16 6-30.5t17-25.5l335-335-58-56 58-56 76 76 124-124q5-5 12.5-8t15.5-3q8 0 15 3t13 8l94 94q5 6 8 13t3 15q0 8-3 15.5t-8 12.5L705-555l76 78-57 57-56-58-335 335q-11 11-25.5 17t-30.5 6H160q-17 0-28.5-11.5T120-160Zm80-40h78l332-334-76-76-334 332v78Zm447-410 96-96-37-37-96 96 37 37Zm0 0-37-37 37 37Z"/></symbol><symbol id="i-auto_stories" viewBox="0 -960 960 960"><path d="M480-178q-11 0-21.5-3t-19.5-8q-41-25-86-38t-93-13q-42 0-82.5 11T100-198q-21 11-40.5-1T40-234v-482q0-11 5.5-21T62-752q46-24 96-36t102-12q58 0 113.5 15T480-740v484q51-32 107-48t113-16q36 0 70.5 6t69.5 18v-480q15 5 29.5 10.5T898-752q11 5 16.5 15t5.5 21v482q0 23-19.5 35t-40.5 1q-37-20-77.5-31T700-240q-48 0-93 13t-86 38q-9 5-19.5 8t-21.5 3Zm113-212q-10 9-21.5 3.5T560-405v-327q0-4 1.5-7.5t4.5-6.5l160-160q10-10 22-5t12 19v343q0 5-2 8.5t-5 6.5L593-390Zm-193 95v-396q-33-14-68.5-21.5T260-720q-37 0-72 7t-68 21v397q35-13 69.5-19t70.5-6q36 0 70.5 6t69.5 19Zm0 0v-396 396Z"/></symbol><symbol id="i-timer" viewBox="0 -960 960 960"><path d="M400-840q-17 0-28.5-11.5T360-880q0-17 11.5-28.5T400-920h160q17 0 28.5 11.5T600-880q0 17-11.5 28.5T560-840H400Zm80 440q17 0 28.5-11.5T520-440v-160q0-17-11.5-28.5T480-640q-17 0-28.5 11.5T440-600v160q0 17 11.5 28.5T480-400Zm0 320q-74 0-139.5-28.5T226-186q-49-49-77.5-114.5T120-440q0-74 28.5-139.5T226-694q49-49 114.5-77.5T480-800q62 0 119 20t107 58l28-28q11-11 28-11t28 11q11 11 11 28t-11 28l-28 28q38 50 58 107t20 119q0 74-28.5 139.5T734-186q-49 49-114.5 77.5T480-80Zm0-80q116 0 198-82t82-198q0-116-82-198t-198-82q-116 0-198 82t-82 198q0 116 82 198t198 82Zm0-280Z"/></symbol><symbol id="i-search" viewBox="0 -960 960 960"><path d="M380-320q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l224 224q11 11 11 28t-11 28q-11 11-28 11t-28-11L532-372q-30 24-69 38t-83 14Zm0-80q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z"/></symbol><symbol id="i-arrow_outward" viewBox="0 -960 960 960"><path d="M640-624 284-268q-11 11-28 11t-28-11q-11-11-11-28t11-28l356-356H280q-17 0-28.5-11.5T240-720q0-17 11.5-28.5T280-760h400q17 0 28.5 11.5T720-720v400q0 17-11.5 28.5T680-280q-17 0-28.5-11.5T640-320v-304Z"/></symbol><symbol id="i-keyboard_arrow_up" viewBox="0 -960 960 960"><path d="M480-528 324-372q-11 11-28 11t-28-11q-11-11-11-28t11-28l184-184q12-12 28-12t28 12l184 184q11 11 11 28t-11 28q-11 11-28 11t-28-11L480-528Z"/></symbol><symbol id="i-check" viewBox="0 -960 960 960"><path d="m382-354 339-339q12-12 28-12t28 12q12 12 12 28.5T777-636L410-268q-12 12-28 12t-28-12L182-440q-12-12-11.5-28.5T183-497q12-12 28.5-12t28.5 12l142 143Z"/></symbol><symbol id="i-close" viewBox="0 -960 960 960"><path d="M480-424 284-228q-11 11-28 11t-28-11q-11-11-11-28t11-28l196-196-196-196q-11-11-11-28t11-28q11-11 28-11t28 11l196 196 196-196q11-11 28-11t28 11q11 11 11 28t-11 28L536-480l196 196q11 11 11 28t-11 28q-11 11-28 11t-28-11L480-424Z"/></symbol><symbol id="i-help" viewBox="0 -960 960 960"><path d="M478-240q21 0 35.5-14.5T528-290q0-21-14.5-35.5T478-340q-21 0-35.5 14.5T428-290q0 21 14.5 35.5T478-240Zm2 160q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Zm4-172q25 0 43.5 16t18.5 40q0 22-13.5 39T502-525q-23 20-40.5 44T444-427q0 14 10.5 23.5T479-394q15 0 25.5-10t13.5-25q4-21 18-37.5t30-31.5q23-22 39.5-48t16.5-58q0-51-41.5-83.5T484-720q-38 0-72.5 16T359-655q-7 12-4.5 25.5T368-609q14 8 29 5t25-17q11-15 27.5-23t34.5-8Z"/></symbol><symbol id="i-settings" viewBox="0 -960 960 960"><path d="M433-80q-27 0-46.5-18T363-142l-9-66q-13-5-24.5-12T307-235l-62 26q-25 11-50 2t-39-32l-47-82q-14-23-8-49t27-43l53-40q-1-7-1-13.5v-27q0-6.5 1-13.5l-53-40q-21-17-27-43t8-49l47-82q14-23 39-32t50 2l62 26q11-8 23-15t24-12l9-66q4-26 23.5-44t46.5-18h94q27 0 46.5 18t23.5 44l9 66q13 5 24.5 12t22.5 15l62-26q25-11 50-2t39 32l47 82q14 23 8 49t-27 43l-53 40q1 7 1 13.5v27q0 6.5-2 13.5l53 40q21 17 27 43t-8 49l-48 82q-14 23-39 32t-50-2l-60-26q-11 8-23 15t-24 12l-9 66q-4 26-23.5 44T527-80h-94Zm7-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z"/></symbol><symbol id="i-add" viewBox="0 -960 960 960"><path d="M440-440H240q-17 0-28.5-11.5T200-480q0-17 11.5-28.5T240-520h200v-200q0-17 11.5-28.5T480-760q17 0 28.5 11.5T520-720v200h200q17 0 28.5 11.5T760-480q0 17-11.5 28.5T720-440H520v200q0 17-11.5 28.5T480-200q-17 0-28.5-11.5T440-240v-200Z"/></symbol><symbol id="i-play_arrow" viewBox="0 -960 960 960"><path d="M320-273v-414q0-17 12-28.5t28-11.5q5 0 10.5 1.5T381-721l326 207q9 6 13.5 15t4.5 19q0 10-4.5 19T707-446L381-239q-5 3-10.5 4.5T360-233q-16 0-28-11.5T320-273Zm80-207Zm0 134 210-134-210-134v268Z"/></symbol><symbol id="i-laptop_mac" viewBox="0 -960 960 960"><path d="M80-160q-33 0-56.5-23.5T0-240h160q-33 0-56.5-23.5T80-320v-440q0-33 23.5-56.5T160-840h640q33 0 56.5 23.5T880-760v440q0 33-23.5 56.5T800-240h160q0 33-23.5 56.5T880-160H80Zm400-40q17 0 28.5-11.5T520-240q0-17-11.5-28.5T480-280q-17 0-28.5 11.5T440-240q0 17 11.5 28.5T480-200ZM160-320h640v-440H160v440Zm0 0v-440 440Z"/></symbol><symbol id="i-lan" viewBox="0 -960 960 960"><path d="M120-160v-120q0-33 23.5-56.5T200-360h40v-80q0-33 23.5-56.5T320-520h120v-80h-40q-33 0-56.5-23.5T320-680v-120q0-33 23.5-56.5T400-880h160q33 0 56.5 23.5T640-800v120q0 33-23.5 56.5T560-600h-40v80h120q33 0 56.5 23.5T720-440v80h40q33 0 56.5 23.5T840-280v120q0 33-23.5 56.5T760-80H600q-33 0-56.5-23.5T520-160v-120q0-33 23.5-56.5T600-360h40v-80H320v80h40q33 0 56.5 23.5T440-280v120q0 33-23.5 56.5T360-80H200q-33 0-56.5-23.5T120-160Zm280-520h160v-120H400v120ZM200-160h160v-120H200v120Zm400 0h160v-120H600v120ZM480-680ZM360-280Zm240 0Z"/></symbol><symbol id="i-grid_view" viewBox="0 -960 960 960"><path d="M200-520q-33 0-56.5-23.5T120-600v-160q0-33 23.5-56.5T200-840h160q33 0 56.5 23.5T440-760v160q0 33-23.5 56.5T360-520H200Zm0 400q-33 0-56.5-23.5T120-200v-160q0-33 23.5-56.5T200-440h160q33 0 56.5 23.5T440-360v160q0 33-23.5 56.5T360-120H200Zm400-400q-33 0-56.5-23.5T520-600v-160q0-33 23.5-56.5T600-840h160q33 0 56.5 23.5T840-760v160q0 33-23.5 56.5T760-520H600Zm0 400q-33 0-56.5-23.5T520-200v-160q0-33 23.5-56.5T600-440h160q33 0 56.5 23.5T840-360v160q0 33-23.5 56.5T760-120H600ZM200-600h160v-160H200v160Zm400 0h160v-160H600v160Zm0 400h160v-160H600v160Zm-400 0h160v-160H200v160Zm400-400Zm0 240Zm-240 0Zm0-240Z"/></symbol><symbol id="i-keep" viewBox="0 -960 960 960"><path d="M640-760v280l68 68q6 6 9 13.5t3 15.5v23q0 17-11.5 28.5T680-320H520v223q0 8-3 15.5T508-68l-14 14q-6 6-14 6t-14-6l-14-14q-6-6-9-13.5T440-97v-223H280q-17 0-28.5-11.5T240-360v-23q0-8 3-15.5t9-13.5l68-68v-280q-17 0-28.5-11.5T280-800q0-17 11.5-28.5T320-840h320q17 0 28.5 11.5T680-800q0 17-11.5 28.5T640-760ZM354-400h252l-46-46v-314H400v314l-46 46Zm126 0Z"/></symbol></svg>
+<div class="wrap">
+  <header>
+    <h1 class="reveal">Atic, que se entienda solo</h1>
+    <p class="lede reveal">Hoy las herramientas aparecen al pasar el mouse por el notch, pero nada lo enseña. Esta maqueta compara la pill de hoy con cinco cambios para que alguien que la ve por primera vez encuentre todo sin leer un manual. Todo es interactivo: pasa el mouse, haz clic y escribe.</p>
+    <nav class="ideas reveal" aria-label="Ideas">
+      <a href="#inicio"><b>1</b>Clic en la cara abre el inicio</a>
+      <a href="#nombres"><b>2</b>Nombres mientras aprendes</a>
+      <a href="#pistas"><b>3</b>Pistas en el momento</a>
+      <a href="#atajos"><b>4</b>Mantén ⌥ para ver atajos</a>
+      <a href="#vacios"><b>5</b>Estados vacíos que guían</a>
+    </nav>
+  </header>
+
+  <!-- 1 -->
+  <section class="scene" id="inicio">
+    <div class="scene-head"><div>
+      <h2>1. Un clic en la cara abre el inicio de Atic</h2>
+      <p class="why">Hacer clic es lo primero que todos prueban. Hoy la única entrada es pasar el mouse, y la tira solo trae íconos. Con el clic, la cara abre un panel con cada herramienta, su nombre y su atajo, más un buscador. Pasar el mouse sigue siendo el camino rápido.</p>
+    </div></div>
+    <div class="pair">
+      <div>
+        <p class="col-label"><span class="dot"></span>Hoy</p>
+        <div class="desk tall" data-today-strip>
+          <div class="menubar"><div class="l"><span></span><span>Finder</span><span>Archivo</span><span>Edición</span></div><div class="r"><span>Vie 11 dic.</span><span>9:41 p.m.</span></div></div>
+          <div class="desk-window"></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+          <div class="strip"></div>
+        </div>
+        <p class="try">Pasa el mouse por el notch: la tira abre, solo con íconos. Un clic en la cara no hace nada distinto.</p>
+      </div>
+      <div>
+        <p class="col-label after"><span class="dot"></span>Propuesta</p>
+        <div class="desk tall" id="d1">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span><span>Archivo</span><span>Edición</span></div><div class="r"><span>Vie 11 dic.</span><span>9:41 p.m.</span></div></div>
+          <div class="desk-window"></div>
+          <div class="skin"></div><div class="camera"></div>
+          <button class="face btn" aria-label="Abrir el inicio de Atic"></button>
+          <div class="strip"></div>
+          <div class="home" role="dialog" aria-label="Inicio de Atic">
+            <label class="search"><svg><use href="#i-search"/></svg><input placeholder="Busca una herramienta o una acción" aria-label="Buscar"><span class="kbd">esc</span></label>
+            <div class="results"></div>
+            <p class="empty-q">Nada con ese nombre. Prueba con «captura», «pegar» o «música».</p>
+            <div class="foot"><span><b>Pasa el mouse</b> por el notch para abrir la tira</span><span><b>Mantén ⌥</b> para ver los atajos</span></div>
+          </div>
+          <div class="toast"></div>
+        </div>
+        <p class="try">Haz clic en la cara. Escribe para filtrar, <kbd>↑</kbd><kbd>↓</kbd> y <kbd>↩</kbd> para abrir, <kbd>esc</kbd> para cerrar.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="scene" id="nombres">
+    <div class="scene-head"><div>
+      <h2>2. La tira dice el nombre mientras aprendes</h2>
+      <p class="why">Íconos sueltos obligan a adivinar o a esperar el tooltip. Las primeras veces cada ficha lleva su nombre. Después de unos usos los nombres se van solos y la tira vuelve a ser compacta; el tooltip queda para el resto.</p>
+    </div>
+    <div class="range"><span>Veces que abriste la tira</span><input type="range" min="0" max="12" value="2" id="uses"><output id="usesOut">2</output></div>
+    </div>
+    <div class="pair">
+      <div>
+        <p class="col-label"><span class="dot"></span>Hoy</p>
+        <div class="desk on" id="d2a" style="height:210px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+          <div class="strip"></div>
+        </div>
+        <p class="try">Hay que pasar por cada ícono y esperar para saber qué es.</p>
+      </div>
+      <div>
+        <p class="col-label after"><span class="dot"></span>Propuesta</p>
+        <div class="desk on named" id="d2b" style="height:210px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+          <div class="strip"></div>
+        </div>
+        <p class="try" id="usesNote">Con menos de 10 aperturas, cada ficha muestra su nombre.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="scene" id="pistas">
+    <div class="scene-head"><div>
+      <h2>3. Pistas en el momento, una a la vez</h2>
+      <p class="why">Un tour al principio se olvida. Una pista que sale justo cuando sirve se recuerda. La primera vez que el cursor se acerca al notch, la cara da una señal de vida y una línea explica el gesto. Cada pista sale una sola vez.</p>
+    </div>
+    <div class="seg" role="group" aria-label="Zona"><button aria-pressed="false" id="zoneBtn">Mostrar la zona de cercanía</button></div>
+    </div>
+    <div class="pair">
+      <div>
+        <p class="col-label"><span class="dot"></span>Hoy</p>
+        <div class="desk" style="height:260px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="desk-window"></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+        </div>
+        <p class="try">Acercarse al notch no muestra nada.</p>
+      </div>
+      <div>
+        <p class="col-label after"><span class="dot"></span>Propuesta</p>
+        <div class="desk" id="d3" style="height:260px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="desk-window"></div>
+          <div class="zone"></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+          <div class="strip"></div>
+          <div class="hint" id="hint1"><span>Pasa el mouse por aquí para ver tus herramientas</span><span class="step">1 de 3</span><button>Entendido</button></div>
+          <div class="peek" id="peek3"><div class="row"><span class="ttl"><svg><use href="#i-brush"/></svg>Pizarra</span><span class="chip">Abre más rápido con ⌘⇧X</span></div><div class="body"></div></div>
+        </div>
+        <p class="try" id="hintNote">Acerca el cursor al notch sin tocarlo. Después ábrelo y elige Pizarra: la segunda pista enseña su atajo.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 -->
+  <section class="scene" id="atajos">
+    <div class="scene-head"><div>
+      <h2>4. Mantén ⌥ y aparecen todos los atajos</h2>
+      <p class="why">Los atajos son el camino más rápido, pero hoy viven en Ajustes → Atajos. Mantener ⌥ un momento muestra la hoja completa sobre el notch, como la de ⌘ en el iPad; al soltar, se va.</p>
+    </div></div>
+    <div class="pair">
+      <div>
+        <p class="col-label"><span class="dot"></span>Hoy</p>
+        <div class="desk" style="height:420px">
+          <div class="menubar"><div class="l"><span></span><span>Ajustes</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="settings-list" id="setList"><div class="cap">Ajustes → Atajos</div></div>
+        </div>
+        <p class="try">Para saber un atajo hay que abrir Ajustes y buscarlo.</p>
+      </div>
+      <div>
+        <p class="col-label after"><span class="dot"></span>Propuesta</p>
+        <div class="desk" id="d4" style="height:420px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="desk-window"></div>
+          <div class="skin"></div><div class="camera"></div><div class="face"></div>
+          <div class="sheet"><h3>Atajos de Atic</h3><div class="grid"></div></div>
+          <button class="hold">Mantén presionado (o la tecla ⌥)</button>
+        </div>
+        <p class="try">Mantén presionado el botón, o la tecla <kbd>⌥</kbd> con esta página enfocada.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 -->
+  <section class="scene" id="vacios">
+    <div class="scene-head"><div>
+      <h2>5. Estados vacíos que dicen qué hacer</h2>
+      <p class="why">«Sin avisos» ocupa una tarjeta entera y no explica nada. Si el celular no está conectado, el vacío enseña a conectarlo. Si está conectado, una línea tranquila dice qué va a llegar ahí.</p>
+    </div>
+    <div class="seg" role="group" aria-label="Estado del celular"><button aria-pressed="false" data-ph="off">Sin conectar</button><button aria-pressed="true" data-ph="on">Conectado, sin avisos</button></div>
+    </div>
+    <div class="pair">
+      <div>
+        <p class="col-label"><span class="dot"></span>Hoy</p>
+        <div class="desk" style="height:420px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="ph">
+            <div class="head"><span class="ttl"><svg><use href="#i-smartphone"/></svg>Celular</span><span class="hint-r">clic abre el aviso</span></div>
+            <div class="bigcard"><span class="blob"><svg><use href="#i-smartphone"/></svg></span><div><b>Sin avisos</b><span>Revisa los anteriores en Celular</span></div></div>
+            <div class="bottom"><button class="pill-btn">Abrir Celular <svg><use href="#i-arrow_outward"/></svg></button><span class="dots"><i></i><i class="on"></i><i></i><i></i><i></i></span></div>
+          </div>
+        </div>
+        <p class="try">El mismo vacío esté o no conectado el celular.</p>
+      </div>
+      <div>
+        <p class="col-label after"><span class="dot"></span>Propuesta</p>
+        <div class="desk" id="d5" style="height:420px">
+          <div class="menubar"><div class="l"><span></span><span>Finder</span></div><div class="r"><span>9:41 p.m.</span></div></div>
+          <div class="ph" id="ph"></div>
+        </div>
+        <p class="try">Cambia el estado arriba a la derecha.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="order">
+    <div class="box">
+      <h2>Orden propuesto</h2>
+      <ol>
+        <li><b>Clic en la cara abre el inicio.</b> Le da una entrada obvia a todo y el buscador sirve también a quien ya sabe usar Atic.</li>
+        <li><b>Nombres mientras aprendes.</b> Cambia poco código: la tira ya sabe sus fichas y su ancho.</li>
+        <li><b>Pistas en el momento.</b> Se apoya en <code>coach.rs</code>, que ya guarda qué se mostró.</li>
+        <li><b>Mantén ⌥.</b> Reusa la lista del inicio con los atajos de la configuración.</li>
+        <li><b>Estados vacíos.</b> Uno por herramienta, empezando por Celular y Agentes.</li>
+      </ol>
+    </div>
+    <div class="box">
+      <h2>Detalles que cuidar al llevarlo a la pill</h2>
+      <ul>
+        <li>Radios concéntricos: el panel (24) es la ficha (12) más su margen (12).</li>
+        <li>Movimiento con salida exponencial e interrumpible; con «Reducir movimiento», nada anima.</li>
+        <li>Botones con <code>scale(0.96)</code> al presionar y áreas de clic de 40 px o más.</li>
+        <li>Números tabulares en atajos y contadores.</li>
+        <li>Una pista a la vez, que no vuelve a salir; nunca tapa lo que el usuario está haciendo.</li>
+      </ul>
+    </div>
+  </section>
+</div>
+
+<script>
+const TOOLS=[
+  {n:"Ahora suena",i:"music_note",k:""},
+  {n:"Celular",i:"smartphone",k:""},
+  {n:"Agentes",i:"smart_toy",k:"⌘⇧A"},
+  {n:"Control",i:"tune",k:""},
+  {n:"Textos",i:"edit_note",k:"⌘⌃V"},
+  {n:"Pizarra",i:"brush",k:"⌘⇧X"},
+  {n:"Reuniones",i:"graphic_eq",k:"⌘⇧R"},
+  {n:"Atic Code",i:"code",k:"⌘⇧K"},
+  {n:"Capturas",i:"screenshot_region",k:"⌘⇧S"},
+  {n:"Mouse compartido",i:"mouse",k:""},
+];
+const MORE=[
+  {n:"Portapapeles",i:"content_paste",k:"⌘⇧V"},
+  {n:"Color",i:"colorize",k:"⌘⇧C"},
+  {n:"Tablero",i:"auto_stories",k:"⌘⇧B"},
+  {n:"Enfoque",i:"timer",k:""},
+];
+const ico=i=>`<svg aria-hidden="true"><use href="#i-${i}"/></svg>`;
+const STRIP_W=TOOLS.length*46+46+44;
+
+function strip(el,sel){
+  el.innerHTML=[...TOOLS,{n:"Más",i:"more_horiz"}].map((t,ix)=>`<div class="tile${ix===sel?" sel":""}" data-name="${t.n}">${ico(t.i)}<span class="lbl">${t.n}</span><span class="tip">${t.n}</span></div>`).join("");
+}
+function skin(desk,w,h,r){const s=desk.querySelector(".skin");s.style.setProperty("--w",w+"px");s.style.setProperty("--h",h+"px");s.style.setProperty("--r",(r??14)+"px");}
+function stripW(desk){const st=desk.querySelector(".strip");return st?st.scrollWidth:0;}
+function face(desk,open){const f=desk.querySelector(".face");const w=stripW(desk)+44;f.style.left=open?`calc(50% - ${w/2}px + 6px)`:"";f.style.top=open?(desk.classList.contains("named")?"46px":"38px"):"";const st=desk.querySelector(".strip");if(st)st.style.transform=`translateX(calc(-50% + 22px))`;}
+function fit(desk){const n=desk.classList.contains("named");skin(desk,stripW(desk)+44+24,n?94:76,22);face(desk,true);}
+
+function bindHover(desk,{named=false}={}){
+  const st=desk.querySelector(".strip");strip(st,-1);
+  const open=()=>{if(desk.classList.contains("open-home"))return;desk.classList.add("on");fit(desk);};
+  const close=()=>{if(desk.classList.contains("open-home"))return;desk.classList.remove("on");skin(desk,300,32,14);face(desk,false);};
+  desk.querySelector(".skin").addEventListener("mouseenter",open);
+  desk.querySelector(".camera").addEventListener("mouseenter",open);
+  desk.addEventListener("mouseleave",close);
+  return {open,close};
+}
+document.querySelectorAll("[data-today-strip]").forEach(d=>{skin(d,300,32);bindHover(d);});
+
+/* 1. inicio */
+const d1=document.getElementById("d1");skin(d1,300,32);const h1=bindHover(d1);
+const res=d1.querySelector(".results"),q=d1.querySelector("input"),toast=d1.querySelector(".toast"),emptyQ=d1.querySelector(".empty-q");
+let kb=-1;
+function renderHome(){
+  const term=q.value.trim().toLowerCase();
+  const f=a=>a.filter(t=>!term||t.n.toLowerCase().includes(term)||(term==="captura"&&t.i==="screenshot_region")||(term==="pegar"&&t.i==="content_paste")||(term==="música"&&t.i==="music_note"));
+  const a=f(TOOLS),b=f(MORE);
+  const block=(title,list)=>list.length?`<div class="group"><h3>${title}</h3><div class="grid">${list.map(t=>`<button class="item" data-n="${t.n}"><span class="ic">${ico(t.i)}</span><span class="t"><span class="n">${t.n}</span>${t.k?`<span class="k">${t.k}</span>`:""}</span></button>`).join("")}</div></div>`:"";
+  res.innerHTML=block(term?"Resultados":"En la tira",a)+block(term?"":"Más herramientas",b);
+  emptyQ.style.display=a.length+b.length?"none":"block";
+  kb=term&&a.length+b.length?0:-1;markKb();
+}
+function items(){return [...res.querySelectorAll(".item")];}
+function markKb(){items().forEach((el,i)=>el.classList.toggle("kb",i===kb));}
+function say(t){toast.textContent=t;toast.classList.add("show");clearTimeout(say.t);say.t=setTimeout(()=>toast.classList.remove("show"),1500);}
+function openHome(){d1.classList.add("open-home");d1.classList.remove("on");skin(d1,620,420,28);face(d1,false);d1.querySelector(".face").style.top="2px";q.value="";renderHome();setTimeout(()=>q.focus(),60);}
+function closeHome(){d1.classList.remove("open-home");skin(d1,300,32,14);}
+d1.querySelector(".face").addEventListener("click",e=>{e.stopPropagation();d1.classList.contains("open-home")?closeHome():openHome();});
+q.addEventListener("input",renderHome);
+q.addEventListener("keydown",e=>{const n=items().length;if(e.key==="ArrowDown"){kb=Math.min(n-1,kb+1);markKb();e.preventDefault();}else if(e.key==="ArrowUp"){kb=Math.max(0,kb-1);markKb();e.preventDefault();}else if(e.key==="Enter"&&kb>=0){say("Abriría "+items()[kb].dataset.n);}else if(e.key==="Escape"){closeHome();}});
+res.addEventListener("click",e=>{const it=e.target.closest(".item");if(it)say("Abriría "+it.dataset.n);});
+d1.addEventListener("mouseleave",()=>{});
+
+/* 2. nombres */
+const d2a=document.getElementById("d2a"),d2b=document.getElementById("d2b");
+strip(d2a.querySelector(".strip"),-1);strip(d2b.querySelector(".strip"),-1);
+fit(d2a);
+const uses=document.getElementById("uses"),usesOut=document.getElementById("usesOut"),note=document.getElementById("usesNote");
+function setUses(){const u=+uses.value;usesOut.value=u;const named=u<10;d2b.classList.toggle("named",named);fit(d2b);
+  note.textContent=named?`Con ${u} de 10 aperturas, cada ficha muestra su nombre.`:"Ya la conoces: vuelve a ser compacta y el nombre queda en el tooltip.";}
+uses.addEventListener("input",setUses);setUses();
+
+/* 3. pistas */
+const d3=document.getElementById("d3");skin(d3,300,32);const h3=bindHover(d3);
+const hint=document.getElementById("hint1"),peek=document.getElementById("peek3"),hn=document.getElementById("hintNote");
+let shown1=false,shown2=false;
+d3.querySelector(".zone").addEventListener("mouseenter",()=>{if(shown1)return;shown1=true;d3.querySelector(".face").classList.add("nod");hint.classList.add("show");});
+hint.querySelector("button").addEventListener("click",()=>{hint.classList.remove("show");hn.textContent="Listo: esta pista no vuelve. Ahora abre la tira y elige Pizarra.";});
+d3.querySelector(".strip").addEventListener("click",e=>{const t=e.target.closest(".tile");if(!t)return;hint.classList.remove("show");
+  if(t.dataset.name==="Pizarra"&&!shown2){shown2=true;d3.classList.remove("on");skin(d3,470,140,24);face(d3,false);peek.classList.add("show");hn.textContent="Segunda pista: el atajo de la herramienta, una sola vez. Sale del notch al cerrar.";
+    d3.addEventListener("mouseleave",()=>{peek.classList.remove("show");skin(d3,300,32,14);},{once:true});}});
+document.getElementById("zoneBtn").addEventListener("click",e=>{const on=e.currentTarget.getAttribute("aria-pressed")!=="true";e.currentTarget.setAttribute("aria-pressed",on);d3.classList.toggle("show-zone",on);});
+
+/* 4. atajos */
+const d4=document.getElementById("d4");skin(d4,300,32);
+const all=[...TOOLS,...MORE,{n:"Apps",i:"grid_view",k:"⌘⇧Space"}].filter(t=>t.k);
+d4.querySelector(".sheet .grid").innerHTML=all.map(t=>`<div class="item"><span class="ic">${ico(t.i)}</span><span class="t"><span class="n">${t.n}</span><span class="k">${t.k}</span></span></div>`).join("");
+document.getElementById("setList").insertAdjacentHTML("beforeend",all.slice(0,7).map(t=>`<div class="r"><span>${t.n}</span><span>${t.k}</span></div>`).join(""));
+const hold=(on)=>{d4.classList.toggle("holding",on);const sh=d4.querySelector(".sheet");skin(d4,on?sh.offsetWidth+40:300,on?sh.offsetHeight+60:32,on?28:14);};
+const hb=d4.querySelector(".hold");
+hb.addEventListener("pointerdown",()=>hold(true));["pointerup","pointerleave"].forEach(ev=>hb.addEventListener(ev,()=>hold(false)));
+let altT;window.addEventListener("keydown",e=>{if(e.key==="Alt"&&!e.repeat){altT=setTimeout(()=>hold(true),250);}});
+window.addEventListener("keyup",e=>{if(e.key==="Alt"){clearTimeout(altT);hold(false);}});
+
+/* 5. vacíos */
+const ph=document.getElementById("ph");
+function phone(state){
+  document.querySelectorAll("[data-ph]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.ph===state));
+  const head=`<div class="head"><span class="ttl"><svg><use href="#i-smartphone"/></svg>Celular</span></div>`;
+  ph.innerHTML=state==="off"
+    ?head+`<ol class="steps"><li><span class="n">1</span><span>Abre Atic en tu celular</span></li><li><span class="n">2</span><span>Elige este Mac en la lista</span></li><li><span class="n">3</span><span>Confirma que el código es el mismo en los dos<small>Desde ahí llegan avisos, llamadas y fotos</small></span></li></ol><div class="bottom" style="margin-top:16px"><button class="pill-btn">Buscar celular</button><button class="pill-btn ghost">Ahora no</button></div>`
+    :head+`<div class="calm"><span class="check"><svg><use href="#i-check"/></svg></span><div><b>Todo al día</b><span>Aquí llegan los avisos y las llamadas del S24 Ultra</span></div></div><div class="kinds"><span class="chip">Avisos</span><span class="chip">Llamadas</span><span class="chip">Fotos que compartas</span><span class="chip">Archivos</span></div><div class="bottom" style="margin-top:18px"><button class="pill-btn ghost">Abrir Celular <svg><use href="#i-arrow_outward"/></svg></button><span class="dots"><i></i><i class="on"></i><i></i><i></i><i></i></span></div>`;
+}
+document.querySelectorAll("[data-ph]").forEach(b=>b.addEventListener("click",()=>phone(b.dataset.ph)));
+phone("on");
+</script>
+</body>
+</html>
