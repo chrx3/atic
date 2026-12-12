@@ -1205,6 +1205,11 @@ pub fn row_body(item: &Item, now: i64) -> Div {
         logo(item.agent, 16., hsla(TEXT)).into_any_element()
     };
     let from_phone = item.phone.is_some();
+    let app_without_icon = item
+        .phone
+        .as_ref()
+        .filter(|phone| phone.icon.is_none() && !phone.app.is_empty())
+        .map(|phone| phone.app.clone());
     let mark = glyph_element(kind_glyph(item.kind), 1.0);
     let detail = div()
         .flex_1()
@@ -1254,22 +1259,26 @@ pub fn row_body(item: &Item, now: i64) -> Div {
                                 .child(SharedString::from(item.title.clone())),
                         )
                         .child(div().flex_1())
-                        .when(from_phone, |el| {
+                        .child(div().flex_none().pill_text(10., type_scale::LABEL_SMALL).text_color(hsla(FAINT)).child(SharedString::from(ago))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        // Del celular, la app la dice su logo; sin logo, va su nombre antes del texto.
+                        .when_some(app_without_icon, |el, app| {
                             el.child(
                                 div()
                                     .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .pill_text(10., type_scale::LABEL_SMALL)
-                                    .text_color(hsla(FAINT))
-                                    .child(svg().path("icons/smartphone.svg").size(px(10.)).text_color(hsla(FAINT)))
-                                    .child(SharedString::from(item.phone.as_ref().map(|p| p.app.clone()).unwrap_or_default())),
+                                    .pill_text(11., type_scale::LABEL_MEDIUM)
+                                    .text_color(hsla(MUTED))
+                                    .child(SharedString::from(format!("{app} ·"))),
                             )
                         })
-                        .child(div().flex_none().pill_text(10., type_scale::LABEL_SMALL).text_color(hsla(FAINT)).child(SharedString::from(ago))),
-                )
-                .child(div().w_full().flex().items_center().gap(px(6.)).child(detail)),
+                        .child(detail),
+                ),
         )
 }
 

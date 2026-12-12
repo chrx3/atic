@@ -224,6 +224,36 @@ pub mod cg {
 }
 
 /// La pill corre empaquetada como `.app` (no el binario suelto).
+/// El identificador de `Atic Code.app`: la misma pill en modo Atic Code, con su
+/// propio ícono en el Dock (`Contents/Helpers/` de `Atic Pill.app`).
+pub const CODE_BUNDLE_ID: &str = "com.ciat.atic.code";
+
+/// Esta es `Atic Code.app`: abre solo Atic Code, como `CODE_ALONE=1`.
+pub fn is_code_app() -> bool {
+    bundle_id().as_deref() == Some(CODE_BUNDLE_ID)
+}
+
+/// `Atic Code.app` dentro de la pill empaquetada, si viene.
+pub fn code_app() -> Option<std::path::PathBuf> {
+    let app = bundle_path()?.join("Contents/Helpers/Atic Code.app");
+    app.join("Contents/Info.plist").is_file().then_some(app)
+}
+
+/// Abre (o trae al frente) `Atic Code.app`. `false` si no viene en el paquete:
+/// entonces Atic Code se abre en la pill, como siempre.
+pub fn open_code_app() -> bool {
+    let Some(app) = code_app() else {
+        return false;
+    };
+    match std::process::Command::new("/usr/bin/open").arg(&app).spawn() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "no se pudo abrir Atic Code.app");
+            false
+        }
+    }
+}
+
 pub fn bundled() -> bool {
     notify::bundled()
 }

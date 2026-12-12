@@ -122,6 +122,36 @@ pub fn drop_needs_paste_fallback(dropped: bool, effect: u32, web_terminal: bool)
 }
 
 /// Activa la app destino y le devuelve el teclado.
+/// Trae al frente la app con ese identificador (`com.spotify.client`), si está abierta:
+/// el chip de la app que suena en Ahora suena. `false` si no hay ninguna abierta.
+pub fn focus_bundle(bundle: &str) -> bool {
+    if bundle.is_empty() {
+        return false;
+    }
+    let pid = objc2::rc::autoreleasepool(|_| {
+        let id = objc2_foundation::NSString::from_str(bundle);
+        // SAFETY: `runningApplicationsWithBundleIdentifier:` devuelve un NSArray de
+        // NSRunningApplication, y `processIdentifier` es un pid_t.
+        unsafe {
+            let apps: objc2::rc::Retained<objc2_foundation::NSArray<objc2::runtime::AnyObject>> = objc2::msg_send![
+                objc2::class!(NSRunningApplication),
+                runningApplicationsWithBundleIdentifier: &*id
+            ];
+            apps.iter().next().map(|app| {
+                let pid: i32 = objc2::msg_send![&*app, processIdentifier];
+                pid
+            })
+        }
+    });
+    match pid {
+        Some(pid) => {
+            force_foreground(pid as Target);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn force_foreground(target: Target) {
     // El overlay es un panel que toma el teclado sin activar la app: siendo
     // la ventana clave, el ⌘V le llegaba a él aunque el destino figurara

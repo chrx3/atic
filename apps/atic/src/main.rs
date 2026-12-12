@@ -4181,6 +4181,12 @@ impl Pill {
 
     /// Muestra Atic Code (lo abre si hace falta).
     fn open_code(&mut self, cx: &mut Context<Self>) {
+        // Empaquetada, Atic Code es su propia app (`Atic Code.app`, con su ícono en
+        // el Dock). Sin ella (la pill de hot reload, Windows) se abre aquí.
+        #[cfg(target_os = "macos")]
+        if platform::open_code_app() {
+            return;
+        }
         if let Some(handle) = self.code {
             let alive = handle
                 .update(cx, |_, window, _| {
@@ -8359,6 +8365,15 @@ fn claim_native_pill() {
 
 /// Sin su ventana la app no sirve: deja el motivo en el log y sale, en vez de
 /// entrar en pánico.
+/// Solo Atic Code, sin la pill: `CODE_ALONE=1` o la app `Atic Code.app`.
+fn code_alone() -> bool {
+    #[cfg(target_os = "macos")]
+    if platform::is_code_app() {
+        return true;
+    }
+    std::env::var_os("CODE_ALONE").is_some()
+}
+
 fn quit_on_error(what: &str, error: anyhow::Error, cx: &mut App) {
     tracing::error!(error = format!("{error:#}"), "{what}");
     cx.quit();
@@ -8391,9 +8406,9 @@ fn main() {
     platform::hot_reload::relaunch_disclaimed();
     // Vive hasta que `main` termina: soltarlo antes pierde las últimas líneas.
     let _log_guard = init_log();
-    // `CODE_ALONE=1` abre solo la ventana de Atic Code: no pelea atajos ni
-    // portapapeles con la pill que ya esté corriendo.
-    let alone = std::env::var_os("CODE_ALONE").is_some();
+    // `CODE_ALONE=1` (o `Atic Code.app`) abre solo la ventana de Atic Code: no
+    // pelea atajos ni portapapeles con la pill que ya esté corriendo.
+    let alone = code_alone();
     #[cfg(target_os = "macos")]
     if !alone && !platform::prepare_dev_start() {
         return;
@@ -8421,7 +8436,7 @@ fn main() {
     let bundled_mac = platform::bundled() && !dev::on();
     #[cfg(not(target_os = "macos"))]
     let bundled_mac = false;
-    if std::env::args().any(|arg| arg == "--native") || bundled_mac {
+    if !alone && (std::env::args().any(|arg| arg == "--native") || bundled_mac) {
         claim_native_pill();
     }
     i18n::init();
@@ -8430,14 +8445,18 @@ fn main() {
     platform::startup();
     // Después del PATH del shell (macOS): las consolas y agentes lo toman sin leer el disco.
     atic_agents::exe::warm_path_cache();
-    clipboard_owner::start();
-    paste_queue::start();
-    housekeeping::spawn();
+    // El historial del portapapeles y la limpieza son de la pill: Atic Code sola no
+    // los duplica.
+    if !alone {
+        clipboard_owner::start();
+        paste_queue::start();
+        housekeeping::spawn();
+    }
     // El agente de Atic Code queda corriendo antes de abrir su ventana (si ya se usó).
     code::warm_up();
     config_watch::spawn();
     tweak::spawn();
-    if !dev::on() {
+    if !dev::on() && !alone {
         updater::spawn();
     }
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
@@ -8482,11 +8501,19 @@ fn main() {
             }
             return;
         }
-        // `CODE_ALONE=1`: solo Atic Code, sin la pill.
-        if std::env::var_os("CODE_ALONE").is_some() {
+        // `CODE_ALONE=1` o `Atic Code.app`: solo Atic Code, sin la pill. Al cerrar
+        // su ventana se cierra (como app aparte; volver a abrirla la reabre).
+        if code_alone() {
             if let Err(error) = code::open_window(cx) {
                 quit_on_error("no se pudo abrir Atic Code", error, cx);
+                return;
             }
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             return;
         }
         let display = cx.primary_display();

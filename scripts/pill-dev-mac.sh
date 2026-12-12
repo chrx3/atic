@@ -115,6 +115,20 @@ update_pill() {
   sed -e "s/@NAME@/$name/g" -e "s/@ID@/$id/g" -e "s/@VERSION@/$version/g" \
     "$pill/macos/Info.plist" > "$contents/Info.plist"
   printf 'APPL????' > "$contents/PkgInfo"
+  # Atic Code como su propia app (ícono en el Dock, Cmd+Tab): la misma pill, que al
+  # ver el identificador `com.ciat.atic.code` abre solo Atic Code.
+  code_app="$contents/Helpers/Atic Code.app"
+  mkdir -p "$code_app/Contents/MacOS" "$code_app/Contents/Resources/sidecar"
+  cp "$contents/MacOS/atic-pill" "$code_app/Contents/MacOS/atic-code"
+  cp "$pill/sidecar/dist/agent.mjs" "$code_app/Contents/Resources/sidecar/agent.mjs"
+  cp "$repo/apps/atic/assets/app/icon.icns" "$code_app/Contents/Resources/AppIcon.icns"
+  [[ -x "$contents/MacOS/atic-mcp" ]] && cp "$contents/MacOS/atic-mcp" "$code_app/Contents/MacOS/atic-mcp"
+  # Una app normal (en el Dock), no una utilidad de la barra de menús como la pill.
+  sed -e "s/@NAME@/Atic Code/g" -e "s/@ID@/com.ciat.atic.code/g" -e "s/@VERSION@/$version/g" \
+    -e "s#<string>atic-pill</string>#<string>atic-code</string>#" \
+    -e "/<key>LSUIElement<\/key>/{n;s#<true/>#<false/>#;}" \
+    "$pill/macos/Info.plist" > "$code_app/Contents/Info.plist"
+  printf 'APPL????' > "$code_app/Contents/PkgInfo"
 
   identity="${APPLE_SIGNING_IDENTITY:-}"
   if [[ -z "$identity" && -f "$HOME/.tauri/atic-signing-identity" ]]; then
@@ -129,6 +143,10 @@ update_pill() {
   for bin in "$contents/MacOS/atic-mcp" "$contents/MacOS/atic-apple"; do
     [[ -f "$bin" ]] && codesign --force --options runtime --sign "$identity" "$bin"
   done
+  # Lo de adentro se firma antes que la app que lo contiene.
+  [[ -f "$code_app/Contents/MacOS/atic-mcp" ]] && codesign --force --options runtime --sign "$identity" "$code_app/Contents/MacOS/atic-mcp"
+  codesign --force --options runtime --entitlements "$pill/macos/entitlements.plist" \
+    --sign "$identity" "$code_app"
   codesign --force --options runtime --entitlements "$pill/macos/entitlements.plist" \
     --sign "$identity" "$app"
 
@@ -143,7 +161,8 @@ update_pill() {
     # Cierra la pill que esté abierta (la de dev, la instalada en Atic.app o la
     # suelta) y abre la nueva. Si queda una viva, la nueva ve el candado de
     # instancia única y se cierra sola.
-    pattern='\.app/Contents/MacOS/atic-pill( |$)|atic-gpui-target/.*/pill-gpui( |$)'
+    # También `Atic Code.app`: si no, seguiría con el ejecutable anterior.
+    pattern='\.app/Contents/MacOS/(atic-pill|atic-code|pill-gpui)( |$)|atic-gpui-target/.*/pill-gpui( |$)'
     # `-a`: sin él, pgrep y pkill se saltan sus ancestros, y desde Atic Code
     # (un agente que corre bajo la pill) la pill abierta no se ve.
     pkill -a -f "$pattern" 2>/dev/null || true

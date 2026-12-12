@@ -712,7 +712,13 @@ pub fn focus_source(track: &Track) -> bool {
     true
 }
 
-#[cfg(not(windows))]
+/// En macOS la fuente es el identificador de la app (`raw.bundle`).
+#[cfg(target_os = "macos")]
+pub fn focus_source(track: &Track) -> bool {
+    crate::platform::paste::focus_bundle(&track.source)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn focus_source(_: &Track) -> bool {
     false
 }
@@ -3454,12 +3460,12 @@ impl MediaPanel {
         cx.notify();
     }
 
-    /// El nombre de la app que suena; en Windows, un botón que lleva a su ventana (y cierra
-    /// el panel para dejarla a la vista).
+    /// El nombre de la app que suena: un botón que lleva a su ventana (y cierra el panel
+    /// para dejarla a la vista).
     fn render_source_link(&self, source: &str, muted: Hsla, cx: &mut Context<Self>) -> AnyElement {
         // Un nombre de app largo se corta: no empuja «Letra» fuera de la franja.
         let label = div().min_w_0().truncate().text_size(px(11.)).child(SharedString::from(source.to_string()));
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "macos")) {
             return label.text_color(muted).into_any_element();
         }
         let text = crate::pill_look::ink(0xf0f0ea);

@@ -285,6 +285,11 @@ fn open_code(cx: &mut App) -> Option<gpui::WindowHandle<crate::code::CodeView>> 
     if let Some(handle) = find(cx) {
         return Some(handle);
     }
+    // La pill abrió `Atic Code.app`: la conversación se retoma allá, no aquí.
+    #[cfg(target_os = "macos")]
+    if crate::platform::code_app().is_some() && !crate::platform::is_code_app() {
+        return None;
+    }
     match crate::code::open_window(cx) {
         Ok(handle) => Some(handle),
         Err(error) => {

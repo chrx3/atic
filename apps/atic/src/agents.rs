@@ -2054,7 +2054,9 @@ impl AgentsPanel {
                             .child(crate::i18n::t("pill.agentsList.receivedFolder"))
                     }),
             );
-        let tiles = files.into_iter().enumerate().map(|(index, path)| {
+        // Solo las que caben, como en «Enviado al celular»: la última quedaba cortada
+        // en la orilla. Las demás siguen en «Carpeta».
+        let tiles = files.into_iter().take(7).enumerate().map(|(index, path)| {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let inner = if crate::phone::is_image(&path) {
                 img(path.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element()
@@ -3463,10 +3465,11 @@ impl AgentsPanel {
             // usa ese ancho y «Descartar» queda al borde, donde van las acciones.
             .when(has_right, |el| el.child(right))
             .fx(("tray-item-fx", index), move |el, h| match m3 {
-                // En M3, cada aviso en su contenedor: lo que se revisa en la
-                // superficie de la lista y lo que pide decidir en el secundario.
+                // En M3, cada aviso en su contenedor: lo que se revisa (también
+                // los avisos del celular, que solo informan) en la superficie de
+                // la lista, y lo que pide decidir en el secundario.
                 Some(s) => {
-                    let (base, on) = if review {
+                    let (base, on) = if review || matches!(kind, tray::Kind::Notice | tray::Kind::Message | tray::Kind::Code) {
                         (s.surface_container_high, s.on_surface)
                     } else {
                         (s.secondary_container, s.on_secondary_container)
