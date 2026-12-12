@@ -126,6 +126,54 @@ fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<Ch
         .collect()
 }
 
+/// Lo que la pill le pide a `Atic Code.app` (otro proceso): abrir la
+/// conversación de una sesión. Va por un archivo en la carpeta de datos
+/// (`code-open.json`), que Atic Code lee cada medio segundo y borra: sirve
+/// igual con la app cerrada (la lee al arrancar) o abierta, sin sockets.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OpenRequest {
+    session: String,
+    cwd: PathBuf,
+    title: String,
+}
+
+fn request_file() -> Option<PathBuf> {
+    crate::paths::file("code-open.json")
+}
+
+/// La pill pide abrir esa sesión en Atic Code.
+pub fn request_open(session: &str, cwd: &std::path::Path, title: &str) {
+    let Some(path) = request_file() else {
+        return;
+    };
+    let request = OpenRequest { session: session.to_string(), cwd: cwd.to_path_buf(), title: title.to_string() };
+    if let Ok(bytes) = serde_json::to_vec(&request) {
+        // Escribe aparte y renombra: quien lee nunca ve el archivo a medias.
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Atic Code atiende el pedido de la pill, si hay uno y su ventana ya existe.
+pub fn take_open_request(cx: &mut App) {
+    let Some(path) = request_file().filter(|path| path.is_file()) else {
+        return;
+    };
+    let Some(handle) = handle(cx) else {
+        return;
+    };
+    let request = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<OpenRequest>(&bytes).ok());
+    let _ = std::fs::remove_file(&path);
+    if let Some(OpenRequest { session, cwd, title }) = request {
+        let _ = handle.update(cx, |view, window, cx| {
+            crate::win::bring_to_front(window);
+            view.resume_session(session, cwd, title, window, cx);
+        });
+    }
+}
+
 /// La conversación de Atic Code de esa sesión, si la hay.
 pub fn link_for<'a>(links: &'a [ChatLink], session: &str) -> Option<&'a ChatLink> {
     if session.is_empty() {

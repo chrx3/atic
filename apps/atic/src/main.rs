@@ -4557,6 +4557,9 @@ impl Pill {
                 if let Some(handle) = self.code {
                     let (session, cwd, title) = (session.clone(), cwd.clone(), title.clone());
                     let _ = handle.update(cx, |view, window, cx| view.resume_session(session, cwd, title, window, cx));
+                } else {
+                    // Atic Code es otra app (otro proceso): se lo pide por archivo.
+                    code::link::request_open(session, cwd, title);
                 }
             }
             agents::AgentsEvent::Explain => {}
@@ -8951,6 +8954,12 @@ fn main() {
             if platform::is_code_app() {
                 platform::ready_code_app();
             }
+            // Lo que la pill le pide por archivo (el «Ver» de la bandeja).
+            cx.spawn(async move |cx| loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                cx.update(code::link::take_open_request);
+            })
+            .detach();
             return;
         }
         let display = cx.primary_display();

@@ -49,7 +49,6 @@ const FOOTER_H: f32 = 26.0;
 /// El pie con Computadores: el aviso de escape va en dos renglones fijos.
 const COMPUTERS_FOOTER_H: f32 = 38.0;
 /// Filas de «En curso» antes de cortar: el notch no debe tapar media pantalla.
-const MAX_ROWS: usize = 5;
 /// Filas de «Por revisar» antes de cortar; las demás se cuentan.
 const MAX_INBOX_ROWS: usize = 4;
 const MORE_H: f32 = 22.0;
@@ -1404,7 +1403,9 @@ fn agent_apps(agent: &Agent, processes: &[(u32, u32, String)]) -> Result<HashSet
         .iter()
         .filter(|(_, _, name)| name == stem)
         .map(|(pid, _, _)| *pid)
-        .filter(|&pid| ancestors(pid, &parents).all(|(id, name)| id != own && name != "atic-desktop"))
+        // Los `claude` de Atic Code (hijos del agente de `atic-code`) no tienen
+        // terminal: se abren en su conversación, no se traen al frente.
+        .filter(|&pid| ancestors(pid, &parents).all(|(id, name)| id != own && name != "atic-desktop" && name != "atic-code"))
         .collect();
     if pids.is_empty() {
         return Err(crate::i18n::tf("pill.agentsList.notOpen", &[("name", &agent.name)]));
@@ -1724,6 +1725,8 @@ pub struct AgentsPanel {
     /// Las sesiones que viven en una conversación de Atic Code (se relee cada
     /// segundo): esas filas abren su chat en vez de buscar una terminal.
     code_links: Vec<crate::code::link::ChatLink>,
+    /// El scroll del cuerpo con «Por revisar» y «En curso».
+    list_scroll: gpui::ScrollHandle,
     colors: Colors,
 }
 
@@ -1834,6 +1837,7 @@ impl AgentsPanel {
             received_dragged: false,
             consoles: 0,
             code_links: Vec::new(),
+            list_scroll: gpui::ScrollHandle::new(),
             colors: Colors::current(),
         }
     }
@@ -1982,12 +1986,12 @@ impl AgentsPanel {
     /// en «Por revisar» no se repiten, y caben las que dejen los demás bloques
     /// dentro del alto máximo del notch.
     fn running_rows(&self) -> Vec<(usize, &Session)> {
-        let room = ((MAX_HEIGHT - self.fixed_height()) / ROW_H).floor().max(1.0) as usize;
+        // Todas: las que no caben en el alto del notch se ven con el scroll
+        // del cuerpo de las listas (`render`).
         self.sessions
             .iter()
             .enumerate()
             .filter(|(_, session)| !self.inbox.has_session(&session.id))
-            .take(MAX_ROWS.min(room))
             .collect()
     }
 
@@ -2540,11 +2544,30 @@ impl AgentsPanel {
             cx.notify();
             return true;
         }
+        let item_id = id;
+        let title = item.title.clone();
+        let agent = item.agent;
+        let session = match &item.origin {
+            tray::Origin::Session(session) => self
+                .sessions
+                .iter()
+                .find(|s| &s.id == session)
+                .map(|s| (session.clone(), std::path::PathBuf::from(&s.cwd))),
+            _ => None,
+        };
         self.focus_terminal(item.agent, cx, move |panel, result, cx| {
             match result {
                 Ok(()) => {
                     panel.inbox.accept(id);
                     cx.emit(AgentsEvent::Left);
+                }
+                // Sin terminal propia: la sesión vive en Atic Code (un Claude de
+                // consola real sí la tendría). Se abre su conversación.
+                Err(_) if session.is_some() && agent == CLAUDE => {
+                    if let Some((id, cwd)) = session {
+                        panel.inbox.accept(item_id);
+                        cx.emit(AgentsEvent::CodeResume { session: id, cwd, title });
+                    }
                 }
                 Err(error) => {
                     panel.notice = Some(error.into());
@@ -3723,15 +3746,33 @@ impl Render for AgentsPanel {
             .children(self.render_reply(cx))
             // Conversando en el notch, el chat ocupa el lugar de las listas;
             // si no, las conversaciones de Atic Code y abajo, para escribir.
+            // Las listas se desplazan (con su barra) cuando hay más de las que
+            // caben; el título, el campo, la música y el pie quedan fijos.
             .when(!self.chat_active, |el| {
-                el.child(self.header(crate::i18n::t("pill.agentsList.headerReview")))
-                    .child(pending)
-                    .child(self.header(crate::i18n::t("pill.agentsList.headerRunning")))
-                    .child(running)
+                el.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("agents-lists")
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.list_scroll)
+                                .child(self.header(crate::i18n::t("pill.agentsList.headerReview")))
+                                .child(pending)
+                                .child(self.header(crate::i18n::t("pill.agentsList.headerRunning")))
+                                .child(running),
+                        )
+                        .child(gpui_m3::Scrollbar::new("agents-lists-bar", self.list_scroll.clone()).mode(gpui_m3::ScrollbarMode::Transient)),
+                )
             })
             .child(self.chat.clone())
             .children(self.render_player(cx))
-            .child(div().flex_1())
+            .when(self.chat_active, |el| el.child(div().flex_1()))
             .child(footer)
     }
 }
