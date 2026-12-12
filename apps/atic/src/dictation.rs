@@ -674,16 +674,46 @@ impl Shortcut {
     /// Recién apretado: sus teclas abajo y ningún otro modificador. AltGr es
     /// Ctrl+Alt para Windows: sin esto, AltGr+Q (la `@` en los teclados
     /// latinos) abría también un atajo Alt+Q.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub fn down(&self) -> bool {
         exact(&self.keys, async_down)
     }
 
     /// Sigue apretado: sus teclas abajo, aunque se sume otro modificador.
     /// Para no cortar el dictado mantenido por rozar Shift.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub fn held(&self) -> bool {
         self.keys.iter().all(|&vk| async_down(vk))
+    }
+
+    /// En Windows, si el gancho cuida la tecla del atajo (`key_guard`), esa tecla no
+    /// llega a la app de adelante ni a `GetAsyncKeyState`: se lee del gancho, que ya
+    /// comprobó los modificadores exactos al apretarla.
+    #[cfg(windows)]
+    pub fn down(&self) -> bool {
+        use crate::platform::key_guard;
+        match self.main_key().filter(|&vk| key_guard::owns(vk)) {
+            Some(_) => key_guard::take_pressed() || (key_guard::main_down() && self.modifiers_exact()),
+            None => exact(&self.keys, async_down),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn held(&self) -> bool {
+        use crate::platform::key_guard;
+        match self.main_key().filter(|&vk| key_guard::owns(vk)) {
+            Some(main) => {
+                key_guard::main_down() && self.keys.iter().filter(|&&vk| vk != main).all(|&vk| async_down(vk))
+            }
+            None => self.keys.iter().all(|&vk| async_down(vk)),
+        }
+    }
+
+    /// Los modificadores del atajo abajo y los demás arriba, sin mirar la tecla principal.
+    #[cfg(windows)]
+    fn modifiers_exact(&self) -> bool {
+        let main = self.main_key();
+        exact(&self.keys, |vk| Some(vk) == main || async_down(vk))
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -879,6 +909,12 @@ impl Pill {
     /// Lee el atajo y empieza o termina el dictado; pega lo transcrito.
     pub(crate) fn update_dictation(&mut self, now: Instant, cx: &mut Context<Self>) {
         let shortcut = self.dict_watch.shortcut();
+        // La tecla del atajo no llega a la app de adelante (la «x» antes del dictado).
+        // Grabando un atajo en Ajustes, el gancho la deja pasar al editor.
+        #[cfg(windows)]
+        crate::platform::key_guard::watch(
+            shortcut.as_ref().filter(|_| !crate::hotkeys::paused()).map(|s| s.keys.as_slice()),
+        );
         // Grabando un atajo en Ajustes: las teclas son para el editor.
         let down = !crate::hotkeys::paused()
             && shortcut.as_ref().is_some_and(|s| if self.dict_key_was_down { s.held() } else { s.down() });
@@ -895,12 +931,6 @@ impl Pill {
                 self.dictation.stop();
             } else {
                 self.dictation.start(crate::paste::dictation_target());
-                // La tecla del atajo se repite mientras se mantiene: si se suelta el
-                // modificador antes, la repetición se escribiría como una «x» suelta.
-                #[cfg(windows)]
-                if let Some(vk) = shortcut.as_ref().and_then(Shortcut::main_key) {
-                    crate::platform::key_guard::guard(vk as u32);
-                }
             }
         } else if !down && self.dict_key_was_down && push_to_talk && self.dictation.recording() {
             self.dictation.stop();
