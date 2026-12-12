@@ -1259,7 +1259,7 @@ pub fn row_body(item: &Item, now: i64) -> Div {
                                 .child(SharedString::from(item.title.clone())),
                         )
                         .child(div().flex_1())
-                        .child(div().flex_none().pill_text(10., type_scale::LABEL_SMALL).text_color(hsla(FAINT)).child(SharedString::from(ago))),
+                        .child(crate::peeks::tabular(div()).flex_none().pill_text(10., type_scale::LABEL_SMALL).text_color(hsla(FAINT)).child(SharedString::from(ago))),
                 )
                 .child(
                     div()

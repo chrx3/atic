@@ -440,7 +440,7 @@ impl HomePanel {
                     .flex()
                     .items_end()
                     .pb(px(5.))
-                    .px(px(6.))
+                    .px(px(TILE_PAD_L))
                     .type_emphasized(type_scale::LABEL_MEDIUM)
                     .text_color(colors.muted)
                     .child(group_title(*group))

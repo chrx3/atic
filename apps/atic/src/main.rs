@@ -172,8 +172,10 @@ const TOOL_GAP: f32 = 2.0;
 const BIG_TILE_W: f32 = 78.0;
 const BIG_TILE_H: f32 = 60.0;
 const BIG_GAP: f32 = 4.0;
-/// Aire entre las fichas y el borde de la piel, arriba y abajo.
-const BIG_PAD: f32 = 5.0;
+/// El aire entre la piel y las fichas, el mismo en todos los lados: arriba,
+/// abajo, junto a la cara y en el borde opuesto. Concéntrico con la piel:
+/// radio de la piel (`TAB_RADIUS`) = radio de la ficha + este margen.
+const BIG_PAD: f32 = 8.0;
 /// El grosor de la franja con la tira grande abierta: dos filas y su aire.
 const BIG_BAND: f32 = BIG_PAD * 2.0 + BIG_TILE_H * 2.0 + BIG_GAP;
 const BIG_ICON: f32 = 24.0;
@@ -183,7 +185,7 @@ const BIG_LABEL_Y: f32 = 36.0;
 const BIG_LABEL_SIZE: f32 = 11.0;
 const BIG_LABEL_H: f32 = 14.0;
 /// El radio de una ficha: el de la piel menos el aire entre ella y la orilla.
-const BIG_RADIUS: f32 = TAB_RADIUS - BIG_PAD - 3.0;
+const BIG_RADIUS: f32 = TAB_RADIUS - BIG_PAD;
 const TOOL_ICON: f32 = 16.0;
 /// Lo que hay que deslizar sobre la carátula para desplegar un paso entero
 /// de Ahora suena.
@@ -486,12 +488,6 @@ const GLASS_TINT: f32 = 0.6;
 
 fn wheel_open_ms(gajos: usize) -> f32 {
     BLOB_START_MS + BLOB_STAGGER_MS * (gajos.max(1) - 1) as f32 + ICON_DELAY_MS + ICON_MS
-}
-
-/// El largo del tab con la tira abierta. Es el del paso que se está viendo,
-/// menos nunca que el del tab en reposo.
-fn strip_open_length(cols: usize, tile: f32, gap: f32) -> f32 {
-    TAB_LENGTH.max(MARK_SIZE + 12.0 + cols as f32 * (tile + gap))
 }
 
 fn wheel_angle(index: usize, gajos: usize) -> f32 {
@@ -2006,7 +2002,7 @@ impl Pill {
     /// El largo del tab con la tira abierta: el del paso que se ve o, mientras
     /// se cambia de paso, camino a él.
     fn strip_open_now(&self, now: Instant) -> f32 {
-        let target = strip_open_length(self.strip_cols(), self.strip_tile_w(), self.strip_gap());
+        let target = TAB_LENGTH.max(self.strip_block());
         match &self.page_switch {
             Some(switch) => {
                 let t = segment(switch.progress(now), PAGE_LENGTH_START, PAGE_LENGTH_SPAN);
@@ -2034,7 +2030,19 @@ impl Pill {
     /// mínimo del tab (`strip_open_length`): el bloque que se alinea a un lado
     /// del tab.
     fn strip_block(&self) -> f32 {
-        MARK_SIZE + 12.0 + self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap())
+        let tiles = self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap());
+        if self.strip_big() {
+            // Margen, fichas, margen, cara, margen (sin el hueco de más tras
+            // la última ficha).
+            return BIG_PAD * 3.0 + MARK_SIZE + tiles - BIG_GAP;
+        }
+        MARK_SIZE + 12.0 + tiles
+    }
+
+    /// El aire entre el borde del tab y la cara, y entre la cara y la primera
+    /// ficha: el margen de la tira grande o los 6 px de la compacta.
+    fn strip_pad(&self) -> f32 {
+        if self.strip_big() { BIG_PAD } else { 6.0 }
     }
 
     /// ¿Va la tira grande? Con la opción encendida (`pill_strip_large`) y la
@@ -2155,9 +2163,9 @@ impl Pill {
     /// final si la cara está a la derecha.
     fn strip_mark_slot(&self, start: f32, length: f32) -> f32 {
         if self.face_right {
-            start + length - 6.0 - MARK_SIZE / 2.0
+            start + length - self.strip_pad() - MARK_SIZE / 2.0
         } else {
-            start + 6.0 + MARK_SIZE / 2.0
+            start + self.strip_pad() + MARK_SIZE / 2.0
         }
     }
 
@@ -3002,7 +3010,9 @@ impl Pill {
         // quedaba afuera, a la izquierda de la piel todavía angosta. Abierta del
         // todo cae en el mismo lugar.
         if self.face_right {
-            let span = self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap());
+            // Hasta donde llegan las fichas abiertas del todo (la tira grande no
+            // cuenta el hueco de más tras la última).
+            let span = self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap()) - if self.strip_big() { BIG_GAP } else { 0.0 };
             return first + span - (span - (start + width / 2.0)) * open;
         }
         first + (start + width / 2.0) * open
@@ -3024,14 +3034,15 @@ impl Pill {
                 let length = self.tab_length(now);
                 let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
                 let end = self.place_along(edge, &area, home, length) + length / 2.0;
-                return end - self.strip_block();
+                // La tira grande deja su margen antes de la primera ficha.
+                return end - self.strip_block() + if self.strip_big() { BIG_PAD } else { 0.0 };
             }
         }
         let mark = match self.fused() {
             Some(_) => self.mark_slot_along(now),
             None => self.mark_along(now),
         };
-        mark.unwrap_or_default() + MARK_SIZE / 2.0 + 6.0
+        mark.unwrap_or_default() + MARK_SIZE / 2.0 + self.strip_pad()
     }
 
     /// Dónde queda la marca a lo largo con la tira abierta del todo: al
@@ -8967,7 +8978,9 @@ mod big_strip_tests {
 
     #[test]
     fn the_band_holds_both_rows_and_the_longest_name_fits() {
-        assert_eq!(BIG_BAND, 134.0);
+        assert_eq!(BIG_BAND, 140.0);
+        // La piel y la ficha son concéntricas: 22 = 14 + 8.
+        assert_eq!(TAB_RADIUS, BIG_RADIUS + BIG_PAD);
         assert!(BIG_BAND > TAB_THICK);
         // Una ficha entra entera en su fila y el nombre y el ícono caben en ella.
         assert!(BIG_BAND >= Pill::strip_row_top(1) + BIG_TILE_H + BIG_PAD);

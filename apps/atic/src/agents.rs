@@ -54,7 +54,10 @@ const MAX_ROWS: usize = 5;
 const MAX_INBOX_ROWS: usize = 4;
 const MORE_H: f32 = 22.0;
 /// Una miniatura de «Recibido del celular».
-const RECEIVED_TILE: f32 = 56.0;
+/// Siete fichas con su hueco de 6 px llenan el ancho del panel (440) entre los
+/// 16 px de cada lado: 7 × 53 + 6 × 6 = 407. Con 56 se pasaban 20 px y la
+/// última quedaba cortada en la orilla.
+const RECEIVED_TILE: f32 = 53.0;
 const RECEIVED_H: f32 = HEADER_H + RECEIVED_TILE + 6.0;
 /// Lo que hay que mover el mouse con el botón apretado para que sea arrastre.
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -2072,7 +2075,7 @@ impl AgentsPanel {
                     .small_text(9.)
                     .text_color(muted)
                     .child(svg().path("icons/file.svg").size(px(16.)).text_color(muted))
-                    .child(SharedString::from(ext))
+                    .child(div().max_w_full().truncate().child(SharedString::from(ext)))
                     .into_any_element()
             };
             let clicked = path.clone();
@@ -2189,7 +2192,7 @@ impl AgentsPanel {
                     .small_text(9.)
                     .text_color(muted)
                     .child(svg().path("icons/file.svg").size(px(16.)).text_color(muted))
-                    .child(SharedString::from(ext))
+                    .child(div().max_w_full().truncate().child(SharedString::from(ext)))
                     .into_any_element()
             };
             div()
