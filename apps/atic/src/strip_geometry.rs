@@ -72,6 +72,9 @@ pub(crate) fn big_even_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<
     (0..n).map(|i| (i as f32 * (size + gap), size)).collect()
 }
 
+/// El ancho (a lo largo de la tira) de la columna de la cara con la tira grande: la cara y su aire.
+pub(crate) const FACE_COL_W: f32 = MARK_SIZE + 2.0 * BIG_PAD;
+
 /// Lo fijo de la tira: se arma una vez por cuadro con lo que sabe `Pill`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Strip {
@@ -130,8 +133,8 @@ impl Strip {
     pub(crate) fn block(&self) -> f32 {
         let tiles = self.cols() as f32 * (self.tile_w() + self.gap());
         if self.big() {
-            // Margen, fichas, margen, cara, margen (sin el hueco de más tras la última ficha).
-            return BIG_PAD * 3.0 + MARK_SIZE + tiles - BIG_GAP;
+            // Margen, columna de la cara, hueco, fichas, margen (sin el hueco de más tras la última).
+            return BIG_PAD * 2.0 + FACE_COL_W + tiles;
         }
         MARK_SIZE + 12.0 + tiles
     }
@@ -226,11 +229,26 @@ impl Strip {
     /// A lo largo, dónde queda la marca con la tira abierta del todo, en un tab de `length` que
     /// empieza en `start`: el margen del principio, o del final si la cara está a la derecha.
     pub(crate) fn mark_slot(&self, start: f32, length: f32) -> f32 {
+        // Con la tira grande la cara va centrada en su columna (`face_column`).
+        let half = if self.big() { FACE_COL_W / 2.0 } else { MARK_SIZE / 2.0 };
         if self.face_right {
-            start + length - self.pad() - MARK_SIZE / 2.0
+            start + length - self.pad() - half
         } else {
-            start + self.pad() + MARK_SIZE / 2.0
+            start + self.pad() + half
         }
+    }
+
+    /// La columna de la cara con la tira grande abierta en `open`, centrada en la cara
+    /// (`center`): de alto completo (las dos filas o columnas, con el mismo margen que las fichas)
+    /// y de ancho `FACE_COL_W`. Es el botón de la cara. `None` si la tira no es grande.
+    pub(crate) fn face_column(&self, center: (f32, f32), thick: f32, open: f32) -> Option<Rect> {
+        if !self.big() {
+            return None;
+        }
+        let across = (self.band_full() - 2.0 * BIG_PAD) * self.k(thick);
+        let along = FACE_COL_W * open.max(0.0);
+        let (w, h) = if self.vertical() { (across, along) } else { (along, across) };
+        Some(Rect::centered(center, w, h))
     }
 
     /// Donde empiezan las fichas con la cara a la derecha: al principio del tab (su bloque,
@@ -243,6 +261,10 @@ impl Strip {
     /// Donde empieza la tira con la cara a la izquierda: justo después de la marca (en
     /// `mark_along`).
     pub(crate) fn first_after_mark(&self, mark_along: f32) -> f32 {
+        if self.big() {
+            // Tras la columna de la cara, con el hueco de las fichas.
+            return mark_along + FACE_COL_W / 2.0 + BIG_GAP;
+        }
         mark_along + MARK_SIZE / 2.0 + self.pad()
     }
 
@@ -261,13 +283,10 @@ impl Strip {
         first + (start + width / 2.0) * open
     }
 
-    /// La profundidad de la marca: la de siempre, o con la tira grande arriba, a la altura de la
-    /// primera fila.
+    /// La profundidad de la marca: la de siempre, o con la tira grande, al centro del bloque de
+    /// filas (o columnas): centrada en su columna.
     pub(crate) fn mark_depth(&self, depth: f32, thick: f32, open: f32) -> f32 {
-        match self.edge {
-            Some(edge) if self.big() && !edge.is_vertical() => lerp(depth, self.k(thick) * (BIG_PAD + BIG_TILE_H / 2.0), open),
-            _ => depth,
-        }
+        if self.big() { lerp(depth, self.k(thick) * self.band_full() / 2.0, open) } else { depth }
     }
 }
 
@@ -405,6 +424,7 @@ pub(crate) struct Shot {
     pub length: f32,
     pub thick: f32,
     pub face: (f32, f32),
+    pub face_col: Option<Rect>,
     pub first: f32,
     pub tiles: Vec<StripTile>,
 }
@@ -478,7 +498,8 @@ pub(crate) fn shoot(i: &Moment) -> Shot {
             strip.tile(&work, index, i.count, thick, u, i.open)
         })
         .collect();
-    Shot { rect, skin, along, length, thick, face, first, tiles }
+    let face_col = strip.face_column(face, thick, i.open);
+    Shot { rect, skin, along, length, thick, face, face_col, first, tiles }
 }
 
 #[cfg(test)]
@@ -662,6 +683,8 @@ mod invariants {
             for (index, tile) in shot.tiles.iter().enumerate() {
                 assert!(inside(&tile.rect(), &shot.skin, 0.0), "{name}: la ficha {index} {:?} se sale de la piel {:?}", tile.rect(), shot.skin);
             }
+            let col = shot.face_col.expect("tira grande");
+            assert!(inside(&col, &shot.skin, 0.0), "{name}: la columna de la cara {col:?} se sale de la piel {:?}", shot.skin);
             if m.open >= 1.0 {
                 for (index, tile) in shot.tiles.iter().enumerate() {
                     assert!(inside(&tile.rect(), &shot.skin, BIG_PAD), "{name}: la ficha {index} {:?} deja menos de {BIG_PAD} px a la piel {:?}", tile.rect(), shot.skin);
@@ -733,19 +756,15 @@ mod invariants {
     }
 
     #[test]
-    fn las_fichas_de_una_fila_llenan_el_ancho_entre_el_borde_y_la_cara() {
+    fn las_fichas_de_una_fila_llenan_el_ancho_entre_el_borde_y_la_columna_de_la_cara() {
         for (name, edge, fused) in SITES {
             for face_right in [false, true] {
                 let shot = shoot(&moment(edge, fused, face_right, 13, 1.0));
                 let along = |r: &Rect| if edge.is_vertical() { (r.y, r.bottom()) } else { (r.x, r.right()) };
                 let (skin_lo, skin_hi) = along(&shot.skin);
-                let face = edge.along_of(shot.face);
+                let col = along(&shot.face_col.expect("tira grande"));
                 let (low, high) = shot.tiles.iter().map(|t| along(&t.rect())).fold((f32::MAX, f32::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
-                let (want_low, want_high) = if face_right {
-                    (skin_lo + BIG_PAD, face - MARK_SIZE / 2.0 - BIG_PAD)
-                } else {
-                    (face + MARK_SIZE / 2.0 + BIG_PAD, skin_hi - BIG_PAD)
-                };
+                let (want_low, want_high) = if face_right { (skin_lo + BIG_PAD, col.0 - BIG_GAP) } else { (col.1 + BIG_GAP, skin_hi - BIG_PAD) };
                 assert!((low - want_low).abs() < 0.6, "{name} (cara derecha: {face_right}): las fichas empiezan en {low}, no en {want_low}");
                 assert!((high - want_high).abs() < 0.6, "{name} (cara derecha: {face_right}): las fichas terminan en {high}, no en {want_high}");
             }
@@ -753,14 +772,30 @@ mod invariants {
     }
 
     #[test]
-    fn arriba_la_cara_queda_al_lado_de_la_primera_fila_abierta() {
-        for fused in [false, true] {
+    fn la_cara_queda_centrada_en_su_columna_de_alto_completo() {
+        for (name, edge, fused) in SITES {
             for face_right in [false, true] {
-                let shot = shoot(&moment(Edge::Top, fused, face_right, 13, 1.0));
-                let first_row = shot.tiles[0].rect();
-                // Misma altura que el centro de la primera fila, con el margen de la piel arriba.
-                assert!((shot.face.1 - (first_row.y + first_row.h / 2.0)).abs() < 0.6, "la cara está a {} y la primera fila en {}", shot.face.1, first_row.y + first_row.h / 2.0);
-                assert!((first_row.y - (shot.skin.y.max(0.0) + if fused { 32.0 } else { 0.0 } + BIG_PAD)).abs() < 0.6);
+                let shot = shoot(&moment(edge, fused, face_right, 13, 1.0));
+                let col = shot.face_col.expect("tira grande");
+                // El centro de la cara es el de la columna.
+                assert!((shot.face.0 - col.center().0).abs() < 0.01 && (shot.face.1 - col.center().1).abs() < 0.01, "{name}: la cara {:?} no está al centro de su columna {col:?}", shot.face);
+                // El bloque de filas (o columnas): de la primera ficha a la última, a lo ancho de la franja.
+                let (mut top, mut bottom, mut left, mut right) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for t in &shot.tiles {
+                    let r = t.rect();
+                    (top, bottom, left, right) = (top.min(r.y), bottom.max(r.bottom()), left.min(r.x), right.max(r.right()));
+                }
+                if edge.is_vertical() {
+                    // En un costado la columna ocupa el ancho de las dos columnas, con cara centrada.
+                    assert!((col.x - left).abs() < 0.6 && (col.right() - right).abs() < 0.6, "{name}: la fila de la cara {col:?} no ocupa el ancho de las dos columnas ({left}..{right})");
+                    assert!((shot.face.0 - (left + right) / 2.0).abs() < 0.6, "{name}: la cara no está centrada en el ancho");
+                } else {
+                    // Arriba la columna tiene el alto de las dos filas y la cara está al centro vertical.
+                    assert!((col.y - top).abs() < 0.6 && (col.bottom() - bottom).abs() < 0.6, "{name}: la columna {col:?} no ocupa el alto de las dos filas ({top}..{bottom})");
+                    assert!((shot.face.1 - (top + bottom) / 2.0).abs() < 0.6, "{name}: la cara {} no está al centro vertical {}", shot.face.1, (top + bottom) / 2.0);
+                }
+                // Cabe en la piel con el margen de 8.
+                assert!(inside(&col, &shot.skin, BIG_PAD), "{name}: la columna {col:?} deja menos de {BIG_PAD} px a la piel {:?}", shot.skin);
             }
         }
     }

@@ -939,6 +939,8 @@ struct Pill {
     /// todo afuera cuando llegó (solo entonces abre el vistazo).
     hang_entry: Option<bool>,
     strip_hover: Vec<Anim>,
+    /// El hover de la columna de la cara con la tira grande abierta.
+    face_hover: Anim,
     strip_pulse: Option<(usize, Instant)>,
     /// Lo que anima el estilo M3 Expressive de la pill (`pill_look.rs`).
     look: pill_look::LookState,
@@ -1646,6 +1648,7 @@ impl Pill {
             strip_hover: (0..pill_tools::STRIP_MAX)
                 .map(|_| Anim::of(Tween::hover(0.0, Duration::from_millis(240), ease_island), SpringKind::Effects))
                 .collect(),
+            face_hover: Anim::of(Tween::hover(0.0, Duration::from_millis(240), ease_island), SpringKind::Effects),
             strip_pulse: None,
             look: pill_look::LookState::default(),
             layout: pill_tools::load(),
@@ -2449,6 +2452,7 @@ impl Pill {
         for track in self.strip_hover.iter_mut() {
             track.restyle(expressive, now);
         }
+        self.face_hover.restyle(expressive, now);
         self.tool_peek.restyle_motion(expressive, now);
         self.tray.restyle_motion(expressive, now);
     }
@@ -3179,11 +3183,22 @@ impl Pill {
             PillShape::Tab { edge, rect, .. } => {
                 self.skin_rect(rect).contains(p, 0.0)
                     && edge.depth_of(&self.work, p) <= self.band_reach(now)
-                    && (edge.along_of(p) - self.mark_along(now).unwrap_or_default()).abs()
+                    && ((edge.along_of(p) - self.mark_along(now).unwrap_or_default()).abs()
                         <= self.mark_look(now).0 / 2.0 + 2.0
+                        // Con la tira grande, toda su columna es la cara.
+                        || self.face_column(now).is_some_and(|column| column.contains(p, 0.0)))
             }
             PillShape::Disc { center } => distance(p, center) <= DISC_R,
         }
+    }
+
+    /// La columna de la cara con la tira grande (`Strip::face_column`): de alto completo, es el
+    /// botón de la cara.
+    fn face_column(&self, now: Instant) -> Option<Rect> {
+        let PillShape::Tab { thick, .. } = self.shape(now) else {
+            return None;
+        };
+        self.strip_form().face_column(self.mark_center(now), thick, self.strip.value(now))
     }
 
     /// Sobre la cara en la franja del tab, no en lo que cuelga de ella (el
@@ -5858,6 +5873,8 @@ impl Pill {
             self.strip_hover[index].set(strip_on, now);
             self.wheel_hover[index].set(wheel_on, now);
         }
+        let face_on = if cursor.is_some_and(|c| self.over_face(c, now)) { 1.0 } else { 0.0 };
+        self.face_hover.set(face_on, now);
 
         let grace = match self.wheel_opener {
             WheelOpener::Click => Some(WHEEL_CLICK_GRACE),
@@ -6209,6 +6226,7 @@ impl Pill {
             || media::play_shape_moving(now)
             || self.shelf_animating(now)
             || self.strip_hover.iter().any(|t| t.is_running(now))
+            || self.face_hover.is_running(now)
             || self.wheel_hover.iter().any(|t| t.is_running(now))
     }
 
@@ -6348,6 +6366,18 @@ impl Pill {
         // segmento con su fondo tonal, su capa de estado y, la elegida,
         // rellena y redonda entera (`pill_look::group_*`). Va bajo el ícono,
         // en su mismo centro.
+        // La columna de la cara, como una ficha más (mismo radio y capa de estado): es el botón de
+        // la cara, de alto completo.
+        let face_segment = match pill {
+            PillShape::Tab { thick, .. } if reveal > 0.02 && big => self.strip_form().face_column(self.mark_center(now), thick, open.max(0.0)).and_then(|rect| {
+                let hover = self.face_hover.value(now).clamp(0.0, 1.0);
+                let press = if matches!(self.press, Some(Press { target: PressTarget::Mark, .. })) { 1.0 } else { 0.0 };
+                let color = tokens.segment_color(hover, press, 0.0)?.opacity(reveal);
+                Some(pill_look::StripSegment { rect, corners: [BIG_RADIUS.min(rect.w.min(rect.h) / 2.0); 4], color })
+            }),
+            _ => None,
+        };
+        let face_shown = face_segment.is_some();
         let strip_segments: Vec<pill_look::StripSegment> = match pill {
             // La tira grande: cada ficha su propio contenedor, redondo como la
             // piel (el radio de la piel menos el aire que las separa).
@@ -6371,6 +6401,7 @@ impl Pill {
                         let color = tokens.segment_color(hover, press, chosen)?.opacity(reveal * entered);
                         Some(pill_look::StripSegment { rect, corners: [radius; 4], color })
                     })
+                    .chain(face_segment)
                     .collect()
             }
             PillShape::Tab { edge, thick, .. } if reveal > 0.02 && tokens.segment.is_some() => {
@@ -6417,6 +6448,8 @@ impl Pill {
             .as_ref()
             .and_then(|scheme| self.look.mark_paint(scheme, now))
             .filter(|_| eyes_only < 0.99)
+            // La columna de la cara ya es su contenedor (y su hover): uno solo.
+            .filter(|_| !face_shown)
             .map(|mut paint| {
                 paint.color = paint.color.opacity(1.0 - eyes_only);
                 paint

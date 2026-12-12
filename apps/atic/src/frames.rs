@@ -123,6 +123,7 @@ struct Drawing {
     skin_top_tab: Option<(Rect, f32)>,
     tiles: Vec<TileDraw>,
     face: Option<(f32, f32)>,
+    face_col: Option<Rect>,
     rows: Vec<(Rect, f32)>,
 }
 
@@ -211,6 +212,7 @@ impl Rig {
         drawing.face = Some(shot.face);
         let reveal = open.clamp(0., 1.);
         if reveal > 0.02 {
+            drawing.face_col = shot.face_col;
             for (index, (slot, tile)) in slots.iter().zip(&shot.tiles).enumerate() {
                 let alpha = reveal * fade(index);
                 let scale = (0.4 + 0.6 * open.max(0.)) * (0.8 + 0.2 * fade(index));
@@ -296,6 +298,10 @@ fn paint(view: &SceneView, window: &mut Window, cx: &mut gpui::App) {
             gray(1., 0.9 * tile.alpha),
             cx,
         );
+    }
+    if let Some(col) = &drawing.face_col {
+        let fit = col.w.min(col.h) / 2.;
+        window.paint_quad(gpui::fill(bounds(col), gray(1., 0.12)).corner_radii(Corners::all(px(BIG_RADIUS.min(fit)))));
     }
     for (row, alpha) in &drawing.rows {
         window.paint_quad(gpui::fill(bounds(row), gray(1., 0.1 * alpha)).corner_radii(Corners::all(px(12.))));
