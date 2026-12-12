@@ -55,6 +55,7 @@ mod keymap;
 mod mac_smoke;
 mod general_settings;
 mod geometry;
+mod strip_geometry;
 #[cfg(all(test, target_os = "macos"))]
 mod frames;
 mod glide;
@@ -145,6 +146,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 
+use strip_geometry::StripTile;
 use anim::{cubic_bezier, ease_back_out, ease_island, ease_smooth_out, lerp, segment, Anim, SpringKind, SpringTrack, Tween};
 use snippets::{SnippetEvent, SnippetsPanel};
 use clipboard::{ClipboardPanel, Content, PanelEvent, Picture, BAND_H, PANEL_W};
@@ -1318,61 +1320,6 @@ struct Frame {
     fake_notch: Option<Rect>,
 }
 
-/// La fila y la columna de la ficha `index` de `count` en la tira grande: dos
-/// filas lo más parejas posible, la primera con la que sobra (13 → 7 + 6), en
-/// el orden de la tira de izquierda a derecha y de arriba abajo.
-fn big_cell(index: usize, count: usize) -> (usize, usize) {
-    let first_row = count.div_ceil(2);
-    if index < first_row { (0, index) } else { (1, index - first_row) }
-}
-
-/// Dónde empieza y cuánto mide cada una de las `n` fichas de una fila de la
-/// tira grande, en un largo de `cols` celdas de `cell` con `gap` entre ellas.
-/// La fila llena el largo entero: con `cols` fichas cada una es una celda; si
-/// falta una sola celda, la última ocupa dos; si faltan más, todas se
-/// ensanchan por igual.
-fn big_row_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<(f32, f32)> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let length = cols as f32 * (cell + gap) - gap;
-    if n + 1 == cols {
-        return (0..n)
-            .map(|i| (i as f32 * (cell + gap), if i + 1 == n { 2.0 * cell + gap } else { cell }))
-            .collect();
-    }
-    let width = (length - (n as f32 - 1.0) * gap) / n as f32;
-    (0..n).map(|i| (i as f32 * (width + gap), width)).collect()
-}
-
-/// Cuánto de la franja grande se ve con una de `thick` (0..1), de `band` abierta
-/// del todo.
-fn strip_k_of(thick: f32, band: f32) -> f32 {
-    (thick.min(band) / band).clamp(0.0, 1.0)
-}
-
-/// Una ficha de la tira grande en pantalla (`Pill::strip_tile`).
-#[derive(Default)]
-struct StripTile {
-    center: (f32, f32),
-    icon: (f32, f32),
-    label: (f32, f32),
-    size: (f32, f32),
-}
-
-/// Dónde empieza y cuánto mide cada una de las `n` filas de la tira grande en un
-/// costado, en un largo de `cols` celdas de `cell` con `gap` entre ellas: se
-/// reparte todo el largo por igual (sin la regla de la ficha doble de arriba:
-/// aquí las dos columnas ya son el doble). Con `n = cols`, una celda cada una.
-fn big_even_cells(n: usize, cols: usize, cell: f32, gap: f32) -> Vec<(f32, f32)> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let length = cols as f32 * (cell + gap) - gap;
-    let size = (length - (n as f32 - 1.0) * gap) / n as f32;
-    (0..n).map(|i| (i as f32 * (size + gap), size)).collect()
-}
-
 /// El nombre de una ficha de la tira grande, centrado en `center` y recortado
 /// con elipsis a `max_w`.
 struct StripLabel {
@@ -2031,15 +1978,31 @@ impl Pill {
         1.0 - SEAT_DEPTH * amount
     }
 
+    /// Lo fijo de la tira sin contar sus fichas (`pages` en 0): para lo que no las usa.
+    /// La geometría vive en `strip_geometry.rs`.
+    fn strip_form(&self) -> strip_geometry::Strip {
+        strip_geometry::Strip {
+            large: self.strip_large,
+            edge: match self.home {
+                Home::Docked { edge, .. } => Some(edge),
+                Home::Floating { .. } => None,
+            },
+            pages: 0,
+            face_right: self.face_right,
+        }
+    }
+
+    /// `strip_form` con las fichas de la página más larga (`strip_pages`).
+    fn strip_geo(&self) -> strip_geometry::Strip {
+        strip_geometry::Strip { pages: self.strip_pages(), ..self.strip_form() }
+    }
+
     /// El largo del tab con la tira abierta: el del paso que se ve o, mientras
     /// se cambia de paso, camino a él.
     fn strip_open_now(&self, now: Instant) -> f32 {
-        let target = TAB_LENGTH.max(self.strip_block());
+        let target = self.strip_geo().open_target();
         match &self.page_switch {
-            Some(switch) => {
-                let t = segment(switch.progress(now), PAGE_LENGTH_START, PAGE_LENGTH_SPAN);
-                lerp(switch.from_length, target, ease_page(t))
-            }
+            Some(switch) => strip_geometry::switch_length(switch.from_length, target, switch.progress(now)),
             None => target,
         }
     }
@@ -2062,147 +2025,75 @@ impl Pill {
     /// mínimo del tab (`strip_open_length`): el bloque que se alinea a un lado
     /// del tab.
     fn strip_block(&self) -> f32 {
-        let tiles = self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap());
-        if self.strip_big() {
-            // Margen, fichas, margen, cara, margen (sin el hueco de más tras
-            // la última ficha).
-            return BIG_PAD * 3.0 + MARK_SIZE + tiles - BIG_GAP;
-        }
-        MARK_SIZE + 12.0 + tiles
+        self.strip_geo().block()
     }
 
     /// El aire entre el borde del tab y la cara, y entre la cara y la primera
     /// ficha: el margen de la tira grande o los 6 px de la compacta.
     fn strip_pad(&self) -> f32 {
-        if self.strip_big() { BIG_PAD } else { 6.0 }
+        self.strip_form().pad()
     }
 
     /// ¿Va la tira grande? Con la opción encendida (`pill_strip_large`) y la
     /// pill acoplada arriba o a un costado (en un costado, dos columnas); abajo,
     /// la compacta de siempre.
     fn strip_big(&self) -> bool {
-        self.strip_large && matches!(self.home, Home::Docked { edge, .. } if edge != Edge::Bottom)
+        self.strip_form().big()
     }
 
-    /// ¿La tira va de pie, en un costado?
     fn strip_vertical(&self) -> bool {
-        matches!(self.home, Home::Docked { edge, .. } if edge.is_vertical())
+        self.strip_form().vertical()
     }
 
-    /// Lo que mide una ficha a lo largo de la tira (en un costado, su alto) y
-    /// el hueco entre dos.
+    /// Lo que mide una ficha a lo largo de la tira (en un costado, su alto).
     fn strip_tile_w(&self) -> f32 {
-        match (self.strip_big(), self.strip_vertical()) {
-            (false, _) => TOOL_W,
-            (true, false) => BIG_TILE_W,
-            (true, true) => BIG_TILE_H,
-        }
+        self.strip_form().tile_w()
     }
 
     fn strip_gap(&self) -> f32 {
-        if self.strip_big() { BIG_GAP } else { TOOL_GAP }
+        self.strip_form().gap()
     }
 
-    /// El grosor de la franja con la tira grande abierta del todo: dos filas
-    /// arriba, dos columnas en un costado.
+    /// El grosor de la franja con la tira grande abierta del todo.
     fn strip_band_full(&self) -> f32 {
-        if self.strip_vertical() { BIG_SIDE_BAND } else { BIG_BAND }
+        self.strip_form().band_full()
     }
 
-    /// Cuántas fichas mide de largo la tira: las de la página más larga, o la
-    /// mitad (redondeada hacia arriba) en dos filas o dos columnas.
+    /// Cuántas fichas mide de largo la tira (`Strip::cols`).
     fn strip_cols(&self) -> usize {
-        let pages = self.strip_pages();
-        if self.strip_big() { pages.div_ceil(2) } else { pages }
+        self.strip_geo().cols()
     }
 
-    /// Dónde cae la ficha `index` de `count`: dónde empieza a lo largo (sin
-    /// ensanche), cuánto mide a lo largo y en qué fila. Arriba, la primera fila
-    /// lleva las que sobran (13 → 7 + 6) y se lee de izquierda a derecha y de
-    /// arriba abajo; en un costado van de a dos, de arriba abajo.
+    /// Dónde cae la ficha `index` de `count` (`Strip::cell`).
     fn strip_cell(&self, index: usize, count: usize) -> (f32, f32, usize) {
-        if !self.strip_big() {
-            return (index as f32 * (TOOL_W + TOOL_GAP), TOOL_W, 0);
-        }
-        if self.strip_vertical() {
-            // Las filas llenan el largo de la tira: con menos filas que la
-            // página más larga, se estiran en alto por igual.
-            let row = index / 2;
-            let rows = count.div_ceil(2);
-            let (start, height) = big_even_cells(rows, self.strip_cols().max(rows), BIG_TILE_H, BIG_GAP)[row];
-            return (start, height, row);
-        }
-        let (row, col) = big_cell(index, count);
-        let first_row = count.div_ceil(2);
-        let n = if row == 0 { first_row } else { count - first_row };
-        let (start, width) = big_row_cells(n, self.strip_cols().max(n), BIG_TILE_W, BIG_GAP)[col];
-        (start, width, row)
+        self.strip_geo().cell(index, count)
     }
 
-    /// Dónde cae la ficha a lo ancho de la franja (desde el borde hacia
-    /// adentro), abierta del todo: dónde empieza y cuánto mide. Arriba, la
-    /// fila; en un costado, la columna o, si sobra una sola al final, las dos.
+    /// Dónde cae la ficha a lo ancho de la franja (`Strip::cross`).
     fn strip_cross(&self, index: usize, count: usize) -> (f32, f32) {
-        let Home::Docked { edge, .. } = self.home else {
-            return (0.0, 0.0);
-        };
-        if !edge.is_vertical() {
-            return (Self::strip_row_top(self.strip_cell(index, count).2), BIG_TILE_H);
-        }
-        if index + 1 == count && count % 2 == 1 {
-            return (BIG_PAD, BIG_TILE_W * 2.0 + BIG_GAP);
-        }
-        // Se lee de izquierda a derecha: en el borde derecho la primera
-        // columna es la de adentro.
-        let col = if edge == Edge::Right { 1 - index % 2 } else { index % 2 };
-        (BIG_PAD + col as f32 * (BIG_TILE_W + BIG_GAP), BIG_TILE_W)
+        self.strip_geo().cross(index, count)
     }
 
-    /// Cuánto crece la franja con la tira grande abierta (de 0 a lo que le
-    /// falta a `TAB_THICK` para dos filas o columnas). Con un panel abriéndose
-    /// desde la tira se queda en lo que tenía: el contorno solo crece (regla 6).
+    /// Cuánto crece la franja con la tira grande abierta (`Strip::extra`). Con un
+    /// panel abriéndose desde la tira se queda en lo que tenía: el contorno solo
+    /// crece (regla 6).
     fn strip_extra(&self, now: Instant) -> f32 {
-        if !self.strip_big() {
-            return 0.0;
-        }
-        let grown = (self.strip_band_full() - TAB_THICK) * self.strip.value(now).clamp(0.0, 1.0);
-        if self.panel_open { grown.max(self.notch_from_extra) } else { grown }
+        self.strip_form().extra(self.strip.value(now), self.panel_open, self.notch_from_extra)
     }
 
-    /// Cuánto de la franja grande se ve (0..1) con la franja de `thick` de
-    /// grosor: las fichas se reparten en lo que hay, así la piel las contiene
-    /// mientras crece (fundida, abriéndose, con menos franja que abierta).
+    /// Cuánto de la franja grande se ve (0..1) con la franja de `thick` de grosor.
     fn strip_k(&self, thick: f32) -> f32 {
-        strip_k_of(thick, self.strip_band_full())
+        self.strip_form().k(thick)
     }
 
     /// Lo alto de la ficha de la fila `row`, abierta del todo.
     fn strip_row_top(row: usize) -> f32 {
-        BIG_PAD + row as f32 * (BIG_TILE_H + BIG_GAP)
+        strip_geometry::Strip::row_top(row)
     }
 
-    /// La ficha `index` de `count` de la tira grande a lo largo en `u` (su
-    /// centro, ya con la apertura) y con la franja de `thick`: su centro en
-    /// pantalla, su tamaño y dónde van el ícono y el nombre. Todo se reparte
-    /// en el grosor que hay (`strip_k`), así la piel contiene siempre las
-    /// fichas.
+    /// La ficha `index` de `count` de la tira grande (`Strip::tile`).
     fn strip_tile(&self, index: usize, count: usize, thick: f32, u: f32, open: f32) -> StripTile {
-        let Home::Docked { edge, .. } = self.home else {
-            return StripTile::default();
-        };
-        let k = self.strip_k(thick);
-        let (start, width, _) = self.strip_cell(index, count);
-        let _ = start;
-        let (cross, cross_w) = self.strip_cross(index, count);
-        let center = edge.point(&self.work, u, k * (cross + cross_w / 2.0));
-        let (along_ext, cross_ext) = (width * open.max(0.0), cross_w * k);
-        StripTile {
-            center,
-            // Dentro de la ficha, de arriba abajo en pantalla: ícono, nombre.
-            icon: (center.0, center.1 - (BIG_TILE_H / 2.0 - BIG_ICON_Y) * k),
-            label: (center.0, center.1 + (BIG_LABEL_Y + BIG_LABEL_H / 2.0 - BIG_TILE_H / 2.0) * k),
-            size: if edge.is_vertical() { (cross_ext, along_ext) } else { (along_ext, cross_ext) },
-        }
+        self.strip_geo().tile(&self.work, index, count, thick, u, open)
     }
 
     /// El centro del ícono de la ficha `slot` de la tira que se ve; sin la
@@ -2252,20 +2143,15 @@ impl Pill {
     }
 
     /// A lo largo, dónde queda la marca con la tira abierta del todo, en un
-    /// tab de `length` que empieza en `start`: seis px del principio, o del
-    /// final si la cara está a la derecha.
+    /// tab de `length` que empieza en `start` (`Strip::mark_slot`).
     fn strip_mark_slot(&self, start: f32, length: f32) -> f32 {
-        if self.face_right {
-            start + length - self.strip_pad() - MARK_SIZE / 2.0
-        } else {
-            start + self.strip_pad() + MARK_SIZE / 2.0
-        }
+        self.strip_form().mark_slot(start, length)
     }
 
     fn tab_length(&self, now: Instant) -> f32 {
         let (rest, _) = self.rest_dims(now);
         let open = self.strip_open_now(now);
-        lerp(rest, open, self.strip.value(now)).max(self.rest_length(now))
+        strip_geometry::tab_length(rest, open, self.strip.value(now), self.rest_length(now))
     }
 
     /// El largo del tab cerrado: el elegido, o lo que pida lo que muestra.
@@ -2712,13 +2598,7 @@ impl Pill {
     /// Dónde queda a lo largo un tab de `length` acoplado en `along`: dentro
     /// de `area` y, arriba sin fundir, sin pisar el tramo del notch.
     fn place_along(&self, edge: Edge, area: &Rect, along: f32, length: f32) -> f32 {
-        let along = geometry::clamp_along(edge, area, along, length);
-        // Fundida, crece pareja hacia los dos lados, con la cámara al centro.
-        if self.fused().is_some() {
-            return along;
-        }
-        let along = geometry::clear_of_notch(edge, along, length, self.notch.as_ref());
-        geometry::clamp_along(edge, area, along, length)
+        strip_geometry::place_along(edge, area, along, length, self.fused().is_some(), self.notch.as_ref())
     }
 
     /// El notch de la cámara, si la pill está fundida con él: acoplada
@@ -2881,16 +2761,14 @@ impl Pill {
                         + tool_h;
                     // El aplastón de acoplado achica la franja; con el vistazo
                     // abierto vuelve a su grosor.
-                    let mut band = lerp(self.rest_band(now) * self.seat_scale(now), TAB_THICK, peek);
                     // Fundida con el notch, en reposo la franja va a su lado
                     // (las alas): bajo él queda solo lo que el tab es más alto
                     // que el notch. Con algo abierto, la franja entera baja.
-                    if let Some(notch) = self.fused() {
-                        let below = (Self::fused_band(&notch) - notch.h).max(0.0) * self.seat_scale(now);
-                        band = lerp(band, below, self.fused_rest(now));
-                    }
-                    // La tira grande abierta: la franja de dos filas.
-                    band += self.strip_extra(now);
+                    let fused = self.fused().map(|notch| {
+                        ((Self::fused_band(&notch) - notch.h).max(0.0) * self.seat_scale(now), self.fused_rest(now))
+                    });
+                    // La tira grande abierta: la franja de dos filas (`strip_extra`).
+                    let band = strip_geometry::horizontal_band(self.rest_band(now) * self.seat_scale(now), peek, fused, self.strip_extra(now));
                     (widen(base), band + stack, None)
                 };
                 // M3 Expressive, abierto desde una ficha: el panel nace de ella.
@@ -3020,42 +2898,33 @@ impl Pill {
                     Home::Floating { .. } => (edge.along_of((rect.x, rect.y)), self.tab_length(now)),
                 };
                 // En reposo, donde le toca en el orden elegido del notch cerrado.
-                let along = self
-                    .rest_places(now)
-                    .and_then(|places| places.center_of(tab_size::RestItem::Face))
-                    .unwrap_or(along);
-                let along = lerp(along, self.strip_mark_slot(start, length), open);
-                let depth = thick.min(self.band_reach(now)) / 2.0;
-                // La tira grande: la cara a la altura de la primera fila.
-                let depth = if self.strip_big() && !edge.is_vertical() {
-                    lerp(depth, self.strip_k(thick) * (BIG_PAD + BIG_TILE_H / 2.0), open)
-                } else {
-                    depth
-                };
-                let resting = edge.point(&self.work, along, depth);
-                // Con el notch abierto va a la izquierda de la franja de
-                // arriba del panel (el hueco `MARK_GAP` de los buscadores), en
-                // cualquier borde: el panel va de pie. Arriba esa franja es la
-                // del tab y la marca solo se corre a lo largo.
-                let morph = self.notch_morph().clamp(0.0, 1.0);
-                // Si la cara descansa a la derecha, el hueco está arriba a la
-                // derecha del panel.
-                let band_x = if self.face_right { rect.right() - MARK_GAP / 2.0 } else { rect.x + MARK_GAP / 2.0 };
-                let band = (band_x, rect.y + rect.h.min(TAB_THICK) / 2.0);
-                let mark = (lerp(resting.0, band.0, morph), lerp(resting.1, band.1, morph));
+                let rest_along = self.rest_places(now).and_then(|places| places.center_of(tab_size::RestItem::Face));
                 // Fundida y en reposo, en su ala junto a la cámara.
-                match self.fused() {
-                    Some(notch) => {
-                        let normal = self
-                            .rest_places(now)
-                            .and_then(|places| places.at(tab_size::RestItem::Face))
-                            .unwrap_or_else(|| geometry::right_wing(&notch, Self::fused_band(&notch), MARK_SIZE));
-                        let wing = (lerp(normal.0, self.quiet_eyes_x(&notch, now), self.quiet_bare(now)), normal.1);
-                        let rest = self.fused_rest(now);
-                        (lerp(mark.0, wing.0, rest), lerp(mark.1, wing.1, rest))
-                    }
-                    None => mark,
-                }
+                let fused = self.fused().map(|notch| {
+                    let normal = self
+                        .rest_places(now)
+                        .and_then(|places| places.at(tab_size::RestItem::Face))
+                        .unwrap_or_else(|| geometry::right_wing(&notch, Self::fused_band(&notch), MARK_SIZE));
+                    ((lerp(normal.0, self.quiet_eyes_x(&notch, now), self.quiet_bare(now)), normal.1), self.fused_rest(now))
+                });
+                // Con el notch abierto va a la izquierda de la franja de arriba del panel (el
+                // hueco `MARK_GAP` de los buscadores), en cualquier borde: el panel va de pie.
+                // Arriba esa franja es la del tab y la marca solo se corre a lo largo.
+                strip_geometry::mark_point(&strip_geometry::MarkIn {
+                    strip: self.strip_form(),
+                    edge,
+                    work: self.work,
+                    rect,
+                    along,
+                    thick,
+                    start,
+                    length,
+                    rest_along,
+                    open,
+                    band_reach: self.band_reach(now),
+                    morph: self.notch_morph(),
+                    fused,
+                })
             }
             PillShape::Disc { center } => center,
         }
@@ -3101,18 +2970,9 @@ impl Pill {
             let (start, width, _) = self.strip_cell(index, layout.len().max(index + 1));
             (start, width)
         });
-        // Con la cara a la derecha, la tira crece desde ella hacia la izquierda
-        // (espejo de lo de siempre): así sigue dentro de la piel mientras el tab
-        // se abre. Anclada al principio del bloque abierto del todo, al abrir
-        // quedaba afuera, a la izquierda de la piel todavía angosta. Abierta del
-        // todo cae en el mismo lugar.
-        if self.face_right {
-            // Hasta donde llegan las fichas abiertas del todo (la tira grande no
-            // cuenta el hueco de más tras la última).
-            let span = self.strip_cols() as f32 * (self.strip_tile_w() + self.strip_gap()) - if self.strip_big() { BIG_GAP } else { 0.0 };
-            return first + span - (span - (start + width / 2.0)) * open;
-        }
-        first + (start + width / 2.0) * open
+        // Con la cara a la derecha la tira crece desde ella hacia la izquierda (`Strip::tool_along`).
+        let strip = if self.face_right { self.strip_geo() } else { self.strip_form() };
+        strip.tool_along(first, start, width, open)
     }
 
     /// Donde empieza la tira: justo después de la marca.
@@ -3132,21 +2992,21 @@ impl Pill {
                 let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
                 let end = self.place_along(edge, &area, home, length) + length / 2.0;
                 // La tira grande deja su margen antes de la primera ficha.
-                return end - self.strip_block() + if self.strip_big() { BIG_PAD } else { 0.0 };
+                return self.strip_geo().first_from_end(end);
             }
         }
         let mark = match self.fused() {
             Some(_) => self.mark_slot_along(now),
             None => self.mark_along(now),
         };
-        mark.unwrap_or_default() + MARK_SIZE / 2.0 + self.strip_pad()
+        self.strip_form().first_after_mark(mark.unwrap_or_default())
     }
 
     /// Dónde queda la marca a lo largo con la tira abierta del todo: al
     /// principio de la tira (o, con el notch abierto, en la franja del panel).
     /// Es `mark_center` sin el reposo (su lugar del notch cerrado y el ala).
     fn mark_slot_along(&self, now: Instant) -> Option<f32> {
-        let PillShape::Tab { edge, rect, thick, .. } = self.shape(now) else {
+        let PillShape::Tab { edge, rect, along, thick, .. } = self.shape(now) else {
             return None;
         };
         let Home::Docked { along: home, .. } = self.home else {
@@ -3155,11 +3015,21 @@ impl Pill {
         let length = self.tab_length(now);
         let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
         let start = self.place_along(edge, &area, home, length) - length / 2.0;
-        let slot = edge.point(&self.work, self.strip_mark_slot(start, length), thick.min(self.band_reach(now)) / 2.0);
-        let morph = self.notch_morph().clamp(0.0, 1.0);
-        let band_x = if self.face_right { rect.right() - MARK_GAP / 2.0 } else { rect.x + MARK_GAP / 2.0 };
-        let band = (band_x, rect.y + rect.h.min(TAB_THICK) / 2.0);
-        Some(edge.along_of((lerp(slot.0, band.0, morph), lerp(slot.1, band.1, morph))))
+        Some(strip_geometry::mark_slot_along(&strip_geometry::MarkIn {
+            strip: self.strip_form(),
+            edge,
+            work: self.work,
+            rect,
+            along,
+            thick,
+            start,
+            length,
+            rest_along: None,
+            open: 0.0,
+            band_reach: self.band_reach(now),
+            morph: self.notch_morph(),
+            fused: None,
+        }))
     }
 
     /// Hacia dónde va el ancho de la ficha `index` del grupo (Expressive): 1
@@ -6405,14 +6275,7 @@ impl Pill {
         // Cambio de paso: cuánto salió cada ficha vieja (0..1) y cuánto entró
         // cada nueva, con el lado hacia el que se corren.
         let switch = self.page_switch.as_ref().map(|switch| (switch.progress(now), switch.dir));
-        let page_in = |index: usize, count: usize| -> f32 {
-            let Some((p, _)) = switch else {
-                return 1.0;
-            };
-            let room = (1.0 - PAGE_IN_START - PAGE_IN_SPAN) / count.saturating_sub(1).max(1) as f32;
-            let start = PAGE_IN_START + index as f32 * PAGE_IN_STAGGER.min(room);
-            ease_page(segment(p, start, PAGE_IN_SPAN))
-        };
+        let page_in = |index: usize, count: usize| strip_geometry::page_in(switch.map(|(p, _)| p), index, count);
         let slide = switch.map_or(0.0, |(_, dir)| dir * PAGE_SLIDE);
 
         let media_art = self.media.track().and_then(|t| t.art);
@@ -6506,7 +6369,7 @@ impl Pill {
                         let chosen = self.look.chosen_of(index, now);
                         let along = self.strip_tool_along_in(&strip_layout, strip_first, index, now) + slide * (1.0 - entered);
                         let tile = self.strip_tile(index, count, thick, along, open);
-                        let rect = Rect::centered(tile.center, tile.size.0, tile.size.1);
+                        let rect = tile.rect();
                         let fit = rect.w.min(rect.h) / 2.0;
                         let radius = (lerp(lerp(BIG_RADIUS, 10.0, press), 18.0, chosen)).min(fit);
                         let color = tokens.segment_color(hover, press, chosen)?.opacity(reveal * entered);
@@ -6565,7 +6428,7 @@ impl Pill {
         let mark_ink = mark_container.as_ref().map_or(tokens.face, |paint| paint.ink);
         // Las del paso que se deja salen hacia atrás, en sus mismos lugares.
         if let (Some(switch), PillShape::Tab { edge, thick, .. }) = (&self.page_switch, pill) {
-            let gone = ease_page(segment(switch.progress(now), 0.0, PAGE_OUT_END));
+            let gone = strip_geometry::page_out(switch.progress(now));
             if gone < 1.0 && reveal > 0.02 {
                 for (index, slot) in switch.from.iter().enumerate() {
                     strip_tools.push(IconDraw {
@@ -9030,110 +8893,4 @@ fn main() {
             meetings::show(cx);
         }
     });
-}
-
-#[cfg(test)]
-mod big_strip_tests {
-    use super::*;
-
-    #[test]
-    fn rows_are_as_even_as_possible_and_keep_the_order() {
-        let cells: Vec<(usize, usize)> = (0..13).map(|index| big_cell(index, 13)).collect();
-        assert_eq!(cells.iter().filter(|(row, _)| *row == 0).count(), 7);
-        assert_eq!(cells.iter().filter(|(row, _)| *row == 1).count(), 6);
-        assert_eq!(cells[0], (0, 0));
-        assert_eq!(cells[6], (0, 6));
-        assert_eq!(cells[7], (1, 0));
-        assert_eq!(cells[12], (1, 5));
-        // Par: mitad y mitad; una sola ficha: una fila.
-        assert_eq!((big_cell(3, 6), big_cell(2, 6)), ((1, 0), (0, 2)));
-        assert_eq!(big_cell(0, 1), (0, 0));
-    }
-
-    fn cells(n: usize, cols: usize) -> Vec<(f32, f32)> {
-        big_row_cells(n, cols, BIG_TILE_W, BIG_GAP)
-    }
-
-    /// Cada fila termina justo donde termina el largo de la tira.
-    fn assert_fills(row: &[(f32, f32)], cols: usize) {
-        let length = cols as f32 * (BIG_TILE_W + BIG_GAP) - BIG_GAP;
-        let (start, width) = row[row.len() - 1];
-        assert!((start + width - length).abs() < 0.01, "{start} + {width} != {length}");
-        assert_eq!(row[0].0, 0.0);
-        for pair in row.windows(2) {
-            assert!((pair[1].0 - (pair[0].0 + pair[0].1 + BIG_GAP)).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn a_full_row_keeps_one_cell_per_tile() {
-        // 12 → 6 + 6 en 6 columnas: nada cambia.
-        let row = cells(6, 6);
-        assert!(row.iter().all(|&(_, width)| width == BIG_TILE_W));
-        assert_eq!(row[2].0, 2.0 * (BIG_TILE_W + BIG_GAP));
-        assert_fills(&row, 6);
-    }
-
-    #[test]
-    fn with_one_cell_missing_the_last_tile_takes_two() {
-        // 13 → 7 + 6 en 7 columnas: la segunda fila termina con «Más» doble.
-        assert_eq!(cells(7, 7).iter().filter(|(_, w)| *w != BIG_TILE_W).count(), 0);
-        let row = cells(6, 7);
-        assert!(row[..5].iter().all(|&(_, width)| width == BIG_TILE_W));
-        assert_eq!(row[5].1, 2.0 * BIG_TILE_W + BIG_GAP);
-        assert_fills(&row, 7);
-    }
-
-    #[test]
-    fn a_short_page_spreads_its_tiles_over_the_whole_length() {
-        // 6 en un largo de 7 columnas (3 + 3): cada ficha ~7/3 de celda.
-        let row = cells(3, 7);
-        let width = row[0].1;
-        assert!(row.iter().all(|&(_, w)| (w - width).abs() < 0.01));
-        assert!((width / (BIG_TILE_W + BIG_GAP) - 7.0 / 3.0).abs() < 0.05, "{width}");
-        assert_fills(&row, 7);
-        // Una sola ficha llena todo.
-        assert_fills(&cells(1, 7), 7);
-        assert!(cells(0, 7).is_empty());
-    }
-
-    #[test]
-    fn side_rows_share_the_whole_length_evenly() {
-        // Una página llena: una celda por fila.
-        let full = big_even_cells(7, 7, BIG_TILE_H, BIG_GAP);
-        assert!(full.iter().all(|&(_, h)| (h - BIG_TILE_H).abs() < 0.01));
-        // 3 filas (6 fichas) en un largo de 7: cada una ~7/3 de celda de alto.
-        let rows = big_even_cells(3, 7, BIG_TILE_H, BIG_GAP);
-        let length = 7.0 * (BIG_TILE_H + BIG_GAP) - BIG_GAP;
-        assert!(rows.iter().all(|&(_, h)| (h - rows[0].1).abs() < 0.01));
-        assert!(((rows[0].1 + BIG_GAP) / (BIG_TILE_H + BIG_GAP) - 7.0 / 3.0).abs() < 0.01, "{}", rows[0].1);
-        let (start, height) = rows[2];
-        assert!((start + height - length).abs() < 0.01);
-        assert_eq!(rows[0].0, 0.0);
-        for pair in rows.windows(2) {
-            assert!((pair[1].0 - (pair[0].0 + pair[0].1 + BIG_GAP)).abs() < 0.01);
-        }
-        assert!(big_even_cells(0, 7, BIG_TILE_H, BIG_GAP).is_empty());
-    }
-
-    #[test]
-    fn the_band_holds_both_rows_and_the_longest_name_fits() {
-        assert_eq!(BIG_BAND, 140.0);
-        // La piel y la ficha son concéntricas: 22 = 14 + 8.
-        assert_eq!(TAB_RADIUS, BIG_RADIUS + BIG_PAD);
-        assert!(BIG_BAND > TAB_THICK);
-        // Una ficha entra entera en su fila y el nombre y el ícono caben en ella.
-        assert!(BIG_BAND >= Pill::strip_row_top(1) + BIG_TILE_H + BIG_PAD);
-        assert!(BIG_LABEL_Y + BIG_LABEL_H <= BIG_TILE_H);
-        // «Portapapeles» a 11 px medium mide 70,9 px (CoreText); la ficha le
-        // deja 74.
-        assert!(BIG_TILE_W - 4.0 > 70.9);
-        // La piel nunca queda más alta que la franja: las fichas se reparten en
-        // lo que hay.
-        assert_eq!(strip_k_of(40.0, BIG_BAND), 40.0 / BIG_BAND);
-        assert_eq!(strip_k_of(500.0, BIG_BAND), 1.0);
-        // En un costado: dos columnas de 78 con su margen.
-        assert_eq!(BIG_SIDE_BAND, 176.0);
-        assert_eq!(strip_k_of(40.0, BIG_SIDE_BAND), 40.0 / BIG_SIDE_BAND);
-    }
 }

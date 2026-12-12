@@ -272,6 +272,7 @@ windows = { version = "0.61", features = [
 # Las tiras de cuadros (`src/frames.rs`): Metal sin ventana (`HeadlessAppContext`).
 gpui = { version = "0.3.0", features = ["test-support"] }
 gpui_platform = { version = "0.3.0", features = ["test-support"] }
+gpui_platform_apple = "0.3.0"
 
 [profile.dev]
 opt-level = 0

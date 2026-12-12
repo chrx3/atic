@@ -6593,6 +6593,7 @@ dependencies = [
  "gpui",
  "gpui-m3",
  "gpui_platform",
+ "gpui_platform_apple",
  "hound",
  "ignore",
  "image",
