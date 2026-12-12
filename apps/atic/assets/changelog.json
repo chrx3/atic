@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.8.0",
+      "date": "2026-12-12",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Haz clic en la cara para abrir el inicio, con todas tus herramientas, sus atajos y un buscador",
+          "en": "Click the face to open Home, with all your tools, their shortcuts and a search box"
+        },
+        {
+          "kind": "new",
+          "es": "La tira de herramientas viene más grande, en dos filas y con el nombre de cada una; puedes volver a la compacta en Ajustes → Pill",
+          "en": "The tool strip is bigger, in two rows with each tool's name; switch back to the compact one in Settings → Pill"
+        },
+        {
+          "kind": "new",
+          "es": "En Mac, Atic Code se abre como su propia app, con su ícono en el Dock",
+          "en": "On Mac, Atic Code opens as its own app, with its own Dock icon"
+        },
+        {
+          "kind": "improved",
+          "es": "Animaciones más fluidas y menos consumo de batería con Atic Code abierto",
+          "en": "Smoother animations and less battery use with Atic Code open"
+        },
+        {
+          "kind": "improved",
+          "es": "La cara se queda en su lado al abrir la tira, y los Ajustes ahora están dentro del inicio",
+          "en": "The face stays on its side when the strip opens, and Settings now live inside Home"
+        },
+        {
+          "kind": "fixed",
+          "es": "Las tablas anchas de Atic Code se desplazan de lado, la lista de Agentes tiene scroll y «Ver» abre la conversación",
+          "en": "Wide tables in Atic Code scroll sideways, the Agents list scrolls and «View» opens the conversation"
+        }
+      ]
+    },
+    {
       "version": "0.7.16",
       "date": "2026-12-11",
       "items": [
