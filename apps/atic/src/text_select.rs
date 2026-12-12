@@ -2136,12 +2136,9 @@ pub fn copy<V: TextHost>(view: &mut V, all: bool, cx: &mut Context<V>) -> bool {
         return false;
     };
     println!("texto: {} caracteres copiados", text.chars().count());
-    // Una tabla va también como HTML (en macOS): una planilla la toma de las
-    // tabulaciones y un documento o un correo, de la tabla.
-    #[cfg(target_os = "macos")]
+    // Una tabla va también como HTML: una planilla la toma de las tabulaciones
+    // y un documento o un correo, de la tabla.
     let written = layer.table_to_copy(all).is_some_and(|html| crate::clip_image::write_text_and_html(&text, &html).is_ok());
-    #[cfg(not(target_os = "macos"))]
-    let written = false;
     if !written {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
