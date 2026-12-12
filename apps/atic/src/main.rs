@@ -2995,11 +2995,7 @@ impl Pill {
                 return self.strip_geo().first_from_end(end);
             }
         }
-        let mark = match self.fused() {
-            Some(_) => self.mark_slot_along(now),
-            None => self.mark_along(now),
-        };
-        self.strip_form().first_after_mark(mark.unwrap_or_default())
+        self.strip_form().first_after_mark(self.mark_slot_along(now).unwrap_or_default())
     }
 
     /// Dónde queda la marca a lo largo con la tira abierta del todo: al

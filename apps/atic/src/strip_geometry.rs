@@ -469,8 +469,7 @@ pub(crate) fn shoot(i: &Moment) -> Shot {
     let first = if strip.face_right {
         strip.first_from_end(start + length)
     } else {
-        let mark_along = if i.notch.is_some() { mark_slot_along(&mark) } else { edge.along_of(face) };
-        strip.first_after_mark(mark_along)
+        strip.first_after_mark(mark_slot_along(&mark))
     };
     let tiles = (0..i.count)
         .map(|index| {
@@ -650,13 +649,12 @@ mod invariants {
     }
 
     /// Fichas dentro de la piel durante toda la apertura y, abierta del todo, con el margen entero.
-    fn check_tiles_inside(only_known_bad: bool) {
+    /// La tira parte del lugar final de la marca en el tab de este cuadro (`Pill::strip_first`),
+    /// no de la cara mientras viaja: así las fichas crecen desde su sitio dentro de la piel.
+    #[test]
+    fn toda_ficha_visible_queda_dentro_de_la_piel() {
         for (name, m) in cases() {
-            // Con la cara a la izquierda y sin notch las últimas fichas se salen de la piel al abrirse:
-            // `strip_first` parte de la cara mientras viaja, y la piel crece pareja (bug real, ver
-            // `las_ultimas_fichas_no_se_salen_de_la_piel_al_abrirse`).
-            let known_bad = !m.strip.face_right && m.notch.is_none();
-            if m.open < 0.1 || known_bad != only_known_bad {
+            if m.open < 0.1 {
                 continue;
             }
             let shot = shoot(&m);
@@ -673,19 +671,19 @@ mod invariants {
     }
 
     #[test]
-    fn toda_ficha_visible_queda_dentro_de_la_piel() {
-        check_tiles_inside(false);
-    }
-
-    /// BUG REAL contra `main.rs` tal como está: con la cara a la izquierda y sin notch (arriba suelta
-    /// y en los dos costados) las últimas fichas de cada fila quedan hasta ~10 px fuera de la piel
-    /// con la tira entre 20 % y 95 % abierta (con la cara en reposo al centro del tab, sin orden elegido
-    /// en el notch cerrado: `rest_places` en `None`). Se arregla en `Pill::strip_first` (hoy parte de la
-    /// marca mientras viaja); este test es la prueba y se enciende con `-- --ignored`.
-    #[test]
-    #[ignore = "bug real: las últimas fichas se salen de la piel mientras la tira se abre con la cara a la izquierda"]
     fn las_ultimas_fichas_no_se_salen_de_la_piel_al_abrirse() {
-        check_tiles_inside(true);
+        // Todas las aperturas, desde el primer cuadro visible, en los cuatro sitios y con la cara a cada lado.
+        // Con el rebote del resorte la apertura pasa de 1 (hasta ~1,05).
+        let overshoot = SITES.iter().flat_map(|&(name, edge, fused)| [false, true].map(move |face_right| (name, moment(edge, fused, face_right, 13, 1.05))));
+        for (name, m) in cases().into_iter().chain(overshoot.map(|(name, m)| (format!("{name} con rebote"), m))) {
+            if m.open <= 0.0 {
+                continue;
+            }
+            let shot = shoot(&m);
+            for (index, tile) in shot.tiles.iter().enumerate() {
+                assert!(inside(&tile.rect(), &shot.skin, 0.0), "{name}: la ficha {index} {:?} se sale de la piel {:?}", tile.rect(), shot.skin);
+            }
+        }
     }
 
     #[test]
