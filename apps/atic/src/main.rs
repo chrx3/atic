@@ -2838,6 +2838,15 @@ impl Pill {
         // Las del paso que se deja pueden ser más que las de ahora: van a su
         // lugar de siempre.
         let (start, width) = layout.get(index).copied().unwrap_or((index as f32 * (TOOL_W + TOOL_GAP), TOOL_W));
+        // Con la cara a la derecha, la tira crece desde ella hacia la izquierda
+        // (espejo de lo de siempre): así sigue dentro de la piel mientras el tab
+        // se abre. Anclada al principio del bloque abierto del todo, al abrir
+        // quedaba afuera, a la izquierda de la piel todavía angosta. Abierta del
+        // todo cae en el mismo lugar.
+        if self.face_right {
+            let span = self.strip_pages() as f32 * (TOOL_W + TOOL_GAP);
+            return first + span - (span - (start + width / 2.0)) * open;
+        }
         first + (start + width / 2.0) * open
     }
 
