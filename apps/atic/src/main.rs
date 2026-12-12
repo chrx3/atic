@@ -8355,6 +8355,10 @@ fn main() {
     if let Some(mode) = selftest::requested() {
         selftest::run(&mode);
     }
+    // La pill de `scripts/pill-hot-mac.sh`: se relanza responsable de sí misma
+    // para tener sus propios permisos (`platform/macos/hot_reload.rs`).
+    #[cfg(target_os = "macos")]
+    platform::hot_reload::relaunch_disclaimed();
     // Vive hasta que `main` termina: soltarlo antes pierde las últimas líneas.
     let _log_guard = init_log();
     // `CODE_ALONE=1` abre solo la ventana de Atic Code: no pelea atajos ni

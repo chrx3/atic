@@ -44,6 +44,7 @@ pub mod window_glass;
 pub mod popup_menu;
 pub mod segmented;
 pub mod window_list;
+pub mod hot_reload;
 
 /// Un cuadro de video (`CVPixelBuffer` de `core-video`, como lo entrega `atic-capture`)
 /// para `gpui::surface`, que en GPUI 0.3 recibe el de objc2. Es el mismo objeto: solo
