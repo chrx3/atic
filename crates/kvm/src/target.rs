@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::keys;
 use crate::layout::{Screens, Side};
-use crate::proto::{Button, Msg, Os};
+use crate::proto::{Blocked, Button, Msg, Os};
 
 /// Con `ATIC_KVM_TRACE=1` se anota cada movimiento cerca del borde de arriba (ver `Target::handle`).
 fn trace_top() -> bool {
@@ -16,6 +16,8 @@ fn trace_top() -> bool {
 
 /// Cada cuánto se vuelven a leer las pantallas mientras el cursor está aquí.
 const SCREENS_EVERY: Duration = Duration::from_secs(1);
+/// Cada cuánto se mira si el sistema deja inyectar (`sys::input_blocked`) mientras llega algo.
+const BLOCKED_EVERY: Duration = Duration::from_millis(300);
 
 pub struct Target {
     screens: Screens,
@@ -38,6 +40,13 @@ pub struct Target {
     edge_drag: Option<f64>,
     /// Ya se avisó de este arrastre: no se repite mientras sigue empujando el borde.
     drag_told: bool,
+    /// El sistema del otro (para mostrar sus teclas con su nombre, `hud`).
+    peer: Os,
+    /// Por qué no se puede inyectar ahora, cuándo se miró y si cambió desde que el
+    /// servicio lo leyó (`take_blocked`).
+    blocked: Option<Blocked>,
+    blocked_at: Option<Instant>,
+    blocked_changed: bool,
 }
 
 impl Target {
@@ -54,7 +63,32 @@ impl Target {
             can_inject: crate::sys::can_inject,
             edge_drag: None,
             drag_told: false,
+            peer,
+            blocked: None,
+            blocked_at: None,
+            blocked_changed: false,
         }
+    }
+
+    /// Mira (a lo más cada `BLOCKED_EVERY`) si el sistema deja inyectar donde está el cursor.
+    fn check_blocked(&mut self) {
+        if self.blocked_at.is_some_and(|at| at.elapsed() < BLOCKED_EVERY) {
+            return;
+        }
+        self.blocked_at = Some(Instant::now());
+        self.set_blocked(crate::sys::input_blocked());
+    }
+
+    fn set_blocked(&mut self, blocked: Option<Blocked>) {
+        if blocked != self.blocked {
+            self.blocked = blocked;
+            self.blocked_changed = true;
+        }
+    }
+
+    /// Si cambió lo que no deja inyectar, lo nuevo (una vez).
+    pub fn take_blocked(&mut self) -> Option<Option<Blocked>> {
+        std::mem::take(&mut self.blocked_changed).then_some(self.blocked)
     }
 
     /// Atiende un mensaje; lo que devuelve va de vuelta al otro.
@@ -79,6 +113,7 @@ impl Target {
             }
             Msg::Move { dx, dy } => {
                 let side = self.entered?;
+                self.check_blocked();
                 self.refresh_screens();
                 let (dx, dy) = (dx as f64, dy as f64);
                 let (x, y) = crate::sys::cursor();
@@ -113,6 +148,7 @@ impl Target {
             // subida que llega después no deja nada apretado.
             Msg::Button { button, down } => {
                 self.entered?;
+                self.check_blocked();
                 if down {
                     self.buttons.insert(button);
                 } else if !self.buttons.remove(&button) {
@@ -129,18 +165,29 @@ impl Target {
             }
             Msg::Key { hid, down } => {
                 self.entered?;
+                self.check_blocked();
+                let sent = hid;
                 let hid = if self.swap { keys::swap_ctrl_meta(hid) } else { hid };
                 let repeat = down && !self.keys.insert(hid);
                 if !down && !self.keys.remove(&hid) {
                     return None;
                 }
                 crate::sys::key(hid, down, repeat);
+                crate::hud::key(sent, hid, down, self.peer);
             }
             Msg::Leave => {
                 self.release_all();
                 self.entered = None;
             }
-            Msg::Hello { .. } | Msg::Back { .. } | Msg::ClipText { .. } | Msg::ClipImage { .. } | Msg::Layout { .. } | Msg::Ping | Msg::Pong | Msg::Held => {}
+            Msg::Hello { .. }
+            | Msg::Back { .. }
+            | Msg::ClipText { .. }
+            | Msg::ClipImage { .. }
+            | Msg::Layout { .. }
+            | Msg::Ping
+            | Msg::Pong
+            | Msg::Held
+            | Msg::Blocked { .. } => {}
         }
         None
     }
@@ -172,6 +219,10 @@ impl Target {
         for hid in std::mem::take(&mut self.keys) {
             crate::sys::key(hid, false, false);
         }
+        crate::hud::clear();
+        // Sin el cursor aquí no hay nada que avisar.
+        self.set_blocked(None);
+        self.blocked_at = None;
         for button in std::mem::take(&mut self.buttons) {
             crate::sys::button(button, false);
         }

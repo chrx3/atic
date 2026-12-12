@@ -347,6 +347,11 @@ extern "C" {
 
 /// ¿Puede esta app mover el mouse y apretar teclas aquí? Sin el permiso de Accesibilidad,
 /// `CGEventPost` no hace nada y en silencio: el otro equipo creería que lo controla.
+/// macOS deja inyectar en cualquier ventana con el permiso de Accesibilidad.
+pub fn input_blocked() -> Option<crate::proto::Blocked> {
+    None
+}
+
 pub fn can_inject() -> bool {
     // SAFETY: sin precondiciones.
     unsafe { AXIsProcessTrusted() }

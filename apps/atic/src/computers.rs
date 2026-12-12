@@ -647,6 +647,14 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
     while let Some(event) = rx.recv().await {
         let now = Instant::now();
         STATE.lock_or_recover().live.event(&event, now);
+        // Ya no controla o ya no lo controlan: no queda nada que avisar de ese lado.
+        let gone = matches!(event, Event::Disconnected { .. });
+        if gone || matches!(event, Event::Home) {
+            BLOCKED.lock_or_recover().remote = None;
+        }
+        if gone || matches!(event, Event::Controlled { on: false, .. }) {
+            BLOCKED.lock_or_recover().here = None;
+        }
         match event {
             Event::PairCode { name, code } => {
                 STATE.lock_or_recover().pair_code = Some((name, code, Instant::now()));
@@ -772,8 +780,33 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 tracing::warn!(%error, "computadores");
                 set_notice(Some(Notice::Permission));
             }
+            Event::Blocked { name, reason, here, .. } => {
+                let mut blocked = BLOCKED.lock_or_recover();
+                if here {
+                    blocked.here = reason;
+                } else {
+                    blocked.remote = reason.map(|reason| (name, reason));
+                }
+            }
         }
     }
+}
+
+/// Lo que el sistema no deja hacer con el mouse y el teclado de otro equipo
+/// (`atic_kvm::proto::Blocked`): lo muestra `key_hud.rs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockedNow {
+    /// En este equipo, mientras otro lo controla (Windows: una ventana de administrador adelante).
+    pub here: Option<atic_kvm::proto::Blocked>,
+    /// En el otro, mientras este lo controla: su nombre y por qué (la pantalla segura de Windows).
+    pub remote: Option<(String, atic_kvm::proto::Blocked)>,
+}
+
+static BLOCKED: std::sync::Mutex<BlockedNow> = std::sync::Mutex::new(BlockedNow { here: None, remote: None });
+
+/// Lo que no deja mover el mouse ni el teclado ahora.
+pub fn blocked() -> BlockedNow {
+    BLOCKED.lock_or_recover().clone()
 }
 
 /// El cruce cambió (dónde anda el cursor o quién controla): la pill

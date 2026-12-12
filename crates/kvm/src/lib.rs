@@ -24,6 +24,7 @@
 
 pub mod clip;
 pub mod files;
+pub mod hud;
 pub mod invite;
 pub mod keys;
 pub mod layout;

@@ -80,6 +80,77 @@ pub fn can_inject() -> bool {
     true
 }
 
+/// Lo que no deja inyectar ahora (UIPI): un proceso normal no puede mover el mouse ni
+/// escribir mientras una ventana de un proceso de administrador está adelante, ni tocar
+/// la pantalla segura (el aviso de permisos de administrador, Ctrl+Alt+Supr).
+pub fn input_blocked() -> Option<crate::proto::Blocked> {
+    use crate::proto::Blocked;
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: el escritorio se cierra; el búfer vive durante la llamada.
+    unsafe {
+        // Sin permiso para abrir el escritorio de entrada, o con otro que no es «Default»:
+        // está la pantalla segura.
+        let desktop = OpenInputDesktop(0, 0, 0x0001 /* DESKTOP_READOBJECTS */);
+        if desktop.is_null() {
+            return Some(Blocked::Secure);
+        }
+        let mut name = [0u16; 64];
+        let mut len = 0u32;
+        let ok = GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, &mut len) != 0;
+        CloseDesktop(desktop);
+        if ok {
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            if !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default") {
+                return Some(Blocked::Secure);
+            }
+        }
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, &mut pid);
+        (pid != 0 && process_elevated(pid)).then_some(Blocked::Admin)
+    }
+}
+
+/// Si el proceso corre con más privilegios que este. Uno sin elevar deja leer su token;
+/// uno elevado no: el acceso denegado cuenta como elevado.
+fn process_elevated(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    // Este mismo proceso nunca bloquea (y si este es administrador, nada lo bloquea).
+    if pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: los handles se cierran; la estructura es del tamaño que se pasa.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            CloseHandle(process);
+            return true;
+        }
+        let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut info as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) != 0;
+        CloseHandle(token);
+        CloseHandle(process);
+        ok && info.TokenIsElevated != 0
+    }
+}
+
 /// El cursor a `(x, y)` del escritorio virtual. Absoluto: un movimiento
 /// relativo pasaría otra vez por la aceleración del mouse.
 pub fn move_to(x: f64, y: f64, _dx: f64, _dy: f64) {

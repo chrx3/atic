@@ -29,6 +29,7 @@ mod computers;
 mod computers_notch;
 mod computers_settings;
 mod cross_overlay;
+mod key_hud;
 mod capture;
 mod scroll_capture;
 #[cfg_attr(target_os = "macos", path = "clip_image_macos.rs")]
@@ -5514,6 +5515,8 @@ impl Pill {
             }
             // Cierra lo que ya terminó y, con `PILL_CROSS_DEMO=1`, repite cruces de ejemplo.
             cx.defer(|cx| cross_overlay::tick(cx));
+            // Las teclas del atajo y lo que el sistema no deja, mientras se usa otro equipo.
+            cx.defer(|cx| key_hud::tick(cx));
             // El vuelo del archivo recibido: cierra lo que ya aterrizó y, con
             // `PILL_FLY_DEMO=1`, repite vuelos de ejemplo con el destino real.
             cx.defer(|cx| file_fly::tick(cx));

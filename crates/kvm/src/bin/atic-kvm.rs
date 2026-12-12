@@ -176,6 +176,11 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::FilesSent { name, count, .. } => println!("→ {count} archivo(s) llegaron a «{name}»"),
             Event::FilesFailed { reason } => println!("No se pudieron pasar los archivos: {reason}"),
             Event::Error(e) => println!("{e}"),
+            Event::Blocked { name, reason, here, .. } => match (reason, here) {
+                (Some(reason), true) => println!("el sistema no deja mover el mouse aquí ({reason:?})"),
+                (Some(reason), false) => println!("{name}: el sistema no deja mover el mouse allá ({reason:?})"),
+                (None, _) => println!("el mouse vuelve a moverse"),
+            },
         }
     }
     Ok(())

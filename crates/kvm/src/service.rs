@@ -34,7 +34,7 @@ use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
 use crate::layout::Side;
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Incoming, Msg, Os, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING};
 use crate::source::Grab;
 use crate::sys;
 use crate::target::Target;
@@ -119,6 +119,10 @@ pub enum Event {
     FilesFailed { reason: String },
     /// Algo que el usuario debería saber (sin permiso para escuchar el teclado, por ejemplo).
     Error(String),
+    /// El sistema no deja mover el mouse ni el teclado donde está el cursor (`reason`; `None`:
+    /// ya deja). `here`: en este equipo, que el otro controla; si no, en el otro, que este
+    /// controla (lo avisó con [`Msg::Blocked`]).
+    Blocked { id: EndpointId, name: String, reason: Option<Blocked>, here: bool },
 }
 
 /// Lo que se copia y pasa de esto no se manda solo (se puede arrastrar al borde).
@@ -720,6 +724,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let ping = caps.iter().any(|c| c == CAP_PING);
     let held = caps.iter().any(|c| c == CAP_HELD);
     let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
+    let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
     let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream };
@@ -818,6 +823,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 }
             }
             Msg::Pong => {}
+            Msg::Blocked { reason } => {
+                let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: false });
+            }
             Msg::Held => {
                 if let Some(cross) = lock(&shared.cross).as_mut().filter(|c| c.link == link_id) {
                     cross.held = Some(Instant::now());
@@ -891,6 +899,15 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                         let _ = shared.events.send(Event::Crossed { arrival: true, side, along });
                     }
                 }
+                // Lo que no deja inyectar: se muestra aquí y se le dice al otro (la pantalla
+                // segura tapa todo en esta; el otro sí puede mostrarlo).
+                if let Some(reason) = target.take_blocked() {
+                    tracing::info!(?reason, "kvm: el sistema {} mover el mouse y el teclado aquí", if reason.is_some() { "no deja" } else { "vuelve a dejar" });
+                    let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: true });
+                    if blocked_cap {
+                        let _ = tx.send(Msg::Blocked { reason });
+                    }
+                }
                 if let Some(reply) = reply {
                     let _ = tx.send(reply);
                 }
@@ -912,6 +929,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         }
     }
     target.release_all();
+    if let Some(reason) = target.take_blocked() {
+        let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: true });
+    }
     receiver.abort();
     if let Some(pinger) = pinger {
         pinger.abort();

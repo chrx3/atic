@@ -127,6 +127,24 @@ pub enum Msg {
     /// cursor del otro ([`CAP_HELD`]). Si no llega, quien manda recupera el mouse y el teclado:
     /// un `Pong` solo prueba que el otro está vivo, no que esté controlado.
     Held,
+    /// Quien recibe no puede mover el mouse ni el teclado donde está ([`CAP_BLOCKED`]):
+    /// Windows no deja con una ventana de administrador adelante o con su pantalla segura
+    /// (el aviso de permisos de administrador). `None`: ya puede. Quien manda lo muestra,
+    /// porque la pantalla segura tapa todo en la del otro.
+    Blocked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<Blocked>,
+    },
+}
+
+/// Por qué quien recibe no puede mover el mouse ni el teclado ([`Msg::Blocked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocked {
+    /// Una ventana de un proceso de administrador está adelante.
+    Admin,
+    /// La pantalla segura: el aviso de permisos de administrador, Ctrl+Alt+Supr.
+    Secure,
 }
 
 /// Entiende [`Msg::Layout`] y los campos nuevos del saludo.
@@ -137,9 +155,11 @@ pub const CAP_PING: &str = "ping";
 pub const CAP_HELD: &str = "held";
 /// Manda y entiende las imágenes del portapapeles por su propia corriente.
 pub const CAP_CLIP_STREAM: &str = "clip_stream";
+/// Entiende [`Msg::Blocked`].
+pub const CAP_BLOCKED: &str = "blocked";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
