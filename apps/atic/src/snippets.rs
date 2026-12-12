@@ -1011,7 +1011,11 @@ impl SnippetsPanel {
                 .child(div().min_w_0().truncate().child(label))
                 .text_color(if primary { ink } else { muted })
                 .bg(if primary { text.opacity(0.9) } else { text.opacity(0.07) })
-                .hover(move |el| el.bg(if primary { text } else { text.opacity(0.14) }).text_color(if primary { ink } else { text }))
+                // Un solo `hover` por elemento (GPUI lo exige): el de siempre o, en
+                // Expressive, el de M3.
+                .when(m3.is_none(), |el| {
+                    el.hover(move |el| el.bg(if primary { text } else { text.opacity(0.14) }).text_color(if primary { ink } else { text }))
+                })
                 // En Expressive, botones tonales de M3 con capa de estado.
                 .when_some(m3, |el, s| {
                     el.text_color(s.on_secondary_container)
@@ -1215,7 +1219,7 @@ impl SnippetsPanel {
                 .items_center()
                 .gap(px(10.))
                 .rounded(px(10.))
-                .hover(|el| el.bg(text.opacity(0.05)))
+                .when(m3.is_none(), |el| el.hover(|el| el.bg(text.opacity(0.05))))
                 // En M3, cada tarea en su contenedor de la lista agrupada.
                 .when_some(m3, |el, s| {
                     let (top, bottom) = (
