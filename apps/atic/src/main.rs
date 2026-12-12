@@ -736,7 +736,6 @@ impl AssetSource for Assets {
             "icons/chevron-left.svg" => include_bytes!("../assets/icons/chevron-left.svg"),
             "icons/power.svg" => include_bytes!("../assets/icons/power.svg"),
             // Los fondos de imagen del editor de grabaciones (JPEG, con su miniatura).
-            #[cfg(target_os = "macos")]
             path if path.starts_with("wallpapers/") => match recording_editor::wallpapers::asset(path) {
                 Some(bytes) => bytes,
                 None => return Ok(None),
@@ -6829,33 +6828,28 @@ async fn paste_into(target: Option<paste::Target>, item: ClipboardItem, cx: &mut
     if let Some(target) = target {
         paste::force_foreground(target);
     }
-    // En Mac se espera a que el destino quede adelante (las apps lentas
-    // tardan), hasta un tope; después, un respiro para que su ventana tome el
-    // teclado.
-    #[cfg(target_os = "macos")]
-    {
-        let started = Instant::now();
-        while target.is_some_and(|target| !paste::is_frontmost(target)) && started.elapsed() < PASTE_FOCUS_DELAY * 3 {
-            cx.background_executor().timer(Duration::from_millis(20)).await;
-        }
-        cx.background_executor().timer(Duration::from_millis(60)).await;
+    // Se espera a que el destino quede adelante (las apps lentas tardan), hasta
+    // un tope; después, un respiro para que su ventana tome el teclado.
+    let started = Instant::now();
+    while target.is_some_and(|target| !paste::is_frontmost(target)) && started.elapsed() < PASTE_FOCUS_DELAY * 3 {
+        cx.background_executor().timer(Duration::from_millis(20)).await;
     }
-    #[cfg(not(target_os = "macos"))]
-    cx.background_executor().timer(PASTE_FOCUS_DELAY).await;
-    #[cfg(target_os = "macos")]
+    cx.background_executor().timer(Duration::from_millis(60)).await;
     let image_to_terminal = target.is_some_and(paste::is_terminal)
         && item.entries().iter().any(|entry| matches!(entry, gpui::ClipboardEntry::Image(_)));
     cx.update(|cx| cx.write_to_clipboard(item));
     cx.background_executor().timer(PASTE_KEY_DELAY).await;
-    // Una imagen en una terminal: ⌃V, que los agentes leen del portapapeles
-    // (con ⌘V la terminal solo pega texto y dejaba una «v»).
-    #[cfg(target_os = "macos")]
-    {
-        tracing::info!(destino = ?target, adelante = target.is_some_and(paste::is_frontmost), imagen_a_terminal = image_to_terminal, "pegar");
-        if image_to_terminal {
-            paste::send_control_v();
-            return;
-        }
+    tracing::info!(destino = ?target, adelante = target.is_some_and(paste::is_frontmost), imagen_a_terminal = image_to_terminal, "pegar");
+    // Una imagen en una terminal: el atajo con que los agentes la leen del
+    // portapapeles. En Mac ⌃V (con ⌘V la terminal solo pega texto y dejaba
+    // una «v»); en Windows Alt+V, el de Claude Code (Ctrl+V lo toma la
+    // terminal y solo pega texto).
+    if image_to_terminal {
+        #[cfg(target_os = "macos")]
+        paste::send_control_v();
+        #[cfg(windows)]
+        paste::send_alt_v();
+        return;
     }
     paste::send_paste_chord(target.is_some_and(paste::needs_ctrl_shift_v));
 }
