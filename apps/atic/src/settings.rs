@@ -5,8 +5,8 @@
 //! función que arma su contenido; para agregar una, basta con sumarla a
 //! `Section` y a `Section::ALL`.
 //!
-//! Se abre con presión larga sobre la cara de la pill, desde Personalizar o
-//! con `PILL_OPEN=settings`.
+//! Se abre desde «Ajustes» en el inicio de la pill (clic en la cara), el menú
+//! de la app, el lanzador, Personalizar o con `PILL_OPEN=settings`.
 
 use std::path::PathBuf;
 

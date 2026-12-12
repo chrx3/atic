@@ -1,0 +1,650 @@
+//! El inicio de Atic en el notch (`NotchTool::Inicio`): un clic en la cara lo
+//! abre. Un buscador arriba y todas las herramientas en una grilla, cada una
+//! con su ícono, su nombre y, si tiene, su atajo; al final los Ajustes.
+//!
+//! Dos grupos como la tira: «En la tira» (el primer nivel, en el orden de la
+//! persona) y «Más herramientas» (lo que hay detrás de «Más»), y un tercero,
+//! «Atic», con los Ajustes. Escribir filtra por nombre (sin tildes ni
+//! mayúsculas), ↑↓ mueven la selección, Enter abre y Esc cierra. Abrir una
+//! herramienta es lo mismo que tocar su ficha en la tira: el panel solo avisa
+//! qué se eligió (`HomeEvent::Open`) y la pill lo ejecuta.
+//!
+//! No anima nada propio: el notch crece con su resorte de siempre y lo único
+//! que se funde es el hover de cada ficha (`hover.rs`).
+
+use std::collections::HashMap;
+
+use gpui::{
+    actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, KeyBinding, ScrollHandle, Subscription, Window,
+};
+use gpui_m3::theme::type_scale::{self, TypeScaleExt};
+
+use crate::clipboard::{fold, BAND_H, MARK_GAP};
+use crate::hover::HoverExt;
+use crate::i18n::t;
+use crate::pill_tools::{self, Layout};
+use crate::text_input::{self, TextInput};
+
+/// Margen a los lados del contenido.
+const SIDE: f32 = 14.0;
+/// Entre fichas, y entre filas.
+const GAP: f32 = 6.0;
+/// Alto de una ficha: ícono, nombre y atajo.
+const TILE_H: f32 = 70.0;
+/// Lo más angosta que puede ser una ficha para que «Portapapeles» entre.
+const TILE_MIN_W: f32 = 88.0;
+/// El rótulo de cada grupo, con su aire de arriba.
+const TITLE_H: f32 = 28.0;
+/// Aire entre la franja del buscador y el primer grupo.
+const BODY_TOP: f32 = 2.0;
+/// La franja de pistas del pie, y el aire de abajo.
+const FOOT_H: f32 = 34.0;
+const FOOT_GAP: f32 = 8.0;
+const PAD_BOTTOM: f32 = 12.0;
+
+actions!(home_panel, [SelectPrev, SelectNext, Confirm, Dismiss]);
+
+const KEY_CONTEXT: &str = "HomePanel";
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some(KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, context),
+        KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new("escape", Dismiss, context),
+    ]);
+}
+
+/// Lo que se puede elegir en el inicio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// Una herramienta del catálogo (`pill_tools::CATALOG`).
+    Tool(usize),
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Group {
+    /// El primer nivel de la pill.
+    Strip,
+    /// Detrás de «Más».
+    More,
+    /// Lo de Atic que no es una herramienta: los Ajustes.
+    App,
+}
+
+pub(crate) type Sections = Vec<(Group, Vec<Entry>)>;
+
+pub enum HomeEvent {
+    Close,
+    Open(Entry),
+}
+
+// --- La lógica, sin pantalla ---------------------------------------------------
+
+/// Los grupos en su orden: a la vista, «Más» y Atic. Un grupo sin nada no
+/// sale (sin nada en «Más» no hay rótulo huérfano).
+pub(crate) fn sections_for(ring: &[usize], more: &[usize]) -> Sections {
+    let tools = |list: &[usize]| list.iter().map(|&tool| Entry::Tool(tool)).collect::<Vec<_>>();
+    [
+        (Group::Strip, tools(ring)),
+        (Group::More, tools(more)),
+        (Group::App, vec![Entry::Settings]),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .collect()
+}
+
+/// ¿`name` contiene lo escrito? Sin tildes ni mayúsculas, y una búsqueda
+/// vacía deja pasar todo.
+pub(crate) fn matches(name: &str, query: &str) -> bool {
+    let query = fold(query.trim());
+    query.is_empty() || fold(name).contains(&query)
+}
+
+/// Lo que queda con `query`, en el mismo orden y sin los grupos que se vacían.
+pub(crate) fn filter_sections(sections: &Sections, query: &str, name: impl Fn(Entry) -> String) -> Sections {
+    sections
+        .iter()
+        .map(|(group, entries)| (*group, entries.iter().copied().filter(|&entry| matches(&name(entry), query)).collect::<Vec<_>>()))
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect()
+}
+
+/// Todas las entradas en el orden en que se ven (el que recorren las flechas).
+pub(crate) fn flatten(sections: &Sections) -> Vec<Entry> {
+    sections.iter().flat_map(|(_, entries)| entries.iter().copied()).collect()
+}
+
+/// La selección tras una flecha: sin selección, ↓ va a la primera y ↑ a la
+/// última; en los extremos se queda (no da la vuelta).
+pub(crate) fn step(selected: Option<usize>, forward: bool, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (selected, forward) {
+        (None, true) => 0,
+        (None, false) => len - 1,
+        (Some(index), true) => (index + 1).min(len - 1),
+        (Some(index), false) => index.min(len - 1).saturating_sub(1),
+    })
+}
+
+/// Cuántas columnas caben: cuatro en el panel de siempre, menos en un costado.
+pub(crate) fn columns(width: f32) -> usize {
+    (((width - SIDE * 2.0 + GAP) / (TILE_MIN_W + GAP)).floor() as usize).clamp(2, 4)
+}
+
+/// Lo que mide el panel con estos grupos (sin tope): franja, grupos y pie.
+pub(crate) fn content_height(sections: &Sections, cols: usize) -> f32 {
+    let groups: f32 = sections
+        .iter()
+        .map(|(_, entries)| TITLE_H + entries.len().div_ceil(cols.max(1)) as f32 * (TILE_H + GAP))
+        .sum();
+    BAND_H + BODY_TOP + groups + FOOT_GAP + FOOT_H + PAD_BOTTOM
+}
+
+/// El atajo de la herramienta en la config, si tiene.
+pub(crate) fn shortcut_field(config: &atic_core::Config, tool: usize) -> Option<&str> {
+    let keys = match tool {
+        crate::REUNIONES_TOOL => &config.global_shortcut,
+        crate::CLIPBOARD_TOOL => &config.clipboard_shortcut,
+        crate::TEXTOS_TOOL => &config.snippets_shortcut,
+        crate::AGENTES_TOOL => &config.agents_shortcut,
+        crate::capture::TOOL => &config.screenshot_shortcut,
+        crate::board::TOOL => &config.board_shortcut,
+        crate::color::TOOL => &config.color_shortcut,
+        crate::flip::TOOL => &config.window_flip_shortcut,
+        crate::CODE_TOOL => &config.code_shortcut,
+        _ => return None,
+    };
+    Some(keys.trim()).filter(|keys| !keys.is_empty())
+}
+
+fn entry_name(entry: Entry) -> String {
+    match entry {
+        Entry::Tool(tool) => pill_tools::name(tool).to_string(),
+        Entry::Settings => t("pill.home.settings").to_string(),
+    }
+}
+
+fn entry_icon(entry: Entry) -> &'static str {
+    match entry {
+        Entry::Tool(tool) => pill_tools::icon(tool),
+        Entry::Settings => "icons/settings-2.svg",
+    }
+}
+
+fn group_title(group: Group) -> &'static str {
+    match group {
+        Group::Strip => t("pill.home.groupStrip"),
+        Group::More => t("pill.home.groupMore"),
+        Group::App => t("pill.home.groupApp"),
+    }
+}
+
+// --- El panel ------------------------------------------------------------------
+
+/// Los colores del panel: en Expressive, los roles del esquema de la pill.
+struct Palette {
+    text: Hsla,
+    muted: Hsla,
+    tile: Hsla,
+    tile_selected: Hsla,
+    icon_bg: Hsla,
+    icon_fg: Hsla,
+    foot_bg: Hsla,
+    m3: Option<gpui_m3::Scheme>,
+}
+
+impl Palette {
+    fn current() -> Self {
+        match crate::pill_look::content_scheme() {
+            Some(s) => Self {
+                text: s.on_surface,
+                muted: s.on_surface_variant,
+                tile: s.surface_container,
+                tile_selected: s.surface_container_highest,
+                icon_bg: s.secondary_container,
+                icon_fg: s.on_secondary_container,
+                foot_bg: s.primary.opacity(0.1),
+                m3: Some(s),
+            },
+            None => {
+                let text: Hsla = gpui::rgb(0xf0f0ea).into();
+                Self {
+                    text,
+                    muted: gpui::rgb(0x9a9a90).into(),
+                    tile: text.opacity(0.05),
+                    tile_selected: text.opacity(0.12),
+                    icon_bg: text.opacity(0.1),
+                    icon_fg: text,
+                    foot_bg: text.opacity(0.05),
+                    m3: None,
+                }
+            }
+        }
+    }
+}
+
+pub struct HomePanel {
+    search: Entity<TextInput>,
+    /// Todos los grupos, sin filtrar: de ellos sale el alto, que no cambia al
+    /// escribir (el notch no salta con cada letra).
+    sections: Sections,
+    /// El atajo de cada herramienta, ya escrito como se lee en este sistema.
+    shortcuts: HashMap<usize, String>,
+    /// Sobre las entradas visibles, en el orden en que se ven.
+    selected: Option<usize>,
+    /// Hay que traer la selección a la vista (se movió con el teclado).
+    reveal: bool,
+    scroll: ScrollHandle,
+    pub width: f32,
+    pub max_height: Option<f32>,
+    _search_changed: Subscription,
+}
+
+impl EventEmitter<HomeEvent> for HomePanel {}
+
+impl Focusable for HomePanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search.focus_handle(cx)
+    }
+}
+
+impl HomePanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let colors = Palette::current();
+        let search = cx.new(|cx| TextInput::new(t("pill.home.search"), colors.text, colors.muted, colors.text, cx));
+        let search_changed = cx.subscribe(&search, |panel, _, _: &text_input::Changed, cx| {
+            // Con algo escrito, Enter abre el primer resultado.
+            let query = panel.query(cx);
+            let visible = filter_sections(&panel.sections, &query, entry_name);
+            panel.selected = (!query.trim().is_empty() && !flatten(&visible).is_empty()).then_some(0);
+            panel.reveal = true;
+            cx.notify();
+        });
+        Self {
+            search,
+            sections: Vec::new(),
+            shortcuts: HashMap::new(),
+            selected: None,
+            reveal: false,
+            scroll: ScrollHandle::new(),
+            width: crate::CUSTOMIZE_W,
+            max_height: None,
+            _search_changed: search_changed,
+        }
+    }
+
+    /// Al abrir: buscador vacío, sin selección y con lo que haya hoy en los
+    /// niveles de la pill y en los atajos.
+    pub(crate) fn reset(&mut self, layout: &Layout, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| search.clear(cx));
+        self.sections = sections_for(&layout.ring, &layout.more);
+        self.shortcuts = load_shortcuts();
+        self.selected = None;
+        self.reveal = false;
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn desired_height(&self) -> f32 {
+        content_height(&self.sections, columns(self.width)).min(self.max_height.unwrap_or(f32::MAX))
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.search.read(cx).text().to_string()
+    }
+
+    fn visible(&self, cx: &App) -> Sections {
+        filter_sections(&self.sections, &self.query(cx), entry_name)
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(false, cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(true, cx);
+    }
+
+    fn move_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = flatten(&self.visible(cx)).len();
+        self.selected = step(self.selected, forward, len);
+        self.reveal = true;
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        let entries = flatten(&self.visible(cx));
+        if let Some(&entry) = self.selected.and_then(|index| entries.get(index)) {
+            cx.emit(HomeEvent::Open(entry));
+        }
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(HomeEvent::Close);
+    }
+
+    /// La franja de arriba: la cara (que la pill dibuja encima) y el buscador.
+    fn band(&self, colors: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(BAND_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .pr(px(SIDE - 2.0))
+            .child(
+                div()
+                    .id("home-mark")
+                    .w(px(MARK_GAP))
+                    .h_full()
+                    .flex_none()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Close))),
+            )
+            .child(match colors.m3 {
+                Some(s) => crate::hover::m3_search_bar(&s, self.search.clone()).into_any_element(),
+                None => div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .bg(colors.tile)
+                    .child(svg().path("icons/search.svg").size(px(14.)).flex_none().text_color(colors.muted))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).child(self.search.clone()))
+                    .into_any_element(),
+            })
+    }
+
+    fn tile(&self, entry: Entry, index: usize, selected: bool, colors: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (base, on) = (if selected { colors.tile_selected } else { colors.tile }, colors.text);
+        let shortcut = match entry {
+            Entry::Tool(tool) => self.shortcuts.get(&tool).cloned(),
+            Entry::Settings => None,
+        };
+        let id: ElementId = ("home-tile", index).into();
+        div()
+            .id(id.clone())
+            .flex_1()
+            .min_w_0()
+            .h(px(TILE_H))
+            .px(px(4.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Open(entry))))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_none()
+                    .rounded(px(9.))
+                    .bg(colors.icon_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().path(crate::icons::themed(entry_icon(entry))).size(px(18.)).text_color(colors.icon_fg)),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .type_emphasized(type_scale::LABEL_MEDIUM)
+                    .text_color(colors.text)
+                    .child(entry_name(entry)),
+            )
+            .children(shortcut.map(|keys| {
+                crate::peeks::tabular(div())
+                    .max_w_full()
+                    .truncate()
+                    .type_style(type_scale::LABEL_SMALL)
+                    .text_color(colors.muted)
+                    .child(keys)
+            }))
+            .fx(id, move |el, h| el.rounded(px(16.)).bg(crate::hover::m3_layer(base, on, h)))
+            .into_any_element()
+    }
+
+    /// Los grupos con sus filas, en el orden de la grilla. Devuelve también en
+    /// qué hijo del contenedor cae la fila de la selección.
+    fn groups(&self, visible: &Sections, colors: &Palette, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<usize>) {
+        let cols = columns(self.width);
+        let mut children = Vec::new();
+        let mut selected_child = None;
+        let mut index = 0;
+        for (group, entries) in visible {
+            children.push(
+                div()
+                    .h(px(TITLE_H))
+                    .flex_none()
+                    .flex()
+                    .items_end()
+                    .pb(px(6.))
+                    .px(px(4.))
+                    .type_emphasized(type_scale::LABEL_MEDIUM)
+                    .text_color(colors.muted)
+                    .child(group_title(*group))
+                    .into_any_element(),
+            );
+            for row in entries.chunks(cols) {
+                let mut tiles = Vec::with_capacity(cols);
+                for &entry in row {
+                    let selected = self.selected == Some(index);
+                    if selected {
+                        selected_child = Some(children.len());
+                    }
+                    tiles.push(self.tile(entry, index, selected, colors, cx));
+                    index += 1;
+                }
+                // Las filas incompletas guardan el ancho de las columnas.
+                tiles.extend((row.len()..cols).map(|_| div().flex_1().min_w_0().into_any_element()));
+                children.push(div().flex().flex_none().gap(px(GAP)).mb(px(GAP)).children(tiles).into_any_element());
+            }
+        }
+        (children, selected_child)
+    }
+}
+
+/// Los atajos de las herramientas que tienen, como se leen en este sistema.
+fn load_shortcuts() -> HashMap<usize, String> {
+    let Ok(dirs) = atic_core::AppDirs::new() else {
+        return HashMap::new();
+    };
+    let config = atic_core::Config::load(&dirs.config_path());
+    (0..pill_tools::COUNT)
+        .filter_map(|tool| {
+            shortcut_field(&config, tool).map(|keys| (tool, crate::dictation_settings::shortcut_label(keys)))
+        })
+        .collect()
+}
+
+impl Render for HomePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Palette::current();
+        self.search.update(cx, |input, cx| input.set_colors(colors.text, colors.muted, colors.text, cx));
+
+        let visible = self.visible(cx);
+        let body = if visible.is_empty() {
+            match colors.m3 {
+                Some(s) => crate::hover::m3_empty_state(&s, gpui_m3::ShapeName::Clover4, "icons/search.svg", t("pill.home.empty"))
+                    .h(px(crate::hover::M3_EMPTY_H))
+                    .flex_none()
+                    .into_any_element(),
+                None => div()
+                    .h(px(crate::hover::M3_EMPTY_H))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(colors.muted)
+                    .child(t("pill.home.empty"))
+                    .into_any_element(),
+            }
+        } else {
+            let (children, selected_child) = self.groups(&visible, &colors, cx);
+            if std::mem::take(&mut self.reveal) {
+                if let Some(child) = selected_child {
+                    self.scroll.scroll_to_item(child);
+                }
+            }
+            div().flex().flex_col().children(children).into_any_element()
+        };
+
+        div()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::dismiss))
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(crate::fonts::UI)
+            .text_color(colors.text)
+            .child(self.band(&colors, cx))
+            .child(
+                div()
+                    .id("home-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .mt(px(BODY_TOP))
+                    .px(px(SIDE))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(FOOT_H))
+                    .mx(px(SIDE))
+                    .mt(px(FOOT_GAP))
+                    .mb(px(PAD_BOTTOM))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(14.))
+                    .bg(colors.foot_bg)
+                    .child(svg().path("icons/mouse-pointer-2.svg").size(px(14.)).flex_none().text_color(colors.muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .type_style(type_scale::BODY_SMALL)
+                            .text_color(colors.muted)
+                            .child(t("pill.home.hintHover")),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(entry: Entry) -> String {
+        match entry {
+            Entry::Tool(0) => "Reuniones".into(),
+            Entry::Tool(1) => "Portapapeles".into(),
+            Entry::Tool(5) => "Capturas".into(),
+            Entry::Tool(9) => "Música".into(),
+            Entry::Tool(other) => format!("Herramienta {other}"),
+            Entry::Settings => "Ajustes".into(),
+        }
+    }
+
+    #[test]
+    fn groups_follow_the_strip_order_then_more_then_atic() {
+        let sections = sections_for(&[5, 1, 0], &[9]);
+        let groups: Vec<Group> = sections.iter().map(|(group, _)| *group).collect();
+        assert_eq!(groups, [Group::Strip, Group::More, Group::App]);
+        assert_eq!(sections[0].1, [Entry::Tool(5), Entry::Tool(1), Entry::Tool(0)]);
+        assert_eq!(sections[1].1, [Entry::Tool(9)]);
+        assert_eq!(sections[2].1, [Entry::Settings]);
+    }
+
+    #[test]
+    fn an_empty_more_leaves_no_orphan_title() {
+        let groups: Vec<Group> = sections_for(&[1], &[]).iter().map(|(group, _)| *group).collect();
+        assert_eq!(groups, [Group::Strip, Group::App]);
+    }
+
+    #[test]
+    fn filter_ignores_case_and_accents() {
+        assert!(matches("Música", "musica"));
+        assert!(matches("Reuniones", "REUNI"));
+        assert!(matches("Portapapeles", "  papel "));
+        assert!(!matches("Capturas", "pegar"));
+        assert!(matches("Ajustes", ""));
+    }
+
+    #[test]
+    fn filter_keeps_the_order_and_drops_empty_groups() {
+        let sections = sections_for(&[5, 1, 0], &[9]);
+        let found = filter_sections(&sections, "mus", name);
+        assert_eq!(found, vec![(Group::More, vec![Entry::Tool(9)])]);
+        let found = filter_sections(&sections, "r", name);
+        // El orden de la tira, no el alfabético; «Música» no lleva «r».
+        assert_eq!(flatten(&found), [Entry::Tool(5), Entry::Tool(1), Entry::Tool(0)]);
+        assert!(filter_sections(&sections, "zzz", name).is_empty());
+    }
+
+    #[test]
+    fn settings_are_found_by_name() {
+        let found = filter_sections(&sections_for(&[1], &[]), "ajuste", name);
+        assert_eq!(flatten(&found), [Entry::Settings]);
+    }
+
+    #[test]
+    fn arrows_stop_at_the_ends() {
+        assert_eq!(step(None, true, 3), Some(0));
+        assert_eq!(step(None, false, 3), Some(2));
+        assert_eq!(step(Some(0), false, 3), Some(0));
+        assert_eq!(step(Some(1), true, 3), Some(2));
+        assert_eq!(step(Some(2), true, 3), Some(2));
+        assert_eq!(step(Some(7), true, 3), Some(2));
+        assert_eq!(step(Some(7), false, 3), Some(1));
+        assert_eq!(step(Some(0), true, 0), None);
+    }
+
+    #[test]
+    fn four_columns_in_the_panel_and_fewer_on_a_side() {
+        assert_eq!(columns(crate::CUSTOMIZE_W), 4);
+        assert_eq!(columns(380.0), 3);
+        assert_eq!(columns(100.0), 2);
+    }
+
+    #[test]
+    fn height_grows_by_rows_not_by_tools() {
+        let few = content_height(&sections_for(&[0, 1, 2, 3], &[]), 4);
+        let same_row_count = content_height(&sections_for(&[0, 1], &[]), 4);
+        let more = content_height(&sections_for(&[0, 1, 2, 3, 4], &[]), 4);
+        assert_eq!(few, same_row_count);
+        assert!(more > few);
+        // Con «Más» hay un rótulo y una fila más.
+        assert!(content_height(&sections_for(&[0], &[1]), 4) > content_height(&sections_for(&[0], &[]), 4));
+    }
+
+    #[test]
+    fn only_tools_with_a_shortcut_show_one() {
+        let config = atic_core::Config::default();
+        assert!(shortcut_field(&config, crate::CLIPBOARD_TOOL).is_some());
+        assert!(shortcut_field(&config, crate::capture::TOOL).is_some());
+        assert!(shortcut_field(&config, crate::POMODORO_TOOL).is_none());
+        assert!(shortcut_field(&config, crate::SISTEMA_TOOL).is_none());
+        let blank = atic_core::Config { clipboard_shortcut: "  ".into(), ..config };
+        assert!(shortcut_field(&blank, crate::CLIPBOARD_TOOL).is_none());
+    }
+}

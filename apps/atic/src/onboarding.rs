@@ -116,8 +116,8 @@ pub(crate) enum Tour {
     Tool = 2,
     /// Se abrió la rueda (arrastrando la pill fuera del borde).
     Wheel = 4,
-    /// Se abrieron los Ajustes tocando la cara.
-    Settings = 8,
+    /// Se abrió el inicio de Atic tocando la cara.
+    Home = 8,
     /// Se movió la pill arrastrándola.
     Move = 16,
     /// Se abrió el editor de la tira (mantener apretada una herramienta).
@@ -185,7 +185,7 @@ fn end_guide_if_done() -> bool {
 const TASKS: [(Tour, &str, &str); 5] = [
     (Tour::Strip, "pill.onboarding.tour.stripTitle", "pill.onboarding.tour.stripHint"),
     (Tour::Tool, "pill.onboarding.tour.toolTitle", "pill.onboarding.tour.toolHint"),
-    (Tour::Settings, "pill.onboarding.tour.settingsTitle", "pill.onboarding.tour.settingsHint"),
+    (Tour::Home, "pill.onboarding.tour.homeTitle", "pill.onboarding.tour.homeHint"),
     (Tour::Move, "pill.onboarding.tour.moveTitle", "pill.onboarding.tour.moveHint"),
     (Tour::Wheel, "pill.onboarding.tour.wheelTitle", "pill.onboarding.tour.wheelHint"),
 ];
@@ -381,14 +381,14 @@ pub(crate) fn overlay(origin: (f32, f32), target: (f32, f32), reduced: bool, win
         let near = PILL_NEAR.load(Ordering::Relaxed);
         let open = PILL_OPEN.load(Ordering::Relaxed);
         let idle = IDLE_SINCE.lock().ok().and_then(|i| *i).map_or(f32::MAX, |i| i.elapsed().as_secs_f32());
-        // Con el notch abierto, tocar la cara lo cierra (no abre Ajustes), y
+        // Con el notch abierto, tocar la cara lo cierra (no abre el inicio), y
         // la pill no se arrastra: esos pasos piden cerrarlo primero.
         let blocked = (open || wheel)
-            && matches!(task, t if t == Tour::Move as u8 || t == Tour::Wheel as u8 || t == Tour::Settings as u8);
+            && matches!(task, t if t == Tour::Move as u8 || t == Tour::Wheel as u8 || t == Tour::Home as u8);
         // Tocar una herramienta o la cara: el ejemplo sigue mostrando dónde,
         // aunque el cursor esté encima (la tira se abre al acercarse).
         // Arrastrar: calla mientras se usa la pill.
-        let points = task == Tour::Tool as u8 || task == Tour::Settings as u8 || task == Tour::Customize as u8;
+        let points = task == Tour::Tool as u8 || task == Tour::Home as u8 || task == Tour::Customize as u8;
         let show = !blocked && if points { !wheel } else { !near && !open && idle > 1.2 };
         let shown_since = DEMO_SHOWN.lock().ok().map(|mut shown| {
             if show {
@@ -696,7 +696,7 @@ fn task_do(task: u8) -> (&'static str, &'static str) {
     match task {
         k if k == Tour::Strip as u8 => (t("pill.onboarding.tour.stripDo"), t("pill.onboarding.tour.stripWhy")),
         k if k == Tour::Tool as u8 => (t("pill.onboarding.tour.toolDo"), t("pill.onboarding.tour.toolWhy")),
-        k if k == Tour::Settings as u8 => (t("pill.onboarding.tour.settingsDo"), t("pill.onboarding.tour.settingsWhy")),
+        k if k == Tour::Home as u8 => (t("pill.onboarding.tour.homeDo"), t("pill.onboarding.tour.homeWhy")),
         k if k == Tour::Move as u8 && HAS_NOTCH.load(Ordering::Relaxed) => {
             (t("pill.onboarding.tour.moveDo"), t("pill.onboarding.tour.moveNotchWhy"))
         }
@@ -711,7 +711,7 @@ fn task_icon(task: u8) -> &'static str {
     match task {
         t if t == Tour::Strip as u8 => "icons/layout-grid.svg",
         t if t == Tour::Tool as u8 => "icons/sparkles.svg",
-        t if t == Tour::Settings as u8 => "icons/settings-2.svg",
+        t if t == Tour::Home as u8 => "icons/search.svg",
         t if t == Tour::Move as u8 => "icons/arrow-curve.svg",
         t if t == Tour::Wheel as u8 => "icons/bubble.svg",
         _ => "icons/sliders.svg",
@@ -1024,9 +1024,9 @@ fn pose(task: u8, p: f32, at: (f32, f32), (dx, dy): (f32, f32)) -> Pose {
         };
     }
     // Pasar el cursor por la pill, tocar una herramienta de la tira, o tocar
-    // la cara (los Ajustes).
+    // la cara (el inicio).
     let tool = task == Tour::Tool as u8;
-    let clicks = tool || task == Tour::Settings as u8;
+    let clicks = tool || task == Tour::Home as u8;
     let goal = if tool { (at.0 + 64.0, at.1 + 4.0) } else { (at.0 + 4.0, at.1 + 4.0) };
     let from = (goal.0 + 150.0 * dx, goal.1 + 170.0 * dy);
     Pose {

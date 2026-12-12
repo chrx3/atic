@@ -72,6 +72,7 @@ mod peeks;
 mod phone;
 mod phone_screen;
 mod pomodoro;
+mod home_panel;
 mod pomodoro_panel;
 mod phone_settings;
 mod phone_setup;
@@ -372,6 +373,9 @@ pub(crate) enum NotchTool {
     Pomodoro,
     /// Archivos arrastrados o soltados sobre el notch (`drop_tools::DropPanel`).
     Drop,
+    /// El inicio de Atic: todas las herramientas y los Ajustes, con buscador
+    /// (`home_panel.rs`). Se abre con un clic en la cara.
+    Inicio,
 }
 
 /// La gota en camino hacia el notch o de vuelta a su lugar.
@@ -424,12 +428,6 @@ const DRAG_THRESHOLD: f32 = 4.0;
 /// Presión larga sobre una ficha de la tira: abre el editor de los niveles.
 /// El mismo plazo que en Atic (`STRIP_HOLD_MS`).
 const STRIP_HOLD_MS: f32 = 480.0;
-/// Lo que espera la cara antes de empezar a volverse engranaje: un clic
-/// normal no alcanza a mostrarlo.
-const GEAR_DELAY_MS: f32 = 120.0;
-/// Cuánto se vuelve engranaje la cara con el cursor encima: asoman los
-/// dientes, sin dejar de ser la cara.
-const FACE_HOVER_GEAR: f32 = 0.3;
 /// Cuánto tarda la piel de GPUI en llegar a la pantalla después del vidrio
 /// (unos dos cuadros).
 const GLASS_LAG: Duration = Duration::from_millis(34);
@@ -964,6 +962,8 @@ struct Pill {
     customize: Entity<customize::CustomizePanel>,
     /// Archivos sobre el notch: invitación a soltar y opciones (`drop_tools.rs`).
     drop_panel: Entity<drop_tools::DropPanel>,
+    /// El inicio de Atic (`NotchTool::Inicio`).
+    home_panel: Entity<home_panel::HomePanel>,
     /// Lo que suena (`media.rs`) y su panel.
     media: media::Media,
     media_panel: Entity<media::MediaPanel>,
@@ -1011,9 +1011,6 @@ struct Pill {
     /// El dictado (`dictation.rs`): el motor, su franja en el notch, el
     /// atajo de Atic y si estaba apretado en el cuadro anterior.
     dictation: dictation::Dictation,
-    /// La cara hecha engranaje (0..1): crece mientras se mantiene presionada
-    /// y, completa, al soltar abre los Ajustes.
-    gear: Tween,
     /// La cara hecha aviso de actualización (0..1, `face::paint_update`):
     /// mientras haya una versión nueva, aunque se haya dejado para «Luego».
     update_mark: Tween,
@@ -1238,8 +1235,6 @@ struct Frame {
     pending_pulse: f32,
     eyes: (f32, f32),
     blink: f32,
-    /// Cuánto de la cara es engranaje (0..1).
-    gear: f32,
     /// Cuánto de la cara es el aviso de actualización (0..1) y la fase de su
     /// pulso (`None` sin movimiento).
     update: f32,
@@ -1421,6 +1416,7 @@ impl Pill {
         let system = cx.new(|cx| system::SystemPanel::new(privacy.clone(), backend, cx));
         let customize = cx.new(customize::CustomizePanel::new);
         let drop_panel = cx.new(drop_tools::DropPanel::new);
+        let home_panel = cx.new(home_panel::HomePanel::new);
         let studio = meetings::studio(cx);
         let meetings_notch = cx.new(|cx| meetings::MeetingsNotch::new(studio.clone(), cx));
         let subscriptions = vec![
@@ -1448,6 +1444,10 @@ impl Pill {
             }),
             cx.subscribe(&drop_panel, |pill, _, event: &drop_tools::DropPanelEvent, cx| match event {
                 drop_tools::DropPanelEvent::Close => pill.close_panel(true, cx),
+            }),
+            cx.subscribe_in(&home_panel, window, |pill, _, event: &home_panel::HomeEvent, window, cx| match event {
+                home_panel::HomeEvent::Close => pill.close_panel(true, cx),
+                home_panel::HomeEvent::Open(entry) => pill.open_home_entry(*entry, window, cx),
             }),
             cx.subscribe(&customize, |pill, _, event: &customize::CustomizeEvent, cx| match event {
                 customize::CustomizeEvent::Close => pill.close_panel(true, cx),
@@ -1669,6 +1669,7 @@ impl Pill {
             system,
             customize,
             drop_panel,
+            home_panel,
             media,
             media_panel,
             privacy,
@@ -1702,7 +1703,6 @@ impl Pill {
             lyric_fill: Default::default(),
             lyric_wave_source: Default::default(),
             dictation: dictation::Dictation::new(),
-            gear: Tween::new(0.0, Duration::from_millis(260), ease_island),
             // ~620 ms con `SLOW`; los tramos y sus curvas van al pintar.
             update_mark: Tween::new(0.0, Duration::from_millis(420), |t| t),
             reduced_motion: crate::code::style::system_reduced_motion(),
@@ -2165,6 +2165,7 @@ impl Pill {
         match tool {
             NotchTool::Pomodoro => self.pomodoro_panel(cx),
             NotchTool::Drop => self.drop_panel.clone().into_any_element(),
+            NotchTool::Inicio => self.home_panel.clone().into_any_element(),
             NotchTool::Clipboard => self.panel.clone().into_any_element(),
             NotchTool::Textos => self.snippets.clone().into_any_element(),
             NotchTool::Apps => self.launcher.clone().into_any_element(),
@@ -3534,7 +3535,10 @@ impl Pill {
     /// se estira ahí mismo; flotando (o si el panel no cabe en ese costado),
     /// primero vuela arriba (`tick` lleva el vuelo).
     pub(crate) fn open_notch(&mut self, tool: NotchTool, window: &mut Window, cx: &mut Context<Self>) {
-        onboarding::tour(onboarding::Tour::Tool);
+        // El inicio no cuenta: el paso del tour pide abrir una herramienta de verdad.
+        if tool != NotchTool::Inicio {
+            onboarding::tour(onboarding::Tour::Tool);
+        }
         // M3 Expressive: abierta desde una ficha, el panel crece desde ella.
         // Reabierto a medio cerrar sin ficha, sigue con la que tenía.
         if !self.panel_open {
@@ -3564,7 +3568,7 @@ impl Pill {
             window.focus(&handle, cx);
             return;
         }
-        let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop);
+        let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop | NotchTool::Inicio);
         let pairs = self.panel_open
             && self.pair.is_none()
             && pairable(tool)
@@ -3601,6 +3605,10 @@ impl Pill {
             NotchTool::Sistema => self.system.update(cx, |panel, cx| panel.reset(cx)),
             NotchTool::Media => self.media_panel.update(cx, |panel, cx| panel.reset(cx)),
             NotchTool::Personalizar | NotchTool::Pomodoro | NotchTool::Drop => {}
+            NotchTool::Inicio => {
+                let layout = self.layout.clone();
+                self.home_panel.update(cx, |panel, cx| panel.reset(&layout, cx));
+            }
             NotchTool::Reuniones => self.meetings_notch.update(cx, |panel, cx| panel.reset(cx)),
         }
         self.sync_panel_limits(cx);
@@ -3654,6 +3662,7 @@ impl Pill {
             NotchTool::Personalizar => self.customize.read(cx).desired_height(),
             NotchTool::Pomodoro => pomodoro_panel::height(),
             NotchTool::Drop => self.drop_panel.read(cx).desired_height(),
+            NotchTool::Inicio => self.home_panel.read(cx).desired_height(),
             NotchTool::Reuniones => self.meetings_notch.read(cx).desired_height(cx),
         }
     }
@@ -3686,6 +3695,12 @@ impl Pill {
         if self.customize.read(cx).width != width {
             self.customize.update(cx, |panel, _| panel.width = width);
         }
+        if self.home_panel.read(cx).width != width || self.home_panel.read(cx).max_height != max {
+            self.home_panel.update(cx, |panel, _| {
+                panel.width = width;
+                panel.max_height = max;
+            });
+        }
         if self.drop_panel.read(cx).width != width || self.drop_panel.read(cx).max_height != max {
             self.drop_panel.update(cx, |panel, _| {
                 panel.width = width;
@@ -3716,7 +3731,7 @@ impl Pill {
             NotchTool::Agentes | NotchTool::Celular => self.agents.read(cx).holds_open(cx),
             NotchTool::Sistema => self.system.read(cx).pinned,
             NotchTool::Media => self.media_panel.read(cx).pinned,
-            NotchTool::Personalizar | NotchTool::Pomodoro | NotchTool::Drop => false,
+            NotchTool::Personalizar | NotchTool::Pomodoro | NotchTool::Drop | NotchTool::Inicio => false,
             NotchTool::Reuniones => self.meetings_notch.read(cx).pinned,
         }
     }
@@ -3789,6 +3804,7 @@ impl Pill {
             NotchTool::Personalizar => self.customize.focus_handle(cx),
             NotchTool::Pomodoro => self.pomodoro_focus.clone(),
             NotchTool::Drop => self.drop_panel.focus_handle(cx),
+            NotchTool::Inicio => self.home_panel.focus_handle(cx),
             NotchTool::Reuniones => self.meetings_notch.focus_handle(cx),
         }
     }
@@ -3847,6 +3863,42 @@ impl Pill {
             }
             StripId::Tool(_) => {}
         }
+    }
+
+    /// Lo que se eligió en el inicio. Las herramientas con panel toman el lugar
+    /// del inicio en el mismo notch; el resto (capturas, pizarra, Atic Code…)
+    /// son otras ventanas o pantallas completas, así que el notch se cierra
+    /// antes. Los Ajustes también.
+    fn open_home_entry(&mut self, entry: home_panel::Entry, window: &mut Window, cx: &mut Context<Self>) {
+        match entry {
+            home_panel::Entry::Settings => {
+                self.close_panel(false, cx);
+                cx.defer(|cx| settings::open(cx));
+            }
+            home_panel::Entry::Tool(tool) => {
+                if !Self::tool_opens_in_notch(tool) {
+                    self.close_panel(false, cx);
+                }
+                self.run_slot(StripId::Tool(tool), window, cx);
+            }
+        }
+    }
+
+    /// Si `run_slot` abre esta herramienta en el notch (y no en una ventana o
+    /// en pantalla completa).
+    fn tool_opens_in_notch(tool: usize) -> bool {
+        [
+            REUNIONES_TOOL,
+            CLIPBOARD_TOOL,
+            TEXTOS_TOOL,
+            AGENTES_TOOL,
+            SISTEMA_TOOL,
+            MEDIA_TOOL,
+            CELULAR_TOOL,
+            POMODORO_TOOL,
+            COMPUTADORES_TOOL,
+        ]
+        .contains(&tool)
     }
 
     /// Un atajo global: abre su herramienta, o la cierra si ya está abierta.
@@ -4576,8 +4628,6 @@ impl Pill {
                 (PressTarget::Tool(StripId::Tool(_)), Home::Docked { .. }) => {
                     Some((target, now))
                 }
-                // Sobre la cara, la presión larga la vuelve engranaje (Ajustes).
-                (PressTarget::Mark, _) => Some((target, now)),
                 _ => None,
             };
             self.press = Some(Press {
@@ -4635,11 +4685,6 @@ impl Pill {
         };
         // Si la presión larga ya abrió el editor, `press` quedó en `None` y no
         // se llega acá: lo que se suelta antes del plazo es un clic normal.
-        // La cara ya hecha engranaje abre los Ajustes al soltarla.
-        let gear_ready = matches!(
-            self.hold,
-            Some((PressTarget::Mark, since)) if now.duration_since(since).as_secs_f32() * 1000.0 >= STRIP_HOLD_MS
-        );
         self.hold = None;
         debug(|| {
             format!(
@@ -4652,13 +4697,14 @@ impl Pill {
             self.settle(now);
         } else {
             match press.target {
-                // Clic o presión larga en la cara, en el notch o flotando:
-                // los Ajustes. La rueda se abre al pasar el cursor o con su atajo.
+                // Clic en la cara (con o sin presión larga), acoplada o
+                // flotando: el inicio de Atic, con todas las herramientas y los
+                // Ajustes. Con el notch abierto, la marca lo cierra (`mouse_down`).
                 PressTarget::Mark => {
-                    onboarding::tour(onboarding::Tour::Settings);
+                    onboarding::tour(onboarding::Tour::Home);
                     self.close_wheel();
-                    debug(|| format!("cara → Ajustes (presión larga: {gear_ready})"));
-                    cx.defer(|cx| settings::open(cx));
+                    debug(|| "cara → inicio".to_string());
+                    self.open_notch(NotchTool::Inicio, window, cx);
                 }
                 // En pausa, la carátula atenuada lleva un ▶: la reanuda.
                 // La carátula pausa o reanuda; Ahora suena se abre con su
@@ -5289,33 +5335,6 @@ impl Pill {
                 self.run_slot(StripId::Customize, window, cx);
             }
         }
-        // La presión larga sobre la cara: se vuelve engranaje mientras dura
-        // (completo al plazo). Suelta o arrastrada, vuelve a ser cara.
-        match self.hold {
-            Some((PressTarget::Mark, since)) if self.press.as_ref().is_some_and(|press| !press.dragging) => {
-                let elapsed = now.duration_since(since).as_secs_f32() * 1000.0;
-                // Parte de lo que ya asomó con el cursor: no vuelve a ser cara.
-                let shown = self.gear.value(now).min(FACE_HOVER_GEAR);
-                self.gear.snap(segment(elapsed, GEAR_DELAY_MS, STRIP_HOLD_MS - GEAR_DELAY_MS).max(shown));
-                cx.notify();
-            }
-            _ => {
-                // Con el cursor encima asoma un poco: que se sepa que la cara
-                // lleva a los Ajustes. El aviso de actualización manda.
-                let hint = self.press.is_none()
-                    && self.update_mark.target() <= 0.0
-                    && cursor.is_some_and(|c| self.over_face(c, now));
-                let gear = if hint { FACE_HOVER_GEAR } else { 0.0 };
-                if self.reduced_motion {
-                    self.gear.snap(gear);
-                } else {
-                    self.gear.set(gear, now);
-                }
-                if self.gear.is_running(now) {
-                    cx.notify();
-                }
-            }
-        }
 
         self.fly(now, window, cx);
         self.sync_work();
@@ -5484,7 +5503,7 @@ impl Pill {
             }
         }
         self.update_usage_peek(now, cursor, strip_tool, docked);
-        // Apretada, la cara es la del engranaje (presión larga): sin vistazo.
+        // Apretada la cara, sin vistazo.
         let on_face = self.press.is_none() && cursor.is_some_and(|c| self.over_face(c, now));
         // La rueda no avisa cuando se suelta: tras una pausa, el despliegue
         // del scroll se acomoda solo.
@@ -6168,7 +6187,6 @@ impl Pill {
             pending_pulse: self.pending_pulse(now),
             eyes: self.eyes,
             blink: self.blink_amount(now),
-            gear: self.gear.value(now),
             update: self.update_mark.value(now),
             pulse: self.update_pulse_phase(now),
             strip_tools,
@@ -6446,6 +6464,7 @@ fn notch_tool_named(name: &str) -> Option<NotchTool> {
         "apps" | "emoji" => NotchTool::Apps,
         "personalizar" => NotchTool::Personalizar,
         "reuniones" => NotchTool::Reuniones,
+        "inicio" => NotchTool::Inicio,
         _ => return None,
     })
 }
@@ -7145,7 +7164,7 @@ impl Frame {
         }
         let look = (self.mark, self.mark_size, self.eyes_only);
         let color = self.mark_ink.opacity(self.mark_alpha);
-        paint_mark_at(window, look, self.eyes, self.blink, self.gear, (self.update, self.pulse), color);
+        paint_mark_at(window, look, self.eyes, self.blink, (self.update, self.pulse), color);
     }
 }
 
@@ -7163,111 +7182,23 @@ fn paint_fake_notch(window: &mut Window, notch: Rect) {
 
 /// Marca de Atic: una "a" minúscula con ojos que siguen al cursor.
 ///
-/// Con `gear` > 0 se vuelve engranaje (presión larga sobre la cara): el palo
-/// de la "a" se recoge hacia el centro, los ojos se juntan en el eje y del
-/// anillo salen los dientes mientras gira.
-///
 /// Con `update` (cuánto y la fase del pulso) se vuelve el aviso verde de
-/// actualización (`face::paint_update`). El engranaje manda sobre él: es lo
-/// que estás haciendo con la cara.
+/// actualización (`face::paint_update`).
 fn paint_mark_at(
     window: &mut Window,
     (mark, size, eyes_only): ((f32, f32), f32, f32),
     eyes: (f32, f32),
     blink: f32,
-    gear: f32,
     update: (f32, Option<f32>),
     color: Hsla,
 ) {
-    if gear <= 0.001 && update.0 > 0.001 {
+    if update.0 > 0.001 {
         let green = rgb(UPDATE_GREEN).into();
         face::paint_update(window, mark, size, face::pose_for(eyes, blink), update.0, update.1, color, green);
         return;
     }
-    // Como cara, con todo el cuerpo (`face.rs`); haciéndose engranaje, la
-    // forma de siempre, que sabe juntar los ojos en el eje.
-    if gear <= 0.001 {
-        face::paint_with_body(window, mark, size, face::pose_for(eyes, blink), color, 1.0 - eyes_only);
-        return;
-    }
-    paint_face(window, mark, size, eyes, blink, gear, color);
-}
-
-/// La cara de la pill (la «a» con ojos) en vectores, del tamaño que se pida:
-/// la usa también la bienvenida, donde mira al mouse.
-pub(crate) fn paint_face(
-    window: &mut Window,
-    mark: (f32, f32),
-    size: f32,
-    eyes: (f32, f32),
-    blink: f32,
-    gear: f32,
-    color: Hsla,
-) {
-    let unit = size / 24.0;
-    let origin = (mark.0 - 12.0 * unit, mark.1 - 12.0 * unit);
-    let at = |x: f32, y: f32| (origin.0 + x * unit, origin.1 + y * unit);
-    let stroke = 1.5 * unit;
-    let gear = gear.clamp(0.0, 1.0);
-
-    let (cx, cy) = at(12.0, 12.0);
-    let ring_r = 5.5 * unit;
-    if let Some(ring) = ring_path(cx, cy, ring_r, stroke) {
-        window.paint_path(ring, color);
-    }
-
-    // El palo de la "a": se encoge hacia su centro y se apaga.
-    let stem_left = 1.0 - segment(gear, 0.0, 0.6);
-    if stem_left > 0.0 {
-        let (sx, top) = at(17.5, 6.5);
-        let (_, bottom) = at(17.5, 17.5);
-        let middle = (top + bottom) / 2.0;
-        let top = lerp(middle, top, stem_left);
-        let bottom = lerp(middle, bottom, stem_left);
-        let ink = color.opacity(stem_left);
-        let mut stem = gpui::PathBuilder::stroke(px(stroke));
-        stem.move_to(point(px(sx), px(top)));
-        stem.line_to(point(px(sx), px(bottom)));
-        if let Ok(path) = stem.build() {
-            window.paint_path(path, ink);
-        }
-        for y in [top, bottom] {
-            if let Some(cap) = liquid::ellipse(sx, y, stroke / 2.0, stroke / 2.0) {
-                window.paint_path(cap, ink);
-            }
-        }
-    }
-
-    // Los dientes: ocho, que crecen desde el anillo mientras gira.
-    let teeth = segment(gear, 0.25, 0.75);
-    if teeth > 0.0 {
-        let turn = gear * std::f32::consts::FRAC_PI_4;
-        let inner = ring_r;
-        let outer = ring_r + 2.6 * unit * teeth;
-        let width = 2.4 * unit;
-        for i in 0..8 {
-            let angle = i as f32 * std::f32::consts::FRAC_PI_4 + turn;
-            let (dx, dy) = (angle.cos(), angle.sin());
-            let mut tooth = gpui::PathBuilder::stroke(px(width));
-            tooth.move_to(point(px(cx + dx * inner), px(cy + dy * inner)));
-            tooth.line_to(point(px(cx + dx * outer), px(cy + dy * outer)));
-            if let Ok(path) = tooth.build() {
-                window.paint_path(path, color);
-            }
-        }
-    }
-
-    // Los ojos se juntan en el centro y pasan a ser el eje del engranaje.
-    for eye_x in [10.3, 13.7] {
-        let x = lerp(eye_x + eyes.0 * 1.1, 12.0, gear);
-        let y = lerp(11.6 + eyes.1 * 1.1, 12.0, gear);
-        let (ex, ey) = at(x, y);
-        let rx = lerp(0.88, 1.7, gear) * unit;
-        let ry = lerp(1.32 * blink, 1.7, gear) * unit;
-        if let Some(eye) = liquid::ellipse(ex, ey, rx, ry) {
-            window.paint_path(eye, color);
-        }
-    }
+    // Como cara, con todo el cuerpo (`face.rs`).
+    face::paint_with_body(window, mark, size, face::pose_for(eyes, blink), color, 1.0 - eyes_only);
 }
 
 pub(crate) fn ring_path(cx: f32, cy: f32, r: f32, width: f32) -> Option<gpui::Path> {
@@ -7454,7 +7385,6 @@ impl Render for Pill {
             (frame.mark, frame.mark_size, frame.eyes_only),
             frame.eyes,
             frame.blink,
-            frame.gear,
             (frame.update, frame.pulse),
             frame.mark_ink,
         );
@@ -7717,7 +7647,7 @@ impl Render for Pill {
                             if let Some((container, side)) = &mark_box {
                                 container.paint(window, mark.0 .0, *side, 1.0);
                             }
-                            paint_mark_at(window, mark.0, mark.1, mark.2, mark.3, mark.4, mark.5)
+                            paint_mark_at(window, mark.0, mark.1, mark.2, mark.3, mark.4)
                         },
                     )
                     .absolute()
@@ -8478,6 +8408,7 @@ fn main() {
         flip_board::bind_keys(cx);
         board::bind_keys(cx);
         launcher::bind_keys(cx);
+        home_panel::bind_keys(cx);
         agents::bind_keys(cx);
         system::bind_keys(cx);
         meetings::bind_notch_keys(cx);
