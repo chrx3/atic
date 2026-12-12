@@ -121,7 +121,10 @@ fn external_to_wav(src: &Path, tmp: &Path) -> Result<(), String> {
     match failure {
         Some(e) if ffmpeg_found => Err(format!("el formato no se pudo decodificar ({e})")),
         Some(e) => Err(format!("el formato no se pudo decodificar ({e}); instala ffmpeg para más formatos")),
-        None => Err("este formato necesita ffmpeg y no está instalado; instálalo (por ejemplo con «brew install ffmpeg») e inténtalo de nuevo".into()),
+        None => Err(format!(
+            "este formato necesita ffmpeg y no está instalado; instálalo (por ejemplo con «{}») e inténtalo de nuevo",
+            if cfg!(windows) { "winget install ffmpeg" } else { "brew install ffmpeg" }
+        )),
     }
 }
 
