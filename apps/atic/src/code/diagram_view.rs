@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, img, px, ClickEvent, Context, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    div, hsla, img, px, ClickEvent, Context, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
@@ -40,15 +40,18 @@ pub(super) struct DiagramView {
     pub offset: Point<Pixels>,
     /// Dónde iba el puntero en el último cuadro de un arrastre.
     pub drag: Option<Point<Pixels>>,
+    /// Dónde empezó un clic fuera del diagrama: si se suelta sin arrastrar, cierra
+    /// el visor (como el fondo de cualquier visor de imágenes).
+    pub press_outside: Option<Point<Pixels>>,
 }
 
 impl DiagramView {
     pub fn new(diagram: gpui_m3::MermaidDiagram) -> Self {
-        Self { size: diagram.size, shown: Shown::Diagram(diagram), zoom: None, offset: Point::default(), drag: None }
+        Self { size: diagram.size, shown: Shown::Diagram(diagram), zoom: None, offset: Point::default(), drag: None, press_outside: None }
     }
 
     fn file(path: PathBuf, size: (f32, f32)) -> Self {
-        Self { shown: Shown::File(path), size, zoom: None, offset: Point::default(), drag: None }
+        Self { shown: Shown::File(path), size, zoom: None, offset: Point::default(), drag: None, press_outside: None }
     }
 }
 
@@ -177,6 +180,7 @@ impl CodeView {
         let top = room.height / 2. + view.offset.y - px(h * zoom / 2.);
         let pct = (zoom * 100.).round() as u32;
         let dragging = view.drag.is_some();
+        let image = gpui::Bounds::new(gpui::point(left, top), gpui::size(px(w * zoom), px(h * zoom)));
 
         let label: SharedString = format!("{pct} %").into();
         let bar = div()
@@ -248,9 +252,10 @@ impl CodeView {
                 .when(!dragging, |el| el.cursor_grab())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                         if let Some(open) = view.diagram.as_mut() {
                             open.drag = Some(event.position);
+                            open.press_outside = (!image.contains(&event.position)).then_some(event.position);
                             cx.notify();
                         }
                     }),
@@ -273,9 +278,19 @@ impl CodeView {
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(open) = view.diagram.as_mut() {
-                            open.drag = None;
+                    cx.listener(|view, event: &MouseUpEvent, _, cx| {
+                        let Some(open) = view.diagram.as_mut() else {
+                            return;
+                        };
+                        open.drag = None;
+                        // Un clic (sin arrastrar) en el fondo, fuera del diagrama, cierra.
+                        let clicked_outside = open.press_outside.take().is_some_and(|at| {
+                            let moved = event.position - at;
+                            f32::from(moved.x).abs() < 4. && f32::from(moved.y).abs() < 4.
+                        });
+                        if clicked_outside {
+                            view.close_diagram(cx);
+                        } else {
                             cx.notify();
                         }
                     }),
