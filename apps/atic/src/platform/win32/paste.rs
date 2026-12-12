@@ -132,6 +132,49 @@ pub fn needs_ctrl_shift_v(target: Target) -> bool {
     })
 }
 
+/// La ventana destino ya está adelante: la del foco es ella o una hija suya.
+/// Así se espera a que una app lenta asiente el foco antes de mandar el atajo.
+pub fn is_frontmost(target: Target) -> bool {
+    let hwnd = target as HWND;
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_null() && (fg == hwnd || unsafe { GetAncestor(fg, GA_ROOT) } == hwnd)
+}
+
+/// La ventana es de una terminal: ahí Ctrl+V solo pega texto, y una imagen se
+/// le pasa a los agentes de consola con Alt+V (ver `send_alt_v`).
+///
+/// Las consolas clásicas reportan el proceso que corre adentro (cmd,
+/// PowerShell, WSL) y no `conhost.exe`, por eso van también esos. VS Code y
+/// Cursor quedan fuera a propósito: su ventana es una sola para el editor y la
+/// terminal integrada, y en el editor Alt+V abre el menú Ver; ahí sigue el
+/// Ctrl+V de siempre.
+pub fn is_terminal(target: Target) -> bool {
+    process_exe_name(target as HWND).is_some_and(|exe| {
+        matches!(
+            exe.as_str(),
+            "windowsterminal.exe"
+                | "openconsole.exe"
+                | "conhost.exe"
+                | "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "wsl.exe"
+                | "bash.exe"
+                | "wezterm-gui.exe"
+                | "alacritty.exe"
+                | "warp.exe"
+                | "mintty.exe"
+                | "kitty.exe"
+                | "ghostty.exe"
+                | "terax.exe"
+                | "hyper.exe"
+                | "tabby.exe"
+                | "terminus.exe"
+                | "electerm.exe"
+        )
+    })
+}
+
 /// ¿Soltar texto necesita el pegado de respaldo?
 ///
 /// Sí si el destino lo rechazó (efecto 0), como las consolas que solo aceptan
@@ -189,21 +232,6 @@ pub fn force_foreground(target: Target) {
 /// Antes suelta los modificadores que sigan físicamente apretados y no son del
 /// atajo: con un Alt colgado la app recibe Ctrl+Alt+V y no pega.
 pub fn send_paste_chord(with_shift: bool) {
-    fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }
-    }
-
     let mut stray: Vec<VIRTUAL_KEY> = vec![VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU];
     if !with_shift {
         stray.extend([VK_LSHIFT, VK_RSHIFT]);
@@ -230,6 +258,47 @@ pub fn send_paste_chord(with_shift: bool) {
             key(VK_CONTROL, true),
         ]);
     }
+    send(&inputs);
+}
+
+/// Alt+V sintético: pegar una imagen en un agente de terminal.
+///
+/// Claude Code en Windows lee la imagen del portapapeles con Alt+V (Ctrl+V lo
+/// toma la terminal y solo pega texto). No se sabe qué agente corre en la
+/// terminal; se elige Alt+V porque es el de Claude Code, el más usado con
+/// Atic. Antes suelta Ctrl, Shift y Win si siguen apretados, para que llegue
+/// Alt+V y no otra combinación.
+pub fn send_alt_v() {
+    let mut inputs: Vec<INPUT> = [VK_LWIN, VK_RWIN, VK_LSHIFT, VK_RSHIFT, VK_CONTROL]
+        .into_iter()
+        .filter(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0)
+        .map(|k| key(k, true))
+        .collect();
+    inputs.extend([
+        key(VK_LMENU, false),
+        key(VK_V, false),
+        key(VK_V, true),
+        key(VK_LMENU, true),
+    ]);
+    send(&inputs);
+}
+
+fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send(inputs: &[INPUT]) {
     unsafe {
         SendInput(
             inputs.len() as u32,
