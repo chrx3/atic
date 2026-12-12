@@ -55,7 +55,7 @@ use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDe
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
 
-use crate::screen_audio::{read_up_to, RecordClock, ScreenAudio, Tracks, FRAME_BYTES, RATE};
+use crate::screen_audio::{read_up_to, Mixed, RecordClock, ScreenAudio, Tracks, FRAME_BYTES, RATE};
 
 const FPS: u32 = 30;
 /// Unidades de Media Foundation: 100 ns.
@@ -67,7 +67,20 @@ const MIN_SIDE: u32 = 16;
 pub struct Saved {
     pub path: PathBuf,
     pub thumb: Option<Frame>,
+    /// Se pidió audio y no quedó en el video: la pill se lo avisa al usuario.
+    pub audio_lost: Option<AudioLost>,
 }
+
+/// El audio de una grabación que no entró al video.
+pub struct AudioLost {
+    /// Dónde se conservó (`.atic/<nombre>.audio.wav`); `None` si tampoco se pudo guardar.
+    pub kept: Option<PathBuf>,
+    /// Qué falló, para el log.
+    pub reason: String,
+}
+
+/// Lo que devuelve el hilo al guardar: el primer cuadro y el audio perdido.
+type Kept = (Option<Frame>, Option<AudioLost>);
 
 /// Una grabación en curso. `stop` la termina (o `discard`, sin guardar); el
 /// archivo queda listo cuando `finished` lo devuelve.
@@ -149,7 +162,7 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
         .name("grabar pantalla".into())
         .spawn(move || {
             let result = with_media_foundation(|| record(region, &path, &temp, audio, &flags, &ready_tx))
-                .map(|kept| kept.map(|thumb| Saved { path, thumb }));
+                .map(|kept| kept.map(|(thumb, audio_lost)| Saved { path, thumb, audio_lost }));
             let _ = std::fs::remove_dir_all(&temp);
             let _ = done_tx.send(result);
         })
@@ -204,8 +217,9 @@ struct Flags {
     show_cursor: bool,
 }
 
-/// Graba hasta que se pida parar. Devuelve el primer cuadro, o `None` si se
-/// descartó (no quedó archivo).
+/// Graba hasta que se pida parar. Devuelve el primer cuadro y, si se pidió
+/// audio y no quedó en el video, qué pasó con él; `None` si se descartó (no
+/// quedó archivo).
 fn record(
     region: PhysRect,
     path: &Path,
@@ -213,14 +227,16 @@ fn record(
     tracks: Option<Tracks>,
     flags: &Flags,
     ready: &mpsc::SyncSender<Result<(), String>>,
-) -> Result<Option<Option<Frame>>, String> {
+) -> Result<Option<Kept>, String> {
     let clock = &flags.clock;
     // El audio abre antes que el video; lo que llegue antes de empezar se
-    // descarta.
+    // descarta. Si no abre, el video sale mudo y se avisa al guardar.
+    let mut audio_unavailable = None;
     let audio = tracks.and_then(|tracks| match ScreenAudio::start(tracks, temp.to_path_buf(), clock.clone()) {
         Ok(audio) => Some(audio),
         Err(error) => {
-            eprintln!("grabar: sin audio ({error})");
+            tracing::warn!(%error, "grabar: sin audio");
+            audio_unavailable = Some(error);
             None
         }
     });
@@ -280,18 +296,40 @@ fn record(
         // La carpeta temporal se borra entera al salir.
         return Ok(None);
     }
+    let mut audio_lost = audio_unavailable.map(|error| AudioLost { kept: None, reason: format!("el audio no se pudo abrir: {error}") });
     match mixed {
         Some(Ok(Some(mixed))) => match mux(&video, &mixed.path, mixed.frames, path) {
-            Ok(()) => return Ok(Some(thumb)),
+            Ok(()) => return Ok(Some((thumb, None))),
             Err(error) => {
-                eprintln!("grabar: no se pudo juntar el audio ({error}); queda sin él");
+                tracing::warn!(%error, "grabar: no se pudo juntar el audio; queda sin él");
                 let _ = std::fs::remove_file(path);
+                // La carpeta temporal se borra al volver: el audio se guarda ahora.
+                audio_lost = Some(AudioLost { kept: keep_audio(&mixed, path), reason: error });
             }
         },
-        Some(Err(error)) => eprintln!("grabar: el audio falló ({error}); queda sin él"),
+        Some(Err(error)) => {
+            tracing::warn!(%error, "grabar: el audio falló; queda sin él");
+            audio_lost = Some(AudioLost { kept: None, reason: error });
+        }
         Some(Ok(None)) | None => {}
     }
-    move_file(&video, path).map(|()| Some(thumb))
+    move_file(&video, path).map(|()| Some((thumb, audio_lost)))
+}
+
+/// El audio que no entró al video queda como WAV en `.atic/<nombre>.audio.wav`, junto
+/// a la grabación, para que no se pierda.
+fn keep_audio(mixed: &Mixed, video: &Path) -> Option<PathBuf> {
+    let out = crate::screen_cursor::audio_path(video)?;
+    match crate::screen_audio::save_wav(&mixed.path, mixed.frames, &out) {
+        Ok(()) => {
+            tracing::info!(audio = %out.display(), "grabar: el audio quedó aparte");
+            Some(out)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "grabar: tampoco se pudo guardar el audio aparte");
+            None
+        }
+    }
 }
 
 /// Mueve el temporal a su lugar; si están en discos distintos, lo copia.

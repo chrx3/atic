@@ -180,7 +180,6 @@ impl ScreenAudio {
 
 /// La cabecera de un WAV de 16 bits estéreo con `frames` cuadros a `rate` (44 bytes).
 /// Pasado de 4 GB el tamaño se topa: los lectores toleran el largo de más.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn wav_header(frames: u64, rate: u32) -> [u8; 44] {
     let data = (frames.saturating_mul(FRAME_BYTES as u64)).min(u32::MAX as u64 - 36) as u32;
     let mut header = [0u8; 44];
@@ -203,7 +202,6 @@ fn wav_header(frames: u64, rate: u32) -> [u8; 44] {
 /// Deja el audio mezclado (`raw`, `frames` cuadros a `RATE`) como WAV en `out`, para
 /// conservarlo cuando no se pudo juntar con el video. Se copia por bloques: una hora
 /// de audio son ~690 MB y no se carga en memoria.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn save_wav(raw: &Path, frames: u64, out: &Path) -> std::io::Result<()> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;

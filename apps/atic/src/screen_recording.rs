@@ -400,7 +400,6 @@ impl crate::Pill {
             Ok(Some(saved)) => {
                 println!("grabar: guardada en {}", saved.path.display());
                 // El audio que no entró al video no se pierde en silencio: queda aparte y se avisa.
-                #[cfg(target_os = "macos")]
                 if let Some(lost) = saved.audio_lost.as_ref() {
                     tracing::warn!(reason = %lost.reason, kept = ?lost.kept, "grabar: la grabación quedó sin audio");
                     self.screen_rec.warn(Notice::AudioLost { kept: lost.kept.is_some() });
