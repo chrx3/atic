@@ -181,6 +181,15 @@ mod tests {
     }
 
     #[test]
+    fn el_cursor_quieto_no_mantiene_vivo_el_fondo() {
+        // `hero` ya no suma `hovered`: pasar por las formas reinicia `last_input` y, 10 s
+        // después, aunque el cursor siga encima, el inicio no pide más cuadros.
+        let now = Instant::now();
+        let entered = now - HERO_AMBIENT - Duration::from_millis(1);
+        assert_eq!(hero_should_animate(now, entered, true, false), None);
+    }
+
+    #[test]
     fn el_fondo_animado_no_pasa_de_15_cuadros() {
         assert!(HERO_FRAME_INTERVAL.as_millis() >= 66, "a 15 cuadros por segundo o menos");
     }

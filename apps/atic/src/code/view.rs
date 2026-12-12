@@ -2592,7 +2592,8 @@ impl CodeView {
         // Se mueven mientras alguien interactúa (cursor, escritura) y la ventana está activa; después
         // quedan quietas y la pantalla deja de pedir cuadros (`hero_should_animate`, `enter.rs`).
         let reduced = gpui_m3::MotionSettings::get(cx).reduced;
-        let live = hovered || super::enter::hero_should_animate(std::time::Instant::now(), *awake.read(cx), window.is_window_active(), reduced).is_some();
+        // El cursor quieto sobre las formas no las mantiene vivas: entrar o salir de ellas ya reinicia `awake`.
+        let live = super::enter::hero_should_animate(std::time::Instant::now(), *awake.read(cx), window.is_window_active(), reduced).is_some();
         let awake_move = awake.clone();
         let shapes = div()
             .id("hero-shapes-hover")
