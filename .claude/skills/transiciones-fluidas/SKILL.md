@@ -278,15 +278,16 @@ Haz cada prueba mirando la pantalla, no el código. Si no puedes verla, dile al
 usuario exactamente qué mirar en cada paso.
 
 **Sin ventana (agentes, macOS):** antes de pedirle nada al usuario, corre
-`bash scripts/pill-frames.sh <tira-grande|inicio|cara-derecha>` y abre con
+`bash scripts/pill-frames.sh <tira-grande|inicio|cara-derecha|costado|mas|mas-costado>` y abre con
 `read` el PNG `<escena>-tira.png` que imprime (cuadros de izquierda a derecha
 y de arriba abajo, uno cada 64 ms; `bash scripts/pill-frames.sh tira-grande 1`
 los trae todos, a 16 ms). Los PNG sueltos (`<escena>-0480ms.png`) sirven para
 mirar un cuadro. Esto cubre los puntos 1 y 7 (cuadros con dos copias, huecos,
 contorno que solo crece) de la silueta, las fichas y la cara; no cubre los
-puntos 2 al 6, ni íconos ni textos. Es geometría con las mismas funciones de
-forma y el mismo resorte, no la `Pill` real: si cambias la fórmula en
-`main.rs`, cámbiala también en `src/frames.rs`. No abre ventanas ni toca la
+puntos 2 al 6. La geometría es la de la app (`src/strip_geometry.rs`, que `main.rs`
+llama; la tira usa el mismo resorte) y las fichas llevan sus íconos y nombres, pero
+no se monta la `Pill` real: no hay vistazos ni paneles. La geometría de la tira y
+la cara se cambia en `strip_geometry.rs`. No abre ventanas ni toca la
 pill del usuario.
 
 1. **Lento, de ida.** Recorre la transición muy despacio: con el scroll, o

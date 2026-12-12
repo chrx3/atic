@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tiras de cuadros de la pill, sin ventana y sin tocar la pill del usuario.
 #
-#   bash scripts/pill-frames.sh <tira-grande|inicio|cara-derecha> [cada N cuadros en la tira]
+#   bash scripts/pill-frames.sh <tira-grande|inicio|cara-derecha|costado|mas|mas-costado> [cada N cuadros en la tira]
 #
 # Dibuja la escena con las funciones de forma de la pill (`apps/atic/src/frames.rs`), la avanza
 # en pasos de 16 ms con Metal sin ventana y deja un PNG por cuadro más `<escena>-tira.png`
@@ -13,8 +13,8 @@ set -euo pipefail
 
 scene="${1:-}"
 case "$scene" in
-  tira-grande|inicio|cara-derecha) ;;
-  *) echo "uso: scripts/pill-frames.sh <tira-grande|inicio|cara-derecha> [cada]" >&2; exit 2 ;;
+  tira-grande|inicio|cara-derecha|costado|mas|mas-costado) ;;
+  *) echo "uso: scripts/pill-frames.sh <tira-grande|inicio|cara-derecha|costado|mas|mas-costado> [cada]" >&2; exit 2 ;;
 esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
