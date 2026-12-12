@@ -126,15 +126,9 @@ impl Drop for Pipe {
     }
 }
 
-/// Manda `inputs` por el ayudante si van a una ventana de administrador. `false` si no
-/// hace falta o no hay ayudante: entonces se inyecta aquí, como siempre.
+/// Manda `inputs` por el ayudante. `false` si no hay ayudante: entonces se inyecta aquí.
 pub(super) fn send(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() || inputs.len() > MAX_INPUTS || TASK_STATE.load(Ordering::Relaxed) == 1 {
-        return false;
-    }
-    // Solo lo que Windows bloquearía (UIPI): con una ventana de administrador adelante o
-    // bajo el cursor. El resto no cambia de camino.
-    if !elevated_target() {
         return false;
     }
     let Ok(mut pipe) = PIPE.lock() else { return false };
@@ -162,69 +156,6 @@ pub(super) fn send(inputs: &[INPUT]) -> bool {
         return false;
     }
     true
-}
-
-/// La ventana de adelante o la que está bajo el cursor es de un proceso elevado.
-fn elevated_target() -> bool {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint};
-    // SAFETY: sin precondiciones; `point` y `pid` son válidos.
-    let pids = unsafe {
-        let mut point = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut point);
-        [GetForegroundWindow(), WindowFromPoint(point)].map(|hwnd| {
-            let mut pid = 0u32;
-            if !hwnd.is_null() {
-                GetWindowThreadProcessId(hwnd, &mut pid);
-            }
-            pid
-        })
-    };
-    pids.iter().any(|&pid| pid != 0 && pid_elevated(pid))
-}
-
-/// Lo que se sabe de cada proceso (pid, elevado, cuándo), para no abrirlo en cada movimiento.
-static SEEN: Mutex<Vec<(u32, bool, u64)>> = Mutex::new(Vec::new());
-
-fn pid_elevated(pid: u32) -> bool {
-    let now = now_ms();
-    let Ok(mut seen) = SEEN.lock() else { return false };
-    if let Some(&(_, elevated, _)) = seen.iter().find(|(p, _, at)| *p == pid && now.saturating_sub(*at) < 2_000) {
-        return elevated;
-    }
-    let elevated = process_elevated(pid);
-    seen.retain(|(p, _, at)| *p != pid && now.saturating_sub(*at) < 2_000);
-    seen.push((pid, elevated, now));
-    elevated
-}
-
-/// Un proceso sin elevar deja leer su token; uno elevado (o del sistema), no: el acceso
-/// denegado cuenta como elevado.
-fn process_elevated(pid: u32) -> bool {
-    // SAFETY: los handles se cierran; la estructura es del tamaño que se pasa.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return true;
-        }
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            CloseHandle(process);
-            return true;
-        }
-        let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut info as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        ) != 0;
-        CloseHandle(token);
-        CloseHandle(process);
-        ok && info.TokenIsElevated != 0
-    }
 }
 
 fn connect() -> Option<Pipe> {
@@ -479,13 +410,6 @@ pub fn serve() -> ! {
     // negra que queda abierta todo el rato. El ayudante no escribe nada: se suelta.
     // SAFETY: sin precondiciones; sin consola no hace nada.
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-    // Como la pill (`sys::windows::prepare`): las coordenadas son píxeles de verdad.
-    // SAFETY: sin precondiciones.
-    unsafe {
-        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
-            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        )
-    };
     if !elevated() {
         // Sin elevar no sirve de nada (abierto a mano con el argumento).
         std::process::exit(2);
