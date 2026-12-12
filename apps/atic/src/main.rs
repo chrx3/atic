@@ -2780,8 +2780,38 @@ impl Pill {
     }
 
     /// Donde empieza la tira: justo después de la marca.
+    ///
+    /// Fundida con el notch, después del lugar de la marca en la tira, no de
+    /// donde va la marca: en reposo ella está en su ala, a la derecha de la
+    /// cámara y fuera del tab, y mientras viaja de ahí al principio de la tira
+    /// arrastraba las fichas hasta sacarlas por la orilla derecha de la piel.
+    /// Así la tira crece desde su lugar dentro de la piel y la marca es lo
+    /// único que viaja.
     fn strip_first(&self, now: Instant) -> f32 {
-        self.mark_along(now).unwrap_or_default() + MARK_SIZE / 2.0 + 6.0
+        let mark = match self.fused() {
+            Some(_) => self.mark_slot_along(now),
+            None => self.mark_along(now),
+        };
+        mark.unwrap_or_default() + MARK_SIZE / 2.0 + 6.0
+    }
+
+    /// Dónde queda la marca a lo largo con la tira abierta del todo: al
+    /// principio de la tira (o, con el notch abierto, en la franja del panel).
+    /// Es `mark_center` sin el reposo (su lugar del notch cerrado y el ala).
+    fn mark_slot_along(&self, now: Instant) -> Option<f32> {
+        let PillShape::Tab { edge, rect, thick, .. } = self.shape(now) else {
+            return None;
+        };
+        let Home::Docked { along: home, .. } = self.home else {
+            return None;
+        };
+        let length = self.tab_length(now);
+        let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
+        let start = self.place_along(edge, &area, home, length) - length / 2.0;
+        let slot = edge.point(&self.work, start + 6.0 + MARK_SIZE / 2.0, thick.min(self.band_reach(now)) / 2.0);
+        let morph = self.notch_morph().clamp(0.0, 1.0);
+        let band = (rect.x + MARK_GAP / 2.0, rect.y + rect.h.min(TAB_THICK) / 2.0);
+        Some(edge.along_of((lerp(slot.0, band.0, morph), lerp(slot.1, band.1, morph))))
     }
 
     /// Hacia dónde va el ancho de la ficha `index` del grupo (Expressive): 1
