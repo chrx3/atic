@@ -38,6 +38,9 @@ pub struct ComputersPane {
     asked: bool,
     copied: bool,
     error: Option<SharedString>,
+    /// El ayudante de administrador de Windows está instalado (`None`: se está mirando
+    /// o se está instalando/quitando, con el aviso de Windows abierto).
+    admin: Option<bool>,
 }
 
 pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
@@ -59,11 +62,74 @@ pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
         .detach();
         let code = cx.new(|cx| TextInput::new("000000", hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let peer_id = cx.new(|cx| TextInput::new(t("pill.kvm.idPlaceholder"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
-        ComputersPane { status: computers::status(), code, peer_id, asked: false, copied: false, error: None }
+        let mut pane = ComputersPane { status: computers::status(), code, peer_id, asked: false, copied: false, error: None, admin: None };
+        pane.check_admin(cx);
+        pane
     })
 }
 
 impl ComputersPane {
+    /// Mira si está la tarea del ayudante (lanza `schtasks`: fuera del hilo de la UI).
+    fn check_admin(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        cx.spawn(async move |pane, cx| {
+            let installed = cx.background_spawn(async { atic_kvm::sys::elevated::installed() }).await;
+            let _ = pane.update(cx, |pane, cx| {
+                pane.admin = Some(installed);
+                cx.notify();
+            });
+        })
+        .detach();
+        #[cfg(not(windows))]
+        let _ = cx;
+    }
+
+    /// Instala o quita el ayudante. Windows pide permiso de administrador.
+    #[cfg(windows)]
+    fn toggle_admin(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.admin = None;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |pane, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    use atic_kvm::sys::elevated;
+                    if on { elevated::install() } else { elevated::uninstall() }
+                })
+                .await;
+            let _ = pane.update(cx, |pane, cx| {
+                if let Err(error) = result {
+                    pane.error = Some(error.to_string().into());
+                }
+                cx.notify();
+                pane.check_admin(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// La fila del ayudante de administrador (solo Windows).
+    #[cfg(windows)]
+    fn admin_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let on = self.admin == Some(true);
+        let hint = match self.admin {
+            None => t("pill.kvm.adminWorking"),
+            Some(true) if atic_kvm::sys::elevated::connected() => t("pill.kvm.adminActive"),
+            _ => t("pill.kvm.adminHint"),
+        };
+        let control: gpui::AnyElement = if self.admin.is_none() {
+            div().into_any_element()
+        } else {
+            switch(
+                "kvm-admin",
+                on,
+                cx.listener(move |pane, _: &ClickEvent, _, cx| pane.toggle_admin(!on, cx)),
+            )
+            .into_any_element()
+        };
+        row(t("pill.kvm.admin"), hint, control).into_any_element()
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.status = computers::status();
         cx.notify();
@@ -611,7 +677,12 @@ impl Render for ComputersPane {
                             pane.refresh(cx);
                         }),
                     ),
-                )))
+                ))
+                .when(cfg!(windows), |card| {
+                    #[cfg(windows)]
+                    let card = card.child(self.admin_row(cx));
+                    card
+                }))
             .child(note(t(if cfg!(target_os = "macos") { "pill.kvm.escapeMac" } else { "pill.kvm.escape" }).to_string()))
     }
 }

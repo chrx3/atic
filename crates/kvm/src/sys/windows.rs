@@ -162,6 +162,10 @@ fn send(inputs: &[INPUT]) {
     if inputs.is_empty() {
         return;
     }
+    // Con el ayudante de administrador, también llega a las ventanas elevadas.
+    if super::elevated::send(inputs) {
+        return;
+    }
     // SAFETY: `inputs` vive durante la llamada y su largo es el que se pasa.
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
 }
