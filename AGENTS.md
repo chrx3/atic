@@ -121,6 +121,18 @@ Los tests no actualizan el ejecutable y `cargo check` tampoco. No confundas
   es el `config.json` de todos los usuarios; cambiar un valor por defecto solo
   afecta a instalaciones nuevas o a campos que faltan.
 
+## Tiras de cuadros (ver una transición sin ventana)
+
+`bash scripts/pill-frames.sh <tira-grande|inicio|cara-derecha> [cada]` dibuja la
+silueta, las fichas y la cara de la pill con las mismas funciones de forma que la
+app, avanza el resorte en pasos de 16 ms con Metal sin ventana
+(`HeadlessAppContext`, nada aparece en pantalla) y deja un PNG por cuadro más
+`<escena>-tira.png` (cuadros lado a lado, uno cada `cada`, por defecto 4) en una
+carpeta que imprime. Compila en su propio target
+(`~/Library/Caches/atic-gpui03-agent`) con `nice`; no toca la pill en marcha.
+Solo macOS. Es geometría aislada (sin íconos, textos ni `Pill`): ver
+`apps/atic/src/frames.rs` y la sección 6 de la skill `transiciones-fluidas`.
+
 ## Diseño
 
 - El estilo de la app es **Material 3 Expressive** (gpui-m3). Los estilos Atic

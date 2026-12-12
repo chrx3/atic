@@ -55,6 +55,8 @@ mod keymap;
 mod mac_smoke;
 mod general_settings;
 mod geometry;
+#[cfg(all(test, target_os = "macos"))]
+mod frames;
 mod glide;
 mod glass_pieces;
 mod native_controls;
