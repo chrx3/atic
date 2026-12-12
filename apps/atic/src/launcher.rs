@@ -23,6 +23,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::clipboard::MarkGapExt;
 use crate::hover::HoverExt;
 use crate::theme::SmallText;
 use crate::clipboard::{BAND_H, PANEL_H};
@@ -39,7 +40,6 @@ const HEADER_H: f32 = 24.0;
 const FAVORITES_H: f32 = 52.0;
 const FOOTER_H: f32 = 26.0;
 const PAD: f32 = 8.0;
-const MARK_GAP: f32 = 40.0;
 const SEARCH_LIMIT: usize = 24;
 const RECENTS_SHOWN: usize = 6;
 const FAVORITES_MAX: usize = 8;
@@ -1848,20 +1848,11 @@ impl Render for LauncherPanel {
             .flex_none()
             .flex()
             .items_center()
-            .pr(px(14.))
             .when(self.mark_gap, |el| {
-                el.child(
-                    div()
-                        .id("launcher-mark")
-                        .w(px(MARK_GAP))
-                        .h_full()
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(LauncherEvent::Close))),
-                )
+                el.mark_gap("launcher-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(LauncherEvent::Close)), 14.0)
             })
             .when(!self.mark_gap, |el| {
-                el.pl(px(14.)).when(m3.is_none(), |el| {
+                el.pr(px(14.)).pl(px(14.)).when(m3.is_none(), |el| {
                     el.child(
                         svg()
                             .path(crate::icons::themed("icons/search.svg"))

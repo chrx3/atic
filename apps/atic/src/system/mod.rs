@@ -47,6 +47,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window,
 };
 
+use crate::clipboard::MarkGapExt;
 use crate::clipboard::BAND_H;
 use crate::text_input::{self, TextInput};
 use crate::hover::{hover_fx, pin_button, HoverExt};
@@ -54,7 +55,6 @@ use crate::theme::SmallText;
 use crate::anim::Tween;
 use os::{Backend, Cmd, Display, DisplayId, Mode, Snapshot, Vitals, Want};
 
-const MARK_GAP: f32 = 40.0;
 const SIDE: f32 = 12.0;
 const SLIDER_H: f32 = 40.0;
 const MINI_H: f32 = 22.0;
@@ -719,16 +719,7 @@ impl SystemPanel {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pr(px(SIDE - 4.))
-            .child(
-                div()
-                    .id("system-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SystemEvent::Close))),
-            )
+            .mark_gap("system-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SystemEvent::Close)), SIDE - 4.0)
             .child(match self.colors.m3 {
                 // En M3, la barra superior del panel: el título en TITLE_LARGE.
                 Some(_) => {

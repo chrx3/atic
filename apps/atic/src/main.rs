@@ -978,6 +978,10 @@ struct Pill {
     pomodoro: pomodoro::Pomodoro,
     /// El foco del panel del Pomodoro (lo dibuja la pill: no es otra vista).
     pomodoro_focus: gpui::FocusHandle,
+    /// La cara descansa a la derecha de la cámara (o del centro del tab) y
+    /// ahí se queda al abrir la tira o un panel: se decide con todo cerrado y
+    /// se guarda mientras haya algo abierto (`sync_face_side`).
+    face_right: bool,
     /// El reloj del Pomodoro empezado, para el tab (cambia cada segundo).
     pomo_clock: Option<String>,
     /// Computadores en el tab, donde el reloj: dónde anda el cursor («En Mac
@@ -1678,6 +1682,7 @@ impl Pill {
             rec_clock: None,
             pomodoro: pomodoro::Pomodoro::load(),
             pomodoro_focus: cx.focus_handle(),
+            face_right: false,
             pomo_clock: None,
             kvm_tab: None,
             screen_rec: Default::default(),
@@ -1935,23 +1940,76 @@ impl Pill {
     /// El largo del tab con la tira abierta: el del paso que se ve o, mientras
     /// se cambia de paso, camino a él.
     fn strip_open_now(&self, now: Instant) -> f32 {
-        // El largo de la página más larga, en las dos: entrar a «Más» (casi
-        // siempre con menos herramientas) achicaba el tab, el cursor quedaba
-        // fuera sobre los «…» y la tira se recogía. Grabando, la principal
-        // trae además el control de detener.
-        let recording = self.screen_rec.active();
-        let pages = if pill_tools::more_open(&self.layout) {
-            [Page::Ring, Page::More].map(|page| pill_tools::strip_page(&self.layout, page, recording).len()).into_iter().max().unwrap_or(0)
-        } else {
-            self.strip_slots().len()
-        };
-        let target = strip_open_length(pages.max(self.strip_slots().len()));
+        let target = strip_open_length(self.strip_pages());
         match &self.page_switch {
             Some(switch) => {
                 let t = segment(switch.progress(now), PAGE_LENGTH_START, PAGE_LENGTH_SPAN);
                 lerp(switch.from_length, target, ease_page(t))
             }
             None => target,
+        }
+    }
+
+    /// Cuántas fichas mide la tira de largo: la de la página más larga, en las
+    /// dos: entrar a «Más» (casi siempre con menos herramientas) achicaba el
+    /// tab, el cursor quedaba fuera sobre los «…» y la tira se recogía.
+    /// Grabando, la principal trae además el control de detener.
+    fn strip_pages(&self) -> usize {
+        let recording = self.screen_rec.active();
+        let pages = if pill_tools::more_open(&self.layout) {
+            [Page::Ring, Page::More].map(|page| pill_tools::strip_page(&self.layout, page, recording).len()).into_iter().max().unwrap_or(0)
+        } else {
+            self.strip_slots().len()
+        };
+        pages.max(self.strip_slots().len())
+    }
+
+    /// Lo que ocupan la marca y las fichas con la tira abierta, sin el largo
+    /// mínimo del tab (`strip_open_length`): el bloque que se alinea a un lado
+    /// del tab.
+    fn strip_block(&self) -> f32 {
+        MARK_SIZE + 12.0 + self.strip_pages() as f32 * (TOOL_W + TOOL_GAP)
+    }
+
+    /// De qué lado descansa la cara: a la derecha si en el orden elegido del
+    /// notch cerrado queda a la derecha de la cámara (fundida) o del centro
+    /// del tab, y solo arriba (en un costado y flotando, a la de siempre).
+    /// Centrada cuenta como izquierda.
+    fn rest_face_right(&self, now: Instant) -> bool {
+        let Home::Docked { edge: Edge::Top, along } = self.home else {
+            return false;
+        };
+        let Some(face) = self.rest_places(now).and_then(|places| places.center_of(tab_size::RestItem::Face)) else {
+            return false;
+        };
+        let middle = match self.fused() {
+            Some(notch) => notch.x + notch.w / 2.0,
+            None => self.place_along(Edge::Top, &self.work, along, self.rest_length(now)),
+        };
+        face > middle + 2.0
+    }
+
+    /// Fija el lado de la cara, una vez por cuadro. Solo se vuelve a decidir
+    /// con todo cerrado: con la tira o un panel abiertos, lo que cambie en el
+    /// reposo (empieza una canción) no la cambia de lado a mitad del viaje.
+    /// También se lo cuenta a los paneles, que dejan su hueco de ese lado.
+    fn sync_face_side(&mut self, now: Instant) {
+        if !matches!(self.home, Home::Docked { edge: Edge::Top, .. }) || self.flight.is_some() {
+            self.face_right = false;
+        } else if self.rest_calm(now) >= 0.999 {
+            self.face_right = self.rest_face_right(now);
+        }
+        clipboard::set_mark_right(self.face_right);
+    }
+
+    /// A lo largo, dónde queda la marca con la tira abierta del todo, en un
+    /// tab de `length` que empieza en `start`: seis px del principio, o del
+    /// final si la cara está a la derecha.
+    fn strip_mark_slot(&self, start: f32, length: f32) -> f32 {
+        if self.face_right {
+            start + length - 6.0 - MARK_SIZE / 2.0
+        } else {
+            start + 6.0 + MARK_SIZE / 2.0
         }
     }
 
@@ -2700,27 +2758,30 @@ impl Pill {
                 // (vistazos, bandeja, uso): el tab crece hacia los dos lados y
                 // las fichas se quedan donde están. Si se corrieran, la de
                 // debajo del cursor perdería el hover y el vistazo se cerraría.
-                let start = match self.home {
+                let (start, length) = match self.home {
                     Home::Docked { along: home, .. } => {
                         let length = self.tab_length(now);
                         let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
-                        self.place_along(edge, &area, home, length) - length / 2.0
+                        (self.place_along(edge, &area, home, length) - length / 2.0, length)
                     }
-                    Home::Floating { .. } => edge.along_of((rect.x, rect.y)),
+                    Home::Floating { .. } => (edge.along_of((rect.x, rect.y)), self.tab_length(now)),
                 };
                 // En reposo, donde le toca en el orden elegido del notch cerrado.
                 let along = self
                     .rest_places(now)
                     .and_then(|places| places.center_of(tab_size::RestItem::Face))
                     .unwrap_or(along);
-                let along = lerp(along, start + 6.0 + MARK_SIZE / 2.0, open);
+                let along = lerp(along, self.strip_mark_slot(start, length), open);
                 let resting = edge.point(&self.work, along, thick.min(self.band_reach(now)) / 2.0);
                 // Con el notch abierto va a la izquierda de la franja de
                 // arriba del panel (el hueco `MARK_GAP` de los buscadores), en
                 // cualquier borde: el panel va de pie. Arriba esa franja es la
                 // del tab y la marca solo se corre a lo largo.
                 let morph = self.notch_morph().clamp(0.0, 1.0);
-                let band = (rect.x + MARK_GAP / 2.0, rect.y + rect.h.min(TAB_THICK) / 2.0);
+                // Si la cara descansa a la derecha, el hueco está arriba a la
+                // derecha del panel.
+                let band_x = if self.face_right { rect.right() - MARK_GAP / 2.0 } else { rect.x + MARK_GAP / 2.0 };
+                let band = (band_x, rect.y + rect.h.min(TAB_THICK) / 2.0);
                 let mark = (lerp(resting.0, band.0, morph), lerp(resting.1, band.1, morph));
                 // Fundida y en reposo, en su ala junto a la cámara.
                 match self.fused() {
@@ -2789,6 +2850,16 @@ impl Pill {
     /// Así la tira crece desde su lugar dentro de la piel y la marca es lo
     /// único que viaja.
     fn strip_first(&self, now: Instant) -> f32 {
+        // Con la cara a la derecha las fichas empiezan al principio del tab
+        // (su bloque, alineado al final) y la marca queda tras la última.
+        if self.face_right {
+            if let (PillShape::Tab { edge, .. }, Home::Docked { along: home, .. }) = (self.shape(now), self.home) {
+                let length = self.tab_length(now);
+                let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
+                let end = self.place_along(edge, &area, home, length) + length / 2.0;
+                return end - self.strip_block();
+            }
+        }
         let mark = match self.fused() {
             Some(_) => self.mark_slot_along(now),
             None => self.mark_along(now),
@@ -2809,9 +2880,10 @@ impl Pill {
         let length = self.tab_length(now);
         let area = if self.notch_morph() > 0.0 { self.notch_area(edge) } else { self.work };
         let start = self.place_along(edge, &area, home, length) - length / 2.0;
-        let slot = edge.point(&self.work, start + 6.0 + MARK_SIZE / 2.0, thick.min(self.band_reach(now)) / 2.0);
+        let slot = edge.point(&self.work, self.strip_mark_slot(start, length), thick.min(self.band_reach(now)) / 2.0);
         let morph = self.notch_morph().clamp(0.0, 1.0);
-        let band = (rect.x + MARK_GAP / 2.0, rect.y + rect.h.min(TAB_THICK) / 2.0);
+        let band_x = if self.face_right { rect.right() - MARK_GAP / 2.0 } else { rect.x + MARK_GAP / 2.0 };
+        let band = (band_x, rect.y + rect.h.min(TAB_THICK) / 2.0);
         Some(edge.along_of((lerp(slot.0, band.0, morph), lerp(slot.1, band.1, morph))))
     }
 
@@ -5338,6 +5410,7 @@ impl Pill {
 
         self.fly(now, window, cx);
         self.sync_work();
+        self.sync_face_side(now);
 
         // Respaldo por si GPUI no ve el `mouse up` (llegó a otra ventana).
         if (self.press.is_some()
@@ -7240,6 +7313,7 @@ impl Render for Pill {
             || self.color.is_some()
             || self.flip.is_some();
         self.sync_work();
+        self.sync_face_side(Instant::now());
         self.update_glass(Instant::now(), !fullscreen);
         // La mira tapa todo, notch incluido: es lo que se está capturando.
         if let Some(view) = self.capture.clone() {

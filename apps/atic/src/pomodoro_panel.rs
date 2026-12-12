@@ -10,12 +10,12 @@ use gpui::{canvas, div, prelude::*, px, rgb, svg, AnyElement, Context, FontWeigh
 
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
+use crate::clipboard::MarkGapExt;
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
 use crate::pomodoro::{format, span, Mode};
 use crate::Pill;
 
-const MARK_GAP: f32 = 40.0;
 const SIDE: f32 = 18.0;
 const RING: f32 = 128.0;
 const RING_W: f32 = 6.0;
@@ -368,8 +368,7 @@ impl Pill {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .pr(px(SIDE))
-                    .child(div().w(px(MARK_GAP)).flex_none())
+                    .mark_space(SIDE)
                     .child(
                         div()
                             .text_size(px(12.))

@@ -32,6 +32,7 @@ use gpui_m3::motion::animate_f32;
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use gpui_m3::Spring;
 
+use crate::clipboard::MarkGapExt;
 use crate::anim::{SpringKind, SpringTrack};
 use crate::hover::HoverExt;
 use crate::theme::SmallText;
@@ -4185,16 +4186,7 @@ impl Render for MediaPanel {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pr(px(SIDE))
-            .child(
-                div()
-                    .id("media-mark")
-                    .w(px(40.))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MediaEvent::Close))),
-            )
+            .mark_gap("media-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MediaEvent::Close)), SIDE)
             .child(
                 div()
                     .text_size(px(12.))

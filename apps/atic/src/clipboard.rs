@@ -39,8 +39,62 @@ pub const PANEL_W: f32 = 440.0;
 pub const PANEL_H: f32 = 460.0;
 /// La franja del notch, que con el panel abierto es el buscador.
 pub const BAND_H: f32 = 40.0;
-/// Hueco a la izquierda del buscador donde el notch pinta su marca.
+/// Hueco junto al buscador donde el notch pinta su marca: a la izquierda con
+/// la cara a ese lado, o a la derecha si descansa en el ala derecha de la
+/// cámara (`mark_right`).
 pub(crate) const MARK_GAP: f32 = 40.0;
+
+/// ¿Va la marca arriba a la derecha del panel? Lo pone la pill en cada
+/// cuadro (`Pill::sync_face_side`) según el lado donde descansa la cara; los
+/// paneles lo consultan para dejar su hueco (`MarkGapExt`).
+static MARK_RIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn mark_right() -> bool {
+    MARK_RIGHT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_mark_right(right: bool) {
+    MARK_RIGHT.store(right, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// El hueco de la marca en la franja de un panel (`BAND_H`), del lado de la
+/// cara. A la izquierda es un hijo al principio de la franja; a la derecha se
+/// reserva con el relleno del final y el clic que cierra va en un hijo
+/// absoluto, así lo demás de la franja (el pin, los botones) queda a su
+/// izquierda sin reordenarse.
+pub(crate) trait MarkGapExt: gpui::Styled + gpui::ParentElement + Sized {
+    /// El hueco que también cierra el panel al tocarlo (como el clic en la
+    /// marca). `side_pad` es el aire del otro lado.
+    fn mark_gap(
+        self,
+        id: impl Into<gpui::ElementId>,
+        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+        side_pad: f32,
+    ) -> Self {
+        use gpui::{div, prelude::*, px};
+        let gap = div().id(id).h_full().cursor_pointer().on_click(on_click);
+        if mark_right() {
+            self.relative()
+                .pl(px(side_pad))
+                .pr(px(MARK_GAP))
+                .child(gap.absolute().top_0().right_0().w(px(MARK_GAP)))
+        } else {
+            self.pr(px(side_pad)).child(gap.w(px(MARK_GAP)).flex_none())
+        }
+    }
+
+    /// Lo mismo sin clic: el hueco solo reserva el lugar.
+    fn mark_space(self, side_pad: f32) -> Self {
+        use gpui::{div, prelude::*, px};
+        if mark_right() {
+            self.pl(px(side_pad)).pr(px(MARK_GAP))
+        } else {
+            self.pr(px(side_pad)).child(div().w(px(MARK_GAP)).flex_none())
+        }
+    }
+}
+
+impl<E: gpui::Styled + gpui::ParentElement + Sized> MarkGapExt for E {}
 /// Alto de las miniaturas de la tira: con el borde de 2 px quedan 52 por
 /// dentro, lo justo para dos filas de acciones con aire arriba y abajo.
 const STRIP_H: f32 = 56.0;
@@ -1178,23 +1232,12 @@ impl ClipboardPanel {
             .flex()
             .items_center()
             .gap(px(2.))
-            .pr(px(SIDE_PAD))
+            // El hueco de la marca también cierra, como clic en la marca.
             .when(self.mark_gap, |el| {
-                // El hueco de la marca también cierra, como clic en la marca.
-                el.child(
-                    div()
-                        .id("clip-mark")
-                        .w(px(MARK_GAP))
-                        .h_full()
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            cx.emit(PanelEvent::Close)
-                        })),
-                )
+                el.mark_gap("clip-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::Close)), SIDE_PAD)
             })
             .when(!self.mark_gap, |el| {
-                el.pl(px(14.)).child(
+                el.pr(px(SIDE_PAD)).pl(px(14.)).child(
                     svg()
                         .path(crate::icons::themed("icons/search.svg"))
                         .size(px(13.))
@@ -1261,21 +1304,10 @@ impl ClipboardPanel {
             .flex()
             .items_center()
             .gap(px(6.))
-            .pr(px(SIDE_PAD))
             .when(self.mark_gap, |el| {
-                el.child(
-                    div()
-                        .id("clip-mark")
-                        .w(px(MARK_GAP))
-                        .h_full()
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            cx.emit(PanelEvent::Close)
-                        })),
-                )
+                el.mark_gap("clip-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::Close)), SIDE_PAD)
             })
-            .when(!self.mark_gap, |el| el.pl(px(SIDE_PAD)))
+            .when(!self.mark_gap, |el| el.px(px(SIDE_PAD)))
             .child(crate::hover::m3_search_bar(&s, self.search.clone()))
             .child(self.icon_button(
                 "clip-pin",

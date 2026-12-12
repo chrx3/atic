@@ -25,6 +25,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::clipboard::MarkGapExt;
 use crate::hover::{round_button, HoverExt};
 use crate::theme::SmallText;
 use gpui_m3::ShapeName;
@@ -33,7 +34,6 @@ use crate::secrets;
 use crate::text_area::TextArea;
 use crate::text_input::{self, TextInput};
 
-const MARK_GAP: f32 = 40.0;
 const ROW_H: f32 = 36.0;
 const FOOTER_H: f32 = 26.0;
 const EMPTY_H: f32 = 90.0;
@@ -896,22 +896,11 @@ impl SnippetsPanel {
             .flex()
             .items_center()
             .gap(px(2.))
-            .pr(px(SIDE_PAD))
             .when(self.mark_gap, |el| {
-                el.child(
-                    div()
-                        .id("snip-mark")
-                        .w(px(MARK_GAP))
-                        .h_full()
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            cx.emit(SnippetEvent::Close)
-                        })),
-                )
+                el.mark_gap("snip-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SnippetEvent::Close)), SIDE_PAD)
             })
             .when(!self.mark_gap, |el| {
-                el.pl(px(14.)).child(
+                el.pr(px(SIDE_PAD)).pl(px(14.)).child(
                     svg()
                         .path(crate::icons::themed("icons/search.svg"))
                         .size(px(13.))

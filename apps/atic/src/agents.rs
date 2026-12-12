@@ -34,13 +34,13 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::clipboard::MarkGapExt;
 use crate::hover::{pin_button, HoverExt};
 use crate::theme::SmallText;
 use crate::clipboard::{BAND_H, PANEL_H};
 use crate::text_input::TextInput;
 use crate::tray;
 
-const MARK_GAP: f32 = 40.0;
 const SIDE_PAD: f32 = 8.0;
 const HEADER_H: f32 = 24.0;
 const ROW_H: f32 = 44.0;
@@ -3037,16 +3037,7 @@ impl AgentsPanel {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pr(px(SIDE_PAD))
-            .child(
-                div()
-                    .id("agents-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AgentsEvent::Close))),
-            )
+            .mark_gap("agents-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AgentsEvent::Close)), SIDE_PAD)
             .child(match self.colors.m3 {
                 // En M3, la barra superior del panel: el título en TITLE_LARGE.
                 Some(_) => {

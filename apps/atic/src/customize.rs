@@ -28,7 +28,8 @@ use gpui::{
     MouseUpEvent, Pixels, Window,
 };
 
-use crate::clipboard::{BAND_H, MARK_GAP};
+use crate::clipboard::MarkGapExt;
+use crate::clipboard::BAND_H;
 use crate::CUSTOMIZE_INSET;
 use crate::hover::HoverExt;
 use crate::pill_tools::{self, Bucket, Layout, BUCKETS};
@@ -765,16 +766,10 @@ impl CustomizePanel {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|panel, event: &MouseUpEvent, _, cx| {
                 panel.on_up(event, cx)
             }))
-            .child(div().h(px(BAND_H)).flex_none().child(
-                div()
-                    .id("customize-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(CustomizeEvent::Close)
-                    })),
+            .child(div().h(px(BAND_H)).flex_none().mark_gap(
+                "customize-mark",
+                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CustomizeEvent::Close)),
+                0.0,
             ))
             .child(head)
             .child(list)

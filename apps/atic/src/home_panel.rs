@@ -1,6 +1,7 @@
 //! El inicio de Atic en el notch (`NotchTool::Inicio`): un clic en la cara lo
-//! abre. Un buscador arriba y todas las herramientas en una grilla, cada una
-//! con su ícono, su nombre y, si tiene, su atajo; al final los Ajustes.
+//! abre. Un buscador arriba y todas las herramientas en una grilla de fichas
+//! horizontales (ícono a la izquierda; nombre y, debajo, el atajo); al final
+//! los Ajustes. Son 3 columnas en el panel de 440 px y 2 en un costado.
 //!
 //! Dos grupos como la tira: «En la tira» (el primer nivel, en el orden de la
 //! persona) y «Más herramientas» (lo que hay detrás de «Más»), y un tercero,
@@ -16,26 +17,35 @@ use std::collections::HashMap;
 
 use gpui::{
     actions, div, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Hsla, KeyBinding, ScrollHandle, Subscription, Window,
+    FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, ScrollHandle, Subscription, Window,
 };
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
-use crate::clipboard::{fold, BAND_H, MARK_GAP};
+use crate::clipboard::MarkGapExt;
+use crate::clipboard::{fold, BAND_H};
 use crate::hover::HoverExt;
 use crate::i18n::t;
 use crate::pill_tools::{self, Layout};
 use crate::text_input::{self, TextInput};
 
-/// Margen a los lados del contenido.
-const SIDE: f32 = 14.0;
+/// Margen a los lados del contenido (el de los demás paneles).
+const SIDE: f32 = 8.0;
 /// Entre fichas, y entre filas.
 const GAP: f32 = 6.0;
-/// Alto de una ficha: ícono, nombre y atajo.
-const TILE_H: f32 = 70.0;
-/// Lo más angosta que puede ser una ficha para que «Portapapeles» entre.
-const TILE_MIN_W: f32 = 88.0;
+/// Alto de una ficha: el ícono con su aire.
+const TILE_H: f32 = 44.0;
+/// El ícono y su contenedor, y lo que lo separa del borde y del nombre. El
+/// radio del contenedor es el de la ficha menos el aire (16 − 5): concéntricos.
+const ICON_BOX: f32 = 32.0;
+const TILE_PAD_L: f32 = 5.0;
+const TILE_PAD_R: f32 = 6.0;
+const TILE_GAP: f32 = 8.0;
+/// Para que haya 3 columnas en 440 px y 2 en 380: con el nombre a 13 px,
+/// «Portapapeles» (83,6 px) entra en la ficha de 137 px; «Mouse compartido»
+/// (118 px) no, y se corta con elipsis.
+const TILE_MIN_W: f32 = 120.0;
 /// El rótulo de cada grupo, con su aire de arriba.
-const TITLE_H: f32 = 28.0;
+const TITLE_H: f32 = 24.0;
 /// Aire entre la franja del buscador y el primer grupo.
 const BODY_TOP: f32 = 2.0;
 /// La franja de pistas del pie, y el aire de abajo.
@@ -133,9 +143,9 @@ pub(crate) fn step(selected: Option<usize>, forward: bool, len: usize) -> Option
     })
 }
 
-/// Cuántas columnas caben: cuatro en el panel de siempre, menos en un costado.
+/// Cuántas columnas caben: tres en el panel de siempre, dos en un costado.
 pub(crate) fn columns(width: f32) -> usize {
-    (((width - SIDE * 2.0 + GAP) / (TILE_MIN_W + GAP)).floor() as usize).clamp(2, 4)
+    (((width - SIDE * 2.0 + GAP) / (TILE_MIN_W + GAP)).floor() as usize).clamp(2, 3)
 }
 
 /// Lo que mide el panel con estos grupos (sin tope): franja, grupos y pie.
@@ -337,16 +347,7 @@ impl HomePanel {
             .flex_none()
             .flex()
             .items_center()
-            .pr(px(SIDE - 2.0))
-            .child(
-                div()
-                    .id("home-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Close))),
-            )
+            .mark_gap("home-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Close)), SIDE)
             .child(match colors.m3 {
                 Some(s) => crate::hover::m3_search_bar(&s, self.search.clone()).into_any_element(),
                 None => div()
@@ -377,19 +378,19 @@ impl HomePanel {
             .flex_1()
             .min_w_0()
             .h(px(TILE_H))
-            .px(px(4.))
+            .pl(px(TILE_PAD_L))
+            .pr(px(TILE_PAD_R))
             .flex()
-            .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(3.))
+            .gap(px(TILE_GAP))
+            .overflow_hidden()
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Open(entry))))
             .child(
                 div()
-                    .size(px(30.))
+                    .size(px(ICON_BOX))
                     .flex_none()
-                    .rounded(px(9.))
+                    .rounded(px(11.))
                     .bg(colors.icon_bg)
                     .flex()
                     .items_center()
@@ -398,20 +399,28 @@ impl HomePanel {
             )
             .child(
                 div()
-                    .max_w_full()
-                    .truncate()
-                    .type_emphasized(type_scale::LABEL_MEDIUM)
-                    .text_color(colors.text)
-                    .child(entry_name(entry)),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(entry_name(entry)),
+                    )
+                    .children(shortcut.map(|keys| {
+                        crate::peeks::tabular(div())
+                            .truncate()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(colors.muted)
+                            .child(keys)
+                    })),
             )
-            .children(shortcut.map(|keys| {
-                crate::peeks::tabular(div())
-                    .max_w_full()
-                    .truncate()
-                    .type_style(type_scale::LABEL_SMALL)
-                    .text_color(colors.muted)
-                    .child(keys)
-            }))
             .fx(id, move |el, h| el.rounded(px(16.)).bg(crate::hover::m3_layer(base, on, h)))
             .into_any_element()
     }
@@ -430,8 +439,8 @@ impl HomePanel {
                     .flex_none()
                     .flex()
                     .items_end()
-                    .pb(px(6.))
-                    .px(px(4.))
+                    .pb(px(5.))
+                    .px(px(6.))
                     .type_emphasized(type_scale::LABEL_MEDIUM)
                     .text_color(colors.muted)
                     .child(group_title(*group))
@@ -554,6 +563,17 @@ impl Render for HomePanel {
 mod tests {
     use super::*;
 
+/// Lo que mide una ficha de ancho, con `cols` columnas en `width`.
+fn tile_width(width: f32, cols: usize) -> f32 {
+    (width - SIDE * 2.0 - GAP * (cols as f32 - 1.0)) / cols as f32
+}
+
+/// Lo que le queda al nombre dentro de la ficha.
+fn name_room(tile_w: f32) -> f32 {
+    tile_w - TILE_PAD_L - ICON_BOX - TILE_GAP - TILE_PAD_R
+}
+
+
     fn name(entry: Entry) -> String {
         match entry {
             Entry::Tool(0) => "Reuniones".into(),
@@ -620,21 +640,33 @@ mod tests {
     }
 
     #[test]
-    fn four_columns_in_the_panel_and_fewer_on_a_side() {
-        assert_eq!(columns(crate::CUSTOMIZE_W), 4);
-        assert_eq!(columns(380.0), 3);
+    fn three_columns_in_the_panel_and_two_on_a_side() {
+        assert_eq!(columns(crate::CUSTOMIZE_W), 3);
+        assert_eq!(columns(380.0), 2);
         assert_eq!(columns(100.0), 2);
+    }
+
+    /// Medidas del nombre a 13 px semibold (SF, CoreText): «Portapapeles» y los
+    /// demás nombres de las herramientas caben en la ficha; «Mouse compartido»
+    /// (118 px) no y trunca.
+    #[test]
+    fn long_names_fit_or_truncate() {
+        let room = name_room(tile_width(crate::CUSTOMIZE_W, columns(crate::CUSTOMIZE_W)));
+        assert!(room > 83.6 + 2.0, "Portapapeles necesita 83,6 px y hay {room}");
+        assert!(room < 118.0);
+        let side = name_room(tile_width(380.0, columns(380.0)));
+        assert!(side > 118.0, "en un costado «Mouse compartido» entra: {side}");
     }
 
     #[test]
     fn height_grows_by_rows_not_by_tools() {
-        let few = content_height(&sections_for(&[0, 1, 2, 3], &[]), 4);
-        let same_row_count = content_height(&sections_for(&[0, 1], &[]), 4);
-        let more = content_height(&sections_for(&[0, 1, 2, 3, 4], &[]), 4);
-        assert_eq!(few, same_row_count);
-        assert!(more > few);
+        let two_rows = content_height(&sections_for(&[0, 1, 2, 3], &[]), 3);
+        let same_rows = content_height(&sections_for(&[0, 1, 2, 3, 4, 5], &[]), 3);
+        let three_rows = content_height(&sections_for(&[0, 1, 2, 3, 4, 5, 6], &[]), 3);
+        assert_eq!(two_rows, same_rows);
+        assert!(three_rows > two_rows);
         // Con «Más» hay un rótulo y una fila más.
-        assert!(content_height(&sections_for(&[0], &[1]), 4) > content_height(&sections_for(&[0], &[]), 4));
+        assert!(content_height(&sections_for(&[0], &[1]), 3) > content_height(&sections_for(&[0], &[]), 3));
     }
 
     #[test]

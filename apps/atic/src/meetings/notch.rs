@@ -15,11 +15,12 @@ use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use gpui_m3::{Scheme, ShapeName};
 
 use super::data::Paths;
+use crate::clipboard::MarkGapExt;
 use crate::i18n::{t, tf};
 use super::pill::{body_with, duration, peek_height, row_status, Ink};
 use super::pipeline::Job;
 use super::recorder::{stopwatch, Stage, Studio};
-use crate::clipboard::{BAND_H, MARK_GAP};
+use crate::clipboard::BAND_H;
 use crate::hover::{pin_button, HoverExt};
 
 actions!(meetings_notch, [Dismiss]);
@@ -153,16 +154,7 @@ impl Render for MeetingsNotch {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pr(px(SIDE - 4.))
-            .child(
-                div()
-                    .id("meet-notch-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MeetingsNotchEvent::Close))),
-            )
+            .mark_gap("meet-notch-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MeetingsNotchEvent::Close)), SIDE - 4.0)
             .child(if reading {
                 div()
                     .id("meet-notch-back")
@@ -827,16 +819,7 @@ impl MeetingsNotch {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pr(px(SIDE - 4.))
-            .child(
-                div()
-                    .id("meet-notch-mark")
-                    .w(px(MARK_GAP))
-                    .h_full()
-                    .flex_none()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MeetingsNotchEvent::Close))),
-            )
+            .mark_gap("meet-notch-mark", cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(MeetingsNotchEvent::Close)), SIDE - 4.0)
             .when(reading, |el| {
                 el.child(crate::hover::round_button_m3(
                     "meet-notch-back",
