@@ -17,9 +17,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
+    KillTimer, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
     LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 /// Lo que se pidió desde el ícono.
@@ -111,9 +111,25 @@ struct Alert {
 
 static ALERTS: Mutex<VecDeque<Alert>> = Mutex::new(VecDeque::new());
 
-/// La conversación del último globo mostrado: el clic en un globo
-/// (`BALLOON_CLICK`) la abre en Atic Code si tiene una.
+/// El globo que está a la vista, con su conversación. El ícono tiene un solo
+/// globo: si se muestra otro encima, Windows no dice cuál se clickeó. Por eso
+/// van de a uno: el siguiente sale cuando este se cierra (o se clickea), y así
+/// el clic siempre es del globo cuyo tema está aquí.
+struct Visible {
+    topic: Option<String>,
+}
+
+static VISIBLE: Mutex<Option<Visible>> = Mutex::new(None);
+
+/// La conversación del globo que se clickeó: el pedido de abrir Atic Code
+/// (`Command::Consoles`) la abre si tiene una.
 static CLICK_TOPIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// Temporizador de respaldo del globo visible: si Windows no avisa que se
+/// cerró (No molestar, o el aviso se tragó), pasado este tiempo se da por
+/// cerrado para que los que esperan no se queden en la cola.
+const BALLOON_TIMER: usize = 1;
+const BALLOON_GUARD_MS: u32 = 15_000;
 
 /// El tema del último globo clickeado (se consume una sola vez).
 pub fn take_click_topic() -> Option<String> {
@@ -142,38 +158,61 @@ pub fn notify(title: &str, body: &str, error: bool, topic: Option<String>) -> bo
     unsafe { PostMessageW(hwnd, NOTIFY, 0, 0) != 0 }
 }
 
-/// Copia `text` en un campo UTF-16 de largo fijo, con el 0 final.
+/// Copia `text` en un campo UTF-16 de largo fijo, con el 0 final. Si no cabe,
+/// se corta entre caracteres (nunca a medio emoji) y termina en «…».
 fn fill(field: &mut [u16], text: &str) {
     let max = field.len() - 1;
     let mut units: Vec<u16> = text.encode_utf16().collect();
     if units.len() > max {
-        units.truncate(max);
-        // No dejar la mitad de un par subrogado.
-        if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
-            units.pop();
+        // Lo que cabe dejando lugar para el «…» (una unidad).
+        let mut kept = String::new();
+        let mut len = 0;
+        for c in text.chars() {
+            if len + c.len_utf16() + 1 > max {
+                break;
+            }
+            len += c.len_utf16();
+            kept.push(c);
         }
+        let mut kept = kept.trim_end().to_string();
+        kept.push('…');
+        units = kept.encode_utf16().collect();
     }
     field[..units.len()].copy_from_slice(&units);
     field[units.len()] = 0;
 }
 
+/// Muestra el siguiente aviso de la cola, si no hay un globo a la vista.
 fn show_alerts(hwnd: HWND) {
-    loop {
-        let Some(alert) = ALERTS.lock().ok().and_then(|mut queue| queue.pop_front()) else {
-            return;
-        };
-        // El globo visible pasa a ser este: un clic abrirá su conversación.
-        if let Ok(mut topic) = CLICK_TOPIC.lock() {
-            *topic = alert.topic.clone();
-        }
+    let Ok(mut visible) = VISIBLE.lock() else { return };
+    if visible.is_some() {
+        // Sale cuando este se cierre (`close_balloon`).
+        return;
+    }
+    while let Some(alert) = ALERTS.lock().ok().and_then(|mut queue| queue.pop_front()) {
         let mut data = notify_data(hwnd);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = if alert.error { NIIF_ERROR } else { NIIF_INFO };
         fill(&mut data.szInfoTitle, &alert.title);
         fill(&mut data.szInfo, &alert.body);
         // SAFETY: `data` completa y válida durante la llamada.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            // El globo visible pasa a ser este: un clic abrirá su conversación.
+            *visible = Some(Visible { topic: alert.topic });
+            // SAFETY: ventana de este hilo; sin función propia (llega `WM_TIMER`).
+            unsafe { SetTimer(hwnd, BALLOON_TIMER, BALLOON_GUARD_MS, None) };
+            return;
+        }
+        tracing::warn!("bandeja: Windows no mostró el aviso");
     }
+}
+
+/// El globo visible se fue (clic, cierre o tiempo): devuelve su conversación y
+/// deja pasar al siguiente.
+fn close_balloon(hwnd: HWND) -> Option<String> {
+    // SAFETY: temporizador de una ventana de este hilo; si no estaba, no pasa nada.
+    unsafe { KillTimer(hwnd, BALLOON_TIMER) };
+    VISIBLE.lock().ok().and_then(|mut visible| visible.take()).and_then(|visible| visible.topic)
 }
 
 fn run() {
@@ -413,10 +452,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     if msg == CALLBACK {
         match lparam as u32 {
             WM_LBUTTONUP => send(Command::Settings),
-            BALLOON_CLICK => send(Command::Consoles),
-            // Sin globo a la vista, su conversación ya no se abre con otro clic.
+            // El clic es del globo visible: se abre su conversación, y no la del
+            // último aviso que llegó.
+            BALLOON_CLICK => {
+                let topic = close_balloon(hwnd);
+                if let Ok(mut clicked) = CLICK_TOPIC.lock() {
+                    *clicked = topic;
+                }
+                send(Command::Consoles);
+                show_alerts(hwnd);
+            }
+            // Sin globo a la vista, su conversación ya no se abre con otro clic
+            // (el del Centro de actividades abre Atic Code sin elegir conversación).
             BALLOON_HIDE | BALLOON_TIMEOUT => {
-                take_click_topic();
+                close_balloon(hwnd);
+                show_alerts(hwnd);
             }
             WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
             _ => {}
@@ -428,6 +478,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return 0;
     }
     if msg == NOTIFY {
+        show_alerts(hwnd);
+        return 0;
+    }
+    if msg == WM_TIMER && wparam == BALLOON_TIMER {
+        // Windows no avisó que el globo se fue: se da por cerrado.
+        close_balloon(hwnd);
         show_alerts(hwnd);
         return 0;
     }
@@ -448,13 +504,21 @@ mod tests {
         let mut field = [7u16; 8];
         fill(&mut field, "hola");
         assert_eq!(&field[..5], &[104, 111, 108, 97, 0]);
-        // Largo de más: se corta y deja el 0 final.
+        // Largo de más: se corta, termina en «…» y deja el 0 final.
         fill(&mut field, "abcdefghijk");
         assert_eq!(field[7], 0);
+        assert_eq!(String::from_utf16_lossy(&field[..7]), "abcdef…");
+        // Justo lo que cabe: va entero, sin «…».
+        fill(&mut field, "abcdefg");
         assert_eq!(String::from_utf16_lossy(&field[..7]), "abcdefg");
+        assert_eq!(field[7], 0);
         // Un emoji (dos unidades) que no cabe entero se quita entero.
-        fill(&mut field, "abcdef\u{1F600}");
-        assert_eq!(String::from_utf16_lossy(&field[..6]), "abcdef");
+        fill(&mut field, "abcde\u{1F600}xyz");
+        assert_eq!(String::from_utf16_lossy(&field[..6]), "abcde…");
+        assert_eq!(field[6], 0);
+        // No queda un espacio antes del «…».
+        fill(&mut field, "abcde fghij");
+        assert_eq!(String::from_utf16_lossy(&field[..6]), "abcde…");
         assert_eq!(field[6], 0);
     }
 
