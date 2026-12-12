@@ -61,7 +61,8 @@ pub fn input(event: InputEvent) {
         InputEvent::Text { text } => type_text(&text),
         InputEvent::Key { key: pc_key } => match pc_key {
             PcKey::Home => tap(VK_HOME),
-            PcKey::Recents => {},
+            // La Vista de tareas de Windows: las ventanas abiertas y los escritorios.
+            PcKey::Recents => chord(VK_LWIN, VK_TAB),
             PcKey::Delete => tap(VK_DELETE),
             PcKey::Enter => tap(VK_RETURN),
             PcKey::Escape => tap(VK_ESCAPE),
@@ -216,7 +217,8 @@ fn named_vk(key: PcKey) -> Option<VIRTUAL_KEY> {
         PcKey::Right => VK_RIGHT,
         PcKey::Home => VK_HOME,
         PcKey::Delete => VK_DELETE,
-        PcKey::Recents => return None,
+        // Como `ShowDesktop`: aquí va solo la tecla; el Win lo pone el atajo.
+        PcKey::Recents => VK_TAB,
         PcKey::AppSwitch => VK_TAB,
         PcKey::Fullscreen => VK_F11,
         PcKey::ShowDesktop => VK_D,
