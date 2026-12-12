@@ -47,7 +47,7 @@ pub use macos::{autostart, drag, glass, hotkeys, ocr, paste, privacy, running, s
 #[cfg(target_os = "macos")]
 pub use macos::{apple, audio_tap, bundle_id, bundle_path, bundled, cg, coreaudio, keys, main_thread, permissions, ready, reopen_after_exit, popup_menu, running_name, segmented, startup, video_surface, window_glass, window_list, hot_reload};
 #[cfg(target_os = "macos")]
-pub use macos::{code_app, is_code_app, open_code_app};
+pub use macos::{code_app, is_code_app, open_code_app, ready_code_app};
 
 /// Corre `f` en un *autorelease pool* de Objective-C. En macOS lo necesita
 /// todo hilo propio de Rust que llame a AppKit o Foundation en un bucle: si

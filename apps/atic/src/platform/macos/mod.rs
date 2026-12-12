@@ -127,6 +127,11 @@ pub fn ready() {
     hover_guard::start();
 }
 
+/// `Atic Code.app`: solo el Dock (su ícono con la insignia); lo demás es de la pill.
+pub fn ready_code_app() {
+    dock::start();
+}
+
 /// El identificador de la `.app` que corre (`com.ciat.atic` la publicada,
 /// `com.ciat.atic.pill` la de desarrollo).
 pub fn bundle_id() -> Option<String> {

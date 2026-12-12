@@ -8514,6 +8514,10 @@ fn main() {
                 }
             })
             .detach();
+            #[cfg(target_os = "macos")]
+            if platform::is_code_app() {
+                platform::ready_code_app();
+            }
             return;
         }
         let display = cx.primary_display();
