@@ -1,6 +1,31 @@
 {
   "versions": [
     {
+      "version": "0.8.2",
+      "date": "2026-12-13",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "En Mac, la pill y el celular vuelven a mostrar los agentes de Atic Code: los que trabajan, los que terminaron y los que piden permiso",
+          "en": "On Mac, the pill and your phone show Atic Code's agents again: working, finished and asking for permission"
+        },
+        {
+          "kind": "fixed",
+          "es": "Desde el celular puedes volver a contestar permisos, escribirles y detener a los agentes de Atic Code en Mac",
+          "en": "From your phone you can again answer permissions, message and stop Atic Code's agents on Mac"
+        },
+        {
+          "kind": "fixed",
+          "es": "Atic Code ya no se abre dos veces: si ya está abierto, se trae ese al frente y no se pierden mensajes",
+          "en": "Atic Code no longer opens twice: if it's already open, that one comes to the front and no messages are lost"
+        },
+        {
+          "kind": "improved",
+          "es": "Con el micrófono en uso, su ícono aparece junto a la cara de Atic",
+          "en": "When the microphone is in use, its icon shows up next to Atic's face"
+        }
+      ]
+    },    {
       "version": "0.8.1",
       "date": "2026-12-12",
       "items": [
