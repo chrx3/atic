@@ -51,8 +51,10 @@ pub(crate) const HANDLE: f32 = 10.0;
 /// Desde las puntas del tab hasta lo primero, y lo mínimo entre dos cosas.
 const PAD: f32 = 10.0;
 const GAP: f32 = 8.0;
-/// El punto de privacidad, siempre al final.
-const PRIVACY: f32 = 8.0;
+/// El ícono de privacidad (el micrófono o la cámara en uso), pegado a la cara.
+pub(crate) const PRIVACY: f32 = 12.0;
+/// Entre la cara y el ícono de privacidad.
+pub(crate) const PRIVACY_GAP: f32 = 3.0;
 // La tarjeta de edición: junto al tab, del lado del escritorio, sin taparlo.
 // Arriba «Fuera» con lo sacado y «Listo»; abajo, la ayuda. Escala de 4 px;
 // los radios son concéntricos (el de la tarjeta = el de adentro + el margen).
@@ -217,6 +219,9 @@ impl TabSize {
 /// Lo que mide a lo largo lo que va en el tab: `items` con su ancho a escala
 /// 1, `k` la escala.
 pub(crate) fn content_length(items: &[(RestItem, f32)], k: f32, privacy: bool) -> f32 {
+    if let Some(items) = with_privacy(items, privacy) {
+        return content_length(&items, k, false);
+    }
     let n = items.len();
     let sum: f32 = items.iter().map(|(_, w)| w * k).sum();
     let gaps = GAP * k * n.saturating_sub(1) as f32;
@@ -225,9 +230,9 @@ pub(crate) fn content_length(items: &[(RestItem, f32)], k: f32, privacy: bool) -
 }
 
 /// Dónde va cada cosa a lo largo de un tab de `length` desde `start`, en
-/// orden y con el aire repartido parejo (una sola va al medio). El punto de
-/// privacidad va siempre al final. Devuelve cada una con su centro y su ancho
-/// (ya a escala), y el centro del punto.
+/// orden y con el aire repartido parejo (una sola va al medio). El ícono de
+/// privacidad va pegado a la cara (al final si no hay cara). Devuelve cada una
+/// con su centro y su ancho (ya a escala), y el centro del ícono.
 pub(crate) fn arrange(
     items: &[(RestItem, f32)],
     start: f32,
@@ -235,6 +240,11 @@ pub(crate) fn arrange(
     k: f32,
     privacy: bool,
 ) -> (Vec<(RestItem, f32, f32)>, Option<f32>) {
+    if let Some(wide) = with_privacy(items, privacy) {
+        let (mut placed, _) = arrange(&wide, start, length, k, false);
+        let dot = split_face(&mut placed, k);
+        return (placed, dot);
+    }
     let pad = PAD * k;
     let dot = privacy.then(|| start + length - pad - PRIVACY * k / 2.0);
     let end = start + length - if privacy { pad + (PRIVACY + GAP) * k } else { pad };
@@ -258,10 +268,13 @@ pub(crate) fn arrange(
 
 /// Fundida con el notch de la cámara, lo que va en el tab se parte en dos
 /// alas, una a cada lado de ella, sin cambiar el orden: las primeras
-/// `split` a la izquierda y el resto (con el punto de privacidad al final) a
-/// la derecha. Se parte donde el ala más larga queda más corta, porque el tab
+/// `split` a la izquierda y el resto a la derecha. El ícono de privacidad va
+/// en el ala de la cara, pegado a ella. Se parte donde el ala más larga queda más corta, porque el tab
 /// sobresale lo mismo a los dos lados. Devuelve `split` y lo que mide esa ala.
 pub(crate) fn split_wings(items: &[(RestItem, f32)], k: f32, privacy: bool) -> (usize, f32) {
+    if let Some(wide) = with_privacy(items, privacy) {
+        return split_wings(&wide, k, false);
+    }
     let wing = |part: &[(RestItem, f32)], privacy: bool| {
         if part.is_empty() && !privacy { 0.0 } else { content_length(part, k, privacy) }
     };
@@ -282,11 +295,35 @@ pub(crate) fn arrange_wings(
     k: f32,
     privacy: bool,
 ) -> (Vec<(RestItem, f32, f32)>, Option<f32>) {
+    if let Some(wide) = with_privacy(items, privacy) {
+        let (mut placed, _) = arrange_wings(&wide, notch_x, notch_right, wing, k, false);
+        let dot = split_face(&mut placed, k);
+        return (placed, dot);
+    }
     let (split, _) = split_wings(items, k, privacy);
     let (mut placed, _) = arrange(&items[..split], notch_x - wing, wing, k, false);
     let (right, dot) = arrange(&items[split..], notch_right, wing, k, privacy);
     placed.extend(right);
     (placed, dot)
+}
+
+/// Con algo usando el micrófono o la cámara, la cara ocupa además el lugar de
+/// su ícono, que va pegado a ella. `None` sin privacidad o sin cara: entonces
+/// el ícono va al final.
+fn with_privacy(items: &[(RestItem, f32)], privacy: bool) -> Option<Vec<(RestItem, f32)>> {
+    (privacy && items.iter().any(|(item, _)| *item == RestItem::Face)).then(|| {
+        items.iter().map(|&(item, w)| (item, if item == RestItem::Face { w + PRIVACY_GAP + PRIVACY } else { w })).collect()
+    })
+}
+
+/// Parte el lugar de la cara alargada (`with_privacy`): la cara al principio
+/// y el ícono al final. Devuelve el centro del ícono.
+fn split_face(placed: &mut [(RestItem, f32, f32)], k: f32) -> Option<f32> {
+    let (_, center, w) = placed.iter_mut().find(|(item, ..)| *item == RestItem::Face)?;
+    let (start, end) = (*center - *w / 2.0, *center + *w / 2.0);
+    *w -= (PRIVACY_GAP + PRIVACY) * k;
+    *center = start + *w / 2.0;
+    Some(end - PRIVACY * k / 2.0)
 }
 
 /// Lo que va en el notch cerrado, ya ubicado (`Pill::rest_places`). Las
@@ -1193,8 +1230,10 @@ mod tests {
         let (three, dot) = arrange(&items, 0.0, 212.0, 1.0, true);
         assert!(three[0].1 < three[1].1 && three[1].1 < three[2].1);
         let dot = dot.unwrap();
-        assert!(three[2].1 + 11.0 < dot - 4.0, "la onda no pisa el punto");
-        assert!(dot + 4.0 <= 212.0);
+        // El micrófono va pegado a la cara, antes de la onda y sin pisarlas.
+        assert_eq!(three[1].2, 32.0, "la cara conserva su ancho");
+        assert!((dot - PRIVACY / 2.0 - (three[1].1 + 16.0) - PRIVACY_GAP).abs() < 0.01);
+        assert!(dot + PRIVACY / 2.0 < three[2].1 - 11.0, "la onda no pisa el micrófono");
         // Lo justo: cabe todo sin aire de sobra.
         let fit = content_length(&items, 0.5, true);
         let (tight, _) = arrange(&items, 0.0, fit, 0.5, true);
@@ -1223,17 +1262,18 @@ mod tests {
     }
 
     #[test]
-    fn fundida_el_punto_de_privacidad_va_al_final_de_la_derecha() {
+    fn fundida_el_microfono_va_junto_a_la_cara() {
         let items = [(RestItem::Face, 32.0)];
         let (split, wing) = split_wings(&items, 1.0, true);
-        // La cara sola va a la izquierda y la derecha queda para el punto.
-        assert_eq!(split, 1);
+        // La cara sola sigue en la derecha, ahora con el micrófono al lado.
+        assert_eq!(split, 0);
         let (placed, dot) = arrange_wings(&items, 646.0, 825.0, wing, 1.0, true);
-        assert!(placed[0].1 < 646.0);
+        let (_, face, w) = placed[0];
+        assert_eq!(w, 32.0);
         let dot = dot.unwrap();
-        assert!(dot > 825.0 && dot <= 825.0 + wing);
-        // Sin el punto, la cara sola sigue en la derecha, como antes.
-        assert_eq!(split_wings(&items, 1.0, false).0, 0);
+        assert!(face - w / 2.0 >= 825.0, "la cara no cae bajo la cámara");
+        assert!((dot - PRIVACY / 2.0 - (face + w / 2.0) - PRIVACY_GAP).abs() < 0.01);
+        assert!(dot + PRIVACY / 2.0 <= 825.0 + wing + 0.01);
     }
 
     #[test]

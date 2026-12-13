@@ -1302,8 +1302,11 @@ struct Frame {
     /// Nivel de la salida (0..1) y el reloj, para la onda.
     level: f32,
     time: f32,
-    /// Color del punto de privacidad, si algo usa el micrófono o la cámara.
+    /// Color del ícono de privacidad, si algo usa el micrófono o la cámara.
     privacy: Option<u32>,
+    /// Cuánto están abiertos la tira o el notch (0 a 1): lo que lleva la cara al
+    /// extremo y el ícono de privacidad de su lado a debajo de ella.
+    privacy_open: f32,
     /// Grabando una reunión: el reloj. Va donde iría la carátula.
     /// El reloj de la izquierda del tab y el color de su punto (grabar o
     /// Pomodoro).
@@ -6600,6 +6603,7 @@ impl Pill {
                     Some(PRIVACY_MIC)
                 }
             },
+            privacy_open: self.strip.value(now).max(self.notch_morph()).clamp(0.0, 1.0),
             // Con la tira o el notch abiertos la cara se corre al extremo:
             // el punto de la grabación caería encima.
             recording: {
@@ -7208,7 +7212,7 @@ impl Frame {
             Some((clock, color)) => self.paint_recording(clock, *color, self.rec_alpha, window, cx),
             None => self.paint_live(window, cx),
         }
-        self.paint_privacy(window);
+        self.paint_privacy(window, cx);
         // Expressive: las fichas del grupo de la tira, bajo los íconos.
         for segment in &self.strip_segments {
             let [top_left, top_right, bottom_right, bottom_left] = segment.corners.map(px);
@@ -7526,22 +7530,43 @@ impl Frame {
         }
     }
 
-    /// El punto de privacidad, como en macOS: arriba a la derecha de la pill.
-    fn paint_privacy(&self, window: &mut Window) {
+    /// El micrófono en uso (o el punto de la cámara), siempre junto a la cara:
+    /// a su lado en el tab en reposo y, con la tira o el notch abiertos (la cara
+    /// en el extremo), debajo de ella, hacia adentro del panel.
+    fn paint_privacy(&self, window: &mut Window, cx: &mut App) {
         let Some(color) = self.privacy else {
             return;
         };
         let k = self.places.as_ref().map_or(1.0, |places| places.k);
+        let side = tab_size::PRIVACY * k;
         let ordered = self.places.as_ref().and_then(|places| places.privacy_at());
         let center = match self.pill {
-            PillShape::Tab { .. } if ordered.is_some() => ordered.unwrap_or_default(),
-            PillShape::Tab { rect, edge, .. } => match edge {
-                Edge::Top => (rect.right() - 13.0, self.mark.1),
-                Edge::Bottom => (rect.right() - 13.0, self.mark.1),
-                Edge::Left | Edge::Right => (self.mark.0, rect.bottom() - 13.0),
-            },
+            PillShape::Tab { edge, .. } => {
+                let (x, y) = self.mark;
+                let reach = self.mark_size / 2.0 + tab_size::PRIVACY_GAP * k + side / 2.0;
+                let beside = ordered.unwrap_or(if edge.is_vertical() { (x, y + reach) } else { (x + reach, y) });
+                let below = match edge {
+                    Edge::Top => (x, y + reach),
+                    Edge::Bottom => (x, y - reach),
+                    Edge::Left => (x + reach, y),
+                    Edge::Right => (x - reach, y),
+                };
+                let open = self.privacy_open;
+                (lerp(beside.0, below.0, open), lerp(beside.1, below.1, open))
+            }
             PillShape::Disc { center } => (center.0 + DISC_R * 0.68, center.1 - DISC_R * 0.68),
         };
+        if color == PRIVACY_MIC {
+            let _ = window.paint_svg(
+                bounds_of(&Rect::centered(center, side, side)),
+                icons::styled("icons/mic.svg", true, true).into(),
+                None,
+                TransformationMatrix::unit(),
+                gpui::Hsla::from(rgb(color)),
+                cx,
+            );
+            return;
+        }
         window.paint_quad(
             gpui::fill(bounds_of(&Rect::centered(center, 7.0 * k, 7.0 * k)), gpui::Hsla::from(rgb(color)))
                 .corner_radii(Corners::all(px(3.5 * k))),
