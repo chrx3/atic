@@ -116,7 +116,9 @@ update_pill() {
     "$pill/macos/Info.plist" > "$contents/Info.plist"
   printf 'APPL????' > "$contents/PkgInfo"
   # Atic Code como su propia app (ícono en el Dock, Cmd+Tab): la misma pill, que al
-  # ver el identificador `com.ciat.atic.code` abre solo Atic Code.
+  # ver su identificador abre solo Atic Code. El de desarrollo no es el de la
+  # instalada (`com.ciat.atic.code`): con el mismo, tocar un aviso de esta abría
+  # la de /Applications.
   code_app="$contents/Helpers/Atic Code.app"
   mkdir -p "$code_app/Contents/MacOS" "$code_app/Contents/Resources/sidecar"
   cp "$contents/MacOS/atic-pill" "$code_app/Contents/MacOS/atic-code"
@@ -124,7 +126,7 @@ update_pill() {
   cp "$repo/apps/atic/assets/app/icon.icns" "$code_app/Contents/Resources/AppIcon.icns"
   [[ -x "$contents/MacOS/atic-mcp" ]] && cp "$contents/MacOS/atic-mcp" "$code_app/Contents/MacOS/atic-mcp"
   # Una app normal (en el Dock), no una utilidad de la barra de menús como la pill.
-  sed -e "s/@NAME@/Atic Code/g" -e "s/@ID@/com.ciat.atic.code/g" -e "s/@VERSION@/$version/g" \
+  sed -e "s/@NAME@/Atic Code/g" -e "s/@ID@/com.ciat.atic.pill.code/g" -e "s/@VERSION@/$version/g" \
     -e "s#<string>atic-pill</string>#<string>atic-code</string>#" \
     -e "/<key>LSUIElement<\/key>/{n;s#<true/>#<false/>#;}" \
     "$pill/macos/Info.plist" > "$code_app/Contents/Info.plist"

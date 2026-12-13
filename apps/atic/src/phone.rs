@@ -2375,7 +2375,7 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
         if cards.len() >= sessions.len() + MAX_RECENT || !keys.insert(link.key.as_str()) {
             continue;
         }
-        let cli = link.acp.unwrap_or("claude");
+        let cli = link.acp.as_deref().unwrap_or("claude");
         let name = crate::agents::AGENTS.iter().find(|a| a.cli == cli).map_or(cli, |a| a.name);
         cards.push(AgentCard {
             id: link.session.clone(),

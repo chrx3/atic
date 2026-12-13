@@ -8,8 +8,16 @@
 //!
 //! La ventana se registra al abrirse (`register`); cerrada, no hay conversaciones
 //! que alcanzar y el notch hace lo de siempre.
+//!
+//! En macOS Atic Code es su propia app (`Atic Code.app`), otro proceso: ahí publica sus
+//! conversaciones en `code-links.json` y la pill las lee de ese archivo; lo que la pill
+//! o el celular le piden (un mensaje, contestar un permiso, detener…) le llega por
+//! `code-requests/`, un archivo por pedido, que Atic Code revisa cada medio segundo.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Global, Window, WindowHandle};
 
@@ -32,7 +40,7 @@ pub(super) fn handle(cx: &App) -> Option<WindowHandle<CodeView>> {
 }
 
 /// Una sesión de agente que vive en una conversación de Atic Code.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatLink {
     /// El id de la sesión: el nombre del JSONL de Claude o la sesión del agente ACP.
     pub session: String,
@@ -51,7 +59,7 @@ pub struct ChatLink {
     pub waiting: Option<String>,
     pub model: Option<String>,
     /// El agente ACP (`opencode`, `agy`…); `None` es Claude.
-    pub acp: Option<&'static str>,
+    pub acp: Option<String>,
     /// La delegó otra conversación (`atic_delegate`): solo ella le escribe.
     pub subagent: bool,
     /// La sesión de la conversación que la delegó, si está abierta y ya tiene una.
@@ -69,7 +77,7 @@ pub struct ChatLink {
 }
 
 /// Una solicitud de la conversación como la contesta el celular (`atic_sync::PermissionAsk`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhoneAsk {
     /// El `requestId` del sidecar.
     pub id: String,
@@ -113,7 +121,7 @@ fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<Ch
                     busy: chat.busy,
                     waiting: waiting.clone(),
                     model: chat.model.clone(),
-                    acp: chat.acp,
+                    acp: chat.acp.map(str::to_string),
                     subagent: delegation.is_some(),
                     parent: parent.clone(),
                     role: role.clone(),
@@ -243,10 +251,11 @@ pub fn notifies(link: &ChatLink, links: &[ChatLink]) -> bool {
     should_notify_child(link.subagent, parent_alive, false, link.permission.is_some())
 }
 
-/// Las sesiones de Atic Code ahora mismo; vacío con la ventana cerrada.
+/// Las sesiones de Atic Code ahora mismo: las de su ventana o, si Atic Code corre en otro
+/// proceso, las que publicó (`code-links.json`); vacío si está cerrada.
 pub fn chat_links(cx: &App) -> Vec<ChatLink> {
     let Some(handle) = handle(cx) else {
-        return Vec::new();
+        return remote_links();
     };
     handle
         .read_with(cx, |view, _| {
@@ -500,7 +509,9 @@ pub fn new_chat_from_phone(
 /// El modelo (vacío: el predeterminado) y el esfuerzo de una conversación, desde el
 /// celular. En un agente ACP, el modelo es su opción de modelo.
 pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option<&str>) -> Result<(), String> {
-    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
+    let Some(handle) = handle(cx) else {
+        return remote_result(&Remote::SetModel { key: key.to_string(), model: model.to_string(), effort: effort.map(str::to_string) });
+    };
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -538,7 +549,9 @@ pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option
 /// para todos los proyectos (como al cambiarlo en el PC); en un agente ACP, el suyo.
 /// Quien llama ya decidió si `bypassPermissions` se permite (`phone.rs`).
 pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), String> {
-    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
+    let Some(handle) = handle(cx) else {
+        return remote_result(&Remote::SetMode { key: key.to_string(), mode: mode.to_string() });
+    };
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -717,6 +730,7 @@ fn image_blocks(images: Vec<(String, Vec<u8>)>) -> (Vec<serde_json::Value>, Vec<
 /// «Aceptar» en la bandeja: la conversación queda leída.
 pub fn mark_read(cx: &mut App, key: &str) {
     let Some(handle) = handle(cx) else {
+        ask_remote(&Remote::MarkRead { key: key.to_string() });
         return;
     };
     let _ = handle.update(cx, |view, _, cx| {
@@ -737,7 +751,12 @@ pub fn send_to_chat(cx: &mut App, key: &str, text: &str) -> bool {
 /// conversación: van al agente como imágenes y se ven en la burbuja.
 pub fn send_with_images(cx: &mut App, key: &str, text: &str, images: Vec<(String, Vec<u8>)>, steer: bool) -> bool {
     let Some(handle) = handle(cx) else {
-        return false;
+        use base64::Engine;
+        if images.is_empty() && text.trim().is_empty() {
+            return false;
+        }
+        let images = images.into_iter().map(|(mime, data)| (mime, base64::engine::general_purpose::STANDARD.encode(data))).collect();
+        return ask_remote(&Remote::Send { key: key.to_string(), text: text.to_string(), images, steer });
     };
     let (blocks, thumbs) = image_blocks(images);
     // Ninguna imagen se pudo leer y no hay texto: no sale un mensaje vacío.
@@ -751,7 +770,7 @@ pub fn send_with_images(cx: &mut App, key: &str, text: &str, images: Vec<(String
 
 /// Lo que el celular contestó a una solicitud de la conversación `key`: una decisión
 /// (permitir, rechazar, aprobar un plan) o las respuestas de una pregunta.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PhoneReply {
     Decision(atic_sync::Decision),
     Answers(Vec<String>),
@@ -760,7 +779,10 @@ pub enum PhoneReply {
 /// Contesta desde el celular la solicitud `request` de la conversación `key`, como la
 /// tarjeta del PC. Error si ya no está (se contestó aquí o se cerró).
 pub fn reply_from_phone(cx: &mut App, key: &str, request: &str, reply: PhoneReply) -> Result<(), String> {
-    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
+    let Some(handle) = handle(cx) else {
+        let request = Remote::Reply { key: key.to_string(), request: request.to_string(), reply };
+        return remote_result(&request);
+    };
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -790,11 +812,201 @@ pub fn reply_from_phone(cx: &mut App, key: &str, request: &str, reply: PhoneRepl
 /// «Detener» desde el celular: corta el turno en curso de esa conversación.
 pub fn interrupt(cx: &mut App, key: &str) -> bool {
     let Some(handle) = handle(cx) else {
-        return false;
+        return ask_remote(&Remote::Interrupt { key: key.to_string() });
     };
     handle.update(cx, |view, _, cx| view.interrupt_chat(key, cx)).unwrap_or(false)
 }
 
+// --- Atic Code en otro proceso -------------------------------------------------------
+
+/// Lo que publica Atic Code cuando corre en su propio proceso (`Atic Code.app`).
+const LINKS_FILE: &str = "code-links.json";
+/// Los pedidos para ella: un archivo por pedido.
+const REQUESTS_DIR: &str = "code-requests";
+/// Sin publicar en este rato, la otra Atic Code se da por cerrada (o colgada).
+const LINKS_STALE: Duration = Duration::from_secs(5);
+/// Cada cuánto se vuelve a escribir aunque nada cambie: es lo que dice que sigue abierta.
+const LINKS_BEAT: Duration = Duration::from_secs(2);
+/// Un pedido más viejo que esto ya no se atiende: quedó de una Atic Code que se cerró y
+/// no debe salir horas después en la que se abra.
+const REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Published {
+    pid: u32,
+    links: Vec<ChatLink>,
+}
+
+/// Lo que la pill (o el celular, por ella) le pide a la Atic Code de al lado.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Remote {
+    /// Imágenes en base64, con su tipo.
+    Send { key: String, text: String, images: Vec<(String, String)>, steer: bool },
+    MarkRead { key: String },
+    Interrupt { key: String },
+    Reply { key: String, request: String, reply: PhoneReply },
+    SetModel { key: String, model: String, effort: Option<String> },
+    SetMode { key: String, mode: String },
+    Select { key: String },
+}
+
+static LAST_PUBLISHED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Atic Code en su propio proceso deja sus conversaciones para la pill: si cambiaron, o
+/// cada `LINKS_BEAT` para decir que sigue abierta.
+pub fn publish_links(cx: &App) {
+    if handle(cx).is_none() {
+        return;
+    }
+    let Some(path) = crate::paths::file(LINKS_FILE) else {
+        return;
+    };
+    let published = Published { pid: std::process::id(), links: chat_links(cx) };
+    let Ok(body) = serde_json::to_string(&published) else {
+        return;
+    };
+    let Ok(mut last) = LAST_PUBLISHED.lock() else {
+        return;
+    };
+    if last.as_ref().is_some_and(|(previous, at)| *previous == body && at.elapsed() < LINKS_BEAT) {
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        *last = Some((body, Instant::now()));
+    }
+}
+
+/// Al cerrar Atic Code: sin conversaciones que ofrecer (solo si el archivo es suyo).
+pub fn unpublish_links() {
+    let Some(path) = crate::paths::file(LINKS_FILE) else {
+        return;
+    };
+    let ours = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Published>(&bytes).ok())
+        .is_some_and(|published| published.pid == std::process::id());
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Lo publicado por la otra Atic Code, si está al día.
+fn remote_published() -> Option<Published> {
+    let path = crate::paths::file(LINKS_FILE)?;
+    let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    if age > LINKS_STALE {
+        return None;
+    }
+    let published: Published = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    (published.pid != std::process::id()).then_some(published)
+}
+
+fn remote_links() -> Vec<ChatLink> {
+    remote_published().map(|published| published.links).unwrap_or_default()
+}
+
+/// Le deja un pedido a la Atic Code de al lado. `false` si no hay una abierta.
+fn ask_remote(request: &Remote) -> bool {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if remote_published().is_none() {
+        return false;
+    }
+    let Some(dir) = crate::paths::file(REQUESTS_DIR) else {
+        return false;
+    };
+    let Ok(body) = serde_json::to_vec(request) else {
+        return false;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let name = format!("{nanos:024}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    // Se escribe aparte y se renombra: quien lee nunca ve un pedido a medias.
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, dir.join(format!("{name}.json"))).is_ok()
+}
+
+/// Lo mismo, para lo que contesta con error: el de «Atic Code está cerrada» si no llegó.
+fn remote_result(request: &Remote) -> Result<(), String> {
+    if ask_remote(request) {
+        Ok(())
+    } else {
+        Err(crate::i18n::t("pill.phone.code.closed").to_string())
+    }
+}
+
+/// La pill pide abrir una conversación en la Atic Code de al lado (`Atic Code.app`).
+pub fn select_remote(key: &str) -> bool {
+    ask_remote(&Remote::Select { key: key.to_string() })
+}
+
+/// Atic Code atiende, en orden, lo que le pidió la pill.
+pub fn take_remote_requests(cx: &mut App) {
+    if handle(cx).is_none() {
+        return;
+    }
+    let Some(dir) = crate::paths::file(REQUESTS_DIR) else {
+        return;
+    };
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect();
+    files.sort();
+    for path in files {
+        let fresh = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age <= REQUEST_MAX_AGE);
+        let request = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Remote>(&bytes).ok());
+        let _ = std::fs::remove_file(&path);
+        match request {
+            Some(request) if fresh => run_remote(request, cx),
+            Some(request) => tracing::info!(?request, "atic code: pedido de la pill demasiado viejo, se descarta"),
+            None => tracing::warn!(path = %path.display(), "atic code: pedido de la pill ilegible"),
+        }
+    }
+}
+
+fn run_remote(request: Remote, cx: &mut App) {
+    match request {
+        Remote::Send { key, text, images, steer } => {
+            use base64::Engine;
+            let images = images
+                .into_iter()
+                .filter_map(|(mime, data)| base64::engine::general_purpose::STANDARD.decode(data).ok().map(|bytes| (mime, bytes)))
+                .collect();
+            if !send_with_images(cx, &key, &text, images, steer) {
+                tracing::warn!(%key, "atic code: el mensaje de la pill no llegó a su conversación");
+            }
+        }
+        Remote::MarkRead { key } => mark_read(cx, &key),
+        Remote::Interrupt { key } => {
+            interrupt(cx, &key);
+        }
+        Remote::Reply { key, request, reply } => {
+            if let Err(error) = reply_from_phone(cx, &key, &request, reply) {
+                tracing::warn!(%key, %error, "atic code: no se pudo contestar desde el celular");
+            }
+        }
+        Remote::SetModel { key, model, effort } => {
+            if let Err(error) = set_model_from_phone(cx, &key, &model, effort.as_deref()) {
+                tracing::warn!(%key, %error, "atic code: no se pudo cambiar el modelo desde el celular");
+            }
+        }
+        Remote::SetMode { key, mode } => {
+            if let Err(error) = set_mode_from_phone(cx, &key, &mode) {
+                tracing::warn!(%key, %error, "atic code: no se pudo cambiar el modo desde el celular");
+            }
+        }
+        Remote::Select { key } => {
+            if let Some(handle) = handle(cx) {
+                let _ = handle.update(cx, |view, window, cx| {
+                    crate::win::bring_to_front(window);
+                    view.select_chat(key, window, cx);
+                });
+            }
+        }
+    }
+}
 impl CodeView {
     /// La ↗ de una sesión de Claude en el notch: se retoma aquí y no en una consola.
     /// Va al espacio que arranca en esa carpeta (la sesión se busca por la carpeta
@@ -1056,6 +1268,42 @@ mod tests {
         let superseded = std::collections::HashSet::from(["bbb".to_string()]);
         let filtered = sessions_of_filtered(&[], &[saved("aaa", 10.0), saved("bbb", 20.0)], 1, &superseded);
         assert_eq!(filtered.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["aaa"]);
+    }
+
+    #[test]
+    fn la_pill_lee_lo_que_publica_atic_code_aparte() {
+        let mut chats = [chat("c1", Some("aaa"), None), hijo("h", "sh", "c1", "c1")];
+        chats[1].acp = Some("opencode");
+        let mut links = links_of(&chats, Some("c1"), true);
+        assert_eq!(links[1].acp.as_deref(), Some("opencode"));
+        links[1].permission = Some(PhoneAsk {
+            id: "r1".into(),
+            tool: "Bash".into(),
+            detail: Some("ls".into()),
+            can_always: false,
+            questions: Vec::new(),
+        });
+        let body = serde_json::to_string(&Published { pid: 7, links: links.clone() }).unwrap();
+        let read: Published = serde_json::from_str(&body).unwrap();
+        assert_eq!(read.links, links);
+    }
+
+    #[test]
+    fn los_pedidos_a_atic_code_aparte_se_leen_como_se_escriben() {
+        let requests = [
+            Remote::Send { key: "c1".into(), text: "hola".into(), images: vec![("image/png".into(), "AAAA".into())], steer: true },
+            Remote::MarkRead { key: "c1".into() },
+            Remote::Interrupt { key: "c1".into() },
+            Remote::Reply { key: "c1".into(), request: "r1".into(), reply: PhoneReply::Answers(vec!["Sí".into()]) },
+            Remote::Reply { key: "c1".into(), request: "r2".into(), reply: PhoneReply::Decision(atic_sync::Decision::Allow) },
+            Remote::SetModel { key: "c1".into(), model: "opus".into(), effort: Some("high".into()) },
+            Remote::SetMode { key: "c1".into(), mode: "plan".into() },
+            Remote::Select { key: "c1".into() },
+        ];
+        for request in requests {
+            let body = serde_json::to_vec(&request).unwrap();
+            assert_eq!(serde_json::from_slice::<Remote>(&body).unwrap(), request);
+        }
     }
 
     #[test]

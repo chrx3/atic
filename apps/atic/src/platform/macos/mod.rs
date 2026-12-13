@@ -127,9 +127,12 @@ pub fn ready() {
     hover_guard::start();
 }
 
-/// `Atic Code.app`: solo el Dock (su ícono con la insignia); lo demás es de la pill.
+/// `Atic Code.app`: el Dock (su ícono con la insignia) y sus avisos; lo demás es
+/// de la pill. Sin el centro de avisos propio, los suyos salían por `osascript`:
+/// a nombre del Editor de Scripts, que es lo que abría un clic.
 pub fn ready_code_app() {
     dock::start();
+    notify::init();
 }
 
 /// El identificador de la `.app` que corre (`com.ciat.atic` la publicada,
@@ -232,10 +235,74 @@ pub mod cg {
 /// El identificador de `Atic Code.app`: la misma pill en modo Atic Code, con su
 /// propio ícono en el Dock (`Contents/Helpers/` de `Atic Pill.app`).
 pub const CODE_BUNDLE_ID: &str = "com.ciat.atic.code";
+/// El de `Atic Code.app` dentro de la pill de desarrollo (`scripts/pill-dev-mac.sh`).
+/// Con el mismo de la instalada, macOS abría la de `/Applications` al tocar un aviso
+/// de la de desarrollo, y quedaban dos.
+const CODE_DEV_BUNDLE_ID: &str = "com.ciat.atic.pill.code";
 
 /// Esta es `Atic Code.app`: abre solo Atic Code, como `CODE_ALONE=1`.
 pub fn is_code_app() -> bool {
-    bundle_id().as_deref() == Some(CODE_BUNDLE_ID)
+    matches!(bundle_id().as_deref(), Some(CODE_BUNDLE_ID | CODE_DEV_BUNDLE_ID))
+}
+
+/// La `Atic Code.app` de desarrollo cierra la instalada si está abierta, como la pill
+/// de desarrollo cierra la instalada (`prepare_dev_start`). La instalada puede ser
+/// de antes del candado (`single_instance::acquire_code`) y no sabe que ya hay otra:
+/// juntas se quitan la conexión con el agente y una termina levantando otro, que
+/// deja sin ventana las conversaciones del primero. Dice si cerró alguna.
+pub fn close_installed_code_app() -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSArray, NSString};
+    if bundle_id().as_deref() != Some(CODE_DEV_BUNDLE_ID) {
+        return false;
+    }
+    let own = std::process::id() as i32;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let id = NSString::from_str(CODE_BUNDLE_ID);
+        let apps: Retained<NSArray<AnyObject>> =
+            msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
+        let mut closed = false;
+        for app in apps.iter() {
+            let pid: i32 = msg_send![&*app, processIdentifier];
+            if pid <= 0 || pid == own {
+                continue;
+            }
+            tracing::info!(pid, "atic code de desarrollo: se cierra la instalada");
+            // Sin preguntar: cada segundo que sigue abierta se pelea la conexión.
+            let _: Bool = msg_send![&*app, forceTerminate];
+            closed = true;
+        }
+        closed
+    })
+}
+
+/// Trae al frente el otro `Atic Code.app` que ya corre (la de desarrollo o la
+/// instalada). `false` si no hay otro.
+pub fn activate_other_code_app() -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSArray, NSString};
+    let own = std::process::id() as i32;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        for id in [CODE_BUNDLE_ID, CODE_DEV_BUNDLE_ID] {
+            let id = NSString::from_str(id);
+            let apps: Retained<NSArray<AnyObject>> =
+                msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
+            for app in apps.iter() {
+                let pid: i32 = msg_send![&*app, processIdentifier];
+                if pid <= 0 || pid == own {
+                    continue;
+                }
+                // NSApplicationActivateAllWindows
+                let _: Bool = msg_send![&*app, activateWithOptions: 1usize];
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// `Atic Code.app` dentro de la pill empaquetada, si viene.

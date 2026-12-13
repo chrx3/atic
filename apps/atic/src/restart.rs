@@ -216,13 +216,22 @@ fn spawn_same_exe() -> std::io::Result<()> {
 /// anterior suelte el candado. `None` si no viene de un reinicio o si la
 /// anterior no terminó a tiempo.
 pub fn acquire_after_restart() -> Option<crate::single_instance::Guard> {
+    wait_after_restart(crate::single_instance::acquire)
+}
+
+/// Lo mismo con el candado de Atic Code sola (`single_instance::acquire_code`).
+pub fn acquire_code_after_restart() -> Option<crate::single_instance::Guard> {
+    wait_after_restart(crate::single_instance::acquire_code)
+}
+
+fn wait_after_restart(acquire: fn() -> Option<crate::single_instance::Guard>) -> Option<crate::single_instance::Guard> {
     if !std::env::args_os().any(|arg| arg.to_str() == Some(RESTARTED_ARG)) {
         return None;
     }
     let deadline = std::time::Instant::now() + LOCK_WAIT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        if let Some(guard) = crate::single_instance::acquire() {
+        if let Some(guard) = acquire() {
             return Some(guard);
         }
     }

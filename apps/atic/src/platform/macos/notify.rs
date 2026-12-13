@@ -19,6 +19,8 @@ extern "C" {}
 
 /// Hay centro de avisos (la pill corre como `.app`) y ya tiene delegado.
 static READY: AtomicBool = AtomicBool::new(false);
+/// macOS dejó avisar. Sin firma de un equipo de Apple lo niega sin preguntar.
+static GRANTED: AtomicBool = AtomicBool::new(false);
 
 define_class!(
     /// Recibe el clic en un aviso y deja que se muestre aunque la pill esté
@@ -98,10 +100,19 @@ pub fn init() {
         // `UNUserNotificationCenter`, que no lo retiene.
         unsafe {
             let _: () = msg_send![&center, setDelegate: &*delegate];
-            let done = RcBlock::new(|granted: Bool, _error: *mut AnyObject| {
-                if !granted.as_bool() {
-                    tracing::info!("avisos: el usuario no dio permiso");
+            let done = RcBlock::new(|granted: Bool, error: *mut AnyObject| {
+                if granted.as_bool() {
+                    GRANTED.store(true, Ordering::Release);
+                    return;
                 }
+                // Con el motivo: macOS también lo niega sin preguntar (por ejemplo, por la firma).
+                // SAFETY: `error` es un `NSError` o nulo, vivo mientras dura el bloque.
+                let reason = error.as_ref().map(|error| {
+                    let text: Retained<NSString> = msg_send![error, localizedDescription];
+                    let code: isize = msg_send![error, code];
+                    format!("{text} (código {code})")
+                });
+                tracing::info!(motivo = reason.as_deref().unwrap_or("el usuario no dio permiso"), "avisos: sin permiso");
             });
             // Alerta, sonido e insignia.
             let _: () = msg_send![&center, requestAuthorizationWithOptions: (1usize << 2) | (1 << 1) | 1, completionHandler: &*done];
@@ -112,7 +123,9 @@ pub fn init() {
 }
 
 pub fn show(title: &str, body: &str, error: bool, topic: Option<String>) -> bool {
-    if !READY.load(Ordering::Acquire) {
+    // `Atic Code.app` sin permiso avisa como antes, por AppleScript: sin esto se quedaba
+    // muda. La pill no: lo suyo también sale en su bandeja.
+    if !READY.load(Ordering::Acquire) || (!GRANTED.load(Ordering::Acquire) && super::is_code_app()) {
         return fallback(title, body);
     }
     let (title, body) = (title.to_string(), body.to_string());

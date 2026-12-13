@@ -5573,8 +5573,14 @@ impl Pill {
                         // Como «Ver» en la bandeja: la conversación al frente.
                         (atic_sync::AgentAction::Open, Some(key)) => {
                             self.open_code(cx);
-                            if let Some(handle) = self.code {
-                                let _ = handle.update(cx, |view, window, cx| view.select_chat(key, window, cx));
+                            match self.code {
+                                Some(handle) => {
+                                    let _ = handle.update(cx, |view, window, cx| view.select_chat(key, window, cx));
+                                }
+                                // `Atic Code.app`: la conversación se abre allá.
+                                None => {
+                                    crate::code::link::select_remote(&key);
+                                }
                             }
                         }
                         (atic_sync::AgentAction::Stop, Some(key)) => {
@@ -8760,6 +8766,20 @@ fn main() {
     // `CODE_ALONE=1` (o `Atic Code.app`) abre solo la ventana de Atic Code: no
     // pelea atajos ni portapapeles con la pill que ya esté corriendo.
     let alone = code_alone();
+    // Atic Code sola no convive con otra (`single_instance::acquire_code`): si ya hay
+    // una, se trae esa al frente. Las de capturas (`CODE_OPEN`) van con su propio
+    // cliente y sin hub, y sí conviven.
+    let _code_instance = if alone && std::env::var_os("CODE_OPEN").is_none() {
+        let Some(guard) = single_instance::acquire_code().or_else(restart::acquire_code_after_restart) else {
+            tracing::info!("ya hay un Atic Code abierto en esta sesión: se trae ese al frente");
+            #[cfg(target_os = "macos")]
+            platform::activate_other_code_app();
+            return;
+        };
+        Some(guard)
+    } else {
+        None
+    };
     #[cfg(target_os = "macos")]
     if !alone && !platform::prepare_dev_start() {
         return;
@@ -8814,6 +8834,7 @@ fn main() {
         cx.on_app_quit(|_| {
             phone::stop();
             computers::stop();
+            code::link::unpublish_links();
             async {}
         })
         .detach();
@@ -8856,6 +8877,8 @@ fn main() {
         // `CODE_ALONE=1` o `Atic Code.app`: solo Atic Code, sin la pill. Al cerrar
         // su ventana se cierra (como app aparte; volver a abrirla la reabre).
         if code_alone() {
+            #[cfg(target_os = "macos")]
+            platform::close_installed_code_app();
             if let Err(error) = code::open_window(cx) {
                 quit_on_error("no se pudo abrir Atic Code", error, cx);
                 return;
@@ -8870,10 +8893,31 @@ fn main() {
             if platform::is_code_app() {
                 platform::ready_code_app();
             }
-            // Lo que la pill le pide por archivo (el «Ver» de la bandeja).
+            // Lo que la pill le pide por archivo (el «Ver» de la bandeja), el clic en
+            // uno de sus avisos, que lleva a esa conversación, y (la de desarrollo) la
+            // instalada si se abre al lado: se cierra y queda esta al frente.
             cx.spawn(async move |cx| loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
-                cx.update(code::link::take_open_request);
+                cx.update(|cx| {
+                    code::link::take_open_request(cx);
+                    // La pill de al lado ve sus conversaciones y le pide cosas por archivos.
+                    code::link::publish_links(cx);
+                    code::link::take_remote_requests(cx);
+                    #[cfg(target_os = "macos")]
+                    if platform::close_installed_code_app() {
+                        if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<code::CodeView>()) {
+                            let _ = handle.update(cx, |_, window, _| crate::win::bring_to_front(window));
+                        }
+                    }
+                    if let Some(topic) = tray_icon::take_click_topic() {
+                        if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<code::CodeView>()) {
+                            let _ = handle.update(cx, |view, window, cx| {
+                                crate::win::bring_to_front(window);
+                                view.select_chat(topic, window, cx);
+                            });
+                        }
+                    }
+                });
             })
             .detach();
             return;

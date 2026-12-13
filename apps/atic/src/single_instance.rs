@@ -90,6 +90,29 @@ pub fn acquire() -> Option<Guard> {
     Some(Guard {})
 }
 
+/// Un solo Atic Code por sesión (`Atic Code.app` o `CODE_ALONE=1`), sea la de
+/// desarrollo o la instalada: el mismo candado para las dos. Dos a la vez se
+/// quitan una a otra la conexión con el agente (`agent.mjs --daemon`, mismo
+/// cliente) y solo una tiene el hub para delegar: en la otra faltan mensajes y
+/// los subagentes que trabajan salen como cerrados. `None` si ya hay otro.
+#[cfg(windows)]
+pub fn acquire_code() -> Option<Guard> {
+    acquire_named("Local\\atic-code-gpui")
+}
+
+#[cfg(target_os = "macos")]
+pub fn acquire_code() -> Option<Guard> {
+    let Some(path) = crate::paths::file("code.lock") else {
+        return Some(Guard::none());
+    };
+    acquire_file(&path)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn acquire_code() -> Option<Guard> {
+    Some(Guard {})
+}
+
 #[cfg(windows)]
 impl Drop for Guard {
     fn drop(&mut self) {
