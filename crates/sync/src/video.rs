@@ -1190,4 +1190,121 @@ mod tests {
         assert!(!sender.send(0, 5, vec![5]));
         assert!(sender.send(flags::KEY, 6, vec![6]));
     }
+
+    /// Dos endpoints en este equipo, sin relay ni descubrimiento: `b` atiende el video.
+    async fn pair_of_endpoints() -> (Endpoint, Endpoint, EndpointAddr) {
+        use iroh::endpoint::presets;
+        let bind = |alpns: Vec<Vec<u8>>| async move {
+            Endpoint::builder(presets::Minimal).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(alpns).bind().await.unwrap()
+        };
+        let b = bind(vec![VIDEO_ALPN_2.to_vec()]).await;
+        let a = bind(vec![]).await;
+        let addr = EndpointAddr::new(b.id()).with_ip_addr(b.bound_sockets()[0]);
+        (a, b, addr)
+    }
+
+    /// Lo que le llega a quien mira, para esperarlo en el test.
+    enum Watched {
+        Ready(Vec<ScreenInfo>, u32),
+        Frame(VideoFrame),
+        End(Option<String>),
+    }
+
+    fn watch(a: &Endpoint, addr: EndpointAddr, monitor: Option<u32>) -> (ScreenView, mpsc::UnboundedReceiver<Watched>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ready, frame, end) = (tx.clone(), tx.clone(), tx);
+        let view = watch_screen(
+            a.clone(),
+            addr,
+            1280,
+            monitor,
+            Box::new(move |monitors, monitor| {
+                let _ = ready.send(Watched::Ready(monitors, monitor));
+            }),
+            Box::new(move |f| {
+                let _ = frame.send(Watched::Frame(f));
+            }),
+            Box::new(move |reason| {
+                let _ = end.send(Watched::End(reason));
+            }),
+        );
+        (view, rx)
+    }
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<Watched>) -> Watched {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("no llegó nada a tiempo").expect("se cerró")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn otro_computador_ve_la_pantalla_y_al_soltarla_para() {
+        let (a, b, addr) = pair_of_endpoints().await;
+        // Quien comparte: anota lo que le piden y entrega dos cuadros.
+        let (frames_tx, frames) = mpsc::channel(QUEUE);
+        let source = Arc::new(std::sync::Mutex::new(Some(frames)));
+        let (asked_tx, mut asked) = mpsc::unbounded_channel::<VideoControl>();
+        let (request_tx, mut request) = mpsc::unbounded_channel::<ScreenRequest>();
+        let handler: Arc<ScreenHandler> = Arc::new(move |req: ScreenRequest| {
+            let _ = request_tx.send(req);
+            let frames = source.lock().unwrap().take().ok_or("ya se compartió")?;
+            let monitors = vec![ScreenInfo { index: 0, width: 1920, height: 1080, primary: true }, ScreenInfo { index: 1, width: 2560, height: 1440, primary: false }];
+            Ok(ScreenSource { frames, control: asked_tx.clone(), max_bitrate: 4_000_000, monitors, monitor: 1 })
+        });
+        let served = tokio::spawn(async move {
+            let conn = b.accept().await.unwrap().accept().unwrap().await.unwrap();
+            assert_eq!(conn.alpn(), VIDEO_ALPN_2);
+            serve_screen(conn, Ok(handler)).await
+        });
+
+        let (view, mut rx) = watch(&a, addr, Some(1));
+        let Watched::Ready(monitors, monitor) = next(&mut rx).await else { panic!("primero van las pantallas") };
+        assert_eq!((monitors.len(), monitor), (2, 1));
+        let req = request.recv().await.unwrap();
+        assert_eq!((req.max_width, req.monitor), (1280, Some(1)));
+
+        let format = VideoFrame { flags: flags::FORMAT, pts_us: 0, data: serde_json::to_vec(&VideoFormat { width: 2560, height: 1440, rotation: 0 }).unwrap() };
+        let key = VideoFrame { flags: flags::KEY | flags::CONFIG, pts_us: 1, data: vec![0, 0, 0, 1, 0x67] };
+        frames_tx.send(format.clone()).await.unwrap();
+        frames_tx.send(key.clone()).await.unwrap();
+        let Watched::Frame(got) = next(&mut rx).await else { panic!("faltó el FORMAT") };
+        assert_eq!(got, format);
+        let Watched::Frame(got) = next(&mut rx).await else { panic!("faltó el keyframe") };
+        assert_eq!(got, key);
+
+        // Lo que pide quien mira le llega a quien comparte (el primero, el keyframe de partida).
+        view.set_monitor(0);
+        let mut saw_monitor = false;
+        while let Ok(Some(c)) = tokio::time::timeout(Duration::from_secs(5), asked.recv()).await {
+            if c == (VideoControl::SetMonitor { index: 0 }) {
+                saw_monitor = true;
+                break;
+            }
+        }
+        assert!(saw_monitor, "no llegó el cambio de pantalla");
+
+        // Soltar la vista: quien comparte recibe `Stop` y la conexión termina.
+        drop(view);
+        let mut stopped = false;
+        while let Ok(Some(c)) = tokio::time::timeout(Duration::from_secs(5), asked.recv()).await {
+            if c == VideoControl::Stop {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "quien comparte no supo que se dejó de mirar");
+        let Watched::End(reason) = next(&mut rx).await else { panic!("faltó el fin") };
+        assert_eq!(reason, None);
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await.expect("serve_screen no terminó");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn si_no_comparte_llega_el_motivo() {
+        let (a, b, addr) = pair_of_endpoints().await;
+        tokio::spawn(async move {
+            let conn = b.accept().await.unwrap().accept().unwrap().await.unwrap();
+            serve_screen(conn, Err("No aceptaron compartir la pantalla.".into())).await
+        });
+        let (_view, mut rx) = watch(&a, addr, None);
+        let Watched::End(reason) = next(&mut rx).await else { panic!("no debía llegar video") };
+        assert_eq!(reason.as_deref(), Some("No aceptaron compartir la pantalla."));
+    }
 }
