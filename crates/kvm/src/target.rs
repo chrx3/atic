@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::keys;
 use crate::layout::{Screens, Side};
-use crate::proto::{Blocked, Button, Msg, Os};
+use crate::proto::{Blocked, Button, Msg, Os, YieldReason};
 
 /// Con `ATIC_KVM_TRACE=1` se anota cada movimiento cerca del borde de arriba (ver `Target::handle`).
 fn trace_top() -> bool {
@@ -18,6 +18,87 @@ fn trace_top() -> bool {
 const SCREENS_EVERY: Duration = Duration::from_secs(1);
 /// Cada cuánto se mira si el sistema deja inyectar (`sys::input_blocked`) mientras llega algo.
 const BLOCKED_EVERY: Duration = Duration::from_millis(300);
+/// Si hubo uso local hace menos que esto, [`Msg::Enter`] no se acepta: se
+/// contesta [`Msg::Yield`] `Busy` (o [`Msg::Back`] a uno viejo).
+const LOCAL_USE_BUSY: Duration = Duration::from_millis(1500);
+
+/// Una entrada física de este equipo, para el detector de uso local. Lo
+/// inyectado ([`Target`]) nunca llega aquí: solo lo ve [`crate::source::Grab`],
+/// y ahí solo lo físico (el gancho sella lo inyectado y no lo pasa).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LocalInput {
+    Move { dx: f64, dy: f64 },
+    Button,
+    Key,
+    Wheel,
+}
+
+/// Detector puro de «alguien está usando este equipo»: acumula el movimiento
+/// del mouse en una ventana corta y dice que sí cuando pasa un umbral pensado
+/// para no confundir un roce con usar el equipo.
+///
+/// - Movimiento: vale si dentro de **150 ms** se suman más de **6 px** entre
+///   `|dx| + |dy|` (Manhattan, la suma de los dos ejes; es lo que se lee como
+///   «se movió» sin importar la dirección). Un roce de 5 px no alcanza; 10 px
+///   en 100 ms sí; 10 px repartidos en 1 s, no (la ventana se cierra).
+/// - Clic, tecla o rueda: cuentan siempre, en el acto.
+///
+/// [`feed`](LocalUse::feed) devuelve `true` solo en el evento que cruza el
+/// umbral (y guarda cuándo fue en [`last_use`](LocalUse::last_use)); al
+/// cruzar, la acumulación parte de cero.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LocalUse {
+    moved: f64,
+    window_at: Option<Instant>,
+    last: Option<Instant>,
+}
+
+/// Más de esto (suma de `|dx| + |dy|`) dentro de [`LOCAL_MOVE_WINDOW`] es uso.
+const LOCAL_MOVE_PX: f64 = 6.0;
+/// La ventana en que se suma el movimiento del mouse.
+const LOCAL_MOVE_WINDOW: Duration = Duration::from_millis(150);
+
+impl LocalUse {
+    pub(crate) fn feed(&mut self, input: LocalInput, now: Instant) -> bool {
+        match input {
+            LocalInput::Move { dx, dy } => {
+                let expired = self.window_at.is_none_or(|at| now.duration_since(at) > LOCAL_MOVE_WINDOW);
+                if expired {
+                    self.window_at = Some(now);
+                    self.moved = 0.0;
+                }
+                self.moved += dx.abs() + dy.abs();
+                if self.moved > LOCAL_MOVE_PX {
+                    self.moved = 0.0;
+                    self.window_at = Some(now);
+                    self.last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            }
+            LocalInput::Button | LocalInput::Key | LocalInput::Wheel => {
+                self.moved = 0.0;
+                self.window_at = Some(now);
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Cuándo fue el último uso que cruzó el umbral.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn last_use(&self) -> Option<Instant> {
+        self.last
+    }
+
+    /// Parte de cero (al empezar a vigilar): lo de antes no cuenta.
+    pub(crate) fn reset(&mut self) {
+        self.moved = 0.0;
+        self.window_at = None;
+        self.last = None;
+    }
+}
 
 pub struct Target {
     screens: Screens,
@@ -29,6 +110,14 @@ pub struct Target {
     read_screens: fn() -> Screens,
     /// Por dónde entró el cursor; `None` mientras el cursor está en el otro.
     entered: Option<Side>,
+    /// A qué fracción del borde entró (para devolverlo ahí al ceder, `yield_now`).
+    entered_along: f64,
+    /// Cuándo se usó este equipo localmente por última vez (lo lleva el
+    /// servicio desde el gancho): si fue hace poco, un `Enter` no se acepta.
+    last_local_use: Option<Instant>,
+    /// El otro entiende [`Msg::Yield`]: sin esto, al ceder o rechazar se le
+    /// manda [`Msg::Back`] como siempre.
+    yield_capable: bool,
     keys: HashSet<u16>,
     buttons: HashSet<Button>,
     /// Ctrl por ⌘ (o Windows) y al revés, entre sistemas distintos.
@@ -57,6 +146,9 @@ impl Target {
             screens_at: None,
             read_screens: crate::sys::screens,
             entered: None,
+            entered_along: 0.5,
+            last_local_use: None,
+            yield_capable: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
             swap: mac(peer) != mac(Os::current()),
@@ -94,19 +186,35 @@ impl Target {
     /// Atiende un mensaje; lo que devuelve va de vuelta al otro.
     pub fn handle(&mut self, msg: Msg) -> Option<Msg> {
         match msg {
-            // Sin poder inyectar, aceptar sería mentirle al otro: contesta `Back` y el cursor
-            // vuelve allá en vez de quedar en un equipo que no lo mueve.
+            // Sin poder inyectar, aceptar sería mentirle al otro: contesta `Back` (o
+            // `Yield { Blocked }` si lo entiende) y el cursor vuelve allá en vez de
+            // quedar en un equipo que no lo mueve.
             Msg::Enter { along, .. } if !(self.can_inject)() => {
                 tracing::warn!("no se puede controlar este equipo: falta el permiso para mover el mouse y el teclado");
-                return Some(Msg::Back { along });
+                return Some(if self.yield_capable {
+                    Msg::Yield { reason: YieldReason::Blocked }
+                } else {
+                    Msg::Back { along }
+                });
             }
             Msg::Enter { side, along } => {
+                // Alguien usó este equipo hace un instante: no se entra. Al que
+                // entiende `Yield` se le dice `Busy`; a uno viejo, `Back` como siempre.
+                if self.last_local_use.is_some_and(|at| at.elapsed() < LOCAL_USE_BUSY) {
+                    tracing::info!("hay uso local en este equipo: no se acepta al otro ahora");
+                    return Some(if self.yield_capable {
+                        Msg::Yield { reason: YieldReason::Busy }
+                    } else {
+                        Msg::Back { along }
+                    });
+                }
                 self.screens = (self.read_screens)();
                 self.screens_at = Some(Instant::now());
                 if let Some((x, y)) = self.screens.entry(side, along) {
                     crate::sys::move_to(x, y, 0.0, 0.0);
                 }
                 self.entered = Some(side);
+                self.entered_along = along;
                 self.drag_told = false;
                 // Para que un arrastre de archivos aquí pueda salir por este borde hacia el otro.
                 crate::sys::set_target_edge(Some((side, self.screens.clone())));
@@ -181,6 +289,7 @@ impl Target {
             }
             Msg::Hello { .. }
             | Msg::Back { .. }
+            | Msg::Yield { .. }
             | Msg::ClipText { .. }
             | Msg::ClipImage { .. }
             | Msg::Layout { .. }
@@ -209,6 +318,28 @@ impl Target {
     /// el servicio mira si trae archivos, los manda y devuelve el cursor. Una sola vez.
     pub fn take_edge_drag(&mut self) -> Option<f64> {
         self.edge_drag.take()
+    }
+
+    /// El último uso local de este equipo (lo anota el servicio desde el
+    /// gancho): con uso reciente, un `Enter` se rechaza (`Busy`).
+    pub fn set_last_local_use(&mut self, at: Option<Instant>) {
+        self.last_local_use = at;
+    }
+
+    /// Si el otro entiende [`Msg::Yield`]: al ceder o rechazar se le manda eso;
+    /// si no, [`Msg::Back`] como hasta ahora.
+    pub fn set_yield_capable(&mut self, capable: bool) {
+        self.yield_capable = capable;
+    }
+
+    /// Alguien está usando este equipo: soltar todo lo inyectado (botones y
+    /// teclas, para que nada quede apretado) y dejar de estar controlado.
+    /// Devuelve a qué fracción del borde había entrado el cursor (`None` si
+    /// no estaba aquí), para que el servicio le mande `Yield` o `Back` ahí.
+    pub fn yield_now(&mut self) -> Option<f64> {
+        self.entered.take()?;
+        self.release_all();
+        Some(self.entered_along)
     }
 
     /// Suelta todo lo que quedó apretado (al devolver el cursor o al cortarse la sesión).
@@ -369,5 +500,112 @@ mod tests {
         t.handle(Msg::Key { hid: 0x05, down: true });
         t.handle(Msg::Key { hid: 0x05, down: false });
         assert!(t.keys.is_empty());
+    }
+
+    /// El umbral de roce: 5 px dentro de la ventana no alcanzan; 10 px en
+    /// 100 ms sí; 10 px repartidos en 1 s no (la ventana de 150 ms se cierra).
+    #[test]
+    fn el_detector_de_uso_local_exige_mover_de_verdad() {
+        use LocalInput::*;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        let mut d = LocalUse::default();
+        assert!(!d.feed(Move { dx: 3.0, dy: 0.0 }, at(0)));
+        assert!(!d.feed(Move { dx: 2.0, dy: 0.0 }, at(50)), "5 px no deben bastar");
+        assert_eq!(d.last_use(), None);
+        assert!(d.feed(Move { dx: 5.0, dy: 0.0 }, at(100)), "10 px en 100 ms sí es uso");
+        assert_eq!(d.last_use(), Some(at(100)));
+        // Al cruzar parte de cero: otro roce chico no repite al tiro.
+        assert!(!d.feed(Move { dx: 3.0, dy: 0.0 }, at(120)));
+
+        // Los dos ejes suman (|dx| + |dy|).
+        let mut d = LocalUse::default();
+        assert!(!d.feed(Move { dx: 2.0, dy: 2.0 }, at(0)));
+        assert!(d.feed(Move { dx: 2.0, dy: 1.0 }, at(50)), "4 + 3 px entre los dos ejes sí");
+
+        // Repartido en 1 s: nunca se junta lo suficiente en una ventana.
+        let mut d = LocalUse::default();
+        for ms in [0u64, 400, 800] {
+            assert!(!d.feed(Move { dx: 4.0, dy: 0.0 }, at(ms)), "a los {ms} ms no debe contar");
+        }
+        assert_eq!(d.last_use(), None);
+
+        // Un solo movimiento grande cuenta en el acto.
+        let mut d = LocalUse::default();
+        assert!(d.feed(Move { dx: -10.0, dy: 0.0 }, at(0)));
+    }
+
+    #[test]
+    fn clic_tecla_y_rueda_cuentan_siempre() {
+        use LocalInput::*;
+        let t0 = Instant::now();
+        for input in [Button, Key, Wheel] {
+            let mut d = LocalUse::default();
+            assert!(d.feed(input, t0), "{input:?} debe contar al tiro");
+            assert_eq!(d.last_use(), Some(t0));
+        }
+    }
+
+    /// Al ceder por uso local se suelta todo lo inyectado y se deja de estar
+    /// controlado, y se devuelve por dónde se entró.
+    #[test]
+    fn al_ceder_se_suelta_todo_lo_inyectado() {
+        let mut t = target();
+        assert_eq!(t.yield_now(), None, "sin cursor aquí no hay nada que ceder");
+        t.handle(Msg::Enter { side: Side::Left, along: 0.3 });
+        t.handle(Msg::Key { hid: 0x04, down: true });
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        assert_eq!(t.yield_now(), Some(0.3));
+        assert!(t.entered.is_none());
+        assert!(t.keys.is_empty() && t.buttons.is_empty(), "nada queda apretado");
+        assert_eq!(t.yield_now(), None);
+        // Y lo que llegue del otro ya no se inyecta.
+        t.handle(Msg::Key { hid: 0x05, down: true });
+        assert!(t.keys.is_empty());
+    }
+
+    #[test]
+    fn con_uso_local_reciente_no_deja_entrar_y_despues_de_1_5_s_si() {
+        let mut t = target();
+        t.yield_capable = true;
+        t.last_local_use = Some(Instant::now());
+        assert_eq!(
+            t.handle(Msg::Enter { side: Side::Right, along: 0.4 }),
+            Some(Msg::Yield { reason: YieldReason::Busy })
+        );
+        assert!(t.entered.is_none(), "no debe quedar controlado");
+
+        // Pasados los 1,5 s, entra como siempre.
+        t.last_local_use = Some(Instant::now() - Duration::from_millis(1600));
+        assert_eq!(t.handle(Msg::Enter { side: Side::Right, along: 0.4 }), None);
+        assert_eq!(t.entered, Some(Side::Right));
+
+        // Sin uso reciente o sin uso nunca, también entra.
+        let mut t = target();
+        assert_eq!(t.handle(Msg::Enter { side: Side::Right, along: 0.4 }), None);
+        assert!(t.entered.is_some());
+    }
+
+    #[test]
+    fn a_un_equipo_viejo_se_le_devuelve_back_en_vez_de_yield() {
+        // `yield_capable` queda en `false` (como con un equipo viejo).
+        let mut t = target();
+        t.last_local_use = Some(Instant::now());
+        assert_eq!(t.handle(Msg::Enter { side: Side::Right, along: 0.4 }), Some(Msg::Back { along: 0.4 }));
+        assert!(t.entered.is_none());
+
+        let mut t = target();
+        t.can_inject = || false;
+        assert_eq!(t.handle(Msg::Enter { side: Side::Right, along: 0.4 }), Some(Msg::Back { along: 0.4 }));
+
+        // Y a uno que sí entiende `yield`, sin permiso de inyección es `Blocked`.
+        let mut t = target();
+        t.can_inject = || false;
+        t.yield_capable = true;
+        assert_eq!(
+            t.handle(Msg::Enter { side: Side::Right, along: 0.4 }),
+            Some(Msg::Yield { reason: YieldReason::Blocked })
+        );
     }
 }

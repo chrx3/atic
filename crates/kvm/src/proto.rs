@@ -108,6 +108,10 @@ pub enum Msg {
     /// Quien recibe devuelve el cursor: cruzó de vuelta el borde por el que
     /// entró, a `along` de su largo.
     Back { along: f64 },
+    /// Del controlado al visitante: alguien usa este equipo (o no se puede
+    /// inyectar); el cursor vuelve a donde salió, como con [`Msg::Back`].
+    /// Solo a quien anunció [`CAP_YIELD`]; a uno viejo se le manda `Back`.
+    Yield { reason: YieldReason },
     /// Se copió texto en el otro equipo.
     ClipText { text: String },
     /// Se copió una imagen en el otro equipo: PNG en base64.
@@ -137,6 +141,21 @@ pub enum Msg {
     },
 }
 
+/// Por qué el equipo controlado devuelve el cursor ([`Msg::Yield`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YieldReason {
+    /// Alguien está usando el equipo controlado.
+    LocalUse,
+    /// Había uso local hace un instante: no se lo deja entrar.
+    Busy,
+    /// No se puede inyectar ahí (como [`Blocked`]).
+    Blocked,
+    /// De una versión más nueva: no se entiende; se trata como uso local.
+    #[serde(other)]
+    Other,
+}
+
 /// Por qué quien recibe no puede mover el mouse ni el teclado ([`Msg::Blocked`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,11 +176,14 @@ pub const CAP_HELD: &str = "held";
 pub const CAP_CLIP_STREAM: &str = "clip_stream";
 /// Entiende [`Msg::Blocked`].
 pub const CAP_BLOCKED: &str = "blocked";
+/// Manda y entiende [`Msg::Yield`]: puede ceder el cursor cuando alguien usa
+/// el equipo controlado (o no dejar entrar si se lo está usando).
+pub const CAP_YIELD: &str = "yield";
 /// Sirve su pantalla por `atic/video/2` a los equipos vinculados.
 pub const CAP_SCREEN: &str = "screen";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -287,6 +309,7 @@ mod tests {
             Msg::Ping,
             Msg::Pong,
             Msg::Held,
+            Msg::Yield { reason: YieldReason::LocalUse },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -389,6 +412,55 @@ mod tests {
         let mut ok = Vec::new();
         write_frame(&mut ok, &PairMsg::Ask { name: "PC".into(), os: Os::Windows }).await.unwrap();
         assert!(read_frame_max::<_, PairMsg>(&mut ok.as_slice(), MAX_GREETING).await.unwrap().is_some());
+    }
+
+    /// El saludo anuncia `yield` y una versión anterior lo ignora (está en
+    /// `caps`, que aquella no conoce).
+    #[test]
+    fn el_saludo_con_yield_lo_entiende_uno_viejo() {
+        assert!(caps().iter().any(|c| c == CAP_YIELD));
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let json = serde_json::to_string(&new).unwrap();
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Hello { name: String },
+        }
+        let Before::Hello { name } = serde_json::from_str(&json).unwrap();
+        assert_eq!(name, "PC");
+    }
+
+    /// Un `Yield` llega a una versión vieja como mensaje desconocido: se salta
+    /// y la sesión sigue (el `read_msg` de aquí lo salta igual para un tipo
+    /// del futuro).
+    #[tokio::test]
+    async fn un_yield_llega_a_uno_viejo_como_desconocido() {
+        // «Viejo» mira el JSON con su propio enum, sin `yield`: no lo entiende.
+        let json = serde_json::to_string(&Msg::Yield { reason: YieldReason::Busy }).unwrap();
+        assert_eq!(json, r#"{"t":"yield","reason":"busy"}"#);
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Ping,
+        }
+        assert!(serde_json::from_str::<Before>(&json).is_err());
+
+        // Y al revés: lo que esta versión no conoce se salta sin cortar.
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &serde_json::json!({"t": "yield", "reason": "del_futuro"})).await.unwrap();
+        write_frame(&mut buf, &Msg::Ping).await.unwrap();
+        let mut r = buf.as_slice();
+        // Un motivo que no existe se lee como `Other`.
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(Msg::Yield { reason: YieldReason::Other })));
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(Msg::Ping)));
+    }
+
+    #[test]
+    fn un_motivo_de_yield_desconocido_es_other() {
+        let m: Msg = serde_json::from_str(r#"{"t":"yield","reason":"algo_raro"}"#).unwrap();
+        assert_eq!(m, Msg::Yield { reason: YieldReason::Other });
+        let m: Msg = serde_json::from_str(r#"{"t":"yield","reason":"local_use"}"#).unwrap();
+        assert_eq!(m, Msg::Yield { reason: YieldReason::LocalUse });
     }
 
     #[test]

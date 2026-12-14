@@ -38,6 +38,6 @@ pub mod target;
 pub use layout::{Rect, Screens, Side};
 pub use iroh::EndpointId;
 pub use link::{PairingState, Peer};
-pub use proto::{Button, Msg, Os};
-pub use service::{Event, Placement, Service, Share};
+pub use proto::{Button, Msg, Os, YieldReason};
+pub use service::{Event, Placement, ReturnReason, Service, Share};
 pub use clip::ClipKind;
