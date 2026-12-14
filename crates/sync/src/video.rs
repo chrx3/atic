@@ -231,8 +231,8 @@ impl Wire {
 /// Cubic se frena solo y BBR no (en la red mala simulada, con 2 % de pérdida, ~2 Mb/s
 /// contra ~3,7). El control de congestión es de cada lado: el celular lo pone en la
 /// conexión de video que abre; el PC, que no sabe el ALPN antes de aceptar, en todo su
-/// endpoint.
-pub(crate) fn bbr_transport() -> QuicTransportConfig {
+/// endpoint (también el de `atic-kvm`, que sirve la pantalla a otros computadores).
+pub fn bbr_transport() -> QuicTransportConfig {
     QuicTransportConfig::builder().congestion_controller_factory(Arc::new(Bbr3Config::default())).build()
 }
 
@@ -790,6 +790,54 @@ async fn share_screen(
     asks.abort();
     send.finish().ok();
     result
+}
+
+// --- Entre computadores ----------------------------------------------------------------
+
+/// Lo que se espera el saludo de quien pide ver la pantalla.
+const SCREEN_HELLO_WAIT: Duration = Duration::from_secs(10);
+
+/// Atiende una conexión de video de otro computador que quiere ver esta pantalla (la
+/// abre [`watch_screen`] por un endpoint que no es el del celular, p. ej. el de
+/// `atic-kvm`). Solo comparte: no recibe video. `share` es quien comparte o el motivo
+/// del rechazo, que le llega al otro. Quién puede conectarse lo decide quien llama.
+pub async fn serve_screen(conn: Connection, share: std::result::Result<Arc<ScreenHandler>, String>) -> Result<()> {
+    let device_id = conn.remote_id().to_string();
+    let (mut send, mut recv) = tokio::time::timeout(SCREEN_HELLO_WAIT, conn.accept_bi()).await.context("no saludó a tiempo")??;
+    let hello: VideoHello = tokio::time::timeout(SCREEN_HELLO_WAIT, read_frame_max(&mut recv, MAX_VIDEO_MESSAGE))
+        .await
+        .context("no saludó a tiempo")??
+        .context("cerró sin saludar")?;
+    let refused = if hello.codec != "h264" {
+        Some(format!("Formato de video no soportado: {}", hello.codec))
+    } else if hello.direction != VideoDirection::Receive {
+        Some("Este equipo solo comparte su pantalla.".to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = refused {
+        write_frame(&mut send, &VideoReply::refused(reason)).await?;
+        send.finish()?;
+        send.stopped().await.ok();
+        return Ok(());
+    }
+    let wire = Wire::of(&conn);
+    share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor }, share).await
+}
+
+/// Pide la pantalla de otro computador (`remote`) por `endpoint`, como lo hace el
+/// celular con el PC: ver [`start_watcher`]. El otro lo atiende con [`serve_screen`].
+/// Hace falta estar dentro de un runtime de tokio.
+pub fn watch_screen(
+    endpoint: Endpoint,
+    remote: impl Into<EndpointAddr>,
+    max_width: u32,
+    monitor: Option<u32>,
+    on_ready: Box<dyn FnOnce(Vec<ScreenInfo>, u32) + Send>,
+    on_frame: Box<dyn Fn(VideoFrame) + Send + Sync>,
+    on_end: Box<dyn FnOnce(Option<String>) + Send>,
+) -> ScreenView {
+    start_watcher(endpoint, remote, max_width, monitor, on_ready, on_frame, on_end)
 }
 
 // --- Lado del celular ------------------------------------------------------------------
