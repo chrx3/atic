@@ -139,6 +139,10 @@ impl ComputersNotch {
         } else if s.peers.is_empty() {
             h += NOTE_H;
         } else {
+            // El cursor anda en otro equipo: la fila que dice cómo volver.
+            if s.away.is_some() {
+                h += NOTE_H;
+            }
             h += s.peers.iter().map(|peer| if peer.screen { PEER_SCREEN_H } else { PEER_H }).sum::<f32>();
         }
         if s.running && s.pairing.is_some() {
@@ -912,6 +916,30 @@ impl Render for ComputersNotch {
         } else if status.peers.is_empty() {
             body = body.child(Self::note(t("pill.kvm.notchNone"), c.muted, None));
         } else {
+            // El cursor anda en otro equipo: cómo traerlo de vuelta, sin
+            // tener que acordarse del atajo (y sin mover el mouse allá).
+            if let Some(name) = &status.away {
+                let keys = if cfg!(target_os = "macos") { "⌃⌥Esc" } else { "Ctrl+Alt+Esc" };
+                body = body.child(Self::note(
+                    tf("pill.kvm.awayHint", &[("name", &name), ("keys", &keys)]),
+                    c.text,
+                    Some(
+                        chip(
+                            "kvm-notch-come-back",
+                            None,
+                            t("pill.kvm.comeBack"),
+                            true,
+                            false,
+                            c,
+                            cx.listener(|view, _: &ClickEvent, _, cx| {
+                                computers::come_back();
+                                view.refresh(cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    ),
+                ));
+            }
             for (index, peer) in status.peers.iter().enumerate() {
                 body = body.child(self.peer(index, peer, c, cx));
             }
