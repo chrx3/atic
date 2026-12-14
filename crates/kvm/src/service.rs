@@ -28,13 +28,14 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
 use crate::layout::Side;
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN};
 use crate::source::Grab;
 use crate::sys;
 use crate::target::Target;
@@ -123,10 +124,21 @@ pub enum Event {
     /// ya deja). `here`: en este equipo, que el otro controla; si no, en el otro, que este
     /// controla (lo avisó con [`Msg::Blocked`]).
     Blocked { id: EndpointId, name: String, reason: Option<Blocked>, here: bool },
+    /// Un equipo vinculado pide ver esta pantalla: contestar con `Service::answer_screen(ask, ..)`.
+    /// Sin respuesta en `SCREEN_ASK_TIMEOUT` se rechaza (y llega `ScreenAskGone`).
+    ScreenAsked { ask: u64, id: EndpointId, name: String },
+    /// El pedido `ask` ya no espera respuesta (venció o el otro se fue).
+    ScreenAskGone { ask: u64 },
+    /// `id` empezó (`on: true`) o dejó de ver esta pantalla. `ask` es el mismo del pedido.
+    ScreenWatched { ask: u64, id: EndpointId, name: String, on: bool },
 }
 
 /// Lo que se copia y pasa de esto no se manda solo (se puede arrastrar al borde).
 pub const MAX_CLIP_FILES: u64 = 200 * 1024 * 1024;
+
+/// Cuánto espera un pedido de ver esta pantalla sin que nadie lo conteste
+/// (ver [`Event::ScreenAsked`]).
+pub const SCREEN_ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cada cuánto se reintenta la conexión con el equipo con que se comparte.
 const RETRY: Duration = Duration::from_secs(3);
@@ -139,6 +151,7 @@ const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// Con qué se cierra la sesión que sobra o la del equipo que dejó de contestar.
 const CLOSE_DUPLICATE: u32 = 4;
 const CLOSE_SILENT: u32 = 5;
+const CLOSE_SCREEN_STOP: u32 = 6;
 
 pub struct Service {
     shared: Arc<Shared>,
@@ -165,6 +178,14 @@ struct Shared {
     /// no cruza, porque el mouse que mueve el otro llega inyectado y el borde
     /// lo atendería como si fuera el de este (el cursor "volvería" dos veces).
     controlled_by_peer: AtomicBool,
+    /// El número de cada pedido de ver esta pantalla va creciendo.
+    next_screen_ask: AtomicU64,
+    /// Quién comparte esta pantalla; sin él, todo pedido se rechaza.
+    screen_handler: Mutex<Option<Arc<atic_sync::video::ScreenHandler>>>,
+    /// Los pedidos de pantalla que esperan respuesta, por su número.
+    screen_asks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    /// Quién está mirando esta pantalla ahora, por el número del pedido.
+    watching: Mutex<HashMap<u64, (EndpointId, Connection)>>,
 }
 
 /// La sesión por la que se le mandan cosas a un equipo.
@@ -180,6 +201,8 @@ struct Link {
     held: bool,
     /// El otro manda y entiende las imágenes del portapapeles por su propia corriente.
     clip_stream: bool,
+    /// El otro sirve su pantalla por `atic/video/2`.
+    screen: bool,
 }
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
@@ -226,6 +249,10 @@ impl Service {
             layouts: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
             controlled_by_peer: AtomicBool::new(false),
+            next_screen_ask: AtomicU64::new(1),
+            screen_handler: Mutex::new(None),
+            screen_asks: Mutex::new(HashMap::new()),
+            watching: Mutex::new(HashMap::new()),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -354,6 +381,7 @@ impl Service {
         if lock(&self.shared.share).is_some_and(|s| s.peer == *id) {
             self.share(None)?;
         }
+        self.stop_screen(Some(*id));
         self.shared.node.forget(id)?;
         lock(&self.shared.layouts).remove(id);
         lock(&self.shared.claims).remove(id);
@@ -471,6 +499,64 @@ impl Service {
         update_connected(shared);
         *lock(&shared.connector) = Some(tokio::spawn(connect_loop(shared.clone(), share.peer)));
         Ok(())
+    }
+
+    /// Quién comparte esta pantalla cuando un equipo vinculado pide verla;
+    /// `None` quita al que había. Sin uno puesto, todo pedido se rechaza.
+    pub fn set_screen_handler(&self, handler: Option<Arc<atic_sync::video::ScreenHandler>>) {
+        *lock(&self.shared.screen_handler) = handler;
+    }
+
+    /// Si `peer` anunció que sirve su pantalla ([`CAP_SCREEN`]) en la sesión
+    /// actual con él: hay con qué pedirle verla.
+    pub fn screen_capable(&self, peer: &EndpointId) -> bool {
+        lock(&self.shared.links).get(peer).is_some_and(|l| l.screen)
+    }
+
+    /// Contesta un pedido de ver esta pantalla ([`Event::ScreenAsked`]): `true`
+    /// lo acepta y `false` lo rechaza. Si el pedido ya no está pendiente (venció
+    /// o el otro se fue), no hace nada.
+    pub fn answer_screen(&self, ask: u64, accept: bool) {
+        if let Some(tx) = lock(&self.shared.screen_asks).remove(&ask) {
+            let _ = tx.send(accept);
+        }
+    }
+
+    /// Corta a quien esté mirando esta pantalla: uno solo con `Some(peer)`, o
+    /// todos con `None`. Llega [`Event::ScreenWatched`] con `on: false`.
+    pub fn stop_screen(&self, peer: Option<EndpointId>) {
+        let mut closing = Vec::new();
+        lock(&self.shared.watching).retain(|_, (id, conn)| {
+            if peer.is_none_or(|p| p == *id) {
+                closing.push(conn.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for conn in closing {
+            conn.close(CLOSE_SCREEN_STOP.into(), b"dejo de compartir");
+        }
+    }
+
+    /// Pide ver la pantalla de `peer` (un equipo vinculado): los cuadros llegan
+    /// a `on_frame`, las pantallas del otro a `on_ready` y el fin (con el motivo
+    /// si lo rechazó o se cortó) a `on_end`. Soltar el [`atic_sync::video::ScreenView`]
+    /// devuelto detiene la vista. `None` si `peer` no está vinculado. Hay que
+    /// llamarlo dentro de un runtime de tokio.
+    pub fn watch_screen(
+        &self,
+        peer: EndpointId,
+        max_width: u32,
+        monitor: Option<u32>,
+        on_ready: Box<dyn FnOnce(Vec<atic_sync::video::ScreenInfo>, u32) + Send>,
+        on_frame: Box<dyn Fn(atic_sync::video::VideoFrame) + Send + Sync>,
+        on_end: Box<dyn FnOnce(Option<String>) + Send>,
+    ) -> Option<atic_sync::video::ScreenView> {
+        if self.shared.node.peer(&peer).is_none() {
+            return None;
+        }
+        Some(atic_sync::video::watch_screen(self.shared.node.endpoint.clone(), peer, max_width, monitor, on_ready, on_frame, on_end))
     }
 
     /// Antes de salir: el cursor vuelve a este equipo y deja de compartir.
@@ -690,6 +776,12 @@ async fn accept_loop(shared: Arc<Shared>) {
                 Err(e) => return tracing::debug!("conexión rechazada: {e:#}"),
             };
             let id = conn.remote_id();
+            // Ver la pantalla: va por su propia conexión (`atic/video/2`), como
+            // el video del celular en `crates/sync/src/desktop.rs`.
+            if conn.alpn() == atic_sync::video::VIDEO_ALPN_2 {
+                serve_screen_conn(shared.clone(), conn).await;
+                return;
+            }
             if conn.alpn() == PAIR_ALPN {
                 let events = shared.events.clone();
                 let show = move |name: &str, code: &str| {
@@ -713,6 +805,79 @@ async fn accept_loop(shared: Arc<Shared>) {
     }
 }
 
+/// Atiende a un equipo vinculado que pide ver esta pantalla por `atic/video/2`:
+/// le avisa a la app con [`Event::ScreenAsked`] y espera su respuesta (o el
+/// vencimiento) antes de compartir o rechazar con el motivo.
+async fn serve_screen_conn(shared: Arc<Shared>, conn: Connection) {
+    let id = conn.remote_id();
+    let Some(peer) = shared.node.peer(&id) else {
+        // Sin aviso: un desconocido no debe llenar la pantalla de pedidos.
+        conn.close(1u32.into(), b"no vinculado");
+        tracing::debug!("pedido de pantalla de un equipo no vinculado ({})", id.fmt_short());
+        return;
+    };
+    let name = clean_name(&peer.name);
+    let ask = shared.next_screen_ask.fetch_add(1, Ordering::Relaxed);
+    let (answer_tx, answer_rx) = oneshot::channel::<bool>();
+    lock(&shared.screen_asks).insert(ask, answer_tx);
+    let _ = shared.events.send(Event::ScreenAsked { ask, id, name: name.clone() });
+    enum Answer {
+        Yes,
+        No,
+        Timeout,
+        Gone,
+    }
+    let answer = tokio::select! {
+        got = answer_rx => match got {
+            Ok(true) => Answer::Yes,
+            Ok(false) => Answer::No,
+            // Quien contestaba soltó sin contestar: no queda nadie que responda.
+            Err(_) => Answer::Gone,
+        },
+        _ = tokio::time::sleep(SCREEN_ASK_TIMEOUT) => Answer::Timeout,
+        _ = conn.closed() => Answer::Gone,
+    };
+    lock(&shared.screen_asks).remove(&ask);
+    if matches!(answer, Answer::Timeout | Answer::Gone) {
+        let _ = shared.events.send(Event::ScreenAskGone { ask });
+    }
+    if matches!(answer, Answer::Gone) {
+        return;
+    }
+    let started = Arc::new(AtomicBool::new(false));
+    let share: std::result::Result<Arc<atic_sync::video::ScreenHandler>, String> = match answer {
+        Answer::Yes => match lock(&shared.screen_handler).clone() {
+            Some(handler) => {
+                let in_shared = shared.clone();
+                let in_started = started.clone();
+                let in_events = shared.events.clone();
+                let in_conn = conn.clone();
+                let in_name = name.clone();
+                Ok(Arc::new(move |request: atic_sync::video::ScreenRequest| -> std::result::Result<atic_sync::video::ScreenSource, String> {
+                    let source = handler(request)?;
+                    lock(&in_shared.watching).insert(ask, (id, in_conn.clone()));
+                    in_started.store(true, Ordering::Relaxed);
+                    tracing::info!("{in_name} empezó a ver esta pantalla");
+                    let _ = in_events.send(Event::ScreenWatched { ask, id, name: in_name.clone(), on: true });
+                    Ok(source)
+                }))
+            }
+            None => Err("Este equipo no comparte su pantalla.".into()),
+        },
+        Answer::No => Err("No aceptaron compartir la pantalla.".into()),
+        Answer::Timeout => Err("No contestaron a tiempo.".into()),
+        Answer::Gone => unreachable!(),
+    };
+    if let Err(e) = atic_sync::video::serve_screen(conn, share).await {
+        tracing::debug!("la pantalla para {name} terminó: {e:#}");
+    }
+    if started.load(Ordering::Relaxed) {
+        lock(&shared.watching).remove(&ask);
+        tracing::info!("{name} dejó de ver esta pantalla");
+        let _ = shared.events.send(Event::ScreenWatched { ask, id, name, on: false });
+    }
+}
+
 /// Atiende una sesión hasta que se corta: inyecta lo que llega, devuelve el
 /// cursor, escribe el portapapeles del otro y manda lo que toque por ella.
 /// `outgoing`: la abrió este equipo.
@@ -724,10 +889,11 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let ping = caps.iter().any(|c| c == CAP_PING);
     let held = caps.iter().any(|c| c == CAP_HELD);
     let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
+    let screen = caps.iter().any(|c| c == CAP_SCREEN);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -1352,6 +1518,118 @@ mod tests {
         next(&mut pc_rx, |e| matches!(e, Event::Disconnected { .. })).await;
         assert!(pc.connected().is_empty());
         pc.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// El otro acepta ver esta pantalla: llegan las pantallas y los cuadros, y al
+    /// cortar (`stop_screen`) el otro lo sabe por `on_end`.
+    #[tokio::test]
+    async fn se_ve_la_pantalla_del_otro_si_acepta() {
+        use atic_sync::video::{flags, ScreenInfo, ScreenRequest, ScreenSource, VideoControl, VideoFormat, VideoFrame};
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-pantalla-{}", std::process::id()));
+        let (pc, _pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        // Un handler falso en el Mac: los cuadros van por `frames_tx` y el canal de
+        // control se drena para mantenerlo vivo mientras dura la vista.
+        let (frames_tx, frames_rx) = mpsc::channel(4);
+        let frames = Mutex::new(Some(frames_rx));
+        mac.set_screen_handler(Some(Arc::new(move |_request: ScreenRequest| -> std::result::Result<ScreenSource, String> {
+            let (control, mut control_rx) = mpsc::unbounded_channel::<VideoControl>();
+            tokio::spawn(async move {
+                while control_rx.recv().await.is_some() {}
+            });
+            Ok(ScreenSource {
+                frames: frames.lock().unwrap().take().expect("un solo pedido"),
+                control,
+                max_bitrate: 4_000_000,
+                monitors: vec![
+                    ScreenInfo { index: 0, width: 1920, height: 1080, primary: true },
+                    ScreenInfo { index: 1, width: 2560, height: 1440, primary: false },
+                ],
+                monitor: 0,
+            })
+        })));
+        pc.connect(mac.id()).await.unwrap();
+        assert!(pc.screen_capable(&mac.id()));
+
+        let (got_tx, mut got) = mpsc::unbounded_channel::<VideoFrame>();
+        let (ready_tx, mut ready) = mpsc::unbounded_channel::<(Vec<ScreenInfo>, u32)>();
+        let (end_tx, mut ended) = mpsc::unbounded_channel::<Option<String>>();
+        let view = pc
+            .watch_screen(
+                mac.id(),
+                1280,
+                None,
+                Box::new(move |monitors, current| {
+                    let _ = ready_tx.send((monitors, current));
+                }),
+                Box::new(move |frame| {
+                    let _ = got_tx.send(frame);
+                }),
+                Box::new(move |reason| {
+                    let _ = end_tx.send(reason);
+                }),
+            )
+            .expect("el otro está vinculado");
+
+        let Event::ScreenAsked { ask, id, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenAsked { .. })).await else { unreachable!() };
+        assert_eq!(id, pc.id());
+        mac.answer_screen(ask, true);
+
+        let (monitors, current) = tokio::time::timeout(Duration::from_secs(20), ready.recv()).await.expect("no llegó a tiempo").unwrap();
+        assert_eq!((monitors.len(), current), (2, 0));
+
+        frames_tx
+            .send(VideoFrame { flags: flags::FORMAT, pts_us: 0, data: serde_json::to_vec(&VideoFormat { width: 1280, height: 720, rotation: 0 }).unwrap() })
+            .await
+            .unwrap();
+        frames_tx.send(VideoFrame { flags: flags::KEY | flags::CONFIG, pts_us: 0, data: vec![0, 0, 0, 1, 0x67] }).await.unwrap();
+        let format = tokio::time::timeout(Duration::from_secs(20), got.recv()).await.expect("no llegó a tiempo").unwrap();
+        assert_eq!(format.format().map(|f| (f.width, f.height)), Some((1280, 720)));
+        let key = tokio::time::timeout(Duration::from_secs(20), got.recv()).await.expect("no llegó a tiempo").unwrap();
+        assert_eq!(key.data, vec![0, 0, 0, 1, 0x67]);
+        assert_ne!(key.flags & flags::KEY, 0);
+
+        let Event::ScreenWatched { ask: asked_on, on: true, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenWatched { on: true, .. })).await else { unreachable!() };
+        assert_eq!(asked_on, ask);
+
+        mac.stop_screen(None);
+        let Event::ScreenWatched { ask: asked_off, on: false, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenWatched { on: false, .. })).await else { unreachable!() };
+        assert_eq!(asked_off, ask);
+        let reason = tokio::time::timeout(Duration::from_secs(20), ended.recv()).await.expect("no llegó a tiempo").unwrap();
+        assert_eq!(reason, None);
+
+        drop(view);
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Si el otro rechaza el pedido, el motivo le llega a quien mira por `on_end`.
+    #[tokio::test]
+    async fn si_rechaza_llega_el_motivo() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-pantalla-rechazo-{}", std::process::id()));
+        let (pc, _pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        let (end_tx, mut ended) = mpsc::unbounded_channel::<Option<String>>();
+        let view = pc
+            .watch_screen(
+                mac.id(),
+                1280,
+                None,
+                Box::new(|_, _| {}),
+                Box::new(|_| {}),
+                Box::new(move |reason| {
+                    let _ = end_tx.send(reason);
+                }),
+            )
+            .expect("el otro está vinculado");
+        let Event::ScreenAsked { ask, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenAsked { .. })).await else { unreachable!() };
+        mac.answer_screen(ask, false);
+        let reason = tokio::time::timeout(Duration::from_secs(20), ended.recv()).await.expect("no llegó a tiempo").unwrap();
+        assert!(reason.as_deref().is_some_and(|r| r.contains("No aceptaron")), "{reason:?}");
+        drop(view);
+        pc.stop();
+        mac.stop();
         let _ = std::fs::remove_dir_all(base);
     }
 

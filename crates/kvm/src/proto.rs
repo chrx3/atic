@@ -157,9 +157,11 @@ pub const CAP_HELD: &str = "held";
 pub const CAP_CLIP_STREAM: &str = "clip_stream";
 /// Entiende [`Msg::Blocked`].
 pub const CAP_BLOCKED: &str = "blocked";
+/// Sirve su pantalla por `atic/video/2` a los equipos vinculados.
+pub const CAP_SCREEN: &str = "screen";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -334,6 +336,26 @@ mod tests {
         }
         let Before::Hello { name } = serde_json::from_str(&json).unwrap();
         assert_eq!(name, "PC");
+    }
+
+    /// Un saludo nuevo con `screen` lo entiende una versión vieja (ignora `caps`),
+    /// y uno viejo sin `caps` se lee con `caps` vacío (sin `screen`).
+    #[test]
+    fn el_saludo_con_pantalla_lo_entiende_uno_viejo() {
+        assert!(caps().iter().any(|c| c == CAP_SCREEN));
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let json = serde_json::to_string(&new).unwrap();
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Hello { name: String },
+        }
+        let Before::Hello { name } = serde_json::from_str(&json).unwrap();
+        assert_eq!(name, "PC");
+        let old: Msg = serde_json::from_str(r#"{"t":"hello","name":"PC","os":"windows","screens":[]}"#).unwrap();
+        let Msg::Hello { caps, .. } = old else { unreachable!() };
+        assert!(caps.is_empty());
+        assert!(!caps.iter().any(|c| c == CAP_SCREEN));
     }
 
     /// Un tipo que esta versión no conoce se salta y la sesión sigue.

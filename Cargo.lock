@@ -401,6 +401,7 @@ dependencies = [
  "arboard",
  "atic-clipboard",
  "atic-core",
+ "atic-sync",
  "base64 0.22.1",
  "blake3",
  "getrandom 0.3.4",
