@@ -31,6 +31,7 @@ use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
 use atic_kvm::invite::InviteCode;
 use atic_kvm::{EndpointId, Event, Os, PairingState, Placement, Service, Share, Side};
+use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -60,6 +61,16 @@ pub(crate) const TAB_GREEN: u32 = 0x6cc48a;
 pub(crate) const TAB_GRAY: u32 = 0x9a9a90;
 const TAB_RED: u32 = 0xe8826a;
 
+/// Si un equipo vinculado puede ver esta pantalla.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenAccess {
+    Never,
+    #[default]
+    Ask,
+    Always,
+}
+
 /// Lo propio de la pill, en `kvm/share.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,11 +87,14 @@ struct Prefs {
     /// se eligió, aquí o allá. Antes se guardaba solo el lado: se lee igual.
     sides: BTreeMap<String, Placement>,
     clipboard: bool,
+    /// Si cada equipo vinculado (por su id) puede ver esta pantalla;
+    /// el que falta se pregunta cada vez (`Ask`).
+    screen: BTreeMap<String, ScreenAccess>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { enabled: None, share: None, sides: BTreeMap::new(), clipboard: true, cross_fx: true }
+        Self { enabled: None, share: None, sides: BTreeMap::new(), clipboard: true, cross_fx: true, screen: BTreeMap::new() }
     }
 }
 
@@ -94,6 +108,11 @@ impl Prefs {
     /// De qué lado está `id`, si alguien lo eligió.
     fn side(&self, id: &str) -> Option<Side> {
         self.sides.get(id).map(|p| p.side)
+    }
+
+    /// Si `id` puede ver esta pantalla; lo que nunca se eligió se pregunta.
+    fn screen_access(&self, id: &str) -> ScreenAccess {
+        self.screen.get(id).copied().unwrap_or_default()
     }
 }
 
@@ -120,6 +139,18 @@ pub struct PeerRow {
     pub claim: Option<Side>,
     /// Este mouse y teclado se usan en él.
     pub sharing: bool,
+    /// El otro anuncia que puede mostrar su pantalla: se le puede pedir verla.
+    pub screen: bool,
+    /// Si este equipo puede ver la pantalla de este.
+    pub screen_access: ScreenAccess,
+}
+
+/// Un equipo vinculado pide ver esta pantalla y se espera la respuesta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenAsk {
+    pub ask: u64,
+    pub id: String,
+    pub name: String,
 }
 
 /// Si este equipo atiende a otro que pida vincularse, como lo muestra Ajustes.
@@ -184,6 +215,10 @@ pub struct Status {
     /// El último vuelo hacia la pill (`file_fly.rs`): lado y altura de
     /// origen, formato, cuántos y cuándo. Lo mira `file_fly::sync`.
     pub received_fly: Option<FlyEvent>,
+    /// Pedidos de ver esta pantalla que esperan respuesta, el más viejo primero.
+    pub screen_asks: Vec<ScreenAsk>,
+    /// Quiénes están viendo esta pantalla ahora (sus nombres, sin repetir).
+    pub watched_by: Vec<String>,
 }
 
 /// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
@@ -289,6 +324,11 @@ struct State {
     /// El último vuelo hacia la pill y cuántos van (`FlyEvent::seq`).
     fly: Option<FlyEvent>,
     fly_seq: u64,
+    /// Pedidos de ver esta pantalla en espera, con cuándo llegaron (vencen a
+    /// los `SCREEN_ASK_TIMEOUT`).
+    screen_asks: Vec<(ScreenAsk, Instant)>,
+    /// Quiénes miran esta pantalla ahora, por pedido: pregunta → (equipo, nombre).
+    watching: BTreeMap<u64, (EndpointId, String)>,
 }
 
 /// Los avisos cortos del tab.
@@ -486,6 +526,9 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 });
 /// Llegó un código para mostrar: la pill abre el notch en Computadores.
 static PAIR_CODE_NEW: AtomicBool = AtomicBool::new(false);
+/// Un equipo vinculado pide ver esta pantalla: la pill abre Computadores
+/// para responder el pedido.
+static SCREEN_ASK_NEW: AtomicBool = AtomicBool::new(false);
 /// Llegó algo arrastrado al borde: la pill abre el notch en Computadores.
 /// Lo copiado para pegar no lo prende (basta el aviso del tab).
 static FILES_NEW: AtomicBool = AtomicBool::new(false);
@@ -605,6 +648,8 @@ fn open() -> Result<(), String> {
         return Ok(());
     }
     service.set_clipboard(prefs.clipboard);
+    // Otro computador puede pedir ver esta pantalla (solo mirar, sin toques).
+    service.set_screen_handler(Some(Arc::new(crate::phone_screen::share_with_computer)));
     // Antes se compartía por la derecha si nunca se eligió el lado: queda elegido así.
     let prefs = match prefs.share.clone().filter(|id| !prefs.sides.contains_key(id)) {
         Some(id) => edit_prefs(|prefs| {
@@ -780,6 +825,41 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 tracing::warn!(%error, "computadores");
                 set_notice(Some(Notice::Permission));
             }
+            // Un equipo vinculado pidió ver esta pantalla: según lo que se
+            // haya elegido para él se acepta, se rechaza o se pregunta.
+            Event::ScreenAsked { ask, id, name } => {
+                match load_prefs().screen_access(&id.to_string()) {
+                    ScreenAccess::Always => {
+                        tracing::info!("computadores: «{name}» ve tu pantalla (siempre permitido)");
+                        service.answer_screen(ask, true);
+                    }
+                    ScreenAccess::Never => {
+                        tracing::info!("computadores: «{name}» pidió ver tu pantalla y no tiene permiso");
+                        service.answer_screen(ask, false);
+                    }
+                    ScreenAccess::Ask => {
+                        let mut state = STATE.lock_or_recover();
+                        state.screen_asks.retain(|(pending, _)| pending.ask != ask);
+                        state.screen_asks.push((ScreenAsk { ask, id: id.to_string(), name }, Instant::now()));
+                        SCREEN_ASK_NEW.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            // El pedido venció o el otro se fue sin respuesta.
+            Event::ScreenAskGone { ask } => {
+                STATE.lock_or_recover().screen_asks.retain(|(pending, _)| pending.ask != ask);
+            }
+            // Alguien empezó o dejó de mirar esta pantalla (la conexión de
+            // video es aparte: un `Disconnected` no lo borra).
+            Event::ScreenWatched { ask, id, name, on } => {
+                if on {
+                    tracing::info!("computadores: «{name}» empezó a ver tu pantalla");
+                    STATE.lock_or_recover().watching.insert(ask, (id, name));
+                } else {
+                    tracing::info!("computadores: «{name}» dejó de ver tu pantalla");
+                    STATE.lock_or_recover().watching.remove(&ask);
+                }
+            }
             Event::Blocked { name, reason, here, .. } => {
                 let mut blocked = BLOCKED.lock_or_recover();
                 if here {
@@ -827,6 +907,103 @@ pub fn set_cross_fx(on: bool) {
 /// Si llegó un código para mostrar desde la última vez que se preguntó.
 pub fn take_pair_code() -> bool {
     PAIR_CODE_NEW.swap(false, Ordering::SeqCst)
+}
+
+/// Si un equipo vinculado pidió ver esta pantalla desde la última vez que
+/// se preguntó.
+pub fn take_screen_ask() -> bool {
+    SCREEN_ASK_NEW.swap(false, Ordering::SeqCst)
+}
+
+/// Responde el pedido `ask` de ver esta pantalla. Con `always`, este equipo
+/// queda siempre permitido para verla.
+pub fn answer_screen(ask: u64, accept: bool, always: bool) {
+    let pending = {
+        let mut state = STATE.lock_or_recover();
+        state.screen_asks.iter().position(|(pending, _)| pending.ask == ask).map(|index| state.screen_asks.remove(index).0)
+    };
+    if accept && always {
+        if let Some(pending) = &pending {
+            edit_prefs(|prefs| {
+                prefs.screen.insert(pending.id.clone(), ScreenAccess::Always);
+            });
+        }
+    }
+    with_service(|service| service.answer_screen(ask, accept));
+}
+
+/// Si `id` puede ver esta pantalla (nunca, preguntando cada vez o siempre).
+/// Al pasar a nunca se le corta la vista si estaba mirando y se rechazan
+/// sus pedidos en espera.
+pub fn set_screen_access(id: &str, access: ScreenAccess) {
+    edit_prefs(|prefs| {
+        prefs.screen.insert(id.to_string(), access);
+    });
+    if access != ScreenAccess::Never {
+        return;
+    }
+    let own = id.parse::<EndpointId>().ok();
+    let mut state = STATE.lock_or_recover();
+    let refused: Vec<u64> = state.screen_asks.iter().filter(|(pending, _)| pending.id == id).map(|(pending, _)| pending.ask).collect();
+    state.screen_asks.retain(|(pending, _)| pending.id != id);
+    if let Some(peer) = &own {
+        state.watching.retain(|_, (watcher, _)| watcher != peer);
+    }
+    drop(state);
+    for ask in refused {
+        with_service(|service| service.answer_screen(ask, false));
+    }
+    if let Some(peer) = own {
+        with_service(|service| service.stop_screen(Some(peer)));
+    }
+}
+
+/// Deja de compartir esta pantalla con quien la mira (con todos).
+pub fn stop_screen_share() {
+    STATE.lock_or_recover().watching.clear();
+    with_service(|service| service.stop_screen(None));
+}
+
+/// Abre el visor de la pantalla de `id` (o trae al frente el que ya está abierto).
+pub fn view_screen(id: &str, name: &str, cx: &mut gpui::App) {
+    if let Err(error) = crate::phone_screen::open_computer(id.to_string(), name.to_string(), cx) {
+        tracing::warn!(%error, "computadores: no se pudo ver la pantalla de «{name}»");
+    }
+}
+
+/// Pide ver la pantalla de `id` y deja una tarea en el runtime de
+/// computadores dueña del `ScreenView`: reenvía lo que llegue por `control`
+/// (pedir un keyframe, otro bitrate, otra pantalla) y al soltarlo (con
+/// `Stop` o al cerrarse el canal) deja de mirar. Los cuadros y el aviso de
+/// término van a `on_frame`/`on_end` tal cual los entrega el servicio.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn watch_screen(
+    id: &str,
+    max_width: u32,
+    monitor: Option<u32>,
+    on_ready: Box<dyn FnOnce(Vec<ScreenInfo>, u32) + Send>,
+    on_frame: Box<dyn Fn(VideoFrame) + Send + Sync>,
+    on_end: Box<dyn FnOnce(Option<String>) + Send>,
+    mut control: mpsc::UnboundedReceiver<VideoControl>,
+) -> Option<()> {
+    let peer = id.parse::<EndpointId>().ok()?;
+    with_service(|service| {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let view = service.watch_screen(peer, max_width, monitor, on_ready, on_frame, on_end)?;
+        handle.spawn(async move {
+            while let Some(asked) = control.recv().await {
+                match asked {
+                    VideoControl::RequestKeyframe => view.request_keyframe(),
+                    VideoControl::SetBitrate { bps } => view.set_bitrate(bps),
+                    VideoControl::SetMonitor { index } => view.set_monitor(index),
+                    VideoControl::Stop => break,
+                }
+            }
+            // Soltar la vista le avisa al otro que deje de mandar.
+        });
+        Some(())
+    })
+    .flatten()
 }
 
 /// Si llegó algo arrastrado al borde desde la última vez que se preguntó.
@@ -880,9 +1057,14 @@ pub fn send_files(id: &str, paths: Vec<PathBuf>) -> bool {
 }
 
 /// Lo que dice el tab de la pill ahora (texto y color del punto), si algo.
-/// Barato: la pill lo pregunta seguido.
+/// Barato: la pill lo pregunta seguido. Mientras alguien mira esta pantalla
+/// eso va primero (punto rojo): es lo que avisa de forma visible.
 pub fn tab_status() -> Option<(String, u32)> {
-    STATE.lock_or_recover().live.tab(Instant::now())
+    let state = STATE.lock_or_recover();
+    if let Some((_, name)) = state.watching.values().next() {
+        return Some((tf("pill.screen.tabWatching", &[("name", &short_name(name))]), TAB_RED));
+    }
+    state.live.tab(Instant::now())
 }
 
 pub fn status() -> Status {
@@ -906,6 +1088,8 @@ pub fn status() -> Status {
                         mac: peer.os == Os::Macos,
                         connected: connected.contains(&id),
                         sharing: sharing == Some(id),
+                        screen: service.screen_capable(&id),
+                        screen_access: prefs.screen_access(&id.to_string()),
                     })
                     .collect();
                 peers.sort_by_key(|p| p.name.to_lowercase());
@@ -914,7 +1098,16 @@ pub fn status() -> Status {
             None => (false, String::new(), Vec::new(), PairWindow::Closed, None),
         }
     };
-    let state = STATE.lock_or_recover();
+    let mut state = STATE.lock_or_recover();
+    // Los pedidos que pasaron el plazo ya no se muestran.
+    state.screen_asks.retain(|(_, at)| at.elapsed() < atic_kvm::service::SCREEN_ASK_TIMEOUT);
+    let screen_asks: Vec<ScreenAsk> = state.screen_asks.iter().map(|(ask, _)| ask.clone()).collect();
+    let mut watched_by: Vec<String> = Vec::new();
+    for (_, name) in state.watching.values() {
+        if !watched_by.contains(name) {
+            watched_by.push(name.clone());
+        }
+    }
     let crossed = state.live.crossed.map(|crossed| Crossed {
         mac: peers.iter().find(|p| p.name == state.live.crossed_peer).map(|p| p.mac).unwrap_or(true),
         ..crossed
@@ -945,6 +1138,8 @@ pub fn status() -> Status {
         received_fresh: state.files_at.is_some_and(|at| at.elapsed() < Duration::from_secs(received_files::FRESH_SECS)),
         received_fly: state.fly.clone(),
         crossed,
+        screen_asks,
+        watched_by,
     }
 }
 
@@ -1253,6 +1448,28 @@ mod tests {
         assert_eq!(mixed.sides["b"], Placement { side: Side::Top, rev: 9 });
     }
 
+    /// El `share.json` de antes no trae `screen`: se lee con el mapa vacío
+    /// (todo se pregunta) y cada valor viaja como `never`/`ask`/`always`.
+    #[test]
+    fn el_acceso_a_la_pantalla_viaja_en_share_json() {
+        let old: Prefs = serde_json::from_str(r#"{"enabled":true,"clipboard":false}"#).unwrap();
+        assert!(old.screen.is_empty());
+        assert_eq!(old.screen_access("a"), ScreenAccess::Ask);
+        let mut prefs = Prefs::default();
+        prefs.screen.insert("a".into(), ScreenAccess::Never);
+        prefs.screen.insert("b".into(), ScreenAccess::Ask);
+        prefs.screen.insert("c".into(), ScreenAccess::Always);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""a":"never""#), "{json}");
+        assert!(json.contains(r#""b":"ask""#), "{json}");
+        assert!(json.contains(r#""c":"always""#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.screen_access("a"), ScreenAccess::Never);
+        assert_eq!(back.screen_access("b"), ScreenAccess::Ask);
+        assert_eq!(back.screen_access("c"), ScreenAccess::Always);
+        assert_eq!(back.screen_access("d"), ScreenAccess::Ask);
+    }
+
     #[test]
     fn lo_que_queda_para_vincular_se_dice_en_minutos_hacia_arriba() {
         let open = |millis| PairWindow::from(PairingState::Open(Duration::from_millis(millis)));
@@ -1277,7 +1494,17 @@ mod tests {
     }
 
     fn peer(name: &str, connected: bool, sharing: bool) -> PeerRow {
-        PeerRow { id: name.into(), name: name.into(), mac: true, connected, side: Some(Side::Right), claim: None, sharing }
+        PeerRow {
+            id: name.into(),
+            name: name.into(),
+            mac: true,
+            connected,
+            side: Some(Side::Right),
+            claim: None,
+            sharing,
+            screen: false,
+            screen_access: ScreenAccess::Ask,
+        }
     }
 
     #[test]
