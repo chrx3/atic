@@ -5490,6 +5490,11 @@ impl Pill {
         if computers::take_pair_code() {
             self.open_computers(window, cx);
         }
+        // Un equipo vinculado pide ver esta pantalla: se abre Computadores
+        // para responder el pedido.
+        if computers::take_screen_ask() {
+            self.open_computers(window, cx);
+        }
         // Llegaron archivos arrastrados al borde: se abre Computadores con la
         // entrada nueva resaltada. No interrumpe una herramienta fijada o que
         // retiene el notch (ahí basta el aviso del tab y la lista).
