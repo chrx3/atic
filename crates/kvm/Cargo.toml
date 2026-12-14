@@ -12,6 +12,8 @@ path = "src/bin/atic-kvm.rs"
 [dependencies]
 atic-core = { path = "../core" }
 atic-clipboard = { path = "../clipboard" }
+# Servir y ver la pantalla del otro por `atic/video/2` (`video::serve_screen`/`watch_screen`).
+atic-sync = { path = "../sync" }
 arboard = "3"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -176,6 +176,9 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::FilesSent { name, count, .. } => println!("→ {count} archivo(s) llegaron a «{name}»"),
             Event::FilesFailed { reason } => println!("No se pudieron pasar los archivos: {reason}"),
             Event::Error(e) => println!("{e}"),
+            Event::ScreenAsked { name, .. } => println!("«{name}» pide ver esta pantalla (este ejecutable de prueba no la comparte)"),
+            Event::ScreenAskGone { .. } => {}
+            Event::ScreenWatched { name, on, .. } => println!("{}", if on { format!("→ «{name}» está viendo esta pantalla") } else { format!("← «{name}» dejó de ver esta pantalla") }),
             Event::Blocked { name, reason, here, .. } => match (reason, here) {
                 (Some(reason), true) => println!("el sistema no deja mover el mouse aquí ({reason:?})"),
                 (Some(reason), false) => println!("{name}: el sistema no deja mover el mouse allá ({reason:?})"),
