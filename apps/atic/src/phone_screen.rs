@@ -1,5 +1,7 @@
 //! La pantalla del celular en el PC: cuando la app de Android comparte su pantalla
-//! (`atic_sync::video`), se abre una ventana que la muestra.
+//! (`atic_sync::video`), se abre una ventana que la muestra. La misma ventana
+//! (`PhoneScreen`, según su `Origin`) muestra solo mirar la pantalla de otro
+//! computador vinculado (`open_computer`), sin toques ni teclado hacia allá.
 //!
 //! El canal (`phone.rs`) deja cada video que llega en `INCOMING`; la pill lo abre en
 //! su próximo cuadro (`take_incoming`, con la ventana a mano). Cada ventana decodifica
@@ -9,16 +11,17 @@
 //! `ATIC_SCREEN_TEST=<archivo.h264>` abre la ventana con un video de archivo, como si
 //! llegara del celular (la pill de desarrollo no abre el canal: así se prueba la vista).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use atic_sync::{InputEvent, MouseButton as PhoneButton, PcKey, MAX_INPUT_TEXT};
 
 use atic_capture::h264::Decoder;
-use atic_sync::video::{flags, VideoControl, VideoFrame, VideoLink};
+use atic_sync::video::{flags, ScreenInfo, VideoControl, VideoFrame, VideoHello, VideoLink};
 use futures::StreamExt;
 use gpui::{div, img, prelude::*, px, size, App, Bounds, Context, ObjectFit, RenderImage, SharedString, Window, WindowHandle};
 
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::kit::chrome;
 
 /// Alto de la barra de la ventana.
@@ -109,7 +112,7 @@ pub fn open_window(link: VideoLink, cx: &mut App) -> anyhow::Result<WindowHandle
     let handle = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| {
-            let view = PhoneScreen::new(link, cx);
+            let view = PhoneScreen::new(link, Origin::Phone, cx);
             window.focus(&view.focus, cx);
             cx.observe_window_activation(window, |view, window, cx| {
                 if !window.is_window_active() {
@@ -145,6 +148,129 @@ pub fn raise(cx: &mut App) -> bool {
     !handles.is_empty()
 }
 
+/// De quién es la pantalla que muestra la ventana: el celular (con toques) o
+/// otro computador (solo mirar). En el segundo caso, `monitors` se llena
+/// cuando el otro acepta (sus pantallas y cuál comparte) y `end` cuando
+/// termina: aún corriendo es `None`; ya terminado, `Some(motivo)` trae el
+/// motivo si lo hubo y `Some(None)` es un término limpio.
+enum Origin {
+    Phone,
+    Computer {
+        id: String,
+        name: String,
+        monitors: Arc<Mutex<Option<(Vec<ScreenInfo>, u32)>>>,
+        end: Arc<Mutex<Option<Option<String>>>>,
+    },
+}
+
+/// Trae al frente la ventana que ya mira la pantalla de `id`, si está abierta.
+fn raise_computer(id: &str, cx: &mut App) -> bool {
+    let handles: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<PhoneScreen>()).collect();
+    let mut found = false;
+    for handle in &handles {
+        let _ = handle.update(cx, |view, window, _| {
+            if matches!(&view.origin, Origin::Computer { id: other, .. } if other.as_str() == id) {
+                found = true;
+                if crate::win::FOCUS_ON_OPEN {
+                    window.activate_window();
+                }
+                crate::win::bring_to_front(window);
+            }
+        });
+    }
+    found
+}
+
+/// Abre la ventana que mira la pantalla del computador `id` (solo ver: sin
+/// toques ni teclado hacia allá). Si ya hay una ventana para ese equipo, la
+/// trae al frente. La parte de red vive en `computers::watch_screen`: aquí
+/// solo se arma el canal de cuadros y de control que consume la ventana.
+pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<()> {
+    if raise_computer(&id, cx) {
+        return Ok(());
+    }
+    let monitors: Arc<Mutex<Option<(Vec<ScreenInfo>, u32)>>> = Arc::default();
+    let end: Arc<Mutex<Option<Option<String>>>> = Arc::default();
+    let (frames_tx, frames) = tokio::sync::mpsc::channel(4);
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<VideoControl>();
+    // Un cuadro que no cupo rompe la cadena: se descarta hasta el próximo
+    // keyframe, que se pide por el canal de control (una vez por hueco; si
+    // el descartado era el keyframe, se pide otro).
+    let need_key = Arc::new(AtomicBool::new(false));
+    let on_frame: Box<dyn Fn(VideoFrame) + Send + Sync> = {
+        let tx = frames_tx.clone();
+        let control = control_tx.clone();
+        let need_key = need_key.clone();
+        Box::new(move |frame: VideoFrame| {
+            if need_key.load(Ordering::Relaxed) && !frame.is_key() {
+                return;
+            }
+            match tx.try_send(frame) {
+                Ok(()) => need_key.store(false, Ordering::Relaxed),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+                    let was_key = frame.is_key();
+                    if !need_key.swap(true, Ordering::Relaxed) || was_key {
+                        let _ = control.send(VideoControl::RequestKeyframe);
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        })
+    };
+    let on_ready: Box<dyn FnOnce(Vec<ScreenInfo>, u32) + Send> = {
+        let monitors = monitors.clone();
+        Box::new(move |list, current| {
+            *monitors.lock().unwrap_or_else(|e| e.into_inner()) = Some((list, current));
+        })
+    };
+    // Al terminar se guarda el motivo y se suelta el canal de cuadros: el
+    // hilo que decodifica sale solo.
+    let on_end: Box<dyn FnOnce(Option<String>) + Send> = {
+        let end = end.clone();
+        Box::new(move |reason: Option<String>| {
+            *end.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+            drop(frames_tx);
+        })
+    };
+    if crate::computers::watch_screen(&id, 1920, None, on_ready, on_frame, on_end, control_rx).is_none() {
+        anyhow::bail!("no se pudo pedir la pantalla de «{name}»");
+    }
+    let hello = VideoHello {
+        source: atic_sync::video::VideoSource::Screen,
+        direction: atic_sync::video::VideoDirection::Receive,
+        codec: "h264".into(),
+        width: 1920,
+        height: 0,
+        rotation: 0,
+        monitor: None,
+    };
+    let link = VideoLink { device_id: id.clone(), hello, frames, control: control_tx };
+    let origin = Origin::Computer { id, name: name.clone(), monitors, end };
+    // Parte horizontal y grande; con el primer cuadro la ventana toma la
+    // forma real (`show` marca el primer reshape para un computador).
+    let shape = size(px(1600.), px(1000.));
+    let options = gpui::WindowOptions {
+        titlebar: Some(chrome::titlebar(&tf("pill.screen.viewTitle", &[("name", &name)]), TOP_H)),
+        window_min_size: Some(size(px(200.), px(300.))),
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::centered(None, shape, cx))),
+        focus: true,
+        show: true,
+        kind: gpui::WindowKind::Normal,
+        inactive_frame_interval: None,
+        ..Default::default()
+    };
+    let handle = cx.open_window_sync(options, |window, cx| {
+        chrome::setup(window);
+        cx.new(|cx| {
+            let view = PhoneScreen::new(link, origin, cx);
+            window.focus(&view.focus, cx);
+            view
+        })
+    })?;
+    let _ = handle.update(cx, |_, window, _| crate::win::bring_to_front(window));
+    Ok(())
+}
+
 /// El tamaño de la ventana para un cuadro de `w × h`: vertical, del alto de un celular
 /// en pantalla; horizontal, de un ancho cómodo. Con su proporción y la barra arriba.
 fn window_size(w: u32, h: u32) -> gpui::Size<gpui::Pixels> {
@@ -177,6 +303,13 @@ enum Shown {
 }
 
 pub struct PhoneScreen {
+    /// De quién es la pantalla; un computador solo se mira, nunca se toca.
+    origin: Origin,
+    /// Las pantallas que ofreció el otro computador (solo `Origin::Computer`):
+    /// copia de lo que llega por `on_ready`, para el selector de la barra.
+    monitors: Vec<ScreenInfo>,
+    /// Cuál de ellas se está mirando.
+    monitor_now: u32,
     device_id: String,
     focus: gpui::FocusHandle,
     video_rect: Option<Bounds<gpui::Pixels>>,
@@ -206,7 +339,7 @@ pub struct PhoneScreen {
 }
 
 impl PhoneScreen {
-    fn new(link: VideoLink, cx: &mut Context<Self>) -> Self {
+    fn new(link: VideoLink, origin: Origin, cx: &mut Context<Self>) -> Self {
         let VideoLink { device_id, frames, control, .. } = link;
         let latest: Latest = Arc::default();
         let (wake, mut woken) = futures::channel::mpsc::unbounded::<Result<(), String>>();
@@ -234,13 +367,39 @@ impl PhoneScreen {
                     break;
                 }
             }
-            // El celular dejó de mandar: sin video no hay nada que mirar, la ventana se cierra.
-            // Si cortó por un error, queda el motivo a la vista.
+            // Se dejó de recibir: sin video no hay nada que mirar, la ventana se cierra.
+            // Si cortó por un error, queda el motivo a la vista. El computador
+            // también dice su nombre al terminar limpio; con motivo, la ventana
+            // queda abierta mostrándolo.
             let closing = this
                 .update(cx, |view, cx| {
-                    view.ended = view.status.is_none();
-                    if view.status.is_none() {
-                        view.status = Some(t("pill.phoneScreen.ended").into());
+                    let computer_end = match &view.origin {
+                        Origin::Computer { name, end, .. } => {
+                            end.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|reason| (name.clone(), reason.clone()))
+                        }
+                        Origin::Phone => None,
+                    };
+                    match computer_end {
+                        Some((_, Some(reason))) => {
+                            if view.status.is_none() {
+                                view.status = Some(reason.into());
+                            }
+                            view.ended = false;
+                        }
+                        Some((name, None)) => {
+                            view.status = Some(tf("pill.screen.ended", &[("name", &name)]).into());
+                            view.ended = true;
+                        }
+                        None if matches!(view.origin, Origin::Computer { .. }) => {
+                            // Terminó sin pasar por `on_end` (no debería): se cierra igual.
+                            view.ended = true;
+                        }
+                        None => {
+                            view.ended = view.status.is_none();
+                            if view.status.is_none() {
+                                view.status = Some(t("pill.phoneScreen.ended").into());
+                            }
+                        }
                     }
                     cx.notify();
                     view.ended
@@ -263,7 +422,27 @@ impl PhoneScreen {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 if this.update(cx, |view, cx| {
-                    let allowed = crate::phone::phone_screen_control(&view.device_id) && view.status.is_none();
+                    // Un computador solo se mira: el control es solo del celular.
+                    let allowed = matches!(view.origin, Origin::Phone)
+                        && crate::phone::phone_screen_control(&view.device_id)
+                        && view.status.is_none();
+                    // Lo que el otro computador avisó (sus pantallas, el término
+                    // con motivo) se toma aquí, en el hilo de la ventana.
+                    if let Origin::Computer { monitors, end, .. } = &view.origin {
+                        if let Some((list, current)) = monitors.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            if view.monitors != *list {
+                                view.monitors = list.clone();
+                                view.monitor_now = *current;
+                                cx.notify();
+                            }
+                        }
+                        if let Some(Some(reason)) = end.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            if view.status.as_deref() != Some(reason.as_str()) {
+                                view.status = Some(reason.clone().into());
+                                cx.notify();
+                            }
+                        }
+                    }
                     if allowed != view.allowed {
                         view.allowed = allowed;
                         view.control_asked = None;
@@ -285,13 +464,14 @@ impl PhoneScreen {
                 }).is_err() { break; }
             }
         }).detach();
-        Self { device_id, focus: cx.focus_handle(), video_rect: None, pressed: false, pointer: None,
+        Self { origin, monitors: Vec::new(), monitor_now: 0, device_id, focus: cx.focus_handle(), video_rect: None, pressed: false, pointer: None,
             pending_move: false, text: String::new(), text_at: Instant::now(), scroll: (0., 0.),
             scroll_at: Instant::now(), allowed: false, control_asked: None, control_failed: false, image: None, retired: Vec::new(), control, status: None, shape: None, reshape: false, ended: false }
     }
 
     fn send(&self, event: InputEvent) {
-        if self.allowed { crate::phone::phone_input(&self.device_id, event); }
+        // Al computador no se le manda nada: `allowed` nunca se prende allá.
+        if self.allowed && matches!(self.origin, Origin::Phone) { crate::phone::phone_input(&self.device_id, event); }
     }
 
     fn position(&self, point: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
@@ -358,7 +538,10 @@ impl PhoneScreen {
             #[cfg(target_os = "macos")]
             Decoded::Surface(frame) => (frame.width(), frame.height()),
         };
-        if self.shape.is_some_and(|old| old != shape) {
+        // Al cambiar las medidas la ventana toma la forma nueva; para un
+        // computador también al llegar el primer cuadro (parte de un tamaño
+        // genérico horizontal).
+        if self.shape.is_some_and(|old| old != shape) || (self.shape.is_none() && matches!(self.origin, Origin::Computer { .. })) {
             self.reshape = true;
         }
         self.shape = Some(shape);
@@ -379,7 +562,8 @@ impl PhoneScreen {
 impl Drop for PhoneScreen {
     fn drop(&mut self) {
         if self.pressed { self.send(InputEvent::Button { button: PhoneButton::Left, down: false }); }
-        // Cerrar la ventana: el celular deja de mandar.
+        // Cerrar la ventana: el de allá deja de mandar (el celular, o el
+        // computador en el puente de `computers::watch_screen`).
         let _ = self.control.send(VideoControl::Stop);
     }
 }
@@ -479,12 +663,13 @@ const CONTROL_ASK_FOR: Duration = Duration::from_secs(30);
 /// Un botón de la barra: con fondo que aparece con el cursor y se hunde al apretar (antes era
 /// texto suelto, sin respuesta al pasar ni al hacer clic). `strong`, claro: la acción principal.
 fn bar_button(
-    id: &'static str,
-    label: &'static str,
+    id: (&'static str, usize),
+    label: impl Into<SharedString>,
     strong: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     use crate::hover::HoverExt;
+    let label: SharedString = label.into();
     let white: gpui::Hsla = gpui::white();
     let ink: gpui::Hsla = gpui::rgb(0x1a1a18).into();
     div()
@@ -497,7 +682,7 @@ fn bar_button(
         .rounded(px(11.))
         .cursor_pointer()
         .on_click(on_click)
-        .fx((id, 1usize), move |el, h| {
+        .fx(id, move |el, h| {
             let el = if strong {
                 el.text_color(ink).bg(white.opacity(0.88 + 0.12 * h.t - 0.1 * h.press))
             } else {
@@ -527,9 +712,22 @@ impl Render for PhoneScreen {
         self.video_rect = self.shape.and_then(|(w, h)| video_rect(viewport, w, h));
         let mut bar = div().flex_none().h(px(TOP_H)).flex().items_center().text_size(px(11.))
             .text_color(gpui::white()).child(div().flex_1().child(chrome::drag(TOP_H)));
-        if self.allowed {
+        // Un computador: solo mirar. Si ofreció más de una pantalla, un
+        // botón por cada una (la marcada es la que se está viendo).
+        if matches!(self.origin, Origin::Computer { .. }) {
+            if self.monitors.len() > 1 {
+                for (pos, info) in self.monitors.iter().enumerate() {
+                    let index = info.index;
+                    let label = tf("pill.screen.monitor", &[("n", &(pos + 1))]);
+                    bar = bar.child(bar_button(("screen-monitor", pos), label, index == self.monitor_now, cx.listener(move |view, _, _, _| {
+                        view.monitor_now = index;
+                        let _ = view.control.send(VideoControl::SetMonitor { index });
+                    })));
+                }
+            }
+        } else if self.allowed {
             for (id, label, key) in [("back", "pill.phoneScreen.back", PcKey::Escape), ("home", "pill.phoneScreen.home", PcKey::Home), ("recents", "pill.phoneScreen.recents", PcKey::Recents)] {
-                bar = bar.child(bar_button(id, t(label), false, cx.listener(move |view, _, _, _| { view.flush_text(); view.send(InputEvent::Key { key }); })));
+                bar = bar.child(bar_button((id, 0), t(label), false, cx.listener(move |view, _, _, _| { view.flush_text(); view.send(InputEvent::Key { key }); })));
             }
         } else {
             // Solo mirar: si el celular lo entiende, se le puede pedir el control desde aquí.
@@ -541,7 +739,7 @@ impl Render for PhoneScreen {
             };
             bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(t(note)));
             if !asked && crate::phone::can_request_control(&self.device_id) {
-                bar = bar.child(bar_button("ask-control", t("pill.phoneScreen.askControl"), true, cx.listener(|view, _, _, cx| {
+                bar = bar.child(bar_button(("ask-control", 0), t("pill.phoneScreen.askControl"), true, cx.listener(|view, _, _, cx| {
                     let sent = crate::phone::request_control(&view.device_id);
                     view.control_failed = !sent;
                     if sent {
@@ -612,7 +810,10 @@ impl Render for PhoneScreen {
                         } else { el }
                     })
                     .when(self.image.is_none() || self.status.is_some(), |el| {
-                        let text: SharedString = self.status.clone().unwrap_or_else(|| t("pill.phoneScreen.waiting").into());
+                        let text: SharedString = self.status.clone().unwrap_or_else(|| match &self.origin {
+                            Origin::Phone => t("pill.phoneScreen.waiting").into(),
+                            Origin::Computer { name, .. } => tf("pill.screen.waiting", &[("name", name)]).into(),
+                        });
                         el.child(
                             div()
                                 .absolute()
@@ -683,7 +884,7 @@ fn pick_screen(monitors: &[atic_capture::MonitorInfo], index: Option<u32>) -> Op
 }
 
 /// Mientras el celular mira una pantalla, sus toques caen sobre ella (`control::set_pointer_screen`);
-/// al soltarse vuelven a la principal.
+/// al soltarse vuelven a la principal. Solo se arma para el celular: otro computador no toca.
 struct PointerAim;
 
 impl PointerAim {
@@ -704,15 +905,28 @@ impl Drop for PointerAim {
     }
 }
 
-/// Quien comparte la pantalla del PC (`Desktop::on_screen_request`): la que pide el celular
-/// (la principal si no pide ninguna), y puede cambiar a otra mientras mira. Primero por el
-/// camino del sistema (captura y codificador de hardware, `atic_capture::stream`); si no se
-/// puede, capturada y codificada por software en su propio hilo.
+/// Quien comparte la pantalla del PC con el celular
+/// (`Desktop::on_screen_request`): sus toques caen sobre la pantalla compartida.
 pub fn share(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::video::ScreenSource, String> {
+    share_screen(request, true)
+}
+
+/// Quien comparte la pantalla del PC con otro computador: solo mirar, sin
+/// toques de este lado (el otro no puede usar este mouse ni este teclado).
+pub fn share_with_computer(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::video::ScreenSource, String> {
+    share_screen(request, false)
+}
+
+/// La pantalla que pide quien mira (la principal si no pide ninguna), y puede
+/// cambiar a otra mientras mira. Primero por el camino del sistema (captura y
+/// codificador de hardware, `atic_capture::stream`); si no se puede,
+/// capturada y codificada por software en su propio hilo. Con `aim`, los
+/// toques de quien mira caen sobre la pantalla compartida (el celular).
+fn share_screen(request: atic_sync::video::ScreenRequest, aim: bool) -> Result<atic_sync::video::ScreenSource, String> {
     let monitors = atic_capture::monitors::enumerate();
     let (index, monitor) = pick_screen(&monitors, request.monitor).ok_or("No se encontró la pantalla del PC.")?;
     let offered = (screen_list(&monitors), index as u32);
-    match share_live(&monitor, &request, offered.clone()) {
+    match share_live(&monitor, &request, offered.clone(), aim) {
         Ok(source) => return Ok(source),
         Err(error) => tracing::info!(%error, "pantalla del PC por software"),
     }
@@ -722,12 +936,12 @@ pub fn share(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::vide
     }
     let (frames_tx, frames) = tokio::sync::mpsc::channel(4);
     let (control, mut asked) = tokio::sync::mpsc::unbounded_channel();
-    tracing::info!(equipo = %request.device_id, ancho = request.max_width, pantalla = index, "compartiendo la pantalla del PC con el celular");
+    tracing::info!(equipo = %request.device_id, ancho = request.max_width, pantalla = index, "compartiendo la pantalla del PC");
     let mut monitor = monitor;
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
-            let _aim = PointerAim::on(&monitor);
+            let _aim = aim.then(|| PointerAim::on(&monitor));
             let mut encoder = atic_capture::h264::ScreenEncoder::new(request.max_width, SHARE_BITRATE, SHARE_FPS);
             let started = std::time::Instant::now();
             let period = Duration::from_secs_f32(1. / SHARE_FPS);
@@ -740,8 +954,10 @@ pub fn share(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::vide
                         Ok(VideoControl::SetBitrate { bps }) => encoder.set_bitrate(bps),
                         Ok(VideoControl::SetMonitor { index }) => {
                             if let Some((_, next)) = pick_screen(&atic_capture::monitors::enumerate(), Some(index)) {
-                                tracing::info!(pantalla = index, "el celular cambió de pantalla del PC");
-                                PointerAim::aim(&next);
+                                tracing::info!(pantalla = index, "se cambió de pantalla del PC");
+                                if aim {
+                                    PointerAim::aim(&next);
+                                }
                                 monitor = next;
                                 source = FrameSource::new(&monitor);
                                 // Si cambian las medidas, el codificador manda el FORMAT solo.
@@ -749,7 +965,7 @@ pub fn share(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::vide
                             }
                         }
                         Ok(VideoControl::Stop) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            tracing::info!("el celular dejó de mirar la pantalla del PC");
+                            tracing::info!("dejaron de mirar la pantalla del PC");
                             return;
                         }
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
@@ -855,12 +1071,14 @@ impl FrameSource {
     }
 }
 
-/// La pantalla del PC por el camino del sistema. Lo que pide el celular lo atiende un
-/// hilo que guarda el stream: soltarlo (al parar) detiene la captura.
+/// La pantalla del PC por el camino del sistema. Lo que pide quien mira lo atiende un
+/// hilo que guarda el stream: soltarlo (al parar) detiene la captura. Con `aim`, los
+/// toques de quien mira caen sobre la pantalla compartida.
 fn share_live(
     monitor: &atic_capture::MonitorInfo,
     request: &atic_sync::video::ScreenRequest,
     offered: (Vec<atic_sync::video::ScreenInfo>, u32),
+    aim: bool,
 ) -> Result<atic_sync::video::ScreenSource, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -898,12 +1116,12 @@ fn share_live(
         }
     };
     let mut stream = start(monitor)?;
-    tracing::info!(equipo = %request.device_id, medidas = ?stream.size(), "compartiendo la pantalla del PC con el celular (hardware)");
+    tracing::info!(equipo = %request.device_id, medidas = ?stream.size(), "compartiendo la pantalla del PC (hardware)");
     let aimed = monitor.clone();
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
-            let _aim = PointerAim::on(&aimed);
+            let _aim = aim.then(|| PointerAim::on(&aimed));
             // Los cuadros salen solos (desde el sistema); aquí solo se atienden los pedidos.
             let _frames = frames_tx;
             // Un solo pedido por cada cuadro perdido.
@@ -922,15 +1140,17 @@ fn share_live(
                         // La captura nueva trae su FORMAT y su keyframe; la anterior se suelta al asignar.
                         match start(&next) {
                             Ok(new) => {
-                                tracing::info!(pantalla = index, medidas = ?new.size(), "el celular cambió de pantalla del PC");
-                                PointerAim::aim(&next);
+                                tracing::info!(pantalla = index, medidas = ?new.size(), "se cambió de pantalla del PC");
+                                if aim {
+                                    PointerAim::aim(&next);
+                                }
                                 stream = new;
                             }
                             Err(error) => tracing::warn!(%error, pantalla = index, "no se pudo cambiar de pantalla"),
                         }
                     }
                     Ok(VideoControl::Stop) | Err(TryRecvError::Disconnected) => {
-                        tracing::info!("el celular dejó de mirar la pantalla del PC");
+                        tracing::info!("dejaron de mirar la pantalla del PC");
                         return;
                     }
                     Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(20)),
