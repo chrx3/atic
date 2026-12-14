@@ -38,6 +38,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import readline from "node:readline";
 import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./codex-history.mjs";
+import { createReplServer, GUIDE as REPL_GUIDE, pickCodeMode, withOriginalCodeMode } from "./repl.mjs";
 import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { open as openFile } from "node:fs/promises";
@@ -411,8 +412,24 @@ function startSession(params, ctx) {
   // (no se activa solo; el modo inicial es el que eligió el usuario).
   options.allowDangerouslySkipPermissions = true;
   // Contexto del workspace de la referencia: el system prompt de Claude Code + qué carpetas forman el proyecto.
-  options.systemPrompt = params.appendSystemPrompt
-    ? { type: "preset", preset: "claude_code", append: params.appendSystemPrompt }
+  // Modo código: el original de Claude Code (experimental) o, de respaldo, la herramienta `repl`
+  // de repl.mjs. Apagado salvo que la sesión o ATIC_CODE_MODE lo pidan. En el banco
+  // (bench-repl.mjs) el original leyó la mitad de contexto que las herramientas de siempre.
+  const codeMode = pickCodeMode(params.codeMode);
+  if (codeMode === "original") {
+    const settings = withOriginalCodeMode(options.settings);
+    if (settings) {
+      options.settings = settings;
+      // Claude Code no enciende el modo código con un entrypoint propio como `atic-code` (solo
+      // con `cli` o los del SDK), y los del SDK esconden la sesión del `/resume`.
+      options.env.CLAUDE_CODE_ENTRYPOINT = "cli";
+    } else dlog(`sesión ${key}: modo código original sin aplicar (settings es una ruta)`);
+  }
+  const repl = codeMode === "repl";
+  if (repl) options.mcpServers = { ...(options.mcpServers ?? {}), atic_repl: createReplServer(cwd) };
+  const append = [params.appendSystemPrompt, repl ? REPL_GUIDE : null].filter(Boolean).join("\n\n");
+  options.systemPrompt = append
+    ? { type: "preset", preset: "claude_code", append }
     : { type: "preset", preset: "claude_code" };
   // Razonamiento visible (resumido), como en la extensión de VS Code; los modelos nuevos lo omiten si no se pide.
   if (params.thinking === true) options.thinking = { type: "adaptive", display: "summarized" };

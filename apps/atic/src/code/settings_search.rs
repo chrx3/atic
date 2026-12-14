@@ -65,7 +65,7 @@ const fn setting(tab: usize, section: &'static str, title: &'static str, desc: &
 }
 
 /// Los ajustes de las pestañas «Agentes», «General», «Apariencia» y «Teléfono».
-pub const SETTINGS: [Setting; 38] = [
+pub const SETTINGS: [Setting; 39] = [
     setting(AGENTS_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
@@ -77,6 +77,7 @@ pub const SETTINGS: [Setting; 38] = [
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.permissions", "pill.code.settingsSearch.permissionsDesc", "modo aprobar plan automatico mode approve auto ask", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.effort", "pill.code.settingsSearch.effortDesc", "effort bajo medio alto low medium high", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.reasoning", "pill.code.settingsSearch.reasoningDesc", "thinking pensar think reasoning", false),
+    setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsSearch.codeMode", "pill.code.settingsSearch.codeModeDesc", "code mode modo codigo código script repl experimental", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.fastMode", "pill.code.actions.descFastMode", "rapido modo corto directo fast mode short direct", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.agentMenu.switchOnFlag", "pill.code.actions.descSwitchOnFlag", "cambiar modelo marcar mensaje flag flagged switch model", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.projectDefaults", "pill.code.settingsM3.chipRemote", "pill.code.usage.rcOffTip", "remote control remoto movil app seguir follow", false),

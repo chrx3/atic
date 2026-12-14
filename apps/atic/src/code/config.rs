@@ -191,6 +191,16 @@ pub fn current_model<'a>(list: &'a [(String, String)], current: &str) -> Option<
         .map(|(id, _)| id.as_str())
 }
 
+/// La versión de Claude Code más vieja con la que se comprobó el modo código: la 2.1.293
+/// (la que trae el SDK) no lo tiene y la 2.1.346 sí.
+pub const CODE_MODE_MIN_CLAUDE: &str = "2.1.346";
+
+/// Si la versión instalada de Claude Code alcanza para el modo código. Sin versión conocida, no.
+pub fn supports_code_mode(version: Option<&str>) -> bool {
+    let parts = |v: &str| -> Vec<u64> { v.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect() };
+    version.is_some_and(|v| parts(v) >= parts(CODE_MODE_MIN_CLAUDE))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClaudeConfig {
@@ -208,6 +218,9 @@ pub struct ClaudeConfig {
     pub sandbox: bool,
     /// Claude in Chrome: se fija al abrir la sesión.
     pub chrome: bool,
+    /// El modo código experimental de Claude Code (scripts en vez de una herramienta por paso).
+    /// Se fija al abrir la sesión; pide Opus y un Claude Code reciente, si no, no hace nada.
+    pub code_mode: bool,
     pub remote_control: bool,
     /// Compactar una conversación larga que quedó inactiva justo antes de que
     /// venza el caché de prompts (beta): retomarla sale más barato.
@@ -265,6 +278,7 @@ impl Default for ClaudeConfig {
             output_style: "default".into(),
             sandbox: false,
             chrome: false,
+            code_mode: false,
             remote_control: false,
             compact_idle: false,
             auto_compact_tokens: 0,
@@ -290,6 +304,10 @@ impl ClaudeConfig {
         params["permissionMode"] = json!(self.permission_mode);
         params["thinking"] = json!(self.thinking);
         params["chrome"] = json!(self.chrome);
+        // Apagado no se manda: así vale el ATIC_CODE_MODE del sidecar (el respaldo `repl`).
+        if self.code_mode {
+            params["codeMode"] = json!("original");
+        }
         params["remoteControl"] = json!(self.remote_control);
         params["flags"] = self.flags(None);
     }
@@ -1710,6 +1728,27 @@ mod tests {
         config.start_params(&mut params);
         assert_eq!((&params["model"], &params["effort"], &params["thinking"]), (&json!("opus"), &json!("high"), &json!(true)));
         assert_eq!(config.mode_label(), "Plan");
+    }
+
+    #[test]
+    fn el_modo_codigo_solo_se_manda_encendido() {
+        let mut params = json!({});
+        ClaudeConfig::default().start_params(&mut params);
+        assert!(params.get("codeMode").is_none());
+
+        let mut params = json!({});
+        ClaudeConfig { code_mode: true, ..Default::default() }.start_params(&mut params);
+        assert_eq!(params["codeMode"], "original");
+    }
+
+    #[test]
+    fn el_modo_codigo_pide_una_version_reciente() {
+        assert!(supports_code_mode(Some("2.1.346")));
+        assert!(supports_code_mode(Some("2.2.0")));
+        assert!(supports_code_mode(Some("2.1.400")));
+        assert!(!supports_code_mode(Some("2.1.293")));
+        assert!(!supports_code_mode(Some("1.9.999")));
+        assert!(!supports_code_mode(None));
     }
 
     #[test]

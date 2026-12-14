@@ -903,6 +903,14 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_config(|c| set(c, on), cx));
             })
         };
+        // Modo código: solo con un Claude Code que lo tenga. Encendido se puede apagar siempre.
+        let installed = self.claude_info.as_ref().and_then(|info| info.version.clone());
+        let code_mode_ok = config::supports_code_mode(installed.as_deref());
+        let code_mode_desc = if code_mode_ok {
+            tr("pill.code.settingsSearch.codeModeDesc").to_string()
+        } else {
+            tf("pill.code.settingsSearch.codeModeNeeds", &[("min", &config::CODE_MODE_MIN_CLAUDE), ("version", &installed.unwrap_or_else(|| "—".into()))])
+        };
         let group = ListGroup::new()
             .title(tf("pill.code.settingsM3.projectDefaultsFor", &[("name", &name)]))
             .custom_row(stacked(gpui_m3::SettingRow::new("default-model-row", tr("pill.code.settingsM3.model")).description(tr("pill.code.settingsSearch.modelDesc")), models))
@@ -915,6 +923,7 @@ impl CodeView {
                 efforts,
             ))
             .custom_row(gpui_m3::SettingRow::new("default-thinking-row", tr("pill.code.settingsSearch.reasoning")).description(tr("pill.code.settingsSearch.reasoningDesc")).control(toggle("default-thinking", config.thinking, |c, on| c.thinking = on)))
+            .custom_row(gpui_m3::SettingRow::new("default-code-mode-row", tr("pill.code.settingsSearch.codeMode")).description(code_mode_desc).control(toggle("default-code-mode", config.code_mode, |c, on| c.code_mode = on).disabled(!code_mode_ok && !config.code_mode)))
             .custom_row(gpui_m3::SettingRow::new("default-fast-row", tr("pill.code.agentMenu.fastMode")).control(toggle("default-fast", config.fast_mode, |c, on| c.fast_mode = on)))
             .custom_row(gpui_m3::SettingRow::new("default-flag-row", tr("pill.code.agentMenu.switchOnFlag")).control(toggle("default-flag", config.switch_model_on_flag, |c, on| c.switch_model_on_flag = on)))
             .custom_row(gpui_m3::SettingRow::new("default-remote-row", "Remote Control").description(tr("pill.code.usage.rcOffTip")).control(toggle("default-remote", config.remote_control, |c, on| c.remote_control = on)));

@@ -8,7 +8,8 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.293"
+    "@anthropic-ai/claude-agent-sdk": "^0.3.293",
+    "zod": "^4.6.5"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"
