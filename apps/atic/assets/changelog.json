@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.8.3",
+      "date": "2026-12-14",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Atic Code tiene un modo código experimental: Claude junta varios pasos en un script y gasta menos contexto (Ajustes → Agentes; pide Opus)",
+          "en": "Atic Code has an experimental code mode: Claude batches several steps into one script and uses less context (Settings → Agents; needs Opus)"
+        }
+      ]
+    },
+    {
       "version": "0.8.2",
       "date": "2026-12-13",
       "items": [
