@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use atic_kvm::files::Purpose;
-use atic_kvm::{ClipKind, EndpointId, Event, Service, Share, Side};
+use atic_kvm::{ClipKind, EndpointId, Event, ReturnReason, Service, Share, Side};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "Uso:
@@ -153,6 +153,8 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             }
             Event::Away { name, .. } => println!("→ el cursor está en «{name}»"),
             Event::Home => println!("← el cursor volvió"),
+            Event::Returned { name, reason, .. } => println!("← el cursor volvió de «{name}»: {}", return_reason_name(reason)),
+            Event::Reclaimed { name, .. } => println!("← usaste este equipo: el cursor de «{name}» se fue"),
             Event::Crossed { .. } => {}
             Event::Controlled { name, on, .. } => {
                 println!("{}", if on { format!("→ «{name}» está usando este equipo") } else { format!("← «{name}» dejó de usar este equipo") })
@@ -213,6 +215,18 @@ fn size(bytes: u64) -> String {
         b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
         b => format!("{} KB", b.div_ceil(1024)),
+    }
+}
+
+fn return_reason_name(reason: ReturnReason) -> &'static str {
+    match reason {
+        ReturnReason::LocalUse => "alguien está usando ese equipo",
+        ReturnReason::Busy => "ese equipo se está usando ahora",
+        ReturnReason::Blocked => "ese equipo no podía mover el mouse",
+        ReturnReason::ConnectionLost => "se perdió la conexión",
+        ReturnReason::Shortcut => "Ctrl+Alt+Esc",
+        ReturnReason::Shake => "sacudiste el mouse",
+        ReturnReason::Button => "apretaste «Volver»",
     }
 }
 

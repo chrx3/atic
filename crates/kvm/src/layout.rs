@@ -767,6 +767,64 @@ mod tests {
         assert!(Side::Top.outward(0., -2.) > 0.);
         assert_eq!(Side::Bottom.opposite(), Side::Top);
     }
+
+    /// Tres monitores lado a lado: por la derecha solo sale el último, por la
+    /// izquierda solo el primero, y todo el alto expuesto responde.
+    #[test]
+    fn con_tres_monitores_lado_a_lado_el_borde_es_todo_el_lado_expuesto() {
+        let s = Screens(vec![r(0., 0., 1920., 1080.), r(1920., 0., 1920., 1080.), r(3840., 0., 1920., 1080.)]);
+        for y in [0., 540., 1079.] {
+            assert!(s.at_edge(Side::Right, 5759., y).is_some(), "derecha a y={y}");
+            assert_eq!(s.at_edge(Side::Left, 5759., y), None);
+            assert!(s.at_edge(Side::Left, 0., y).is_some(), "izquierda a y={y}");
+            // La junta entre monitores no es borde hacia fuera.
+            assert_eq!(s.at_edge(Side::Right, 1919., y), None);
+            assert_eq!(s.at_edge(Side::Right, 3839., y), None);
+        }
+        // Arriba y abajo sí exponen los tres, en todo el ancho.
+        for x in [10., 2000., 4000., 5759.] {
+            assert!(s.at_edge(Side::Top, x, 0.).is_some(), "arriba a x={x}");
+            assert!(s.at_edge(Side::Bottom, x, 1079.).is_some(), "abajo a x={x}");
+        }
+    }
+
+    /// Dos monitores apilados: arriba solo el de arriba, abajo solo el de
+    /// abajo, y los lados exponen los dos tramos completos.
+    #[test]
+    fn con_monitores_apilados_el_borde_es_todo_el_lado_expuesto() {
+        let s = Screens(vec![r(0., 0., 1920., 1080.), r(0., 1080., 1920., 1080.)]);
+        for x in [0., 960., 1919.] {
+            assert!(s.at_edge(Side::Top, x, 0.).is_some(), "arriba a x={x}");
+            assert_eq!(s.at_edge(Side::Bottom, x, 0.), None);
+            assert!(s.at_edge(Side::Bottom, x, 2159.).is_some(), "abajo a x={x}");
+            // La junta horizontal entre ambos no sale hacia abajo ni arriba.
+            assert_eq!(s.at_edge(Side::Bottom, x, 1079.), None);
+            assert_eq!(s.at_edge(Side::Top, x, 1080.), None);
+        }
+        for y in [0., 540., 1079., 1080., 1600., 2159.] {
+            assert!(s.at_edge(Side::Right, 1919., y).is_some(), "derecha a y={y}");
+            assert!(s.at_edge(Side::Left, 0., y).is_some(), "izquierda a y={y}");
+        }
+    }
+
+    /// Monitores desalineados (en «L»): el tramo del borde que da a la nada
+    /// sale; el que da al otro monitor, no.
+    #[test]
+    fn con_monitores_desalineados_solo_sale_el_tramo_expuesto() {
+        // El segundo empieza 500 px más abajo que el primero.
+        let s = Screens(vec![r(0., 0., 1920., 1080.), r(1920., 500., 1920., 1080.)]);
+        // Derecha del primero: expuesto arriba de los 500, tapado desde ahí.
+        assert!(s.at_edge(Side::Right, 1919., 100.).is_some());
+        assert_eq!(s.at_edge(Side::Right, 1919., 700.), None);
+        // Izquierda del segundo: tapado donde está el primero, expuesto abajo.
+        assert_eq!(s.at_edge(Side::Left, 1920., 700.), None);
+        assert!(s.at_edge(Side::Left, 1920., 1200.).is_some());
+        // Los extremos de afuera salen en todo su alto.
+        assert!(s.at_edge(Side::Right, 3839., 500.).is_some());
+        assert!(s.at_edge(Side::Right, 3839., 1579.).is_some());
+        assert!(s.at_edge(Side::Left, 0., 0.).is_some());
+        assert!(s.at_edge(Side::Left, 0., 1079.).is_some());
+    }
 }
 
 #[cfg(test)]

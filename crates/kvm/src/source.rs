@@ -7,20 +7,26 @@
 //!   este lado) empujando hacia fuera, con la sesión arriba y sin botones
 //!   apretados (un arrastre a medias no se parte entre dos equipos).
 //! - Mientras está en el otro, el cursor de aquí queda quieto y todo se manda.
-//! - Vuelve cuando el otro lo devuelve ([`Grab::back`]), si se cae la sesión,
-//!   o con el atajo de emergencia Ctrl+Alt+Esc.
+//! - Vuelve cuando el otro lo devuelve ([`Grab::back`], o cede con
+//!   [`Msg::Yield`](crate::proto::Msg::Yield)), si se cae la sesión, con el
+//!   atajo de emergencia Ctrl+Alt+Esc, sacudiendo el mouse o con «Volver»
+//!   ([`Grab::recall_with`]). Cada vuelta que no es por el borde deja anotado
+//!   su motivo ([`take_return_reason`](Grab::take_return_reason)) para la app.
 //! - Las teclas que estaban apretadas aquí al cruzar se sueltan aquí, y las
 //!   apretadas en el otro al volver no se sueltan aquí: ningún lado queda con
 //!   una tecla pegada.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys;
 use crate::layout::{Screens, Side};
 use crate::proto::{Button, Msg};
+use crate::service::ReturnReason;
+use crate::target::{LocalInput, LocalUse};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -33,10 +39,83 @@ pub enum Verdict {
 /// Se llama cuando un arrastre llega al borde hacia el otro equipo.
 type DragHook = Box<dyn Fn() + Send + Sync>;
 
+/// Tras un [`Msg::Yield`](crate::proto::Msg::Yield) el cursor no vuelve a
+/// cruzar por el borde durante esto: quien aplicó el `Yield` está empujando el
+/// borde, y sin enfriamiento rebotaría entrando y saliendo sin parar.
+const YIELD_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Detector puro de «sacudir el mouse» para traer el cursor de vuelta sin
+/// esperar al otro (como Ctrl+Alt+Esc): cuenta cambios de dirección
+/// horizontal largos y seguidos.
+///
+/// - Un «tramo» es el recorrido en una dirección sin cambiar de sentido; un
+///   cambio de dirección cuenta solo si el tramo que termina llegó a
+///   **30 px** (los vaivenes cortos, de ajustar la mano, no cuentan).
+/// - Con **3 cambios contados** dentro de **400 ms** desde el primer tramo,
+///   se sacudió. Si la ventana vence antes, la cuenta parte de cero.
+/// - Solo se alimenta mientras el cursor está afuera ([`Grab::on_move`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Shake {
+    /// Dirección del tramo en curso: 1, -1 o 0 (sin tramo).
+    dir: i8,
+    /// Píxeles recorridos en el tramo en curso.
+    run: f64,
+    /// Cambios de dirección ya contados en esta ventana.
+    flips: u32,
+    /// Cuándo empezó el primer tramo de esta ventana.
+    window_at: Option<Instant>,
+}
+
+/// Cada tramo (sin cambiar de sentido) debe llegar a esto para que el cambio
+/// de dirección cuente.
+const SHAKE_RUN_PX: f64 = 30.0;
+/// Cuántos cambios de dirección contados hacen «sacudir».
+const SHAKE_FLIPS: u32 = 3;
+/// La ventana en que deben caer los cambios.
+const SHAKE_WINDOW: Duration = Duration::from_millis(400);
+
+impl Shake {
+    pub(crate) fn feed(&mut self, dx: f64, now: Instant) -> bool {
+        if dx == 0.0 {
+            return false;
+        }
+        let dir = if dx > 0.0 { 1 } else { -1 };
+        if self.window_at.is_some_and(|at| now.duration_since(at) > SHAKE_WINDOW) {
+            self.reset();
+        }
+        if self.dir == 0 {
+            self.dir = dir;
+            self.run = dx.abs();
+            self.window_at = Some(now);
+            return false;
+        }
+        if dir == self.dir {
+            self.run += dx.abs();
+            return false;
+        }
+        let counted = self.run >= SHAKE_RUN_PX;
+        self.dir = dir;
+        self.run = dx.abs();
+        if counted {
+            self.flips += 1;
+            if self.flips >= SHAKE_FLIPS {
+                self.reset();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct Grab {
     state: Mutex<State>,
     tx: UnboundedSender<Msg>,
     on_drag_edge: Mutex<Option<DragHook>>,
+    on_local_use: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct State {
@@ -54,6 +133,18 @@ struct State {
     drag_told: bool,
     local_keys: HashSet<u16>,
     remote_keys: HashSet<u16>,
+    /// Vigilar si alguien usa este equipo localmente (mientras otro lo
+    /// controla): los eventos físicos se le pasan al detector
+    /// ([`LocalUse`]) sin cambiar los veredictos.
+    watch_local: bool,
+    local_use: LocalUse,
+    /// Vaivenes del mouse mientras el cursor está afuera (ver [`Shake`]).
+    shake: Shake,
+    /// Por qué volvió la última vez que el cursor regresó sin venir por el
+    /// borde; lo recoge quien avisa a la app (`take_return_reason`).
+    pending_reason: Option<ReturnReason>,
+    /// Hasta cuándo no se cruza por el borde (tras un `Yield` del otro).
+    cooldown_until: Option<Instant>,
 }
 
 impl Grab {
@@ -72,9 +163,15 @@ impl Grab {
                 drag_told: false,
                 local_keys: HashSet::new(),
                 remote_keys: HashSet::new(),
+                watch_local: false,
+                local_use: LocalUse::default(),
+                shake: Shake::default(),
+                pending_reason: None,
+                cooldown_until: None,
             }),
             tx,
             on_drag_edge: Mutex::new(None),
+            on_local_use: Mutex::new(None),
         }
     }
 
@@ -82,6 +179,50 @@ impl Grab {
     /// hacia el otro: mandar los archivos que se arrastran, si hay.
     pub fn on_drag_edge(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Qué hacer cuando el detector de uso local dice que alguien está usando
+    /// este equipo (y [`set_watch_local`](Grab::set_watch_local) está
+    /// prendido): se llama fuera del candado del estado, en el hilo del
+    /// gancho, así que debe ser rápido y no llamar de vuelta a `Grab`.
+    pub fn on_local_use(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.on_local_use.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    fn fire_local_use(&self) {
+        let hook = self.on_local_use.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Prender o apagar la vigilancia de uso local (mientras otro equipo
+    /// controla este). Al prenderla, el detector parte de cero.
+    pub fn set_watch_local(&self, on: bool) {
+        let mut s = self.lock();
+        s.watch_local = on;
+        if on {
+            s.local_use.reset();
+        }
+    }
+
+    /// El motivo de la vuelta sin borde que quedó anotado, si hay (atajo,
+    /// sacudida, botón o conexión caída); se consume al leerlo.
+    pub fn take_return_reason(&self) -> Option<ReturnReason> {
+        self.lock().pending_reason.take()
+    }
+
+    /// A qué fracción del borde salió el cursor (donde devolverlo si el otro
+    /// cede sin decir por dónde).
+    pub fn exit_along(&self) -> f64 {
+        self.lock().exit_along
+    }
+
+    /// El otro cedió el cursor con [`Msg::Yield`](crate::proto::Msg::Yield):
+    /// no volver a cruzar por el borde durante el enfriamiento, aunque se
+    /// siga empujando (ver [`YIELD_COOLDOWN`]).
+    pub fn cool_down(&self) {
+        self.lock().cooldown_until = Some(Instant::now() + YIELD_COOLDOWN);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -111,11 +252,13 @@ impl Grab {
         }
     }
 
-    /// Con la sesión abajo, el cursor no cruza; si estaba en el otro, vuelve.
+    /// Con la sesión abajo, el cursor no cruza; si estaba en el otro, vuelve
+    /// (por pérdida de la sesión: queda anotado como [`ConnectionLost`]).
     pub fn set_connected(&self, connected: bool) {
         let mut s = self.lock();
         s.connected = connected;
         let to = if !connected && s.remote {
+            s.pending_reason = Some(ReturnReason::ConnectionLost);
             let along = s.exit_along;
             come_back(&mut s, along)
         } else {
@@ -128,6 +271,7 @@ impl Grab {
     /// El otro devolvió el cursor por el borde, a `along` de su largo.
     pub fn back(&self, along: f64) {
         let mut s = self.lock();
+        s.pending_reason = None;
         let to = if s.remote { come_back(&mut s, along) } else { None };
         drop(s);
         release(to);
@@ -138,76 +282,121 @@ impl Grab {
     /// macOS el movimiento llega aunque el cursor esté contra el borde; en
     /// Windows el punto puede quedar recortado y el empuje no se ve).
     pub fn on_move(&self, x: f64, y: f64, dx: f64, dy: f64, strict: bool) -> Verdict {
-        let mut s = self.lock();
-        if s.remote {
-            let (dx, dy) = (dx.round() as i32, dy.round() as i32);
-            if dx != 0 || dy != 0 {
-                let _ = self.tx.send(Msg::Move { dx, dy });
+        // El aviso de uso local se dispara al final, fuera del candado: acá
+        // solo se anota si el detector dijo que sí (sin cambiar veredictos).
+        let mut local_use = false;
+        let verdict = 'salida: {
+            let mut s = self.lock();
+            if s.remote {
+                // Sacudir el mouse trae el cursor de vuelta, como el atajo:
+                // cuenta vaivenes horizontales (ver `Shake`).
+                if s.shake.feed(dx, Instant::now()) {
+                    let to = self.leave_with(&mut s, ReturnReason::Shake);
+                    drop(s);
+                    release(to);
+                    break 'salida Verdict::Swallow;
+                }
+                let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+                if dx != 0 || dy != 0 {
+                    let _ = self.tx.send(Msg::Move { dx, dy });
+                }
+                break 'salida Verdict::Swallow;
             }
-            return Verdict::Swallow;
-        }
-        let Some(side) = s.side else { return Verdict::Pass };
-        let push = side.outward(dx, dy);
-        let pushing = !(push < 0.0 || (strict && push == 0.0));
-        // Arrastrando con el botón izquierdo contra el borde: el cursor no cruza
-        // (un arrastre no se parte entre dos equipos), pero lo que se arrastra puede ir.
-        let dragging = s.local_buttons.len() == 1 && s.local_buttons.contains(&Button::Left);
-        if s.connected && dragging && pushing && !s.drag_told && s.screens.at_edge(side, x, y).is_some() {
-            s.drag_told = true;
+            if s.watch_local {
+                local_use = s.local_use.feed(LocalInput::Move { dx, dy }, Instant::now());
+            }
+            let Some(side) = s.side else { break 'salida Verdict::Pass };
+            let push = side.outward(dx, dy);
+            let pushing = !(push < 0.0 || (strict && push == 0.0));
+            // Arrastrando con el botón izquierdo contra el borde: el cursor no cruza
+            // (un arrastre no se parte entre dos equipos), pero lo que se arrastra puede ir.
+            let dragging = s.local_buttons.len() == 1 && s.local_buttons.contains(&Button::Left);
+            if s.connected && dragging && pushing && !s.drag_told && s.screens.at_edge(side, x, y).is_some() {
+                s.drag_told = true;
+                drop(s);
+                if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    hook();
+                }
+                break 'salida Verdict::Pass;
+            }
+            if !s.connected || !s.local_buttons.is_empty() || !pushing {
+                break 'salida Verdict::Pass;
+            }
+            // Enfriamiento tras un `Yield`: empujar el borde no reentra al tiro.
+            if s.cooldown_until.is_some_and(|hasta| Instant::now() < hasta) {
+                break 'salida Verdict::Pass;
+            }
+            let Some(along) = s.screens.at_edge(side, x, y) else {
+                break 'salida Verdict::Pass;
+            };
+            // Cruza: el cursor queda aquí, quieto, y aparece en el otro.
+            s.remote = true;
+            s.exit_along = along;
+            s.exit_side = side;
+            s.pending_reason = None;
+            s.shake.reset();
+            s.cooldown_until = None;
+            let park = s.screens.inward(side, along, crate::sys::PARK_INSET).unwrap_or((x, y));
+            let _ = self.tx.send(Msg::Enter { side: side.opposite(), along });
             drop(s);
-            if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                hook();
-            }
-            return Verdict::Pass;
-        }
-        if !s.connected || !s.local_buttons.is_empty() || !pushing {
-            return Verdict::Pass;
-        }
-        let Some(along) = s.screens.at_edge(side, x, y) else {
-            return Verdict::Pass;
+            // Fuera del candado: mover el cursor puede volver a pasar por el gancho.
+            crate::sys::hold_cursor(park.0, park.1);
+            tracing::info!(along, "el cursor pasa al otro equipo");
+            Verdict::Swallow
         };
-        // Cruza: el cursor queda aquí, quieto, y aparece en el otro.
-        s.remote = true;
-        s.exit_along = along;
-        s.exit_side = side;
-        let park = s.screens.inward(side, along, crate::sys::PARK_INSET).unwrap_or((x, y));
-        let _ = self.tx.send(Msg::Enter { side: side.opposite(), along });
-        drop(s);
-        // Fuera del candado: mover el cursor puede volver a pasar por el gancho.
-        crate::sys::hold_cursor(park.0, park.1);
-        tracing::info!(along, "el cursor pasa al otro equipo");
-        Verdict::Swallow
+        if local_use {
+            self.fire_local_use();
+        }
+        verdict
     }
 
     pub fn on_button(&self, button: Button, down: bool) -> Verdict {
-        let mut s = self.lock();
-        if s.remote {
-            // Apretado aquí antes de cruzar: se suelta aquí.
-            if !down && s.local_buttons.remove(&button) {
-                return Verdict::Pass;
+        let mut local_use = false;
+        let verdict = {
+            let mut s = self.lock();
+            if s.remote {
+                // Apretado aquí antes de cruzar: se suelta aquí.
+                if !down && s.local_buttons.remove(&button) {
+                    Verdict::Pass
+                } else {
+                    let _ = self.tx.send(Msg::Button { button, down });
+                    Verdict::Swallow
+                }
+            } else {
+                if s.watch_local {
+                    local_use = s.local_use.feed(LocalInput::Button, Instant::now());
+                }
+                if down {
+                    s.local_buttons.insert(button);
+                } else {
+                    s.local_buttons.remove(&button);
+                    if button == Button::Left {
+                        s.drag_told = false;
+                    }
+                }
+                Verdict::Pass
             }
-            let _ = self.tx.send(Msg::Button { button, down });
-            return Verdict::Swallow;
+        };
+        if local_use {
+            self.fire_local_use();
         }
-        if down {
-            s.local_buttons.insert(button);
-        } else {
-            s.local_buttons.remove(&button);
-            if button == Button::Left {
-                s.drag_told = false;
-            }
-        }
-        Verdict::Pass
+        verdict
     }
 
     pub fn on_wheel(&self, dx: f32, dy: f32) -> Verdict {
-        if !self.is_remote() {
-            return Verdict::Pass;
+        let mut s = self.lock();
+        if s.remote {
+            if dx != 0.0 || dy != 0.0 {
+                let _ = self.tx.send(Msg::Wheel { dx, dy });
+            }
+            return Verdict::Swallow;
         }
-        if dx != 0.0 || dy != 0.0 {
-            let _ = self.tx.send(Msg::Wheel { dx, dy });
+        let local_use = s.watch_local && s.local_use.feed(LocalInput::Wheel, Instant::now());
+        drop(s);
+        if local_use {
+            self.fire_local_use();
         }
-        Verdict::Swallow
+        Verdict::Pass
     }
 
     pub fn on_key(&self, hid: u16, down: bool) -> Verdict {
@@ -221,7 +410,7 @@ impl Grab {
             if down && hid == keys::ESCAPE && held(keys::LEFT_CTRL, keys::RIGHT_CTRL) && held(keys::LEFT_ALT, keys::RIGHT_ALT) {
                 // El Esc tampoco se suelta aquí.
                 s.remote_keys.insert(hid);
-                let to = self.leave(&mut s);
+                let to = self.leave_with(&mut s, ReturnReason::Shortcut);
                 drop(s);
                 release(to);
                 return Verdict::Swallow;
@@ -234,30 +423,46 @@ impl Grab {
             let _ = self.tx.send(Msg::Key { hid, down });
             return Verdict::Swallow;
         }
-        // Se apretó en el otro: aquí nunca bajó, así que tampoco sube.
+        // Se apretó en el otro: aquí nunca bajó, así que tampoco sube (y no
+        // cuenta como uso local: es la subida de una tecla ajena).
         if !down && s.remote_keys.remove(&hid) {
             return Verdict::Swallow;
         }
+        let local_use = s.watch_local && s.local_use.feed(LocalInput::Key, Instant::now());
         if down {
             s.local_keys.insert(hid);
         } else {
             s.local_keys.remove(&hid);
         }
+        drop(s);
+        if local_use {
+            self.fire_local_use();
+        }
         Verdict::Pass
     }
 
-    /// Trae el cursor de vuelta sin esperar al otro, como Ctrl+Alt+Esc. Lo usa
-    /// el sistema cuando pierde el gancho (Windows lo quita si tarda): sin él,
-    /// el cursor quedaría escondido y el atajo ya no llegaría.
-    pub fn recall(&self) {
+    /// Trae el cursor de vuelta sin esperar al otro, como Ctrl+Alt+Esc, y
+    /// anota el motivo. Lo usa el botón «Volver» de la app
+    /// ([`Button`](ReturnReason::Button)) y el servicio cuando el otro lleva
+    /// bloqueado demasiado (ver `recall`).
+    pub fn recall_with(&self, reason: ReturnReason) {
         let mut s = self.lock();
-        let to = if s.remote { self.leave(&mut s) } else { None };
+        let to = if s.remote { self.leave_with(&mut s, reason) } else { None };
         drop(s);
         release(to);
     }
 
-    /// Avisa al otro que el cursor se fue y lo deja de vuelta aquí.
-    fn leave(&self, s: &mut State) -> Option<(f64, f64)> {
+    /// Trae el cursor de vuelta sin esperar al otro, como Ctrl+Alt+Esc. Lo usa
+    /// el sistema cuando pierde el gancho (Windows lo quita si tarda): sin él,
+    /// el cursor quedaría escondido y el atajo ya no llegaría. Queda anotado
+    /// como [`ConnectionLost`](ReturnReason::ConnectionLost).
+    pub fn recall(&self) {
+        self.recall_with(ReturnReason::ConnectionLost);
+    }
+
+    /// Avisa al otro que el cursor se fue, anota por qué, y lo deja de vuelta aquí.
+    fn leave_with(&self, s: &mut State, reason: ReturnReason) -> Option<(f64, f64)> {
+        s.pending_reason = Some(reason);
         let _ = self.tx.send(Msg::Leave);
         let along = s.exit_along;
         come_back(s, along)
@@ -268,6 +473,7 @@ impl Grab {
 /// dentro del borde para que no vuelva a cruzar solo.
 fn come_back(s: &mut State, along: f64) -> Option<(f64, f64)> {
     s.remote = false;
+    s.shake.reset();
     tracing::debug!(along, "el cursor vuelve");
     s.screens.inward(s.exit_side, along, 2.0)
 }
@@ -409,5 +615,146 @@ mod tests {
         assert!(g.is_remote());
         g.set_connected(false);
         assert!(!g.is_remote());
+    }
+
+    /// La sacudida: 3 vaivenes rápidos y largos traen el cursor (como el
+    /// atajo), y queda anotado el motivo.
+    #[test]
+    fn sacudir_el_mouse_trae_el_cursor() {
+        let (g, mut rx) = grab();
+        g.on_move(1919., 540., 5., 0., true);
+        assert!(g.is_remote());
+        for dx in [40.0, -40.0, 40.0] {
+            assert_eq!(g.on_move(1919., 540., dx, 0., true), Verdict::Swallow);
+            assert!(g.is_remote(), "todavía no: faltan vaivenes");
+        }
+        // El cuarto tramo cierra el tercer cambio de dirección.
+        assert_eq!(g.on_move(1919., 540., -40., 0., true), Verdict::Swallow);
+        assert!(!g.is_remote());
+        assert!(drain(&mut rx).contains(&Msg::Leave));
+        assert_eq!(g.take_return_reason(), Some(ReturnReason::Shake));
+        assert_eq!(g.take_return_reason(), None, "el motivo se lee una vez");
+    }
+
+    #[test]
+    fn el_detector_de_sacudida_exige_tramos_largos_y_rapidos() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // 3 vaivenes de 40 px en 300 ms: sí.
+        let mut s = Shake::default();
+        assert!(!s.feed(40.0, at(0)));
+        assert!(!s.feed(-40.0, at(100)));
+        assert!(!s.feed(40.0, at(200)));
+        assert!(s.feed(-40.0, at(300)), "tres cambios contados en la ventana");
+
+        // Los mismos, pero lentos (cada tramo a los 200 ms): no.
+        let mut s = Shake::default();
+        assert!(!s.feed(40.0, at(0)));
+        assert!(!s.feed(-40.0, at(200)));
+        assert!(!s.feed(40.0, at(400)));
+        assert!(!s.feed(-40.0, at(600)), "fuera de la ventana de 400 ms no cuenta");
+
+        // Vaivenes cortos (ajustar la mano): no.
+        let mut s = Shake::default();
+        for (i, ms) in [0u64, 50, 100, 150, 200].iter().enumerate() {
+            let dx = if i % 2 == 0 { 20.0 } else { -20.0 };
+            assert!(!s.feed(dx, at(*ms)), "tramos de 20 px no cuentan");
+        }
+
+        // Un tramo se junta de a poco: 15 + 15 px en una dirección sí llega.
+        let mut s = Shake::default();
+        assert!(!s.feed(15.0, at(0)));
+        assert!(!s.feed(15.0, at(50)));
+        assert!(!s.feed(-40.0, at(100)));
+        assert!(!s.feed(40.0, at(150)));
+        assert!(s.feed(-40.0, at(200)));
+    }
+
+    #[test]
+    fn cada_vuelta_sin_borde_anota_su_motivo() {
+        let (g, _rx) = grab();
+        // Volver por el borde (el otro devuelve) no anota nada.
+        g.on_move(1919., 540., 5., 0., true);
+        g.back(0.5);
+        assert_eq!(g.take_return_reason(), None);
+
+        // Ctrl+Alt+Esc: Shortcut.
+        g.on_move(1919., 540., 5., 0., true);
+        g.on_key(keys::LEFT_CTRL, true);
+        g.on_key(keys::LEFT_ALT, true);
+        g.on_key(keys::ESCAPE, true);
+        assert_eq!(g.take_return_reason(), Some(ReturnReason::Shortcut));
+
+        // «Volver» (y el recall genérico) anotan el suyo.
+        g.on_move(1919., 540., 5., 0., true);
+        g.recall_with(ReturnReason::Button);
+        assert_eq!(g.take_return_reason(), Some(ReturnReason::Button));
+        g.on_move(1919., 540., 5., 0., true);
+        g.recall();
+        assert_eq!(g.take_return_reason(), Some(ReturnReason::ConnectionLost));
+    }
+
+    #[test]
+    fn tras_un_yield_el_borde_no_reentra_durante_el_enfriamiento() {
+        let (g, _rx) = grab();
+        g.on_move(1919., 540., 5., 0., true);
+        assert!(g.is_remote());
+        g.back(g.exit_along());
+        g.cool_down();
+        // Empujando el borde, no cruza dentro del enfriamiento.
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+        assert!(!g.is_remote());
+        // Pasado el enfriamiento, cruza como siempre.
+        g.lock().cooldown_until = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert!(g.is_remote());
+    }
+
+    /// Con la vigilancia prendida, el gancho avisa cuando alguien usa este
+    /// equipo, sin cambiar los veredictos. Lo inyectado por un `Target` no
+    /// pasa por `Grab` y no cuenta.
+    #[test]
+    fn el_uso_local_avisa_y_lo_inyectado_no_cuenta() {
+        use crate::target::Target;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (g, _rx) = grab();
+        let told = Arc::new(AtomicUsize::new(0));
+        let counter = told.clone();
+        g.on_local_use(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        // Sin vigilancia prendida, ni un clic avisa.
+        g.on_button(Button::Left, true);
+        g.on_button(Button::Left, false);
+        assert_eq!(told.load(Ordering::Relaxed), 0);
+
+        g.set_watch_local(true);
+        // Un roce de 3 px no alcanza; un clic sí, y el evento pasa igual.
+        assert_eq!(g.on_move(1000., 540., 3., 0., true), Verdict::Pass);
+        assert_eq!(told.load(Ordering::Relaxed), 0);
+        assert_eq!(g.on_button(Button::Left, true), Verdict::Pass);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
+        g.on_button(Button::Left, false);
+        assert_eq!(g.on_key(0x04, true), Verdict::Pass);
+        assert!(told.load(Ordering::Relaxed) >= 2);
+
+        // Lo que inyecta un `Target` (el mouse del otro) no llega a `Grab`:
+        // moverlo y apretar botones ahí no dispara el aviso.
+        let before = told.load(Ordering::Relaxed);
+        let mut t = Target::new(crate::proto::Os::current());
+        t.handle(Msg::Enter { side: Side::Right, along: 0.5 });
+        t.handle(Msg::Move { dx: 50, dy: 0 });
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        t.handle(Msg::Key { hid: 0x04, down: true });
+        assert_eq!(told.load(Ordering::Relaxed), before, "lo inyectado no debe contar como uso local");
+
+        // Al apagar la vigilancia, deja de avisar.
+        g.set_watch_local(false);
+        let before = told.load(Ordering::Relaxed);
+        g.on_button(Button::Right, true);
+        assert_eq!(told.load(Ordering::Relaxed), before);
     }
 }

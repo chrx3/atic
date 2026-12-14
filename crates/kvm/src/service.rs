@@ -28,6 +28,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -35,7 +36,7 @@ use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
 use crate::layout::Side;
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, YieldReason, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_YIELD};
 use crate::source::Grab;
 use crate::sys;
 use crate::target::Target;
@@ -78,6 +79,28 @@ impl From<SavedPlacement> for Placement {
     }
 }
 
+/// Por qué el cursor de este equipo volvió sin cruzar el borde (para el chip
+/// de la app). La vuelta por el borde (el otro devuelve con
+/// [`Msg::Back`](crate::proto::Msg::Back)) no lleva motivo: es el camino normal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnReason {
+    /// Alguien usó el equipo controlado: devolvió el cursor al tiro.
+    LocalUse,
+    /// No se dejó entrar porque ese equipo se estaba usando hace un instante.
+    Busy,
+    /// El otro equipo no puede mover el mouse ni el teclado donde está el
+    /// cursor (bloqueado por más de 2 s): volvió solo.
+    Blocked,
+    /// Se perdió la sesión (o el gancho) con el cursor afuera.
+    ConnectionLost,
+    /// Ctrl+Alt+Esc.
+    Shortcut,
+    /// Se sacudió el mouse.
+    Shake,
+    /// El botón «Volver».
+    Button,
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Otro equipo quiere vincularse: mostrar este código en esta pantalla.
@@ -98,6 +121,13 @@ pub enum Event {
     Away { id: EndpointId, name: String },
     /// Volvió a este equipo.
     Home,
+    /// El cursor de este equipo volvió de `id` (o no pudo entrar, con
+    /// [`ReturnReason::Busy`]) por `reason`. Llega además de [`Event::Home`]
+    /// cuando la vuelta no fue por el borde.
+    Returned { id: EndpointId, name: String, reason: ReturnReason },
+    /// Alguien usó este equipo mientras `id` lo controlaba: el mouse de `id`
+    /// se fue (la entrada física del dueño gana).
+    Reclaimed { id: EndpointId, name: String },
     /// El mouse y el teclado del otro están (`on`) o dejaron de estar en este equipo.
     Controlled { id: EndpointId, name: String, on: bool },
     /// El punto exacto del cruce, justo después de `Away` (`arrival: false`, el
@@ -178,6 +208,19 @@ struct Shared {
     /// no cruza, porque el mouse que mueve el otro llega inyectado y el borde
     /// lo atendería como si fuera el de este (el cursor "volvería" dos veces).
     controlled_by_peer: AtomicBool,
+    /// Cuándo se usó este equipo localmente por última vez (lo anota el gancho
+    /// vía [`Grab::on_local_use`](crate::source::Grab::on_local_use)): si fue
+    /// hace menos de 1,5 s, un `Enter` se rechaza (`Busy`).
+    last_local_use: Mutex<Option<Instant>>,
+    /// Aviso a la sesión que está controlando este equipo de que hubo uso
+    /// local: cede el cursor al tiro ([`Msg::Yield`](crate::proto::Msg::Yield)).
+    local_use: Arc<Notify>,
+    /// Ya se intentó instalar el gancho solo para vigilar el uso local y
+    /// falló (p. ej. sin permiso): no insistir en cada sesión controlada.
+    local_watch_failed: AtomicBool,
+    /// Desde cuándo el equipo con que se comparte avisa estar bloqueado con
+    /// el cursor allá: pasados 2 s, el cursor vuelve solo.
+    peer_blocked: Mutex<Option<(EndpointId, Instant)>>,
     /// El número de cada pedido de ver esta pantalla va creciendo.
     next_screen_ask: AtomicU64,
     /// Quién comparte esta pantalla; sin él, todo pedido se rechaza.
@@ -249,6 +292,10 @@ impl Service {
             layouts: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
             controlled_by_peer: AtomicBool::new(false),
+            last_local_use: Mutex::new(None),
+            local_use: Arc::new(Notify::new()),
+            local_watch_failed: AtomicBool::new(false),
+            peer_blocked: Mutex::new(None),
             next_screen_ask: AtomicU64::new(1),
             screen_handler: Mutex::new(None),
             screen_asks: Mutex::new(HashMap::new()),
@@ -480,7 +527,26 @@ impl Service {
         if let Some(task) = lock(&shared.connector).take() {
             task.abort();
         }
-        *lock(&shared.share) = share;
+        let previous = std::mem::replace(&mut *lock(&shared.share), share);
+        // Pausar o cambiar de equipo con el cursor afuera: primero vuelve,
+        // avisándole al otro por su sesión (directo por `links`, porque el
+        // `pump` descarta lo que llega sin `share`). Así el otro no queda con
+        // botones o teclas apretadas esperando un cursor que ya no viene.
+        if previous != share {
+            if let Some(grab) = shared.grab.get() {
+                if grab.is_remote() {
+                    if let Some(prev) = previous {
+                        if let Some(tx) = lock(&shared.links).get(&prev.peer).map(|l| l.tx.clone()) {
+                            let _ = tx.send(Msg::Leave);
+                        }
+                    }
+                    grab.set_connected(false);
+                    let _ = grab.take_return_reason();
+                    *lock(&shared.cross) = None;
+                    let _ = shared.events.send(Event::Home);
+                }
+            }
+        }
         // Compartir por un lado que no es el acordado es elegirlo.
         if let Some(share) = share {
             if lock(&shared.layouts).get(&share.peer).is_none_or(|p| p.side != share.side) {
@@ -499,6 +565,15 @@ impl Service {
         update_connected(shared);
         *lock(&shared.connector) = Some(tokio::spawn(connect_loop(shared.clone(), share.peer)));
         Ok(())
+    }
+
+    /// El botón «Volver»: trae el cursor de vuelta como Ctrl+Alt+Esc (llega
+    /// [`Event::Returned`] con [`ReturnReason::Button`]). Sin el cursor
+    /// afuera, no hace nada.
+    pub fn come_back(&self) {
+        if let Some(grab) = self.shared.grab.get() {
+            grab.recall_with(ReturnReason::Button);
+        }
     }
 
     /// Quién comparte esta pantalla cuando un equipo vinculado pide verla;
@@ -580,6 +655,16 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
         return Err(e);
     }
     let _ = shared.grab.set(grab.clone());
+    // Alguien usó este equipo mientras otro lo controla: se anota cuándo fue
+    // y se avisa a la sesión que cede el cursor (ver `run_session`).
+    {
+        let weak = Arc::downgrade(shared);
+        grab.on_local_use(move || {
+            let Some(shared) = weak.upgrade() else { return };
+            *lock(&shared.last_local_use) = Some(Instant::now());
+            shared.local_use.notify_one();
+        });
+    }
     // Un arrastre de archivos que llega al borde: los archivos van a Descargas del otro.
     {
         let weak = Arc::downgrade(shared);
@@ -613,6 +698,12 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                 Msg::Leave => {
                     *lock(&pump.cross) = None;
                     let _ = pump.events.send(Event::Home);
+                    // La vuelta sin borde (atajo, sacudida, botón, gancho
+                    // perdido) deja su motivo anotado en el `Grab`.
+                    if let Some(reason) = pump.grab.get().and_then(|g| g.take_return_reason()) {
+                        let name = pump.node.peer(&share.peer).map(|p| p.name).unwrap_or_default();
+                        let _ = pump.events.send(Event::Returned { id: share.peer, name, reason });
+                    }
                 }
                 _ => {}
             }
@@ -640,10 +731,56 @@ fn update_connected(shared: &Shared) {
 fn disconnect_grab(shared: &Shared, grab: &Grab) {
     let was_away = grab.is_remote();
     grab.set_connected(false);
+    let _ = grab.take_return_reason();
     *lock(&shared.cross) = None;
     if was_away {
         let _ = shared.events.send(Event::Home);
+        if let Some(peer) = lock(&shared.share).map(|s| s.peer) {
+            let name = shared.node.peer(&peer).map(|p| p.name).unwrap_or_default();
+            let _ = shared.events.send(Event::Returned { id: peer, name, reason: ReturnReason::ConnectionLost });
+        }
     }
+}
+
+/// Prende o apaga la vigilancia de uso local en el gancho (mientras otro
+/// equipo controla este). Para prenderla hace falta el gancho aunque este
+/// equipo no comparta: si no se puede instalar (p. ej. sin el permiso de
+/// Monitoreo de entrada en macOS), se avisa una vez y se sigue sin detección,
+/// sin romper el control que ya entró.
+fn watch_local(shared: &Arc<Shared>, on: bool) {
+    if on {
+        if shared.grab.get().is_none() && !shared.local_watch_failed.load(Ordering::Relaxed) {
+            if let Err(e) = ensure_grab(shared) {
+                shared.local_watch_failed.store(true, Ordering::Relaxed);
+                tracing::warn!("sin gancho para vigilar el uso local en este equipo: {e:#}");
+            }
+        }
+        if let Some(grab) = shared.grab.get() {
+            shared.local_watch_failed.store(false, Ordering::Relaxed);
+            grab.set_watch_local(true);
+        }
+    } else if let Some(grab) = shared.grab.get() {
+        grab.set_watch_local(false);
+    }
+}
+
+/// El [`YieldReason`] del otro como [`ReturnReason`] de aquí: lo que no se
+/// entiende (`Other`, de una versión más nueva) se trata como uso local, que
+/// es lo que el `Yield` quiere decir en la práctica.
+fn returned_reason(reason: YieldReason) -> ReturnReason {
+    match reason {
+        YieldReason::LocalUse | YieldReason::Other => ReturnReason::LocalUse,
+        YieldReason::Busy => ReturnReason::Busy,
+        YieldReason::Blocked => ReturnReason::Blocked,
+    }
+}
+
+/// Cuánto lleva el otro equipo bloqueado con el cursor allá para que vuelva
+/// solo (`Some` desde cuándo): pasados 2 s, sí.
+const BLOCKED_RETURN: Duration = Duration::from_secs(2);
+
+fn blocked_too_long(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|at| now.duration_since(at) > BLOCKED_RETURN)
 }
 
 /// Una sesión nueva con `peer` reemplazó a la vieja sin que esta se diera por cortada. Si aquí el
@@ -891,6 +1028,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
     let screen = caps.iter().any(|c| c == CAP_SCREEN);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
+    let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
     let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen };
@@ -963,19 +1101,61 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     // Los archivos y las imágenes del portapapeles llegan por corrientes aparte.
     let receiver = tokio::spawn(receive_streams(shared.clone(), peer, name.clone(), conn.clone()));
     let mut target = Target::new(os);
+    target.set_yield_capable(yield_cap);
     // El mouse del otro está en este equipo.
     let mut controlled = false;
     // Por qué lado de este entró (para dibujar su salida).
     let mut entry_side: Option<Side> = None;
+    enum Step {
+        Incoming(Incoming),
+        LocalUse,
+        End,
+    }
     loop {
-        let incoming = match read_msg(&mut recv).await {
-            Ok(Some(incoming)) => incoming,
-            Ok(None) => break,
-            Err(e) => {
-                tracing::debug!("la sesión con {name} terminó: {e:#}");
-                break;
-            }
+        // Lo que llega del otro, o el aviso de que alguien usó este equipo
+        // localmente mientras el otro lo controla: se cede al tiro (C1). El
+        // aviso usa `notify_one`, así que uno que llega entre mensajes queda
+        // guardado para la próxima vuelta en vez de perderse.
+        let step = tokio::select! {
+            got = read_msg(&mut recv) => match got {
+                Ok(Some(incoming)) => Step::Incoming(incoming),
+                Ok(None) => Step::End,
+                Err(e) => {
+                    tracing::debug!("la sesión con {name} terminó: {e:#}");
+                    Step::End
+                }
+            },
+            _ = shared.local_use.notified() => Step::LocalUse,
         };
+        if matches!(step, Step::LocalUse) {
+            if controlled {
+                // La entrada física del dueño de este equipo gana: primero
+                // se suelta todo lo inyectado y se deja de estar controlado;
+                // después se le avisa al otro (`Yield`, o `Back` a uno viejo).
+                if let Some(along) = target.yield_now() {
+                    let msg = if yield_cap {
+                        Msg::Yield { reason: YieldReason::LocalUse }
+                    } else {
+                        Msg::Back { along }
+                    };
+                    let _ = tx.send(msg);
+                    if let Some(side) = entry_side {
+                        tracing::info!(?side, along, "kvm: el cursor sale de este equipo de vuelta");
+                        let _ = shared.events.send(Event::Crossed { arrival: false, side, along });
+                    }
+                }
+                controlled = false;
+                entry_side = None;
+                shared.controlled_by_peer.store(false, Ordering::Relaxed);
+                watch_local(&shared, false);
+                update_connected(&shared);
+                let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: false });
+                let _ = shared.events.send(Event::Reclaimed { id: peer, name: name.clone() });
+                tracing::info!(peer = %name, "kvm: uso local en este equipo, el mouse del otro se fue");
+            }
+            continue;
+        }
+        let Step::Incoming(incoming) = step else { break };
         *lock(&heard) = Instant::now();
         // De una versión más nueva del otro: se salta.
         let Incoming::Msg(msg) = incoming else { continue };
@@ -990,6 +1170,17 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             }
             Msg::Pong => {}
             Msg::Blocked { reason } => {
+                // Desde cuándo está bloqueado allá (el vigilante trae el
+                // cursor de vuelta solo si pasa de 2 s).
+                {
+                    let mut blocked = lock(&shared.peer_blocked);
+                    let mine = blocked.as_ref().is_some_and(|(p, _)| *p == peer);
+                    match reason {
+                        Some(_) if !mine => *blocked = Some((peer, Instant::now())),
+                        None if mine => *blocked = None,
+                        _ => {}
+                    }
+                }
                 let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: false });
             }
             Msg::Held => {
@@ -1020,6 +1211,30 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     }
                 }
             }
+            Msg::Yield { reason } => {
+                // El equipo controlado cedió (uso local, ocupado o
+                // bloqueado): el cursor vuelve a donde salió, como con
+                // `Back`, pero con enfriamiento para no rebotar entrando y
+                // saliendo mientras se empuja el borde. Vale solo el `Yield`
+                // de la sesión por la que salió el cursor, igual que `Back`.
+                let ours = lock(&shared.cross).as_ref().is_none_or(|c| c.link == link_id);
+                if let Some(grab) = shared.grab.get().filter(|_| ours) {
+                    if grab.is_remote() {
+                        let exit = lock(&shared.cross).as_ref().map(|c| c.side);
+                        let along = grab.exit_along();
+                        tracing::info!(?reason, along, ?exit, "kvm: el otro equipo cedió el cursor");
+                        grab.back(along);
+                        grab.cool_down();
+                        *lock(&shared.cross) = None;
+                        let _ = tx.send(Msg::Leave);
+                        if let Some(side) = exit {
+                            let _ = shared.events.send(Event::Crossed { arrival: true, side, along });
+                        }
+                        let _ = shared.events.send(Event::Home);
+                        let _ = shared.events.send(Event::Returned { id: peer, name: name.clone(), reason: returned_reason(reason) });
+                    }
+                }
+            }
             Msg::ClipText { .. } | Msg::ClipImage { .. } => {
                 if shared.clipboard.load(Ordering::Relaxed) {
                     let image = matches!(msg, Msg::ClipImage { .. });
@@ -1037,10 +1252,16 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 let entering = matches!(msg, Msg::Enter { .. });
                 let leaving = matches!(msg, Msg::Leave);
                 let entry = if let Msg::Enter { side, along } = &msg { Some((*side, *along)) } else { None };
+                // Si hubo uso local hace menos de 1,5 s, `Target` no deja
+                // entrar (`Busy`, o `Back` a uno viejo).
+                if entering {
+                    target.set_last_local_use(*lock(&shared.last_local_use));
+                }
                 let reply = target.handle(msg);
-                // Sin poder inyectar, `Target` no acepta el cursor y lo devuelve: no se cuenta como controlado.
-                let refused = entering && matches!(reply, Some(Msg::Back { .. }));
-                if refused {
+                // `Busy` (ocupado) tampoco entra; sin poder inyectar, `Target`
+                // no acepta el cursor y lo devuelve: no se cuenta como controlado.
+                let refused = entering && matches!(reply, Some(Msg::Back { .. }) | Some(Msg::Yield { .. }));
+                if refused && matches!(reply, Some(Msg::Back { .. }) | Some(Msg::Yield { reason: YieldReason::Blocked })) {
                     let _ = shared.events.send(Event::Error("falta el permiso para mover el mouse y el teclado en este equipo".into()));
                 }
                 let entering = entering && !refused;
@@ -1058,6 +1279,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     entry_side = entry.map(|(side, _)| side).filter(|_| controlled);
                     tracing::info!(peer = %name, controlled, "kvm: el mouse del otro {}", if controlled { "entra a este equipo" } else { "se va de este equipo" });
                     shared.controlled_by_peer.store(controlled, Ordering::Relaxed);
+                    // Mientras lo controla el otro, el gancho vigila si el
+                    // dueño usa su equipo (y cede al tiro si pasa).
+                    watch_local(&shared, controlled);
                     update_connected(&shared);
                     let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: controlled });
                     if let Some((side, along)) = entry.filter(|_| controlled) {
@@ -1097,6 +1321,13 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     target.release_all();
     if let Some(reason) = target.take_blocked() {
         let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: true });
+    }
+    watch_local(&shared, false);
+    {
+        let mut blocked = lock(&shared.peer_blocked);
+        if blocked.as_ref().is_some_and(|(p, _)| *p == peer) {
+            *blocked = None;
+        }
     }
     receiver.abort();
     if let Some(pinger) = pinger {
@@ -1153,6 +1384,7 @@ async fn watchdog(shared: Arc<Shared>) {
         let Some(grab) = shared.grab.get() else { continue };
         if !grab.is_remote() {
             unlogged = None;
+            *lock(&shared.peer_blocked) = None;
             continue;
         }
         let Some(peer) = lock(&shared.share).map(|s| s.peer) else {
@@ -1162,6 +1394,15 @@ async fn watchdog(shared: Arc<Shared>) {
         };
         let link = lock(&shared.links).get(&peer).map(|l| (l.id, l.held, l.conn.clone()));
         let now = Instant::now();
+        // El otro equipo lleva bloqueado más de 2 s con el cursor allá (p. ej.
+        // la pantalla segura de Windows): vuelve solo, con motivo `Blocked`.
+        let blocked_since = lock(&shared.peer_blocked).as_ref().filter(|(p, _)| *p == peer).map(|(_, at)| *at);
+        if blocked_too_long(blocked_since, now) {
+            tracing::info!("el otro equipo sigue sin poder mover el mouse: el cursor vuelve a este equipo");
+            *lock(&shared.peer_blocked) = None;
+            grab.recall_with(ReturnReason::Blocked);
+            continue;
+        }
         let reason = match lock(&shared.cross).as_ref() {
             Some(cross) => {
                 unlogged = None;
@@ -1878,5 +2119,100 @@ mod tests {
         assert!(!clip_goes_by_stream(&Msg::ClipImage { png: "x".into() }, false));
         assert!(!clip_goes_by_stream(&Msg::ClipText { text: "x".into() }, true));
         assert!(!clip_goes_by_stream(&Msg::Move { dx: 1, dy: 0 }, true));
+    }
+
+    #[test]
+    fn el_bloqueo_del_otro_devuelve_el_cursor_solo_a_los_2_s() {
+        let t0 = Instant::now();
+        assert!(!blocked_too_long(None, t0 + Duration::from_secs(60)));
+        assert!(!blocked_too_long(Some(t0), t0 + Duration::from_millis(1900)), "antes de 2 s no vuelve");
+        assert!(blocked_too_long(Some(t0), t0 + Duration::from_millis(2100)), "pasados 2 s sí vuelve");
+    }
+
+    #[test]
+    fn el_motivo_del_yield_se_mapea_a_motivo_de_vuelta() {
+        assert_eq!(returned_reason(YieldReason::LocalUse), ReturnReason::LocalUse);
+        assert_eq!(returned_reason(YieldReason::Busy), ReturnReason::Busy);
+        assert_eq!(returned_reason(YieldReason::Blocked), ReturnReason::Blocked);
+        assert_eq!(returned_reason(YieldReason::Other), ReturnReason::LocalUse);
+    }
+
+    /// C10: mientras otro equipo controla este, su cursor no cruza hacia
+    /// afuera (lo inyectado no lo mueve el dueño, y el borde no lo atendería
+    /// dos veces). Sin control ajeno, cruza como siempre.
+    #[tokio::test]
+    async fn un_equipo_controlado_no_cruza_su_cursor() {
+        use crate::layout::{Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-c10-{}", std::process::id()));
+        let (pc, _pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        let (grab_tx, _grab_rx) = mpsc::unbounded_channel();
+        let grab = Arc::new(Grab::new(Some(Side::Right), Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]), grab_tx));
+        assert!(pc.shared.grab.set(grab.clone()).is_ok());
+        *lock(&pc.shared.share) = Some(Share { peer: mac.id(), side: Side::Right });
+        pc.connect(mac.id()).await.unwrap();
+
+        pc.shared.controlled_by_peer.store(true, Ordering::Relaxed);
+        update_connected(&pc.shared);
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Pass, "controlado no debe cruzar su cursor");
+        assert!(!grab.is_remote());
+
+        pc.shared.controlled_by_peer.store(false, Ordering::Relaxed);
+        update_connected(&pc.shared);
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert!(grab.is_remote());
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Punta a punta del caso que motivó todo esto: el PC comparte, su cursor
+    /// pasa al Mac, y el dueño del Mac toca su mouse. El Mac cede al tiro
+    /// (`Yield`): el cursor vuelve al PC con motivo de uso local, y el Mac
+    /// avisa que recuperó su equipo.
+    #[tokio::test]
+    async fn el_uso_local_del_dueno_del_otro_equipo_devuelve_el_cursor() {
+        use crate::layout::{Rect, Screens};
+        use crate::proto::Button;
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-uso-local-{}", std::process::id()));
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        pc.share(Some(Share { peer: mac.id(), side: Side::Right })).unwrap();
+        next(&mut pc_rx, |e| matches!(e, Event::Connected { .. })).await;
+        let grab = pc.shared.grab.get().expect("el gancho del PC").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        for _ in 0..250 {
+            if grab.drop_edge().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "el cursor no cruzó");
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+
+        // El Mac, aunque no comparte, instaló su gancho para vigilar; el
+        // dueño aprieta un botón de su mouse físico.
+        let mac_grab = mac.shared.grab.get().expect("el gancho del Mac debió instalarse al quedar controlado").clone();
+        assert_eq!(mac_grab.on_button(Button::Left, true), Verdict::Pass);
+        mac_grab.on_button(Button::Left, false);
+
+        // El Mac deja de estar controlado y avisa la recuperación.
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: false, .. })).await;
+        next(&mut mac_rx, |e| matches!(e, Event::Reclaimed { .. })).await;
+        // El PC recibe el `Yield`: su cursor vuelve con motivo de uso local.
+        let Event::Returned { id, reason, .. } = next(&mut pc_rx, |e| matches!(e, Event::Returned { .. })).await else { unreachable!() };
+        assert_eq!((id, reason), (mac.id(), ReturnReason::LocalUse));
+        for _ in 0..200 {
+            if !grab.is_remote() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!grab.is_remote(), "el cursor del PC no volvió");
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
     }
 }
