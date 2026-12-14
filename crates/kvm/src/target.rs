@@ -328,6 +328,11 @@ impl Target {
 
     /// Si el otro entiende [`Msg::Yield`]: al ceder o rechazar se le manda eso;
     /// si no, [`Msg::Back`] como hasta ahora.
+    /// Si este equipo puede inyectar ahora (en macOS, el permiso de Accesibilidad).
+    pub fn can_inject_now(&self) -> bool {
+        (self.can_inject)()
+    }
+
     pub fn set_yield_capable(&mut self, capable: bool) {
         self.yield_capable = capable;
     }
