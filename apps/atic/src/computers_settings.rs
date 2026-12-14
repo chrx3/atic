@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Context, Entity, Focusable, SharedString, Window};
 
-use crate::computers::{self, Notice, PairWindow, PeerRow, Status};
+use crate::computers::{self, Notice, PairWindow, PeerRow, ScreenAccess, ScreenAsk, Status};
 use atic_kvm::invite::InviteCode;
 use crate::received_files::{self, ReceivedFile};
 use crate::hover::HoverExt;
@@ -22,6 +22,19 @@ use atic_kvm::Side;
 /// Los interruptores de «Usar este mouse y teclado en él», uno por equipo
 /// (los ids de `switch` son estáticos).
 const SHARE_IDS: [&str; 8] = ["kvm-share-0", "kvm-share-1", "kvm-share-2", "kvm-share-3", "kvm-share-4", "kvm-share-5", "kvm-share-6", "kvm-share-7"];
+
+/// Los selectores de «Ver tu pantalla», uno por equipo (los ids de
+/// `SegmentedButtons` son estáticos).
+const SCREEN_ACCESS_IDS: [&str; 8] = [
+    "kvm-screen-access-0",
+    "kvm-screen-access-1",
+    "kvm-screen-access-2",
+    "kvm-screen-access-3",
+    "kvm-screen-access-4",
+    "kvm-screen-access-5",
+    "kvm-screen-access-6",
+    "kvm-screen-access-7",
+];
 
 /// El tamaño de cada lado en el dibujo de dónde está el otro.
 const SLOT_W: f32 = 84.;
@@ -197,18 +210,38 @@ impl ComputersPane {
                 ),
             )
         });
+        // Con pantalla compatible, el visor junto a «Olvidar».
+        let view_id = peer.id.clone();
+        let view_name = peer.name.clone();
+        let view_entity = cx.entity().downgrade();
+        let view_button = peer.screen.then(move || {
+            button(
+                SharedString::from(format!("kvm-view-screen-{index}")),
+                t("pill.screen.view"),
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    computers::view_screen(&view_id, &view_name, cx);
+                    let _ = view_entity.update(cx, |pane, cx| pane.refresh(cx));
+                },
+            )
+        });
         card()
             .child(row(
                 peer.name.clone(),
                 status,
-                button(
-                    SharedString::from(format!("kvm-forget-{index}")),
-                    t("pill.kvm.forget"),
-                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::forget(&forget_id);
-                        pane.refresh(cx);
-                    }),
-                ),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(view_button)
+                    .child(button(
+                        SharedString::from(format!("kvm-forget-{index}")),
+                        t("pill.kvm.forget"),
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::forget(&forget_id);
+                            pane.refresh(cx);
+                        }),
+                    )),
             ))
             // Lo principal: dónde está el otro respecto de esta pantalla.
             .child(
@@ -241,6 +274,87 @@ impl ComputersPane {
                     }),
                 ),
             ))
+            // Quién puede ver la pantalla de este equipo.
+            .child(stacked(t("pill.screen.access").to_string(), t("pill.screen.accessHint"), self.screen_access_picker(index, peer, cx)))
+    }
+
+    /// «No / Preguntar cada vez / Siempre»: si ese equipo puede ver esta
+    /// pantalla sin pedir permiso cada vez.
+    fn screen_access_picker(&self, index: usize, peer: &PeerRow, cx: &mut Context<Self>) -> impl IntoElement {
+        let options = [ScreenAccess::Never, ScreenAccess::Ask, ScreenAccess::Always];
+        let selected = options.iter().position(|access| *access == peer.screen_access).unwrap_or(1);
+        let id = peer.id.clone();
+        let view = cx.entity().downgrade();
+        gpui_m3::SegmentedButtons::new(
+            SCREEN_ACCESS_IDS.get(index).copied().unwrap_or("kvm-screen-access-x"),
+            [
+                gpui_m3::Segment::label(t("pill.screen.accessNever")),
+                gpui_m3::Segment::label(t("pill.screen.accessAsk")),
+                gpui_m3::Segment::label(t("pill.screen.accessAlways")),
+            ],
+            selected,
+        )
+        .sliding(crate::theme::sliding_segments())
+        .on_change(move |ix, _, cx| {
+            let Some(access) = options.get(ix).copied() else {
+                return;
+            };
+            computers::set_screen_access(&id, access);
+            let _ = view.update(cx, |pane, cx| pane.refresh(cx));
+        })
+    }
+
+    /// Un pedido de pantalla, con las mismas tres respuestas que en el notch
+    /// pero con la ropa de Ajustes: «Aceptar» llena, las otras tonales.
+    fn screen_ask(&self, ask: &ScreenAsk, cx: &mut Context<Self>) -> impl IntoElement {
+        let ask_id = ask.ask;
+        card().child(stacked(
+            tf("pill.screen.askTitle", &[("name", &ask.name)]),
+            t("pill.screen.askHint"),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(button(
+                    SharedString::from(format!("kvm-screen-refuse-{ask_id}")),
+                    t("pill.screen.refuse"),
+                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                        computers::answer_screen(ask_id, false, false);
+                        pane.refresh(cx);
+                    }),
+                ))
+                .child(button(
+                    SharedString::from(format!("kvm-screen-always-{ask_id}")),
+                    t("pill.screen.always"),
+                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                        computers::answer_screen(ask_id, true, true);
+                        pane.refresh(cx);
+                    }),
+                ))
+                .child(
+                    gpui_m3::Button::new(SharedString::from(format!("kvm-screen-accept-{ask_id}")), t("pill.screen.accept"))
+                        .filled()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .on_click(cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::answer_screen(ask_id, true, false);
+                            pane.refresh(cx);
+                        })),
+                ),
+        ))
+    }
+
+    /// El aviso de que otro equipo está viendo esta pantalla, con el botón
+    /// para dejar de compartir: el mismo aviso de error de la sección.
+    fn screen_watching(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_m3::Banner::new("kvm-screen-watching")
+            .warning()
+            .icon("alert")
+            .text(crate::computers_notch::watching_text(&self.status.watched_by))
+            .action(button("kvm-screen-stop".into(), t("pill.screen.stop"), cx.listener(|pane, _: &ClickEvent, _, cx| {
+                computers::stop_screen_share();
+                pane.refresh(cx);
+            })))
     }
 
     /// «Archivos recibidos»: la lista completa (en el notch van las últimas).
@@ -569,6 +683,13 @@ impl Render for ComputersPane {
         }
         if !status.running {
             return body;
+        }
+
+        if !status.watched_by.is_empty() {
+            body = body.child(div().pt(px(12.)).child(self.screen_watching(cx)));
+        }
+        for ask in &status.screen_asks {
+            body = body.child(div().pt(px(12.)).child(self.screen_ask(ask, cx)));
         }
 
         if !status.peers.is_empty() {

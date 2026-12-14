@@ -22,7 +22,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
 
-use crate::computers::{self, Notice, PeerRow, Status};
+use crate::computers::{self, Notice, PeerRow, ScreenAsk, Status};
 use crate::computers_settings::{side_edge, side_label};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
@@ -35,7 +35,14 @@ const NOTE_H: f32 = 34.0;
 /// Un equipo: su fila y la del interruptor a la izquierda, el dibujo de los
 /// lados a la derecha.
 const PEER_H: f32 = 92.0;
+/// Un equipo que sabe compartir su pantalla lleva además el botón «Ver
+/// pantalla» bajo el interruptor: su fila crece lo justo para ese tercer renglón.
+const PEER_SCREEN_H: f32 = 108.0;
 const CODE_H: f32 = 112.0;
+/// La tarjeta de un pedido de pantalla: título, el aviso y las tres acciones.
+const SCREEN_ASK_H: f32 = 132.0;
+/// La franja «te están viendo» con el botón de dejar de compartir.
+const WATCHING_H: f32 = 40.0;
 /// Cada lado del dibujo.
 const SLOT_W: f32 = 50.0;
 const SLOT_H: f32 = 24.0;
@@ -107,16 +114,20 @@ impl ComputersNotch {
         self.visible
     }
 
-    /// Con un código a la vista el notch no se cierra al hacer clic fuera:
-    /// hay que ir al otro equipo a escribirlo.
+    /// Con un código a la vista o un pedido de pantalla esperando respuesta el
+    /// notch no se cierra al hacer clic fuera: hay que atenderlo aquí.
     pub fn holds_open(&self) -> bool {
-        self.status.pair_code.is_some()
+        self.status.pair_code.is_some() || !self.status.screen_asks.is_empty()
     }
 
     /// Lo que mide todo, sin la franja ni el pie del panel.
     pub fn height(&self) -> f32 {
         let s = &self.status;
         let mut h = HEADER_H;
+        if !s.watched_by.is_empty() {
+            h += WATCHING_H;
+        }
+        h += s.screen_asks.len() as f32 * SCREEN_ASK_H;
         if s.pair_code.is_some() {
             h += CODE_H;
         }
@@ -128,7 +139,7 @@ impl ComputersNotch {
         } else if s.peers.is_empty() {
             h += NOTE_H;
         } else {
-            h += s.peers.len() as f32 * PEER_H;
+            h += s.peers.iter().map(|peer| if peer.screen { PEER_SCREEN_H } else { PEER_H }).sum::<f32>();
         }
         if s.running && s.pairing.is_some() {
             h += NOTE_H;
@@ -174,6 +185,117 @@ impl ComputersNotch {
                     .child(spaced),
             )
             .child(div().text_size(px(11.)).text_color(c.muted).child(t("pill.kvm.codeHint")))
+    }
+
+    /// La franja de que otro equipo está viendo esta pantalla, arriba de todo,
+    /// con el botón para dejar de compartir.
+    fn screen_watching(&self, names: &[String], c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = watching_text(names);
+        // El contenedor de error y su texto, el par de M3 que se lee en claro y
+        // en oscuro; sin M3, el peligro sobre el fondo apagado de la tinta.
+        let (bg, fg) = match crate::pill_look::content_scheme() {
+            Some(s) => (s.error_container, s.on_error_container),
+            None => (c.danger.opacity(0.18), c.text),
+        };
+        div()
+            .h(px(WATCHING_H - 6.))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .mt(px(3.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(12.))
+            .bg(bg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .id("kvm-notch-screen-watching")
+                    .tooltip(crate::hover::tip_text(text.clone().into()))
+                    .child(text),
+            )
+            .child(chip(
+                "kvm-notch-screen-stop",
+                None,
+                t("pill.screen.stop"),
+                true,
+                false,
+                c,
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    computers::stop_screen_share();
+                    view.refresh(cx);
+                }),
+            ))
+    }
+
+    /// Un pedido de pantalla: quién, el aviso de que es solo mirar y las tres
+    /// respuestas. «Aceptar» va llena, como la acción principal.
+    fn screen_ask(&self, ask: &ScreenAsk, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let ask_id = ask.ask;
+        div()
+            .h(px(SCREEN_ASK_H - 6.))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .mt(px(3.))
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(14.))
+            .bg(c.text.opacity(0.08))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tf("pill.screen.askTitle", &[("name", &ask.name)])))
+            .child(div().text_size(px(11.)).text_color(c.muted).child(t("pill.screen.askHint")))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(chip(
+                        format!("kvm-notch-screen-refuse-{ask_id}"),
+                        None,
+                        t("pill.screen.refuse"),
+                        false,
+                        false,
+                        c,
+                        cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            computers::answer_screen(ask_id, false, false);
+                            view.refresh(cx);
+                        }),
+                    ))
+                    .child(chip(
+                        format!("kvm-notch-screen-always-{ask_id}"),
+                        None,
+                        t("pill.screen.always"),
+                        false,
+                        false,
+                        c,
+                        cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            computers::answer_screen(ask_id, true, true);
+                            view.refresh(cx);
+                        }),
+                    ))
+                    .child(chip(
+                        format!("kvm-notch-screen-accept-{ask_id}"),
+                        None,
+                        t("pill.screen.accept"),
+                        true,
+                        false,
+                        c,
+                        cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            computers::answer_screen(ask_id, true, false);
+                            view.refresh(cx);
+                        }),
+                    )),
+            )
     }
 
     /// Un texto corto en una fila, con algo a la derecha. Si se trunca (nombres
@@ -311,9 +433,29 @@ impl ComputersNotch {
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(t("pill.kvm.share")))
             .child(switch(sharing, c))
             .hover_bg(("kvm-notch-share-fx", index), c.text.opacity(0.0), c.text.opacity(0.06));
+        // Con pantalla compatible, un tercer renglón para abrir el visor.
+        let view_button = peer.screen.then(|| {
+            let id = peer.id.clone();
+            let name = peer.name.clone();
+            let view = cx.entity().downgrade();
+            chip(
+                format!("kvm-notch-view-screen-{index}"),
+                Some("icons/monitor.svg"),
+                t("pill.screen.view"),
+                false,
+                false,
+                c,
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    computers::view_screen(&id, &name, cx);
+                    let _ = view.update(cx, |view, cx| view.refresh(cx));
+                },
+            )
+            .into_any_element()
+        });
         let drop_id = peer.id.clone();
         div()
-            .h(px(PEER_H))
+            .h(px(if peer.screen { PEER_SCREEN_H } else { PEER_H }))
             .flex_none()
             .mx(px(SIDE_PAD))
             .flex()
@@ -328,7 +470,7 @@ impl ComputersNotch {
                 computers::send_files(&drop_id, paths.paths().to_vec());
                 view.refresh(cx);
             }))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(who).child(share))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(who).child(share).children(view_button))
             .child({
                 let view = cx.entity().downgrade();
                 let after: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
@@ -618,6 +760,12 @@ impl ComputersNotch {
     }
 }
 
+/// «Ana, Luis está viendo tu pantalla»: los que miran, juntos (también en Ajustes).
+pub(crate) fn watching_text(names: &[String]) -> String {
+    let joined = names.join(", ");
+    tf("pill.screen.watching", &[("name", &joined)])
+}
+
 /// «123 456»: el código para vincular, en dos grupos (también en el vistazo).
 pub(crate) fn spaced_code(code: &str) -> String {
     code.chars().enumerate().flat_map(|(i, ch)| (i == 3).then_some(' ').into_iter().chain([ch])).collect()
@@ -744,6 +892,12 @@ impl Render for ComputersNotch {
         .into_any_element();
         let mut body = div().flex().flex_col().pb(px(6.)).child(header(t("pill.kvm.pairedList"), Some(settings), c));
 
+        if !status.watched_by.is_empty() {
+            body = body.child(self.screen_watching(&status.watched_by, c, cx));
+        }
+        for ask in &status.screen_asks {
+            body = body.child(self.screen_ask(ask, c, cx));
+        }
         if let Some((name, code)) = &status.pair_code {
             body = body.child(self.pair_code(name, code, c));
         }
