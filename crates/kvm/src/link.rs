@@ -210,7 +210,11 @@ impl Node {
     async fn open_endpoint(dir: &Path, name: String, key: SecretKey) -> Result<Arc<Self>> {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(key)
-            .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec(), atic_sync::video::VIDEO_ALPN_2.to_vec()])
+            // BBR para el video: el ALPN no se sabe antes de aceptar, así que va
+            // en todo el endpoint (como en `crates/sync/src/desktop.rs`); las
+            // sesiones de mouse y teclado no pierden nada con esto.
+            .transport_config(atic_sync::video::bbr_transport())
             .bind()
             .await
             .map_err(|e| anyhow!("no se pudo abrir la conexión: {e:#}"))?;
