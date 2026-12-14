@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
 use atic_kvm::invite::InviteCode;
-use atic_kvm::{EndpointId, Event, Os, PairingState, Placement, Service, Share, Side};
+use atic_kvm::{EndpointId, Event, Os, PairingState, Placement, ReturnReason, Service, Share, Side};
 use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -345,6 +345,16 @@ enum NoteKind {
     /// Llegaron archivos copiados en el otro: listos para pegar.
     FilesReady,
     FilesFailed,
+    /// El otro está usando su equipo: el cursor de este volvió aquí.
+    ReturnedLocal,
+    /// El otro está en uso: el cursor de este no pudo entrar.
+    Busy,
+    /// No se puede usar el otro: el cursor de este volvió aquí.
+    ReturnedBlocked,
+    /// Se cortó la conexión con el otro: el cursor de este volvió aquí.
+    ReturnedLost,
+    /// El dueño de este equipo tomó su mouse: lo que controlaba el otro se fue.
+    Reclaimed,
 }
 
 /// Un aviso corto: qué, de quién, cuántos archivos y dónde quedaron (para
@@ -454,6 +464,34 @@ impl Live {
                     self.controlled = None;
                 }
             }
+            Event::Returned { id, name, reason } => {
+                // El cursor de este volvió (o no pudo entrar): ya no anda allá.
+                if self.away.as_ref().is_some_and(|(away, _)| away == id) {
+                    self.away = None;
+                }
+                CROSS_DIRTY.store(true, Ordering::SeqCst);
+                // Shortcut, Shake y Button no avisan: lo hizo el propio usuario.
+                // Los demás van con `note` directo (no esperan a volver como lo
+                // copiado): se dicen apenas llegan, con el `Home` o justo después.
+                let kind = match *reason {
+                    ReturnReason::LocalUse => Some(NoteKind::ReturnedLocal),
+                    ReturnReason::Busy => Some(NoteKind::Busy),
+                    ReturnReason::Blocked => Some(NoteKind::ReturnedBlocked),
+                    ReturnReason::ConnectionLost => Some(NoteKind::ReturnedLost),
+                    ReturnReason::Shortcut | ReturnReason::Shake | ReturnReason::Button => None,
+                };
+                if let Some(kind) = kind {
+                    self.note(*id, name, kind, now);
+                }
+            }
+            Event::Reclaimed { id, name } => {
+                // El dueño de este equipo tomó su mouse: el del otro se fue.
+                if self.controlled.as_ref().is_some_and(|(by, _)| by == id) {
+                    self.controlled = None;
+                }
+                CROSS_DIRTY.store(true, Ordering::SeqCst);
+                self.note(*id, name, NoteKind::Reclaimed, now);
+            }
             Event::Clipboard { id, name, image } => {
                 let kind = if *image { NoteKind::Image } else { NoteKind::Text };
                 self.arrived(*id, Said::new(kind, name), now);
@@ -493,6 +531,11 @@ impl Live {
                 NoteKind::FilesReady if one => ("pill.kvm.tabFilesReadyOne", TAB_GREEN),
                 NoteKind::FilesReady => ("pill.kvm.tabFilesReady", TAB_GREEN),
                 NoteKind::FilesFailed => ("pill.kvm.tabFilesFailed", TAB_RED),
+                NoteKind::ReturnedLocal => ("pill.kvm.tabReturnedLocal", TAB_BLUE),
+                NoteKind::Busy => ("pill.kvm.tabBusy", TAB_GRAY),
+                NoteKind::ReturnedBlocked => ("pill.kvm.tabReturnedBlocked", TAB_RED),
+                NoteKind::ReturnedLost => ("pill.kvm.tabReturnedLost", TAB_GRAY),
+                NoteKind::Reclaimed => ("pill.kvm.tabReclaimed", TAB_BLUE),
             };
             return Some((tf(key, &[("name", &name), ("count", &said.count)]), color));
         }
@@ -694,10 +737,10 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
         STATE.lock_or_recover().live.event(&event, now);
         // Ya no controla o ya no lo controlan: no queda nada que avisar de ese lado.
         let gone = matches!(event, Event::Disconnected { .. });
-        if gone || matches!(event, Event::Home) {
+        if gone || matches!(event, Event::Home | Event::Returned { .. }) {
             BLOCKED.lock_or_recover().remote = None;
         }
-        if gone || matches!(event, Event::Controlled { on: false, .. }) {
+        if gone || matches!(event, Event::Controlled { on: false, .. } | Event::Reclaimed { .. }) {
             BLOCKED.lock_or_recover().here = None;
         }
         match event {
@@ -724,6 +767,21 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             }
             Event::Connected { name, .. } => tracing::info!("computadores: «{name}» conectado"),
             Event::Disconnected { name, .. } => tracing::info!("computadores: «{name}» se desconectó"),
+            // Por qué volvió el cursor (o no entró): los motivos que avisan en
+            // el tab también quedan en el log. `Busy` no volvió: no entró.
+            Event::Returned { name, reason, .. } => {
+                let msg = match reason {
+                    ReturnReason::LocalUse => format!("«{name}» está usando su equipo: el cursor volvió"),
+                    ReturnReason::Busy => format!("«{name}» está en uso: el cursor no entró"),
+                    ReturnReason::Blocked => format!("no se puede usar «{name}»: el cursor volvió"),
+                    ReturnReason::ConnectionLost => format!("se cortó la conexión con «{name}»: el cursor volvió"),
+                    ReturnReason::Shortcut | ReturnReason::Shake | ReturnReason::Button => {
+                        format!("el cursor volvió de «{name}»")
+                    }
+                };
+                tracing::info!("computadores: {msg}");
+            }
+            Event::Reclaimed { name, .. } => tracing::info!("computadores: el dueño tomó su mouse de vuelta de «{name}»"),
             // Dónde anda el cursor y lo copiado allá: los lleva `Live` (el tab).
             // El cruce además ensucia el overlay (`take_cross_dirty`).
             Event::Away { .. } | Event::Home | Event::Controlled { .. } | Event::Crossed { .. } => {
@@ -1406,6 +1464,12 @@ pub fn dismiss_notice() {
     set_notice(None);
 }
 
+/// Trae el cursor de vuelta a este equipo, como el atajo para volver
+/// (Ctrl+Alt+Esc; en macOS, ⌃⌥Esc): sirve desde el notch, sin tocar el teclado.
+pub fn come_back() {
+    with_service(|service| service.come_back());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +1684,41 @@ mod tests {
         // Copiar de nuevo enseguida no vuelve a avisar.
         live.event(&Event::Clipboard { id: mac, name: "Mac".into(), image: true }, back + Duration::from_secs(5));
         assert_eq!(live.tab(back + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn lo_devuelto_y_lo_reclamado_avisan_en_el_tab() {
+        let (mac, pc) = ids();
+        let now = Instant::now();
+        // Volvió porque el otro está usando su equipo: el aviso va primero en
+        // el tab, con su nombre (llega con el `Home` o justo después).
+        let mut live = Live::default();
+        live.event(&Event::Away { id: mac, name: "Mac de Chris".into() }, now);
+        live.event(&Event::Returned { id: mac, name: "Mac de Chris".into(), reason: ReturnReason::LocalUse }, now);
+        let returned = text(&live, now).unwrap();
+        assert!(returned.contains("Mac de Chris"), "{returned}");
+        assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::ReturnedLocal));
+        // Los otros motivos que avisan dejan su propio aviso.
+        for (reason, kind) in [
+            (ReturnReason::Busy, NoteKind::Busy),
+            (ReturnReason::Blocked, NoteKind::ReturnedBlocked),
+            (ReturnReason::ConnectionLost, NoteKind::ReturnedLost),
+        ] {
+            let mut live = Live::default();
+            live.event(&Event::Returned { id: pc, name: "LENOVO".into(), reason }, now);
+            assert!(live.showing(now).is_some_and(|said| said.kind == kind), "{kind:?}");
+        }
+        // Devolverlo con una sacudida no avisa: lo hizo el propio usuario.
+        let mut live = Live::default();
+        live.event(&Event::Returned { id: mac, name: "Mac de Chris".into(), reason: ReturnReason::Shake }, now);
+        assert!(live.showing(now).is_none());
+        assert_eq!(live.tab(now), None);
+        // El dueño tomó su mouse: se avisa de quién venía el control.
+        let mut live = Live::default();
+        live.event(&Event::Controlled { id: pc, name: "LENOVO".into(), on: true }, now);
+        live.event(&Event::Reclaimed { id: pc, name: "LENOVO".into() }, now);
+        let reclaimed = text(&live, now).unwrap();
+        assert!(reclaimed.contains("LENOVO"), "{reclaimed}");
+        assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::Reclaimed));
     }
 }
