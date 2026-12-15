@@ -1,12 +1,12 @@
-//! «Computadores» dentro del panel Celular del notch: el mouse y el teclado
+//! «Mis equipos» dentro del panel Celular del notch: el mouse y el teclado
 //! compartidos con otro computador (`computers.rs`), con la piel oscura del
 //! notch y las piezas de «Vincular y permisos» (`phone_setup.rs`).
 //!
-//! Los equipos vinculados con su estado, «Usar este mouse y teclado en él» y
-//! un dibujo chico con este equipo al centro y el otro en uno de los cuatro
-//! lados (se toca el lado para cambiarlo, como en Ajustes). Cuando otro equipo
-//! pide vincularse, el código va arriba, grande. Buscar y vincular siguen en
-//! Ajustes → Computadores, a un clic.
+//! Encabezado con el conteo y «Pausar», una tarjeta por equipo (mini mapa
+//! estático, estado con ruta y latencia, y llevar el mouse / ver pantalla /
+//! enviar a la vista), la actividad reciente y el pie con vincular y Ajustes.
+//! Cuando otro equipo pide vincularse, el código va arriba, grande. Buscar y
+//! vincular siguen en Ajustes → Computadores, a un clic.
 //!
 //! El panel de Agentes/Celular (`agents.rs`) la muestra con el botón de
 //! Computadores de su franja, o sola cuando llega un código. Lee el estado
@@ -18,26 +18,38 @@ use std::time::Duration;
 
 use atic_kvm::Side;
 use gpui::{
-    div, prelude::*, px, rgb, svg, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, SharedString, Window,
+    div, prelude::*, px, rgb, svg, Animation, AnimationExt, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
 
-use crate::computers::{self, Notice, PeerRow, ScreenAsk, Status};
+use crate::computers::{self, Activity, ActivityKind, Notice, PeerRow, Route, ScreenAsk, Status};
 use crate::computers_settings::{side_edge, side_label};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
-use crate::phone_setup::{chip, header, ink, switch, Ink};
+use crate::phone_setup::{chip, header, ink, Ink};
 
 /// Los márgenes de las filas, como los de «Vincular y permisos».
 const SIDE_PAD: f32 = 8.0;
 const HEADER_H: f32 = 30.0;
+/// El encabezado de «Mis equipos»: título, conteo y el botón «Pausar».
+const PANEL_HEADER_H: f32 = 36.0;
 const NOTE_H: f32 = 34.0;
-/// Un equipo: su fila y la del interruptor a la izquierda, el dibujo de los
-/// lados a la derecha.
-const PEER_H: f32 = 92.0;
-/// Un equipo que sabe compartir su pantalla lleva además el botón «Ver
-/// pantalla» bajo el interruptor: su fila crece lo justo para ese tercer renglón.
-const PEER_SCREEN_H: f32 = 108.0;
+/// Sin equipos vinculados: el texto que invita a vincular, en dos renglones.
+const EMPTY_H: f32 = 48.0;
+/// Una tarjeta de equipo conectado (o conectando): arriba el mini mapa con
+/// nombre y estado, abajo la fila de acciones. Alto total del envoltorio
+/// (la tarjeta va adentro con `mt` y `h - 6`, como los pedidos de pantalla).
+const PEER_CARD_H: f32 = 132.0;
+/// Sin conexión el pie de la tarjeta es otro: el texto de la última vez visto
+/// (dos renglones) y el botón «Reintentar».
+const PEER_OFFLINE_H: f32 = 164.0;
+/// El mini mapa estático de la tarjeta: este equipo y el otro según su lado.
+const MAP_W: f32 = 124.0;
+const MAP_H: f32 = 74.0;
+/// Una fila de «Actividad reciente»: ícono, texto y el «hace …» a la derecha.
+const ACTIVITY_H: f32 = 32.0;
+/// El pie de la sección: «Vincular otro equipo» y «Ajustes».
+const PANEL_FOOTER_H: f32 = 34.0;
 const CODE_H: f32 = 112.0;
 /// La tarjeta de un pedido de pantalla: título, el aviso y las tres acciones.
 const SCREEN_ASK_H: f32 = 132.0;
@@ -120,10 +132,11 @@ impl ComputersNotch {
         self.status.pair_code.is_some() || !self.status.screen_asks.is_empty()
     }
 
-    /// Lo que mide todo, sin la franja ni el pie del panel.
+    /// Lo que mide todo, sin la franja ni el pie del panel. Cada sumando es
+    /// el alto fijo de la fila que dibuja el render, en el mismo orden.
     pub fn height(&self) -> f32 {
         let s = &self.status;
-        let mut h = HEADER_H;
+        let mut h = PANEL_HEADER_H;
         if !s.watched_by.is_empty() || s.controlled_by.is_some() {
             h += WATCHING_H;
         }
@@ -134,20 +147,31 @@ impl ComputersNotch {
         if s.notice.is_some() {
             h += NOTE_H;
         }
-        if !s.enabled || !s.running {
+        if !s.enabled {
+            h += NOTE_H;
+        } else if !s.running && !s.paused {
             h += NOTE_H;
         } else if s.peers.is_empty() {
-            h += NOTE_H;
+            h += EMPTY_H;
         } else {
             // El cursor anda en otro equipo: la fila que dice cómo volver.
             if s.away.is_some() {
                 h += NOTE_H;
             }
-            h += s.peers.iter().map(|peer| if peer.screen { PEER_SCREEN_H } else { PEER_H }).sum::<f32>();
+            h += s
+                .peers
+                .iter()
+                .map(|peer| if peer.connected || peer.connecting { PEER_CARD_H } else { PEER_OFFLINE_H })
+                .sum::<f32>();
         }
         if s.running && s.pairing.is_some() {
             h += NOTE_H;
         }
+        // Actividad reciente: su título y hasta cinco filas.
+        if !s.activity.is_empty() {
+            h += HEADER_H + s.activity.len().min(5) as f32 * ACTIVITY_H;
+        }
+        h += PANEL_FOOTER_H;
         // Archivos recibidos: el título, el aviso de lo nuevo y las últimas filas.
         h += HEADER_H;
         if s.received_fresh && !s.received.is_empty() {
@@ -365,132 +389,502 @@ impl ComputersNotch {
         }
     }
 
-    /// Un equipo vinculado: a la izquierda su estado y el interruptor; a la
-    /// derecha, de qué lado de este está.
-    fn peer(&self, index: usize, peer: &PeerRow, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match (peer.connected, peer.mac) {
-            (true, true) => t("pill.kvm.connectedMac"),
-            (true, false) => t("pill.kvm.connectedPc"),
-            (false, _) => t("pill.kvm.offlineShort"),
+    /// El encabezado de la sección: «Mis equipos», cuántos hay conectados (o
+    /// que está en pausa) y a la derecha el botón tonal «Pausar»/`Reanudar`.
+    fn devices_header(&self, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let paused = self.status.paused;
+        let connected = self.status.peers.iter().filter(|peer| peer.connected).count();
+        let (count, count_color): (String, Hsla) = if paused {
+            (t("pill.devices.panel.paused").to_string(), crate::pill_look::content_scheme().map_or(rgb(0xffc46b).into(), |s| s.warning))
+        } else if connected == 1 {
+            (tf("pill.devices.panel.connectedOne", &[("n", &connected)]), c.muted)
+        } else {
+            (tf("pill.devices.panel.connectedMany", &[("n", &connected)]), c.muted)
         };
+        div()
+            .h(px(PANEL_HEADER_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(SIDE_PAD + 8.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text)
+                    .child(t("pill.devices.panel.title")),
+            )
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(count_color).child(count))
+            .child(chip(
+                "kvm-notch-paused",
+                Some(if paused { "icons/play.svg" } else { "icons/pause.svg" }),
+                if paused { t("pill.devices.panel.resume") } else { t("pill.devices.panel.pause") },
+                false,
+                false,
+                c,
+                cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    computers::set_paused(!paused);
+                    view.refresh(cx);
+                }),
+            ))
+    }
+
+    /// Una tarjeta por equipo: el mini mapa a la izquierda y el nombre con su
+    /// estado (ruta y latencia) a la derecha; abajo, las acciones a la vista
+    /// o, sin conexión, cuándo se vio por última vez y «Reintentar». En pausa
+    /// la tarjeta se atenúa y no lleva acciones. Soltar archivos sobre ella
+    /// los manda a ese equipo, como siempre.
+    fn peer(&self, index: usize, peer: &PeerRow, controlling: bool, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let paused = self.status.paused;
+        let offline = !peer.connected && !peer.connecting;
+        let card_h = if offline { PEER_OFFLINE_H } else { PEER_CARD_H };
+        let m3 = crate::pill_look::content_scheme();
         let sharing = peer.sharing;
         let share_id = peer.id.clone();
         let hint: SharedString = match (sharing, peer.side) {
             (true, Some(side)) => tf("pill.kvm.sharingHint", &[("side", &side_edge(side))]).into(),
             _ => t("pill.kvm.shareHint").into(),
         };
-        let m3 = crate::pill_look::content_scheme();
+        let mut status_text: String = if peer.connecting {
+            t("pill.devices.panel.connecting").to_string()
+        } else if controlling {
+            t("pill.devices.panel.controlling").to_string()
+        } else if peer.connected {
+            let base = match &peer.route {
+                Some(Route::Relay) => t("pill.devices.panel.routeRelay"),
+                Some(Route::Direct) => t("pill.devices.panel.routeDirect"),
+                None => t("pill.devices.panel.connected"),
+            };
+            match peer.rtt_ms {
+                Some(ms) => format!("{base} · {ms} ms"),
+                None => base.to_string(),
+            }
+        } else {
+            t("pill.devices.panel.offline").to_string()
+        };
+        // Sin pantalla compatible, el aviso de actualizar va en el estado:
+        // truncado a una línea, con el texto entero en el globito.
+        if !peer.screen && !offline && !paused {
+            status_text = format!("{status_text} · {}", tf("pill.devices.panel.updateAt", &[("name", &peer.name)]));
+        }
+        let dot_color: Hsla = if peer.connecting {
+            m3.map_or(rgb(0xffc46b).into(), |s| s.warning)
+        } else if controlling {
+            m3.map_or(c.text, |s| s.primary)
+        } else if peer.connected {
+            c.ok
+        } else {
+            m3.map_or(c.faint, |s| s.outline)
+        };
+        // El anillo que pulsa solo mientras conecta (1,4 s): con movimiento
+        // reducido queda un anillo quieto, y sin conectar no hay anillo ni
+        // cuadros pedidos.
+        let ring: Option<gpui::AnyElement> = if !peer.connecting {
+            None
+        } else if crate::anim::reduced_motion() {
+            Some(
+                div()
+                    .absolute()
+                    .left(px(2.))
+                    .top(px(2.))
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(dot_color.opacity(0.55))
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                div()
+                    .absolute()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(dot_color)
+                    .with_animation(
+                        SharedString::from(format!("kvm-notch-connecting-ring-{index}")),
+                        Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::ease_in_out),
+                        move |el, t| {
+                            let side = 9.0 + 9.0 * t;
+                            let at = (18.0 - side) / 2.0;
+                            el.size(px(side)).left(px(at)).top(px(at)).opacity(0.85 * (1.0 - t))
+                        },
+                    )
+                    .into_any_element(),
+            )
+        };
         let who = div()
+            .flex_1()
+            .min_w_0()
             .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(8.))
-            .h(px(40.))
-            .id(SharedString::from(format!("kvm-notch-who-{}", peer.id)))
-            .tooltip(crate::hover::tip_text(peer.name.clone().into()))
+            .flex_col()
+            .gap(px(2.))
             .child(
                 div()
-                    .size(px(26.))
-                    // En M3, el equipo como avatar en el contenedor primario.
-                    .when(m3.is_some(), |el| el.size(px(30.)))
-                    .flex_none()
-                    .relative()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(c.text.opacity(0.08))
-                    .when_some(m3, |el, s| el.rounded(px(10.)).bg(s.primary_container))
-                    .child(
-                        svg()
-                            .path(crate::icons::themed(if peer.mac { "icons/laptop.svg" } else { "icons/monitor.svg" }))
-                            .size(px(13.))
-                            .text_color(m3.map_or(c.text, |s| s.on_primary_container)),
-                    )
-                    // El punto de conectado, en la esquina.
+                    .gap(px(8.))
                     .child(
                         div()
-                            .absolute()
-                            .right(px(-1.))
-                            .bottom(px(-1.))
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(if peer.connected { c.ok } else { c.faint }),
+                            .size(px(18.))
+                            .flex_none()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(9.)).flex_none().rounded_full().bg(dot_color))
+                            .children(ring),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .id(SharedString::from(format!("kvm-notch-peer-name-{index}")))
+                            .tooltip(crate::hover::tip_text(peer.name.clone().into()))
+                            .child(peer.name.clone()),
                     ),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(div().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(peer.name.clone()))
-                    .child(div().truncate().text_size(px(10.5)).text_color(if peer.connected { c.muted } else { c.faint }).child(status)),
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(if offline { c.faint } else { c.muted })
+                    .id(SharedString::from(format!("kvm-notch-peer-status-{index}")))
+                    .tooltip(crate::hover::tip_text(status_text.clone().into()))
+                    .child(status_text),
             );
-        let share = div()
-            .id(("kvm-notch-share", index))
-            .h(px(36.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .rounded(px(10.))
-            .cursor_pointer()
-            .tooltip(crate::hover::tip_text(hint))
-            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+        let (tonal_rest, tonal_fg) =
+            m3.map_or((c.text.opacity(0.10), c.text), |s| (s.secondary_container, s.on_secondary_container));
+        let bring = Self::action_btn(
+            SharedString::from(format!("kvm-notch-bring-{index}")),
+            "icons/mouse-pointer-2.svg",
+            t("pill.devices.panel.bringMouse").into(),
+            if sharing { m3.map_or(c.ok.opacity(0.92), |s| s.success) } else { tonal_rest },
+            if sharing { crate::pill_look::ink(0x1a1a18) } else { tonal_fg },
+            true,
+            Some(hint),
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
                 computers::set_sharing(&share_id, !sharing);
                 view.refresh(cx);
-            }))
-            .child(svg().path(crate::icons::themed("icons/mouse-pointer-2.svg")).size(px(14.)).flex_none().text_color(if sharing { c.text } else { c.muted }))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(t("pill.kvm.share")))
-            .child(switch(sharing, c))
-            .hover_bg(("kvm-notch-share-fx", index), c.text.opacity(0.0), c.text.opacity(0.06));
-        // Con pantalla compatible, un tercer renglón para abrir el visor.
-        let view_button = peer.screen.then(|| {
-            let id = peer.id.clone();
-            let name = peer.name.clone();
-            let view = cx.entity().downgrade();
-            chip(
-                format!("kvm-notch-view-screen-{index}"),
-                Some("icons/monitor.svg"),
-                t("pill.screen.view"),
-                false,
-                false,
-                c,
+            }),
+        );
+        let view_id = peer.id.clone();
+        let view_name = peer.name.clone();
+        let view = cx.entity().downgrade();
+        let view_btn = if peer.screen {
+            Self::action_btn(
+                SharedString::from(format!("kvm-notch-view-{index}")),
+                "icons/monitor.svg",
+                t("pill.screen.view").into(),
+                tonal_rest,
+                tonal_fg,
+                true,
+                None,
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
-                    computers::view_screen(&id, &name, cx);
+                    computers::view_screen(&view_id, &view_name, cx);
                     let _ = view.update(cx, |view, cx| view.refresh(cx));
                 },
             )
-            .into_any_element()
-        });
+        } else {
+            Self::action_btn(
+                SharedString::from(format!("kvm-notch-view-{index}")),
+                "icons/monitor.svg",
+                t("pill.screen.view").into(),
+                m3.map_or(c.text.opacity(0.08), |s| s.surface_container_highest),
+                c.muted,
+                false,
+                Some(tf("pill.devices.panel.updateAt", &[("name", &peer.name)]).into()),
+                |_: &ClickEvent, _: &mut Window, _: &mut App| {},
+            )
+        };
+        let send_id = peer.id.clone();
+        let send_name = peer.name.clone();
+        let send_view = cx.entity().downgrade();
+        let send_btn = Self::action_btn(
+            SharedString::from(format!("kvm-notch-send-{index}")),
+            "icons/arrow-up.svg",
+            t("pill.devices.panel.send").into(),
+            tonal_rest,
+            tonal_fg,
+            true,
+            Some(tf("pill.devices.panel.sendPrompt", &[("name", &peer.name)]).into()),
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(tf("pill.devices.panel.sendPrompt", &[("name", &send_name)]).into()),
+                });
+                let target = send_id.clone();
+                let view = send_view.clone();
+                cx.spawn(async move |cx| {
+                    let Ok(Ok(Some(paths))) = picked.await else {
+                        return;
+                    };
+                    if !paths.is_empty() {
+                        computers::send_files(&target, paths);
+                    }
+                    let _ = view.update(cx, |view, cx| view.refresh(cx));
+                })
+                .detach();
+            },
+        );
+        let offline_text: String = match peer.last_seen {
+            Some(at) => tf("pill.devices.panel.offlineDetail", &[("ago", &computers::ago_text(at))]),
+            None => t("pill.devices.panel.offlineNever").to_string(),
+        };
+        let retry_id = peer.id.clone();
+        let bottom: gpui::AnyElement = if paused {
+            if offline {
+                div().text_size(px(11.)).line_height(px(15.)).text_color(c.muted).child(offline_text).into_any_element()
+            } else {
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.))
+                    .text_color(c.muted)
+                    .child(div().truncate().child(t("pill.devices.panel.pausedHint")))
+                    .into_any_element()
+            }
+        } else if offline {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(11.)).line_height(px(15.)).text_color(c.muted).child(offline_text))
+                .child(div().h(px(24.)).flex().items_center().child(chip(
+                    SharedString::from(format!("kvm-notch-retry-{index}")),
+                    Some("icons/rotate-cw.svg"),
+                    t("pill.devices.panel.retry"),
+                    false,
+                    false,
+                    c,
+                    cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        computers::retry(&retry_id);
+                        view.refresh(cx);
+                    }),
+                )))
+                .into_any_element()
+        } else {
+            div().h(px(28.)).flex_none().flex().items_center().gap(px(6.)).child(bring).child(view_btn).child(send_btn).into_any_element()
+        };
         let drop_id = peer.id.clone();
         div()
-            .h(px(if peer.screen { PEER_SCREEN_H } else { PEER_H }))
+            .h(px(card_h))
             .flex_none()
             .mx(px(SIDE_PAD))
+            .child(
+                div()
+                    .h(px(card_h - 6.))
+                    .mt(px(3.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(16.))
+                    .bg(m3.map_or(c.text.opacity(0.08), |s| s.surface_container_high))
+                    .when(paused, |el| el.opacity(0.55))
+                    // Soltar archivos sobre una tarjeta los manda a ese equipo.
+                    .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(c.text.opacity(0.08)))
+                    .on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
+                        computers::send_files(&drop_id, paths.paths().to_vec());
+                        view.refresh(cx);
+                    }))
+                    .child(
+                        div()
+                            .h(px(MAP_H))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(self.mini_map(index, peer, sharing, offline || paused, c))
+                            .child(who),
+                    )
+                    .child(bottom),
+            )
+    }
+
+    /// El mini mapa estático: esta pantalla («Este») y la del equipo, según el
+    /// lado elegido (sin lado, a la derecha); el borde entre ambas se ilumina
+    /// en primario cuando se lleva el mouse ahí. Sin arrastre: eso va en Ajustes.
+    fn mini_map(&self, index: usize, peer: &PeerRow, sharing: bool, dim: bool, c: Ink) -> impl IntoElement {
+        let m3 = crate::pill_look::content_scheme();
+        let (me_bg, me_fg) =
+            m3.map_or((c.text.opacity(0.9), crate::pill_look::ink(0x1a1a18)), |s| (s.primary_container, s.on_primary_container));
+        let (ot_bg, ot_fg, ot_line) =
+            m3.map_or((c.text.opacity(0.12), c.text, c.text.opacity(0.25)), |s| (s.surface_container_highest, s.on_surface, s.outline_variant));
+        let edge_color: Hsla = if sharing { m3.map_or(c.text, |s| s.primary) } else { ot_line };
+        // Rectángulos de 48×30: (este, el otro, el borde) según el lado.
+        let (me_x, me_y, ot_x, ot_y, edge) = match peer.side.unwrap_or(Side::Right) {
+            Side::Right => (12.0, 22.0, 64.0, 22.0, (60.0, 22.0, 4.0, 30.0)),
+            Side::Left => (64.0, 22.0, 12.0, 22.0, (60.0, 22.0, 4.0, 30.0)),
+            Side::Top => (38.0, 40.0, 38.0, 4.0, (38.0, 34.0, 48.0, 4.0)),
+            Side::Bottom => (38.0, 4.0, 38.0, 40.0, (38.0, 34.0, 48.0, 4.0)),
+        };
+        let screen = |x: f32, y: f32, bg: Hsla, fg: Hsla, label: String, line: Option<Hsla>| {
+            let el = div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(48.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(3.))
+                .rounded(px(6.))
+                .bg(bg)
+                .text_size(px(9.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(div().min_w_0().truncate().child(label));
+            match line {
+                Some(line) => el.border_1().border_color(line).into_any_element(),
+                None => el.into_any_element(),
+            }
+        };
+        div()
+            .w(px(MAP_W))
+            .h(px(MAP_H))
+            .flex_none()
+            .relative()
+            .rounded(px(10.))
+            .bg(m3.map_or(c.text.opacity(0.05), |s| s.surface_container_lowest))
+            .when(dim, |el| el.opacity(0.55))
+            .id(SharedString::from(format!("kvm-notch-map-{index}")))
+            .tooltip(crate::hover::tip_text(peer.name.clone().into()))
+            .child(screen(me_x, me_y, me_bg, me_fg, t("pill.kvm.thisOne").to_string(), None))
+            .child(screen(ot_x, ot_y, ot_bg, ot_fg, peer.name.clone(), Some(ot_line)))
+            .child(div().absolute().left(px(edge.0)).top(px(edge.1)).w(px(edge.2)).h(px(edge.3)).rounded(px(2.)).bg(edge_color))
+    }
+
+    /// Un botón de acción de la tarjeta (28 px, píldora): `rest` es su fondo
+    /// en reposo y al pasar el cursor se mezcla un poco hacia su texto.
+    /// Apagado no lleva clic ni cursor y no pide cuadros.
+    fn action_btn(
+        id: SharedString,
+        icon: &'static str,
+        label: SharedString,
+        rest: Hsla,
+        fg: Hsla,
+        enabled: bool,
+        tip: Option<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::AnyElement {
+        if !enabled {
+            return div()
+                .id(id)
+                .h(px(28.))
+                .flex_none()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded_full()
+                .bg(rest)
+                .text_color(fg)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when_some(tip, |el, tip| el.tooltip(crate::hover::tip_text(tip)))
+                .child(svg().path(crate::icons::themed(icon)).size(px(13.)).flex_none().text_color(fg))
+                .child(div().min_w_0().truncate().child(label))
+                .into_any_element();
+        }
+        let hover = crate::hover::mix(rest, fg, 0.10);
+        div()
+            .id(id.clone())
+            .h(px(28.))
+            .flex_none()
+            .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .rounded(px(12.))
-            // En M3, cada equipo en su tarjeta: contenedor de la superficie.
-            .when_some(m3, |el, s| el.mb(px(4.)).pr(px(10.)).rounded(px(16.)).bg(s.surface_container_high))
-            // Soltar archivos sobre un equipo los manda a sus Descargas.
-            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(c.text.opacity(0.08)))
-            .on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, _, cx| {
-                computers::send_files(&drop_id, paths.paths().to_vec());
-                view.refresh(cx);
-            }))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(who).child(share).children(view_button))
-            .child({
-                let view = cx.entity().downgrade();
-                let after: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
-                    let _ = view.update(cx, |view, cx| view.refresh(cx));
-                });
-                side_picker(&format!("kvm-notch-side-{index}"), peer, false, c, after)
+            .gap(px(6.))
+            .rounded_full()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .when_some(tip, |el, tip| el.tooltip(crate::hover::tip_text(tip)))
+            .on_click(on_click)
+            .fx(gpui::ElementId::Name(format!("{id}-fx").into()), move |el, h| {
+                el.text_color(fg)
+                    .bg(h.mix(rest, hover))
+                    .child(svg().path(crate::icons::themed(icon)).size(px(13.)).flex_none().text_color(fg))
+                    .child(div().min_w_0().truncate().child(label))
             })
+            .into_any_element()
+    }
+
+    /// Una fila de «Actividad reciente»: ícono, el texto corto de lo que
+    /// pasó y el «hace …» a la derecha, en secundario.
+    fn activity_row(&self, index: usize, act: &Activity, c: Ink) -> impl IntoElement {
+        let detail = act.detail.as_deref().filter(|detail| !detail.trim().is_empty());
+        let (icon, text): (&'static str, String) = match &act.kind {
+            ActivityKind::ClipText => (
+                "icons/copy.svg",
+                match detail {
+                    Some(detail) => tf("pill.devices.panel.actClipText", &[("name", &act.name), ("detail", &detail)]),
+                    None => tf("pill.devices.panel.actClipTextNoDetail", &[("name", &act.name)]),
+                },
+            ),
+            ActivityKind::ClipImage => ("icons/image.svg", tf("pill.devices.panel.actClipImage", &[("name", &act.name)])),
+            ActivityKind::FilesIn => (
+                "icons/download.svg",
+                match detail {
+                    Some(detail) => tf("pill.devices.panel.actFilesIn", &[("name", &act.name), ("detail", &detail)]),
+                    None => tf("pill.devices.panel.actFilesInGeneric", &[("name", &act.name)]),
+                },
+            ),
+            ActivityKind::FilesOut => (
+                "icons/arrow-up.svg",
+                match detail {
+                    Some(detail) => tf("pill.devices.panel.actFilesOut", &[("name", &act.name), ("detail", &detail)]),
+                    None => tf("pill.devices.panel.actFilesOutGeneric", &[("name", &act.name)]),
+                },
+            ),
+            ActivityKind::ControlledBy => ("icons/mouse-pointer-2.svg", tf("pill.devices.panel.actControlledBy", &[("name", &act.name)])),
+            ActivityKind::WatchedBy => ("icons/monitor.svg", tf("pill.devices.panel.actWatchedBy", &[("name", &act.name)])),
+        };
+        div()
+            .h(px(ACTIVITY_H))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(12.))
+            .bg(c.text.opacity(0.05))
+            .child(
+                div()
+                    .size(px(24.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(c.text.opacity(0.08))
+                    .child(svg().path(crate::icons::themed(icon)).size(px(12.)).flex_none().text_color(c.text)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("kvm-notch-activity-{index}")))
+                    .tooltip(crate::hover::tip_text(text.clone().into()))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(c.text)
+                    .child(text),
+            )
+            .child(div().flex_none().text_size(px(10.5)).text_color(c.faint).child(computers::ago_text(act.at)))
     }
 
     /// «Archivos recibidos»: el aviso de lo nuevo, el título y las últimas filas.
@@ -891,19 +1285,7 @@ impl Render for ComputersNotch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = ink();
         let status = self.status.clone();
-        let settings = chip(
-            "kvm-notch-settings",
-            Some("icons/settings-2.svg"),
-            t("pill.kvm.inSettings"),
-            false,
-            false,
-            c,
-            cx.listener(|_, _: &ClickEvent, _, cx| {
-                cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Computers, cx));
-            }),
-        )
-        .into_any_element();
-        let mut body = div().flex().flex_col().pb(px(6.)).child(header(t("pill.kvm.pairedList"), Some(settings), c));
+        let mut body = div().flex().flex_col().pb(px(6.)).child(self.devices_header(c, cx));
 
         if !status.watched_by.is_empty() || status.controlled_by.is_some() {
             body = body.child(self.screen_watching(&status.watched_by, status.controlled_by.as_ref(), c, cx));
@@ -919,11 +1301,19 @@ impl Render for ComputersNotch {
         }
         if !status.enabled {
             body = body.child(Self::note(t("pill.kvm.notchOff"), c.muted, None));
-        } else if !status.running {
+        } else if !status.running && !status.paused {
             let text = if status.starting { t("pill.kvm.starting") } else { "" };
             body = body.child(Self::note(text, c.muted, None));
         } else if status.peers.is_empty() {
-            body = body.child(Self::note(t("pill.kvm.notchNone"), c.muted, None));
+            body = body.child(
+                div()
+                    .h(px(EMPTY_H))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(SIDE_PAD + 8.))
+                    .child(div().flex_1().min_w_0().text_size(px(11.)).line_height(px(15.)).text_color(c.muted).child(t("pill.devices.panel.empty"))),
+            );
         } else {
             // El cursor anda en otro equipo: cómo traerlo de vuelta, sin
             // tener que acordarse del atajo (y sin mover el mouse allá).
@@ -950,7 +1340,8 @@ impl Render for ComputersNotch {
                 ));
             }
             for (index, peer) in status.peers.iter().enumerate() {
-                body = body.child(self.peer(index, peer, c, cx));
+                let controlling = status.away.as_deref() == Some(peer.name.as_str());
+                body = body.child(self.peer(index, peer, controlling, c, cx));
             }
         }
         // Vinculando desde Ajustes: el código del otro se escribe allá.
@@ -958,6 +1349,47 @@ impl Render for ComputersNotch {
             let text = if *asking { tf("pill.kvm.typeCode", &[("name", name)]) } else { tf("pill.kvm.waiting", &[("name", name)]) };
             body = body.child(Self::note(text, c.muted, None));
         }
+        // Actividad reciente, en el espacio que antes quedaba vacío.
+        if !status.activity.is_empty() {
+            body = body.child(header(t("pill.devices.panel.activityTitle"), None, c));
+            for (index, act) in status.activity.iter().take(5).enumerate() {
+                body = body.child(self.activity_row(index, act, c));
+            }
+        }
+        // El pie de la sección: vincular otro equipo y Ajustes.
+        body = body.child(
+            div()
+                .h(px(PANEL_FOOTER_H))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(SIDE_PAD + 8.))
+                .child(chip(
+                    "kvm-notch-link",
+                    Some("icons/plus.svg"),
+                    t("pill.devices.panel.linkAnother"),
+                    false,
+                    false,
+                    c,
+                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                        computers::open_pairing();
+                        cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Computers, cx));
+                        view.refresh(cx);
+                    }),
+                ))
+                .child(chip(
+                    "kvm-notch-settings",
+                    Some("icons/settings-2.svg"),
+                    t("pill.kvm.inSettings"),
+                    false,
+                    false,
+                    c,
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Computers, cx));
+                    }),
+                )),
+        );
         // Lo último que pasaron otros equipos.
         body = self.received_section(body, &status, c, cx);
 
