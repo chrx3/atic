@@ -304,7 +304,7 @@ fn correr(args: &[String]) -> Result<()> {
 
     instalar_pantalla(&service, config.clone());
 
-    // Lo que pasa se muestra en frases cortas,【desde el runtime del servicio】.
+    // Lo que pasa se muestra en frases cortas, desde el runtime del servicio.
     {
         let service = service.clone();
         let estado = estado.clone();
@@ -514,7 +514,7 @@ impl Interprete {
             }
             "usar" => {
                 let secs: f64 = if resto.is_empty() { 3.0 } else { resto.parse().context("los segundos no son un número")? };
-                let dur = Duration::from_secs_f64(secs.clamp(0.0, 3600.0));
+                let dur = duracion(secs)?;
                 self.handle.spawn_blocking(move || sys::sim::simular_uso_local(dur));
                 println!("Simulo que estoy usando este equipo por {} segundo(s): si la pill me estaba controlando, el cursor vuelve a su equipo.", secs);
                 Ok(false)
@@ -721,7 +721,7 @@ impl Interprete {
         match partes.next() {
             Some("cortar") => {
                 let secs: f64 = partes.next().map(|s| s.parse()).transpose().context("los segundos no son un número")?.unwrap_or(10.0);
-                let dur = Duration::from_secs_f64(secs.clamp(0.0, 3600.0));
+                let dur = duracion(secs)?;
                 let barrera = Arc::new(Barrier::new(WORKERS));
                 for _ in 0..WORKERS {
                     let barrera = barrera.clone();
@@ -836,6 +836,14 @@ fn contadores_frame(contadores: &Contadores, frame: &VideoFrame) {
         );
         *ventana = (ahora, contadores.frames.load(Ordering::Relaxed), contadores.bytes.load(Ordering::Relaxed));
     }
+}
+
+/// Los segundos que se escriben a mano: entre 0 y una hora (`NaN` no vale).
+fn duracion(secs: f64) -> Result<Duration> {
+    if !secs.is_finite() {
+        bail!("los segundos no son un número");
+    }
+    Ok(Duration::from_secs_f64(secs.clamp(0.0, 3600.0)))
 }
 
 fn recortar(s: &str, max: usize) -> String {

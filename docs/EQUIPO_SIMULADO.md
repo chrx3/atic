@@ -78,8 +78,8 @@ Movimientos, teclas y clics del cursor virtual se resumen en la terminal
 
 ## Olvidar el equipo y borrar sus datos
 
-- En la pill: Equipos → olvidar el «Equipo simulado». Con eso dejáis de
-  confiar el uno en el otro del lado de la pill.
+- En la pill: Equipos → olvidar el «Equipo simulado». Con eso la pill
+  deja de confiar en él.
 - Para borrar los datos del simulado: sal del simulado (`salir`) y borra
   su carpeta:
   - macOS: `~/Library/Caches/atic-kvm-simulado`
