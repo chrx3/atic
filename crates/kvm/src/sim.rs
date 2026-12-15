@@ -1039,6 +1039,8 @@ fn generar(
                         cuadro = 0;
                     }
                 }
+                // Son de la cámara del celular: una pantalla no los recibe.
+                Ok(VideoControl::SetLens { .. } | VideoControl::SetTorch { .. } | VideoControl::SetZoom { .. } | VideoControl::SetSize { .. }) => {}
                 Ok(VideoControl::Stop) | Err(tmpsc::error::TryRecvError::Disconnected) => break 'salida,
                 Err(tmpsc::error::TryRecvError::Empty) => break,
             }
@@ -1489,6 +1491,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("atic-kvm-sim-e2e-{}", std::process::id()));
         let descargas = base.join("descargas");
         std::fs::create_dir_all(&descargas).unwrap();
+        let _descargas = crate::service::tests::ARCHIVOS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ATIC_KVM_DOWNLOADS", &descargas);
 
         let (pill_tx, mut pill_rx) = tmpsc::unbounded_channel();

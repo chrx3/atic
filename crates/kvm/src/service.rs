@@ -1735,7 +1735,8 @@ fn manejar_drag_edge(shared: Arc<Shared>, runtime: tokio::runtime::Handle, edge:
                         let name = shared.node.peer(&peer).map(|p| clean_name(&p.name)).unwrap_or_default();
                         let count = paths.len();
                         *pending = Some((peer, paths.clone()));
-                        drop(pending);
+                        // Con el candado puesto: suelto, el aviso de un desarme
+                        // podría salir antes que este y la pill quedaría armada.
                         let _ = shared.events.send(Event::DragArmed { id: peer, name, count });
                     }
                 }
@@ -2866,6 +2867,32 @@ enum SendAttempt {
     FailedPeer(String),
 }
 
+/// Cancelado en pausa, el otro no tiene cómo saberlo: guardaría lo parcial hasta que
+/// venza. Si el vínculo vuelve antes de eso, se abre el mismo envío y se corta con
+/// [`XFER_CANCELLED`], para que lo borre al tiro. Si no vuelve, lo borra su plazo.
+async fn tell_paused_cancel(shared: &Shared, job: &OutJob, failed_link: Option<u64>) {
+    let deadline = Instant::now() + XFER_KEEP_INCOMING;
+    while Instant::now() < deadline && shared.node.peer(&job.peer).is_some() {
+        let link = lock(&shared.links).get(&job.peer).filter(|l| l.xfer2 && failed_link != Some(l.id)).map(|l| l.conn.clone());
+        let Some(conn) = link else {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        let told = async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_frame(&mut send, &job.offer).await?;
+            // Con su respuesta ya leyó el `Offer`: un reset antes se lo podría llevar.
+            let _ = read_frame::<_, XferMsg>(&mut recv).await?;
+            let _ = send.reset(XFER_CANCELLED.into());
+            anyhow::Ok(())
+        };
+        if matches!(tokio::time::timeout(XFER_RESUME_TIMEOUT, told).await, Ok(Ok(()))) {
+            return;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
 /// Manda archivos a `peer` por su sesión. Los copiados que pasan de
 /// [`MAX_CLIP_FILES`] no se mandan (se avisa).
 async fn send_files(shared: Arc<Shared>, peer: EndpointId, paths: Vec<PathBuf>, purpose: Purpose, clip_seq: Option<u64>) {
@@ -3036,6 +3063,7 @@ async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
                     }
                     if job.cancel.is_cancelled() {
                         end_xfer(&shared, job.local, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
+                        tell_paused_cancel(&shared, &job, failed_link).await;
                         return;
                     }
                     if pause.vencio(Instant::now(), XFER_RESUME_WAIT) {
@@ -3780,9 +3808,8 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
     // cable y mismas entradas, dentro del plazo)? Entonces se sigue desde
     // donde quedó y se reusa su id local y su carpeta ya elegida.
     let mut resumed = if let Some(k) = key {
-        let mut partials = lock(&shared.incoming_partial);
-        partials.retain(|_, p| p.expires > Instant::now());
-        partials.remove(&k).filter(|p| p.entries == offer.entries && p.purpose == offer.purpose)
+        // Los vencidos los saca `sweep_incoming`, que además borra y avisa.
+        lock(&shared.incoming_partial).remove(&k)
     } else {
         None
     };
@@ -3790,10 +3817,14 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
     // calza igual en largo y es corrupción silenciosa. Si falta o no alcanza,
     // se parte de 0 limpio, borrando lo que escribió ese envío.
     let mut stale_base: Option<PathBuf> = None;
-    if resumed.as_ref().is_some_and(|p| !partial_en_disco(p)) {
+    if resumed.as_ref().is_some_and(|p| p.entries != offer.entries || p.purpose != offer.purpose || !partial_en_disco(p)) {
         let stale = resumed.take().unwrap();
-        stale_base = Some(stale.base.clone());
+        if stale.purpose == offer.purpose {
+            stale_base = Some(stale.base.clone());
+        }
+        lock(&shared.xfers).remove(&stale.local_xfer);
         remove_roots(&stale.roots).await;
+        let _ = shared.events.send(Event::FilesCancelled { xfer: stale.local_xfer, outgoing: false, by_peer: true });
     }
     let local = resumed.as_ref().map_or_else(|| shared.next_xfer.fetch_add(1, Ordering::Relaxed), |p| p.local_xfer);
     let (base, mut renames, mut roots, have) = match resumed {
@@ -4179,7 +4210,7 @@ async fn remove_roots(roots: &[PathBuf]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     async fn next(rx: &mut mpsc::UnboundedReceiver<Event>, what: impl Fn(&Event) -> bool) -> Event {
@@ -4193,7 +4224,7 @@ mod tests {
 
     /// Las pruebas de archivos comparten la variable de entorno de las
     /// Descargas (`ATIC_KVM_DOWNLOADS`): se toman de a una.
-    static ARCHIVOS_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ARCHIVOS_LOCK: Mutex<()> = Mutex::new(());
 
     /// El PC se vincula con el Mac y comparte con él (a su derecha): los dos
     /// quedan conectados y el Mac se entera de que el PC está a su izquierda.
@@ -4726,6 +4757,33 @@ mod tests {
         assert!(!downloads.join("grande.bin").exists(), "nada parcial quedó");
         assert!(!downloads.join("grande (2).bin").exists(), "no se duplicó el archivo");
 
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Cancelar aquí un envío en pausa le llega al otro cuando vuelve el vínculo: borra
+    /// lo parcial sin esperar el plazo.
+    #[tokio::test]
+    async fn xfer2_cancelar_en_pausa_el_que_sale_avisa_al_volver() {
+        let _guard = lock(&ARCHIVOS_LOCK);
+        let base = std::env::temp_dir().join(format!("atic-kvm-xfer2-cancelout-{}", std::process::id()));
+        let downloads = base.join("descargas");
+        std::env::set_var("ATIC_KVM_DOWNLOADS", &downloads);
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        pc.connect(mac.id()).await.unwrap();
+        let big = base.join("grande.bin");
+        archivo_grande(&big, 256);
+        pc.send_files(mac.id(), vec![big.clone()]);
+        let Event::FilesSending { xfer, .. } = next(&mut pc_rx, |e| matches!(e, Event::FilesSending { .. })).await else { unreachable!() };
+        next(&mut mac_rx, |e| matches!(e, Event::FilesProgress { outgoing: false, have, .. } if *have > 0)).await;
+        lock(&mac.shared.links).get(&pc.id()).unwrap().conn.close(0u32.into(), b"corte de prueba");
+        next(&mut pc_rx, |e| matches!(e, Event::FilesPaused { xfer: x, outgoing: true } if *x == xfer)).await;
+        pc.cancel_files(xfer);
+        next(&mut pc_rx, |e| matches!(e, Event::FilesCancelled { xfer: x, outgoing: true, .. } if *x == xfer)).await;
+        let _ = mac.connect(pc.id()).await;
+        next(&mut mac_rx, |e| matches!(e, Event::FilesCancelled { outgoing: false, by_peer: true, .. })).await;
+        assert!(!downloads.join("grande.bin").exists(), "lo parcial se borró");
         pc.stop();
         mac.stop();
         let _ = std::fs::remove_dir_all(base);

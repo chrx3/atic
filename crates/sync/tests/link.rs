@@ -1563,3 +1563,39 @@ async fn el_audio_llega_en_orden_sincronizado_y_uno_nuevo_reemplaza_al_anterior(
     phone.shutdown().await;
     desktop.shutdown().await;
 }
+
+/// Cerrar la ventana de la cámara en el PC la apaga en el celular, y una cámara nueva
+/// del mismo equipo corta la anterior.
+#[tokio::test(flavor = "multi_thread")]
+async fn soltar_la_camara_la_apaga_y_una_nueva_reemplaza_a_la_anterior() {
+    let (desktop, _desk_events, phone, _events, _device) = camera_ready().await;
+    let id = desktop.id();
+    let (cam_tx, mut cam_rx) = unbounded_channel();
+    desktop.on_camera(move |link| {
+        let _ = cam_tx.send(link);
+        Ok(())
+    });
+    let start = || {
+        let (end_tx, end_rx) = unbounded_channel::<Option<String>>();
+        let sender = phone.start_video(&id, camera_hello(), 4_000_000, |_| {}, move |r| {
+            let _ = end_tx.send(r);
+        });
+        (sender.expect("la cámara parte"), end_rx)
+    };
+    let (_first, mut first_end) = start();
+    let _first_link = tokio::time::timeout(Duration::from_secs(10), cam_rx.recv()).await.unwrap().unwrap();
+    let (_second, mut second_end) = start();
+    let second_link = tokio::time::timeout(Duration::from_secs(10), cam_rx.recv()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first_end.recv()).await.expect("la cámara vieja siguió prendida");
+    assert!(second_end.try_recv().is_err(), "la nueva se cortó con la vieja");
+
+    // Sin mandar ni un cuadro más: basta con soltarla.
+    drop(second_link);
+    tokio::time::timeout(Duration::from_secs(10), second_end.recv()).await.expect("la cámara siguió prendida sin nadie mirando");
+
+    // Con el interruptor del celular apagado no parte.
+    phone.set_camera_enabled(false);
+    assert!(phone.start_video(&id, camera_hello(), 4_000_000, |_| {}, |_| {}).is_none());
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
