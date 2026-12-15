@@ -30,7 +30,8 @@ use std::time::{Duration, Instant, SystemTime};
 use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
 use atic_kvm::invite::InviteCode;
-use atic_kvm::{ControlState, EndpointId, Event, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Share, Side};
+use atic_kvm::layout::{to_side, DeviceRect, Layout3};
+use atic_kvm::{ControlState, EndpointId, Event, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Side};
 use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -76,19 +77,21 @@ pub enum ScreenAccess {
 }
 
 /// Lo propio de la pill, en `kvm/share.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(from = "PrefsSaved")]
 struct Prefs {
     /// `None`: nunca se tocó el interruptor (arranca sola si hay equipos vinculados).
     enabled: Option<bool>,
-    /// El id del equipo con que se comparte este mouse y teclado.
-    share: Option<String>,
+    /// Los equipos (por su id) con los que se comparte este mouse y teclado:
+    /// varios a la vez. Antes era uno solo (`share`): el `share.json` viejo
+    /// se lee igual y queda como una lista de uno (ver `PrefsSaved`).
+    shares: Vec<String>,
     /// El efecto al cruzar (borde que respira y anillo): prendido salvo que
     /// se apague en Ajustes. `true` también para los `share.json` de antes.
-    #[serde(default = "cross_fx_default")]
     cross_fx: bool,
     /// De qué lado de este está cada equipo vinculado (por su id) y cuándo
     /// se eligió, aquí o allá. Antes se guardaba solo el lado: se lee igual.
+    /// Se conserva para equipos viejos: el orden libre vive en `layout3`.
     sides: BTreeMap<String, Placement>,
     clipboard: bool,
     /// Si cada equipo vinculado (por su id) puede ver esta pantalla;
@@ -96,27 +99,126 @@ struct Prefs {
     screen: BTreeMap<String, ScreenAccess>,
     /// Los equipos (por su id) que pueden controlar esta pantalla mientras
     /// la miran. Apagado por defecto y nunca heredado de `screen`.
-    #[serde(default)]
     screen_control: BTreeSet<String>,
     /// La última vez que cada equipo (por su id) estuvo conectado, en ms
     /// desde 1970. Los `share.json` de antes no lo traen: se lee vacío.
-    #[serde(default)]
     last_seen: BTreeMap<String, u64>,
+    /// El orden libre de las pantallas (`layout3`): dónde está cada equipo.
+    /// Los `share.json` de antes no lo traen: se lee vacío y el servicio lo
+    /// deriva de los lados guardados al arrancar.
+    layout3: Layout3,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             enabled: None,
-            share: None,
+            shares: Vec::new(),
             sides: BTreeMap::new(),
             clipboard: true,
             cross_fx: true,
             screen: BTreeMap::new(),
             screen_control: BTreeSet::new(),
             last_seen: BTreeMap::new(),
+            layout3: Layout3::default(),
         }
     }
+}
+
+/// El `share.json` tal cual está en disco, con el `share` viejo (un solo
+/// equipo) y el `shares` nuevo (varios). Al leerlo, `shares` manda; si no
+/// viene, el `share` viejo queda como lista de uno.
+#[derive(Deserialize)]
+#[serde(default)]
+struct PrefsSaved {
+    enabled: Option<bool>,
+    #[serde(default)]
+    share: Option<String>,
+    #[serde(default)]
+    shares: Vec<String>,
+    #[serde(default = "cross_fx_default")]
+    cross_fx: bool,
+    sides: BTreeMap<String, Placement>,
+    clipboard: bool,
+    screen: BTreeMap<String, ScreenAccess>,
+    #[serde(default)]
+    screen_control: BTreeSet<String>,
+    #[serde(default)]
+    last_seen: BTreeMap<String, u64>,
+    #[serde(default)]
+    layout3: Layout3,
+}
+
+impl Default for PrefsSaved {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            share: None,
+            shares: Vec::new(),
+            cross_fx: true,
+            sides: BTreeMap::new(),
+            clipboard: true,
+            screen: BTreeMap::new(),
+            screen_control: BTreeSet::new(),
+            last_seen: BTreeMap::new(),
+            layout3: Layout3::default(),
+        }
+    }
+}
+
+impl From<PrefsSaved> for Prefs {
+    fn from(saved: PrefsSaved) -> Self {
+        let shares = if saved.shares.is_empty() {
+            saved.share.into_iter().collect()
+        } else {
+            saved.shares
+        };
+        Self {
+            enabled: saved.enabled,
+            shares,
+            cross_fx: saved.cross_fx,
+            sides: saved.sides,
+            clipboard: saved.clipboard,
+            screen: saved.screen,
+            screen_control: saved.screen_control,
+            last_seen: saved.last_seen,
+            layout3: saved.layout3,
+        }
+    }
+}
+
+/// El documento `layout3` con `peer` presente: si falta, va pegado al
+/// `side` del propio, con el tamaño del propio (es lo que se sabe de él) y
+/// centrado en ese borde. Si el propio no está (documento vacío), se parte
+/// de un rectángulo nominal en el origen: el servicio siempre lo trae
+/// derivado de las pantallas reales, así que esto es solo el respaldo.
+fn doc_with_peer_side(doc: &Layout3, this: &str, peer: &str, side: Side) -> Layout3 {
+    if doc.devices.iter().any(|d| d.id == peer) {
+        return doc.clone();
+    }
+    let mut doc = doc.clone();
+    let own = match doc.devices.iter().find(|d| d.id == this) {
+        Some(own) => own.clone(),
+        None => {
+            let own = DeviceRect { id: this.to_string(), x: 0., y: 0., w: 1920., h: 1080., rot: 0 };
+            doc.devices.push(own.clone());
+            own
+        }
+    };
+    let (x, y) = match side {
+        Side::Right => (own.x + own.w, own.y + (own.h - own.h) / 2.0),
+        Side::Left => (own.x - own.w, own.y + (own.h - own.h) / 2.0),
+        Side::Bottom => (own.x + (own.w - own.w) / 2.0, own.y + own.h),
+        Side::Top => (own.x + (own.w - own.w) / 2.0, own.y - own.h),
+    };
+    doc.devices.push(DeviceRect { id: peer.to_string(), x, y, w: own.w, h: own.h, rot: 0 });
+    doc
+}
+
+/// Pone a `peer` a la derecha del propio si no está en el documento: el
+/// lugar por defecto al compartir con quien nunca se ubicó en el lienzo.
+fn doc_with_peer(doc: &Layout3, this: &str, peer: &str) -> Layout3 {
+    doc_with_peer_side(doc, this, peer, Side::Right)
 }
 
 /// Prendido salvo que se haya apagado a mano (los `share.json` de antes no
@@ -851,26 +953,46 @@ fn open() -> Result<(), String> {
             service.set_screen_control(peer, true);
         }
     }
-    // Antes se compartía por la derecha si nunca se eligió el lado: queda elegido así.
-    let prefs = match prefs.share.clone().filter(|id| !prefs.sides.contains_key(id)) {
-        Some(id) => edit_prefs(|prefs| {
-            prefs.sides.insert(id, Placement { side: Side::Right, rev: 0 });
-        }),
-        None => prefs,
+    // Antes se compartía por la derecha si nunca se elegía el lado: queda
+    // elegido así (también para el `shares` migrado del `share` viejo).
+    let missing: Vec<String> = prefs.shares.iter().filter(|id| !prefs.sides.contains_key(id.as_str())).cloned().collect();
+    let prefs = if missing.is_empty() {
+        prefs
+    } else {
+        edit_prefs(|prefs| {
+            for id in &missing {
+                prefs.sides.insert(id.clone(), Placement { side: Side::Right, rev: 0 });
+            }
+        })
     };
     service.set_placements(prefs.sides.iter().filter_map(|(id, placement)| Some((id.parse::<EndpointId>().ok()?, *placement))));
+    // El orden libre guardado manda; si no hay, el servicio lo deriva solo
+    // de los lados de arriba.
+    if !prefs.layout3.devices.is_empty() {
+        service.set_layout3(prefs.layout3.clone());
+    }
     if PAIR_ON_START.swap(false, Ordering::SeqCst) {
         service.open_pairing(PAIR_OPEN);
     }
     rt.spawn(handle_events(service.clone(), rx));
-    // Seguir compartiendo con quien se compartía (si sigue vinculado).
-    let saved = prefs.share.as_deref().and_then(|id| id.parse::<EndpointId>().ok());
-    if let Some(peer) = saved.filter(|peer| service.peers().iter().any(|(id, _)| id == peer)) {
-        if let Some(placement) = service.placement(&peer) {
-            let _enter = rt.enter();
-            if service.share(Some(Share { peer, side: placement.side })).is_err() {
-                set_notice(Some(Notice::Permission));
-            }
+    // Seguir compartiendo con quienes se compartía (si siguen vinculados):
+    // el que falte en el documento entra a la derecha del propio.
+    let this = service.id().to_string();
+    let linked: Vec<EndpointId> = service.peers().into_iter().map(|(id, _)| id).collect();
+    for id in &prefs.shares {
+        let Ok(peer) = id.parse::<EndpointId>() else { continue };
+        if !linked.contains(&peer) {
+            continue;
+        }
+        let current = service.layout3();
+        let doc = doc_with_peer(&current, &this, id);
+        if doc != current {
+            service.set_layout3(doc.clone());
+            edit_prefs(|prefs| prefs.layout3 = doc);
+        }
+        let _enter = rt.enter();
+        if service.set_share(peer, true).is_err() {
+            set_notice(Some(Notice::Permission));
         }
     }
     *RUNNING.lock_or_recover() = Some(Running { rt, service });
@@ -1083,13 +1205,29 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                     prefs.sides.insert(id.to_string(), Placement { side, rev });
                 });
             }
+            // El orden libre cambió allá (o el servicio lo derivó): se guarda tal cual.
+            Event::Layout3Changed { doc } => {
+                edit_prefs(|prefs| prefs.layout3 = doc);
+            }
             // El otro comparte su mouse y teclado con este: si este no comparte
-            // con nadie, comparte de vuelta por el lado acordado.
+            // con él todavía, comparte de vuelta. Donde no está en el documento,
+            // entra del lado que dice el otro.
             Event::PeerShares { id, side } => {
-                if service.sharing().is_none() {
-                    match service.share(Some(Share { peer: id, side })) {
+                if !service.shares().contains(&id) {
+                    let this = service.id().to_string();
+                    let current = service.layout3();
+                    let doc = doc_with_peer_side(&current, &this, &id.to_string(), side);
+                    if doc != current {
+                        service.set_layout3(doc.clone());
+                        edit_prefs(|prefs| prefs.layout3 = doc);
+                    }
+                    match service.set_share(id, true) {
                         Ok(()) => {
-                            edit_prefs(|prefs| prefs.share = Some(id.to_string()));
+                            edit_prefs(|prefs| {
+                                if !prefs.shares.iter().any(|s| s == &id.to_string()) {
+                                    prefs.shares.push(id.to_string());
+                                }
+                            });
                         }
                         Err(_) => set_notice(Some(Notice::Permission)),
                     }
@@ -1425,7 +1563,9 @@ pub fn status() -> Status {
             Some(running) => {
                 let service = &running.service;
                 let connected = service.connected();
-                let sharing = service.sharing().map(|s| s.peer);
+                let sharing = service.shares();
+                let doc = service.layout3();
+                let this_key = service.id().to_string();
                 let mut peers: Vec<PeerRow> = service
                     .peers()
                     .into_iter()
@@ -1434,12 +1574,16 @@ pub fn status() -> Status {
                         let quality = service.link_quality(&id);
                         PeerRow {
                             id: key.clone(),
-                            side: service.placement(&id).map(|p| p.side),
+                            // El lado sale del documento libre; el guardado
+                            // (o el acordado con un equipo viejo) es el respaldo.
+                            side: to_side(&doc, &this_key, &key)
+                                .or_else(|| service.placement(&id).map(|p| p.side))
+                                .or_else(|| prefs.side(&key)),
                             claim: service.claim(&id),
                             name: peer.name,
                             mac: peer.os == Os::Macos,
                             connected: connected.contains(&id),
-                            sharing: sharing == Some(id),
+                            sharing: sharing.contains(&id),
                             screen: service.screen_capable(&id),
                             screen_access: prefs.screen_access(&key),
                             screen_control: prefs.screen_control.contains(&key),
@@ -1566,8 +1710,12 @@ pub fn set_paused(paused: bool) {
 
 /// «Permitir vincular»: por un rato se atiende a un equipo que pida vincularse
 /// con este. Se cierra solo al vincularse uno o al pasar el plazo.
+/// Sin servicio (instalación nueva o en pausa) lo prende, y el vínculo se
+/// abre al arrancar: ya no hay interruptor global que prender antes.
 pub fn open_pairing() {
-    with_service(|service| service.open_pairing(PAIR_OPEN));
+    if with_service(|service| service.open_pairing(PAIR_OPEN)).is_none() {
+        set_enabled(true);
+    }
 }
 
 pub fn close_pairing() {
@@ -1723,26 +1871,71 @@ pub fn cancel_pair() {
     abort_pairing_locked(&mut state);
 }
 
-/// Usar (o dejar de usar) este mouse y teclado en `id`. Para usarlo hay que
-/// saber de qué lado está.
+/// El id de este equipo, si el servicio está arriba (es el que llevan los
+/// documentos `layout3` y el que muestra Ajustes para vincular).
+pub fn this_id() -> Option<String> {
+    with_service(|service| service.id().to_string())
+}
+
+/// El documento `layout3` vigente, si el servicio está arriba: el orden
+/// libre de las pantallas, derivado de los lados viejos si nunca se guardó.
+pub fn layout3() -> Option<Layout3> {
+    with_service(|service| service.layout3())
+}
+
+/// Guarda el documento `layout3` y se lo pasa al servicio, que sube su
+/// revisión y lo manda a los demás equipos que comparten.
+pub fn set_layout3(doc: Layout3) {
+    edit_prefs(|prefs| prefs.layout3 = doc.clone());
+    with_service(|service| service.set_layout3(doc));
+}
+
+/// Deja a `peer` en el documento (a la derecha del propio si faltaba),
+/// guardándolo si hubo que agregarlo. Sin servicio no hay documento que
+/// tocar: el lugar se resuelve al arrancar.
+fn ensure_in_layout(peer: &str) {
+    let (Some(this), Some(current)) = (this_id(), layout3()) else { return };
+    let doc = doc_with_peer(&current, &this, peer);
+    if doc != current {
+        set_layout3(doc);
+    }
+}
+
+/// Usar (o dejar de usar) este mouse y teclado en `id`. Varios equipos a la
+/// vez: prender uno no apaga a los otros. El documento siempre tiene una
+/// posición para el otro (si faltaba, entra a la derecha del propio), así
+/// que ya no hace falta elegir el lado antes.
 pub fn set_sharing(id: &str, on: bool) {
     let Ok(peer) = id.parse::<EndpointId>() else { return };
-    let side = with_service(|service| service.placement(&peer).map(|p| p.side)).flatten().or_else(|| load_prefs().side(id));
-    let share = match (on, side) {
-        (true, Some(side)) => Some(Share { peer, side }),
-        (true, None) => {
-            set_notice(Some(Notice::Info(t("pill.kvm.pickSideFirst").to_string())));
-            return;
-        }
-        (false, _) => None,
-    };
-    match with_service(|service| service.share(share)) {
+    if on {
+        ensure_in_layout(id);
+    }
+    match with_service(|service| service.set_share(peer, on)) {
         Some(Ok(())) => {
             set_notice(None);
-            edit_prefs(|prefs| prefs.share = on.then(|| id.to_string()));
+            edit_prefs(|prefs| {
+                if on {
+                    if !prefs.shares.iter().any(|s| s == id) {
+                        prefs.shares.push(id.to_string());
+                    }
+                } else {
+                    prefs.shares.retain(|s| s != id);
+                }
+            });
         }
         Some(Err(_)) => set_notice(Some(Notice::Permission)),
-        None => {}
+        // Sin servicio: queda guardado y se aplica al arrancar.
+        None => {
+            edit_prefs(|prefs| {
+                if on {
+                    if !prefs.shares.iter().any(|s| s == id) {
+                        prefs.shares.push(id.to_string());
+                    }
+                } else {
+                    prefs.shares.retain(|s| s != id);
+                }
+            });
+        }
     }
 }
 
@@ -1780,9 +1973,8 @@ pub fn forget(id: &str) {
     }
     edit_prefs(|prefs| {
         prefs.sides.remove(id);
-        if prefs.share.as_deref() == Some(id) {
-            prefs.share = None;
-        }
+        prefs.shares.retain(|s| s != id);
+        prefs.layout3.devices.retain(|d| d.id != id);
     });
 }
 
@@ -1955,13 +2147,74 @@ mod tests {
         let old = r#"{"enabled":true,"share":"a","sides":{"a":"left","b":"bottom"},"clipboard":false}"#;
         let prefs: Prefs = serde_json::from_str(old).unwrap();
         assert_eq!(prefs.enabled, Some(true));
-        assert_eq!(prefs.share.as_deref(), Some("a"));
+        assert_eq!(prefs.shares, ["a"]);
         assert!(!prefs.clipboard);
         assert_eq!(prefs.sides["a"], Placement { side: Side::Left, rev: 0 });
         assert_eq!(prefs.sides["b"], Placement { side: Side::Bottom, rev: 0 });
         // Mezclado (uno ya guardado con la versión nueva) también.
         let mixed: Prefs = serde_json::from_str(r#"{"sides":{"a":"left","b":{"side":"top","rev":9}}}"#).unwrap();
         assert_eq!(mixed.sides["b"], Placement { side: Side::Top, rev: 9 });
+    }
+
+    /// La migración `share` (uno solo) → `shares` (varios): el viejo queda
+    /// como lista de uno, el nuevo manda si viene y sin ninguno va vacío.
+    /// Al guardar ya no sale la clave vieja.
+    #[test]
+    fn share_viejo_migra_a_shares_y_el_nuevo_manda() {
+        let old: Prefs = serde_json::from_str(r#"{"share":"a"}"#).unwrap();
+        assert_eq!(old.shares, ["a"]);
+        let none: Prefs = serde_json::from_str(r#"{"share":null}"#).unwrap();
+        assert!(none.shares.is_empty());
+        let new: Prefs = serde_json::from_str(r#"{"shares":["a","b"]}"#).unwrap();
+        assert_eq!(new.shares, ["a", "b"]);
+        let both: Prefs = serde_json::from_str(r#"{"share":"a","shares":["b"]}"#).unwrap();
+        assert_eq!(both.shares, ["b"]);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(json.contains(r#""shares":["a"]"#), "{json}");
+        assert!(!json.contains(r#""share":""#), "{json}");
+    }
+
+    /// `layout3` en `share.json`: el viejo sin la clave se lee vacío y el
+    /// nuevo viaja con sus rectángulos.
+    #[test]
+    fn layout3_viaja_en_share_json_y_el_viejo_no_lo_trae() {
+        let old: Prefs = serde_json::from_str(r#"{"enabled":true,"clipboard":false}"#).unwrap();
+        assert_eq!(old.layout3, Layout3::default());
+        let mut prefs = Prefs::default();
+        prefs.layout3 = Layout3 {
+            rev: 7,
+            devices: vec![
+                DeviceRect { id: "yo".into(), x: 0., y: 0., w: 1920., h: 1080., rot: 0 },
+                DeviceRect { id: "otro".into(), x: 1920., y: -100., w: 1280., h: 800., rot: 90 },
+            ],
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""layout3":{"rev":7,"devices":"#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.layout3, prefs.layout3);
+    }
+
+    /// El lugar por defecto de un equipo que falta en el documento: pegado
+    /// a la derecha del propio y centrado (mismo tamaño: alineado).
+    #[test]
+    fn el_equipo_que_falta_entra_a_la_derecha_del_propio() {
+        let doc = Layout3 {
+            rev: 0,
+            devices: vec![DeviceRect { id: "yo".into(), x: 100., y: 50., w: 800., h: 600., rot: 0 }],
+        };
+        let next = doc_with_peer(&doc, "yo", "otro");
+        let peer = next.devices.iter().find(|d| d.id == "otro").expect("quedó el otro");
+        assert_eq!((peer.x, peer.y, peer.w, peer.h), (900., 50., 800., 600.));
+        // Si ya está, el documento no se toca.
+        assert_eq!(doc_with_peer(&next, "yo", "otro"), next);
+        // Y del lado que se pida (el que reclama un equipo viejo).
+        let left = doc_with_peer_side(&doc, "yo", "otro", Side::Left);
+        let peer = left.devices.iter().find(|d| d.id == "otro").unwrap();
+        assert_eq!((peer.x, peer.y), (-700., 50.));
+        // Sin el propio: se parte de un rectángulo nominal y el otro va igual.
+        let bare = doc_with_peer(&Layout3::default(), "yo", "otro");
+        assert_eq!(bare.devices.len(), 2);
+        assert_eq!(to_side(&bare, "yo", "otro"), Some(Side::Right));
     }
 
     /// El `share.json` de antes no trae `screen`: se lee con el mapa vacío

@@ -28,6 +28,7 @@ mod color;
 mod computers;
 mod computers_notch;
 mod computers_settings;
+mod layout_canvas;
 mod cross_overlay;
 mod key_hud;
 mod capture;

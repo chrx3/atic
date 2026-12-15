@@ -3,7 +3,8 @@
 //! con su lado, el mouse compartido y los permisos de pantalla y portapapeles.
 //! El servicio vive en `computers.rs`; aquí se mira su estado cada segundo.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -101,6 +102,9 @@ pub struct ComputersPane {
     /// Alturas naturales de cada acordeón, medidas al dibujarlo (de ahí sale
     /// el alto que anima `motion::expand`), una por índice de fila.
     acc_heights: [Rc<Cell<Pixels>>; 8],
+    /// El estado del lienzo de pantallas (`layout_canvas.rs`): un solo
+    /// acordeón abierto a la vez, así que un solo estado alcanza.
+    canvas_state: Rc<RefCell<crate::layout_canvas::CanvasState>>,
 }
 
 pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
@@ -135,12 +139,15 @@ pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
             forget_armed: None,
             show_add: true,
             acc_heights: std::array::from_fn(|_| Rc::default()),
+            canvas_state: Rc::new(RefCell::new(crate::layout_canvas::CanvasState::default())),
         }
     })
 }
 
 impl ComputersPane {
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// Vuelve a leer el estado al tiro (lo usa el lienzo de pantallas al
+    /// guardar un orden nuevo, sin esperar al sondeo del segundo).
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.status = computers::status();
         cx.notify();
     }
@@ -219,6 +226,8 @@ impl ComputersPane {
     /// segundo tramo (el contenido entra 300 ms después de que el contenedor
     /// empezó a crecer); «Olvidar» a medias de otro equipo se desarma.
     fn toggle_peer(&mut self, id: &str, cx: &mut Context<Self>) {
+        // El lienzo del acordeón que se cierra no sigue arrastrando ni asentándose.
+        self.canvas_state.borrow_mut().reset();
         if self.open_peer.as_deref() == Some(id) {
             self.open_peer = None;
         } else {
@@ -372,10 +381,28 @@ impl ComputersPane {
             .child(div().flex_none().child(code_area))
     }
 
-    /// La zona del orden de pantallas de un equipo. Por ahora es el selector
-    /// de lado actual (la cruz de siempre); acá irá el lienzo arrastrable de
-    /// pantallas, que reemplaza esta función entera sin tocar el acordeón.
+    /// La zona del orden de pantallas de un equipo: el lienzo arrastrable
+    /// (`layout_canvas.rs`) cuando el documento `layout3` ubica a este
+    /// equipo y al propio; si no (equipo viejo sin documento), el selector
+    /// de lado de siempre, que al elegir actualiza el documento. La fila
+    /// de reclamo de abajo se queda en los dos casos.
     fn layout_editor(&self, index: usize, peer: &PeerRow, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let doc = computers::layout3();
+        let this_id = if self.status.id.is_empty() {
+            computers::this_id().unwrap_or_default()
+        } else {
+            self.status.id.clone()
+        };
+        let on_canvas = doc.as_ref().is_some_and(|d| {
+            !this_id.is_empty()
+                && d.devices.iter().any(|x| x.id == this_id)
+                && d.devices.iter().any(|x| x.id == peer.id)
+        });
+        let hint: SharedString = if on_canvas {
+            t("pill.devices.canvas.hint").into()
+        } else {
+            tf("pill.kvm.whereHint", &[("name", &peer.name)]).into()
+        };
         let mut zone = div()
             .flex()
             .flex_col()
@@ -388,9 +415,24 @@ impl ComputersPane {
                     .px(px(16.))
                     .pt(px(14.))
                     .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.kvm.where")))
-                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(tf("pill.kvm.whereHint", &[("name", &peer.name)]))),
-            )
-            .child(side_picker(index, peer, window, cx));
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(hint)),
+            );
+        if on_canvas {
+            let names: BTreeMap<String, String> =
+                self.status.peers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+            zone = zone.child(crate::layout_canvas::canvas(
+                index,
+                &peer.id,
+                doc.unwrap(),
+                &this_id,
+                &names,
+                self.canvas_state.clone(),
+                window,
+                cx,
+            ));
+        } else {
+            zone = zone.child(side_picker(index, peer, window, cx));
+        }
         // El otro dice otra cosa y no se pone de acuerdo solo (versión anterior).
         if let Some(side) = peer.claim {
             let claim_id = peer.id.clone();
@@ -422,7 +464,7 @@ impl ComputersPane {
                 t("pill.devices.settings.forgetThis"),
                 scheme.error,
                 cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                    pane.forget_armed = Some(forget_id);
+                    pane.forget_armed = Some(forget_id.clone());
                     cx.notify();
                 }),
                 window,
@@ -568,9 +610,19 @@ impl ComputersPane {
                     ));
                 }
                 let sharing = peer.sharing;
-                let share_hint: SharedString = match (sharing, peer.side) {
-                    (true, Some(side)) => tf("pill.devices.settings.shareToPeer", &[("side", &side_edge(side))]).into(),
-                    _ => t("pill.kvm.shareHint").into(),
+                // El texto dice por dónde se pasa según el documento: el
+                // lado derivado (`peer.side`) solo si las pantallas se
+                // tocan y solapan; si no, el borde iluminado del lienzo.
+                let share_hint: SharedString = if sharing {
+                    let touching = computers::layout3()
+                        .as_ref()
+                        .is_some_and(|d| crate::layout_canvas::touches(d, &self.status.id, &peer.id));
+                    match (touching, peer.side) {
+                        (true, Some(side)) => tf("pill.devices.settings.shareToPeer", &[("side", &side_edge(side))]).into(),
+                        _ => t("pill.devices.canvas.shareEdge").into(),
+                    }
+                } else {
+                    t("pill.kvm.shareHint").into()
                 };
                 let share_id = peer.id.clone();
                 // El portapapeles es uno solo para todos los equipos: la fila

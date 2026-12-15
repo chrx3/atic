@@ -962,11 +962,13 @@ pub fn leave_alpha_ms(elapsed_ms: f32, fade_ms: f32) -> f32 {
 }
 
 /// La opacidad de entrada del marco de control (fundido de [`CROSS_FADE_MS`]).
+#[cfg(test)]
 pub fn enter_alpha(elapsed_ms: f32) -> f32 {
     enter_alpha_ms(elapsed_ms, CROSS_FADE_MS)
 }
 
 /// La opacidad de salida del marco de control.
+#[cfg(test)]
 pub fn leave_alpha(elapsed_ms: f32) -> f32 {
     leave_alpha_ms(elapsed_ms, CROSS_FADE_MS)
 }

@@ -4111,7 +4111,8 @@ impl Pill {
                         MouseButton::Left,
                         cx.listener(move |pill, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            computers::set_enabled(!on);
+                            // Apagar es «Pausar» (primero trae el cursor si anda en otro equipo).
+                            if on { computers::set_paused(true) } else { computers::set_enabled(true) }
                             pill.tool_peek.read_kvm();
                             cx.notify();
                         }),
@@ -5927,7 +5928,8 @@ impl Pill {
         let on = k.enabled;
         let power = cx.listener(move |pill, _: &MouseDownEvent, _, cx| {
             cx.stop_propagation();
-            computers::set_enabled(!on);
+            // Apagar es «Pausar» (primero trae el cursor si anda en otro equipo).
+            if on { computers::set_paused(true) } else { computers::set_enabled(true) }
             pill.tool_peek.read_kvm();
             cx.notify();
         });
