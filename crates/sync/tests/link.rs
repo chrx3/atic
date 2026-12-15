@@ -1529,8 +1529,6 @@ async fn el_audio_llega_en_orden_sincronizado_y_uno_nuevo_reemplaza_al_anterior(
     assert_eq!(link.hello, AudioHello::default());
     for i in 0..100u64 {
         assert!(first.send(i * 20_000, vec![i as u8; 3]));
-    }
-    for i in 0..100u64 {
         let packet = tokio::time::timeout(Duration::from_secs(10), link.packets.recv()).await.unwrap().unwrap();
         assert_eq!((packet.seq, packet.pts_us, packet.data.as_slice()), (i as u32, i * 20_000, &vec![i as u8; 3][..]), "paquete {i}");
     }

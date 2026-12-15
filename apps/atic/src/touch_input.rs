@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 pub const ESPERA_SEGUNDO_DEDO: Duration = Duration::from_millis(70);
 /// Movimiento (en el cuadro 0..1) que ya cuenta como arrastre y baja al tiro.
 pub const UMBRAL_MOVIMIENTO: f32 = 0.01;
-/// La rueda va en unidades de [`crate::platform::control::input`] (`Scroll`): el
-/// centro se mueve en el cuadro 0..1, así que se escala para no perder el resto.
+/// Unidades de rueda (píxeles de `InputEvent::Scroll`) por cada cuadro entero que
+/// recorre el centro. Salen enteras; lo que falta para una queda en `centro_previo`.
 const ESCALA_RUEDA: f32 = 1000.0;
 /// Dígitos que valen (el protocolo no acepta 10 ni más, ver `InputEvent::Touch`).
 const MAX_DEDOS: u32 = 10;
@@ -43,7 +43,8 @@ pub enum AccionToque {
     MoverA { x: f32, y: f32 },
     BajarIzquierdo,
     SubirIzquierdo,
-    /// Rueda según el movimiento del centro de los dedos (`dx`, `dy` en el cuadro).
+    /// Rueda en el sentido del panel táctil del celular: los dedos que suben bajan
+    /// por la página (`dy` positivo), como si arrastraran el contenido.
     Rueda { dx: f32, dy: f32 },
 }
 
@@ -61,6 +62,8 @@ struct Contacto {
     id: u32,
     x: f32,
     y: f32,
+    /// Dónde se apoyó: ahí parte el arrastre, aunque la bajada se mande después.
+    origen: (f32, f32),
     pressure: f32,
     desde: Instant,
     /// La bajada del mouse ya se mandó.
@@ -70,6 +73,21 @@ struct Contacto {
     /// Fue parte de un gesto de dos dedos: al quedar solo no vuelve a ser mouse,
     /// para no soltar un clic a mitad del gesto.
     fue_doble: bool,
+}
+
+impl Contacto {
+    /// La bajada atrasada: aprieta donde se apoyó el dedo y sigue hasta donde va
+    /// ahora, para que el arrastre tome lo que había bajo el dedo.
+    fn bajar(&mut self) -> Vec<AccionToque> {
+        self.pendiente = false;
+        self.bajado = true;
+        let (x, y) = self.origen;
+        let mut acciones = vec![AccionToque::MoverA { x, y }, AccionToque::BajarIzquierdo];
+        if (self.x, self.y) != self.origen {
+            acciones.push(AccionToque::MoverA { x: self.x, y: self.y });
+        }
+        acciones
+    }
 }
 
 /// La cuenta de los dedos y de qué se mandó ya. Ver el módulo.
@@ -86,14 +104,23 @@ impl MaquinaToque {
 
     /// Un evento de un dedo. `x`, `y` de 0 a 1 sobre el cuadro compartido (un
     /// margen chico por el redondeo vale y se recorta; NaN o fuera de ahí se ignora,
-    /// igual que un id que no bajó, uno repetido o uno de más).
+    /// igual que un id que no bajó, uno repetido o uno de más). Levantar o cancelar
+    /// vale siempre, con la última posición buena: si no, el dedo quedaría pegado.
     pub fn evento(&mut self, id: u32, fase: FaseToque, x: f32, y: f32, pressure: f32, ahora: Instant) -> Vec<AccionToque> {
-        if id >= MAX_DEDOS || !pressure.is_finite() {
+        if id >= MAX_DEDOS {
             return Vec::new();
         }
-        let Some((x, y)) = en_el_cuadro(x, y) else {
-            return Vec::new();
+        let ultima = self.contactos.iter().find(|c| c.id == id).map(|c| (c.x, c.y));
+        let (x, y) = match (en_el_cuadro(x, y), fase, ultima) {
+            (Some(xy), ..) => xy,
+            (None, FaseToque::Up | FaseToque::Cancel, Some(xy)) => xy,
+            _ => return Vec::new(),
         };
+        let termina = matches!(fase, FaseToque::Up | FaseToque::Cancel);
+        if !pressure.is_finite() && !termina {
+            return Vec::new();
+        }
+        let pressure = if pressure.is_finite() { pressure } else { 0.0 };
         let pressure = pressure.clamp(0.0, 1.0);
         match fase {
             FaseToque::Down => self.bajada(id, x, y, pressure, ahora),
@@ -109,12 +136,7 @@ impl MaquinaToque {
         if self.contactos.len() == 1 {
             let contacto = &mut self.contactos[0];
             if contacto.pendiente && ahora.duration_since(contacto.desde) >= ESPERA_SEGUNDO_DEDO {
-                contacto.pendiente = false;
-                contacto.bajado = true;
-                return vec![
-                    AccionToque::MoverA { x: contacto.x, y: contacto.y },
-                    AccionToque::BajarIzquierdo,
-                ];
+                return contacto.bajar();
             }
         }
         Vec::new()
@@ -151,6 +173,7 @@ impl MaquinaToque {
             id,
             x,
             y,
+            origen: (x, y),
             pressure,
             desde: ahora,
             bajado: false,
@@ -171,6 +194,11 @@ impl MaquinaToque {
             contacto.fue_doble = true;
         }
         self.centro_previo = self.centro();
+        // El puntero va al centro una sola vez, para que la rueda caiga ahí; si
+        // siguiera a los dedos, se movería debajo de lo que se desplaza.
+        if let Some((x, y)) = self.centro_previo {
+            acciones.push(AccionToque::MoverA { x, y });
+        }
         acciones
     }
 
@@ -178,32 +206,31 @@ impl MaquinaToque {
         let Some(i) = self.contactos.iter().position(|c| c.id == id) else {
             return Vec::new();
         };
-        let (antes_x, antes_y) = (self.contactos[i].x, self.contactos[i].y);
         let contacto = &mut self.contactos[i];
         contacto.x = x;
         contacto.y = y;
         contacto.pressure = pressure;
         if self.contactos.len() >= 2 {
-            // Dos dedos: la rueda sigue al centro; el puntero va con él para que la
-            // rueda caiga donde están los dedos.
+            // Dos dedos: la rueda sigue al centro, en el mismo sentido que el panel
+            // táctil del celular (lo anterior menos lo de ahora).
             let centro = self.centro().unwrap_or((x, y));
             let previo = self.centro_previo.get_or_insert(centro);
-            let delta = (centro.0 - previo.0, centro.1 - previo.1);
-            *previo = centro;
-            let mut acciones = vec![AccionToque::MoverA { x: centro.0, y: centro.1 }];
-            if delta != (0.0, 0.0) {
-                acciones.push(AccionToque::Rueda { dx: delta.0 * ESCALA_RUEDA, dy: delta.1 * ESCALA_RUEDA });
+            let dx = ((previo.0 - centro.0) * ESCALA_RUEDA).trunc();
+            let dy = ((previo.1 - centro.1) * ESCALA_RUEDA).trunc();
+            if (dx, dy) == (0.0, 0.0) {
+                return Vec::new();
             }
-            return acciones;
+            previo.0 -= dx / ESCALA_RUEDA;
+            previo.1 -= dy / ESCALA_RUEDA;
+            return vec![AccionToque::Rueda { dx, dy }];
         }
         let contacto = &mut self.contactos[i];
         if contacto.pendiente {
-            let se_movio = (x - antes_x).abs().max((y - antes_y).abs()) > UMBRAL_MOVIMIENTO;
+            let (ox, oy) = contacto.origen;
+            let se_movio = (x - ox).abs().max((y - oy).abs()) > UMBRAL_MOVIMIENTO;
             let vencio = ahora.duration_since(contacto.desde) >= ESPERA_SEGUNDO_DEDO;
             if se_movio || vencio {
-                contacto.pendiente = false;
-                contacto.bajado = true;
-                return vec![AccionToque::MoverA { x, y }, AccionToque::BajarIzquierdo];
+                return contacto.bajar();
             }
             Vec::new()
         } else if contacto.bajado {
@@ -226,7 +253,9 @@ impl MaquinaToque {
         let contacto = self.contactos.remove(i);
         self.centro_previo = None;
         if contacto.pendiente {
-            // Toque completo y rápido: nunca bajó, así que baja y sube ahora.
+            // Toque completo y rápido: nunca bajó, así que baja y sube ahora, donde
+            // se apoyó (un temblor al levantar no mueve el clic).
+            let (x, y) = contacto.origen;
             vec![
                 AccionToque::MoverA { x, y },
                 AccionToque::BajarIzquierdo,
@@ -328,7 +357,7 @@ mod tests {
         // Pasado el umbral baja y arrastra.
         assert_eq!(
             m.evento(0, Move, 0.53, 0.5, 0.8, t0 + Duration::from_millis(20)),
-            vec![MoverA { x: 0.53, y: 0.5 }, BajarIzquierdo]
+            vec![MoverA { x: 0.5, y: 0.5 }, BajarIzquierdo, MoverA { x: 0.53, y: 0.5 }]
         );
         assert_eq!(
             m.evento(0, Move, 0.6, 0.55, 0.8, t0 + Duration::from_millis(30)),
@@ -365,14 +394,12 @@ mod tests {
         m.evento(0, Down, 0.4, 0.5, 1.0, t0);
         m.tick(t0 + ESPERA_SEGUNDO_DEDO);
         // Llega el segundo: el botón baja (ya iba abajo) y no vuelve.
-        assert_eq!(m.evento(1, Down, 0.6, 0.5, 1.0, t0 + Duration::from_millis(80)), vec![SubirIzquierdo]);
-        // Mover un dedo mueve el centro (0.5 -> 0.55 en x): rueda según eso.
-        let acciones = m.evento(1, Move, 0.7, 0.5, 1.0, t0 + Duration::from_millis(90));
-        assert_eq!(acciones.len(), 2);
-        assert_eq!(acciones[0], MoverA { x: 0.55, y: 0.5 });
-        assert!(matches!(acciones[1], Rueda { dx, dy: 0.0 } if (dx - 50.0).abs() < 0.001), "{:?}", acciones[1]);
+        assert_eq!(m.evento(1, Down, 0.6, 0.5, 1.0, t0 + Duration::from_millis(80)), vec![SubirIzquierdo, MoverA { x: 0.5, y: 0.5 }]);
+        // Subir un dedo sube el centro (0.5 -> 0.45): baja por la página, sin mover el puntero.
+        let acciones = m.evento(1, Move, 0.6, 0.4, 1.0, t0 + Duration::from_millis(90));
+        assert!(matches!(acciones[..], [Rueda { dx, dy }] if dx.abs() <= 1.0 && (dy - 50.0).abs() <= 1.0), "{acciones:?}");
         // Al levantar uno, el otro no arrastra ni hace clic al final.
-        assert!(m.evento(1, Up, 0.7, 0.5, 0.0, t0 + Duration::from_millis(100)).is_empty());
+        assert!(m.evento(1, Up, 0.6, 0.4, 0.0, t0 + Duration::from_millis(100)).is_empty());
         assert!(m.evento(0, Move, 0.45, 0.5, 1.0, t0 + Duration::from_millis(110)).is_empty());
         assert!(m.evento(0, Up, 0.45, 0.5, 0.0, t0 + Duration::from_millis(120)).is_empty());
     }
@@ -383,7 +410,7 @@ mod tests {
         let t0 = en(0);
         assert!(m.evento(0, Down, 0.5, 0.5, 1.0, t0).is_empty());
         // El segundo llega dentro del plazo: nunca bajó el botón.
-        assert!(m.evento(1, Down, 0.6, 0.5, 1.0, t0 + Duration::from_millis(20)).is_empty());
+        assert_eq!(m.evento(1, Down, 0.7, 0.5, 1.0, t0 + Duration::from_millis(20)), vec![MoverA { x: 0.6, y: 0.5 }]);
         assert!(m.tick(t0 + Duration::from_secs(1)).is_empty());
         assert!(m.evento(0, Up, 0.5, 0.5, 0.0, t0 + Duration::from_millis(1020)).is_empty());
         assert!(m.evento(1, Up, 0.6, 0.5, 0.0, t0 + Duration::from_millis(1030)).is_empty());
@@ -429,7 +456,7 @@ mod tests {
         // El Down repetido del mismo id es un movimiento: una sola bajada.
         m.evento(2, Down, 0.5, 0.5, 1.0, t0);
         let repetido = m.evento(2, Down, 0.56, 0.5, 1.0, t0 + Duration::from_millis(10));
-        assert_eq!(repetido, vec![MoverA { x: 0.56, y: 0.5 }, BajarIzquierdo]);
+        assert_eq!(repetido, vec![MoverA { x: 0.5, y: 0.5 }, BajarIzquierdo, MoverA { x: 0.56, y: 0.5 }]);
         let otra_vez = m.evento(2, Down, 0.57, 0.5, 1.0, t0 + Duration::from_millis(15));
         assert_eq!(otra_vez, vec![MoverA { x: 0.57, y: 0.5 }]);
         // Levantar otro id no toca a este.
@@ -453,5 +480,50 @@ mod tests {
         // Un Move inválido no mueve ni baja.
         assert!(m.evento(0, Move, f32::NAN, 0.5, 1.0, t0 + Duration::from_secs(1)).is_empty());
         assert_eq!(m.contactos()[0].x, 0.0);
+    }
+
+    #[test]
+    fn el_desplazamiento_lento_no_pierde_el_resto() {
+        let mut m = MaquinaToque::new();
+        let t0 = en(0);
+        m.evento(0, Down, 0.4, 0.5, 1.0, t0);
+        m.evento(1, Down, 0.6, 0.5, 1.0, t0);
+        let mut total = 0.0;
+        for i in 1..=100 {
+            for accion in m.evento(1, Move, 0.6, 0.5 - i as f32 * 0.001, 1.0, t0) {
+                if let Rueda { dy, .. } = accion {
+                    total += dy;
+                }
+            }
+        }
+        // El centro subió 0.05: 50 unidades, aunque cada paso fue de media unidad.
+        assert!((total - 50.0).abs() <= 1.0, "{total}");
+    }
+
+    #[test]
+    fn el_temblor_acumulado_cuenta_desde_el_origen() {
+        let mut m = MaquinaToque::new();
+        let t0 = en(0);
+        m.evento(0, Down, 0.5, 0.5, 1.0, t0);
+        assert!(m.evento(0, Move, 0.506, 0.5, 1.0, t0 + Duration::from_millis(5)).is_empty());
+        assert_eq!(
+            m.evento(0, Move, 0.512, 0.5, 1.0, t0 + Duration::from_millis(10)),
+            vec![MoverA { x: 0.5, y: 0.5 }, BajarIzquierdo, MoverA { x: 0.512, y: 0.5 }]
+        );
+    }
+
+    #[test]
+    fn levantar_fuera_del_cuadro_suelta_igual() {
+        let mut m = MaquinaToque::new();
+        let t0 = en(0);
+        m.evento(0, Down, 0.9, 0.5, 1.0, t0);
+        m.tick(t0 + ESPERA_SEGUNDO_DEDO);
+        assert_eq!(
+            m.evento(0, Up, 1.4, f32::NAN, f32::NAN, t0 + Duration::from_millis(90)),
+            vec![MoverA { x: 0.9, y: 0.5 }, SubirIzquierdo]
+        );
+        assert!(m.contactos().is_empty());
+        // Sin haber bajado, un «Up» fuera del cuadro sigue sin valer nada.
+        assert!(m.evento(0, Up, 1.4, 0.5, 0.0, t0).is_empty());
     }
 }

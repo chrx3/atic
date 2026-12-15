@@ -382,7 +382,7 @@ impl Desktop {
         // cámara recibe `Stop` y el audio se cierra. La pantalla sigue su curso.
         if camera_off {
             let cuts: Vec<_> = self.shared.cameras.lock_or_recover().drain().map(|(_, (_, tx))| tx).collect();
-            for tx in cuts {
+            for tx in cuts.into_iter().filter_map(|tx| tx.upgrade()) {
                 let _ = tx.send(crate::video::VideoControl::Stop);
             }
         }
@@ -844,7 +844,8 @@ impl Desktop {
         self.shared.cursors.lock_or_recover().remove(&id);
         self.shared.offered.lock_or_recover().retain(|(d, _), _| *d != id);
         // Revocar corta también la cámara y el audio en curso de ese equipo.
-        if let Some((_, tx)) = self.shared.cameras.lock_or_recover().remove(&device_id.to_string()) {
+        let camera = self.shared.cameras.lock_or_recover().remove(&device_id.to_string());
+        if let Some(tx) = camera.and_then(|(_, tx)| tx.upgrade()) {
             let _ = tx.send(crate::video::VideoControl::Stop);
         }
         if let Some((_, conn)) = self.shared.audios.lock_or_recover().remove(&id) {

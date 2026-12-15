@@ -648,7 +648,9 @@ impl Phone {
                 crate::video::VideoSource::Screen => feature::SCREEN,
                 crate::video::VideoSource::Camera => feature::CAMERA,
             };
-            if !features.iter().any(|f| f == wanted) {
+            // Y la cámara, además, el interruptor de este celular.
+            let offered = wanted != feature::CAMERA || self.camera_enabled();
+            if !offered || !features.iter().any(|f| f == wanted) {
                 return None;
             }
             conn.remote_id()
@@ -687,7 +689,7 @@ impl Phone {
             let session = sessions.get(desktop)?;
             let live = session.live.lock_or_recover();
             let (conn, features) = live.as_ref()?;
-            if !features.iter().any(|f| f == feature::MIC) {
+            if !self.mic_enabled() || !features.iter().any(|f| f == feature::MIC) {
                 return None;
             }
             conn.remote_id()

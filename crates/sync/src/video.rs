@@ -700,7 +700,37 @@ pub type ScreenHandler = dyn Fn(ScreenRequest) -> std::result::Result<ScreenSour
 
 /// Las cámaras en curso del PC, para cortarlas ([`DesktopVideo::camera_cut`]),
 /// por `device_id`: el último token gana (una conexión nueva reemplaza a la anterior).
-pub(crate) type CameraCutMap = Arc<std::sync::Mutex<std::collections::HashMap<String, (u64, mpsc::UnboundedSender<VideoControl>)>>>;
+/// El canal va débil: si fuera una copia más, soltar el [`VideoLink`] ya no cerraría la
+/// conexión y la cámara seguiría prendida.
+pub(crate) type CameraCutMap = Arc<std::sync::Mutex<std::collections::HashMap<String, (u64, mpsc::WeakUnboundedSender<VideoControl>)>>>;
+
+/// Saca la cámara de [`CameraCutMap`] al terminar su conexión, por donde termine, si
+/// no la reemplazó otra.
+struct CameraEntry {
+    map: CameraCutMap,
+    device_id: String,
+    token: u64,
+}
+
+impl CameraEntry {
+    /// Anota la cámara nueva y corta la anterior del mismo equipo.
+    fn enter(map: CameraCutMap, device_id: String, token: u64, control: &mpsc::UnboundedSender<VideoControl>) -> Self {
+        let old = map.lock().unwrap_or_else(|e| e.into_inner()).insert(device_id.clone(), (token, control.downgrade()));
+        if let Some(tx) = old.and_then(|(_, tx)| tx.upgrade()) {
+            let _ = tx.send(VideoControl::Stop);
+        }
+        Self { map, device_id, token }
+    }
+}
+
+impl Drop for CameraEntry {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.device_id).is_some_and(|(t, _)| *t == self.token) {
+            map.remove(&self.device_id);
+        }
+    }
+}
 
 /// Lo que puede hacer el PC con una conexión de video: quién muestra el video que llega
 /// y quién comparte su pantalla, si el equipo y las funciones lo permiten (lo sabe
@@ -754,17 +784,15 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     };
     let (frames_tx, frames) = mpsc::channel(QUEUE);
     let (control, mut control_rx) = mpsc::unbounded_channel();
-    if es_camara {
-        video
-            .camera_cut
-            .lock()
-            .map(|mut m| m.insert(device_id.clone(), (video.camera_token, control.clone())))
-            .ok();
-    }
+    let _entry = es_camara.then(|| CameraEntry::enter(video.camera_cut, device_id.clone(), video.camera_token, &control));
     if let Err(reason) = handler(VideoLink { device_id: device_id.clone(), hello: hello.clone(), frames, control: control.clone() }) {
         write_frame(&mut send, &refuse(reason)).await?;
         send.finish()?;
         return Ok(());
+    }
+    if es_camara {
+        // Desde aquí solo la tiene quien la muestra: al soltarla se corta la cámara.
+        drop(control);
     }
     write_frame(&mut send, &VideoReply::ok()).await?;
     // Para empezar a mostrar hace falta un keyframe.
@@ -806,13 +834,6 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
                 let Some(control) = control else { return Ok(()) };
                 write_frame(&mut send, &control).await?;
                 if control == VideoControl::Stop {
-                    if es_camara {
-                        if let Ok(mut m) = video.camera_cut.lock() {
-                            if m.get(&device_id).is_some_and(|(t, _)| *t == video.camera_token) {
-                                m.remove(&device_id);
-                            }
-                        }
-                    }
                     send.finish().ok();
                     return Ok(());
                 }

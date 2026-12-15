@@ -47,8 +47,12 @@ const HEAD: usize = 12;
 /// Tope de un mensaje JSON del audio (saludo y control).
 const MAX_AUDIO_MESSAGE: u32 = 16 * 1024;
 /// Paquetes en espera de quien manda: con la cola llena se descarta el más viejo.
-/// En la práctica el envío parte al tiro; el tope solo frena una ráfaga.
-const QUEUE: usize = 100;
+/// El envío parte al tiro, así que solo se llena mientras se conecta: 200 ms, para no
+/// partir con audio viejo.
+const QUEUE: usize = 10;
+/// Tope de los datagramas que esperan salir por la red (el de QUIC, 1 MB, serían
+/// minutos de voz atrasada). Lleno, se descarta el más viejo.
+const DATAGRAMS: usize = 4 * 1024;
 /// Paquetes en espera de quien recibe: con la cola llena se descarta el que llega.
 const INTAKE: usize = 256;
 /// Cuánto se espera el saludo de quien abre la conexión.
@@ -180,7 +184,7 @@ impl AudioSender {
         }
     }
 
-    /// Encuentra el paquete `payload` (Opus) de `pts_us` en la cola. `pts_us` usa
+    /// Encola el paquete `payload` (Opus) de `pts_us` en la cola. `pts_us` usa
     /// el mismo reloj monotónico del celular que los cuadros de video, para
     /// sincronizarlos. `false` si el paquete pasa el tope o la sesión terminó.
     /// Si la cola está llena, se descarta el paquete más viejo: nunca se acumula atraso.
@@ -226,7 +230,8 @@ pub(crate) fn start_sender(
 }
 
 async fn run_sender(endpoint: Endpoint, addr: EndpointAddr, inner: Arc<AudioInner>, on_control: Arc<AudioControlHandler>) -> Result<()> {
-    let options = ConnectOptions::new();
+    let transport = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(DATAGRAMS).build();
+    let options = ConnectOptions::new().with_transport_config(transport);
     let connecting = endpoint.connect_with_opts(addr, AUDIO_ALPN, options).await.map_err(|e| anyhow::anyhow!("No se pudo llegar al PC: {e:#}"))?;
     let conn = connecting.await.map_err(|e| anyhow::anyhow!("No se pudo llegar al PC: {e:#}"))?;
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -458,10 +463,9 @@ mod tests {
         );
         let mut link = tokio::time::timeout(Duration::from_secs(10), link_rx.recv()).await.unwrap().unwrap();
         assert_eq!(link.hello, AudioHello::default());
+        // De a uno, como el micrófono: una ráfaga más grande que la cola bota lo viejo.
         for i in 0..100u64 {
             assert!(sender.send(i * 20_000, vec![i as u8; 4]));
-        }
-        for i in 0..100u64 {
             let packet = tokio::time::timeout(Duration::from_secs(10), link.packets.recv()).await.unwrap().unwrap();
             assert_eq!((packet.seq, packet.pts_us), (i as u32, i * 20_000), "paquete {i}");
         }

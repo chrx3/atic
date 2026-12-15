@@ -79,11 +79,10 @@ fn toque(id: u32, phase: TouchPhase, x: f32, y: f32, pressure: f32) {
         TouchPhase::Up => FaseToque::Up,
         TouchPhase::Cancel => FaseToque::Cancel,
     };
-    let acciones = TOQUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .evento(id, fase, x, y, pressure, Instant::now());
-    ejecutar(acciones);
+    // Con la máquina tomada hasta terminar: si el vencimiento o el corte se cruzaran
+    // entremedio, una subida podría salir antes que su bajada y dejar el botón pegado.
+    let mut maquina = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    ejecutar(maquina.evento(id, fase, x, y, pressure, Instant::now()));
 }
 
 /// Las acciones de la máquina, en orden: primero el puntero (`HELD` ya sabe si va
@@ -108,7 +107,8 @@ pub fn cursor_position() -> Option<(f64, f64)> {
 /// Suelta el toque emulado y, si el botón izquierdo quedó abajo por cualquier
 /// entrada del celular, también ese.
 pub fn soltar_todo() {
-    ejecutar(TOQUE.lock().unwrap_or_else(|e| e.into_inner()).soltar_todo());
+    let mut maquina = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    ejecutar(maquina.soltar_todo());
     if HELD.load(Ordering::Relaxed) & 1 != 0 {
         mouse_button(MouseButton::Left, false);
     }
@@ -116,7 +116,8 @@ pub fn soltar_todo() {
 
 /// Vence el plazo del primer dedo (ver `TOQUE`): lo llama quien comparte.
 pub fn tick_toque() {
-    ejecutar(TOQUE.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now()));
+    let mut maquina = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    ejecutar(maquina.tick(Instant::now()));
 }
 
 const Q: u16 = 0x0C;
