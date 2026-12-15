@@ -296,10 +296,19 @@ impl CanvasState {
     }
 }
 
-/// Guarda la posición pegada de `id` en el documento vigente y refresca
-/// la sección (el lado que se deriva cambia al tiro).
+/// Guarda la posición pegada de `id` y refresca la sección (el lado que
+/// se deriva cambia al tiro). Si es un celular, su posición va a su campo
+/// aparte (`set_phone_rect`), jamás al documento compartido: el documento
+/// que se guarda acá sale del servicio, que nunca trae celulares.
 fn commit(pane: &mut ComputersPane, cx: &mut Context<ComputersPane>, id: &str, pos: (f64, f64)) {
-    if let Some(mut doc) = computers::layout3() {
+    let (doc_now, _this, phones) = computers::canvas_doc();
+    if phones.iter().any(|(phone_id, _, _)| phone_id.as_str() == id) {
+        if let Some(mut rect) = doc_now.devices.iter().find(|d| d.id == id).cloned() {
+            rect.x = pos.0;
+            rect.y = pos.1;
+            computers::set_phone_rect(id, rect);
+        }
+    } else if let Some(mut doc) = computers::layout3() {
         if let Some(rect) = doc.devices.iter_mut().find(|d| d.id == id) {
             rect.x = pos.0;
             rect.y = pos.1;
@@ -307,6 +316,12 @@ fn commit(pane: &mut ComputersPane, cx: &mut Context<ComputersPane>, id: &str, p
         }
     }
     pane.refresh(cx);
+}
+
+/// El documento del lienzo con los celulares puestos (copia local: el
+/// compartido no los trae nunca).
+fn display_base() -> Layout3 {
+    computers::canvas_doc().0
 }
 
 /// El rótulo del rectángulo propio según la plataforma.
@@ -333,6 +348,7 @@ pub fn canvas(
     doc: Layout3,
     this_id: &str,
     names: &BTreeMap<String, String>,
+    phones: &[(String, String, bool)],
     state: Rc<RefCell<CanvasState>>,
     window: &mut Window,
     cx: &mut Context<ComputersPane>,
@@ -340,9 +356,14 @@ pub fn canvas(
     let scheme = *gpui_m3::Theme::of(cx);
     let reduced = crate::anim::reduced_motion() || gpui_m3::MotionSettings::get(cx).reduced;
     let (mut display, animating) = state.borrow_mut().display_doc(&doc, reduced);
-    // Solo este equipo y los vinculados: un equipo olvidado (o uno que solo
-    // conoce otro de la cadena) puede seguir en el documento compartido.
-    display.devices.retain(|d| d.id == this_id || names.contains_key(&d.id));
+    let phone_ids: std::collections::HashSet<&str> = phones.iter().map(|(id, _, _)| id.as_str()).collect();
+    let phone_connected: BTreeMap<&str, bool> = phones.iter().map(|(id, _, on)| (id.as_str(), *on)).collect();
+    // Solo este equipo y los vinculados (y los celulares): un equipo
+    // olvidado (o uno que solo conoce otro de la cadena) puede seguir en
+    // el documento compartido.
+    display
+        .devices
+        .retain(|d| d.id == this_id || names.contains_key(&d.id) || phone_ids.contains(d.id.as_str()));
     // Mientras se arrastra, la escala queda congelada: si se recalculara con
     // el rectángulo que se aleja, el lienzo se achicaría bajo el puntero y
     // cada movimiento lo alejaría más.
@@ -394,6 +415,21 @@ pub fn canvas(
         } else {
             text.type_style(type_scale::LABEL_MEDIUM)
         };
+        // El celular lleva su ícono; sin conexión va tenue (sigue en el
+        // lienzo, con su posición guardada, pero no se puede cruzar a él).
+        let is_phone = phone_ids.contains(rect.id.as_str());
+        let phone_off = is_phone && !phone_connected.get(rect.id.as_str()).copied().unwrap_or(false);
+        let label_row = if is_phone {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .child(gpui::svg().path("icons/smartphone.svg").size(px(12.)).flex_none().text_color(fg))
+                .child(text.child(label))
+        } else {
+            div().flex().min_w_0().child(text.child(label))
+        };
         let mut el = div()
             .absolute()
             .left(px(sx))
@@ -409,7 +445,10 @@ pub fn canvas(
             .items_center()
             .justify_center()
             .px(px(6.))
-            .child(text.child(label));
+            .child(label_row);
+        if phone_off {
+            el = el.opacity(0.55);
+        }
         if !own {
             el = if dragging { el.cursor_grabbing() } else { el.cursor_grab() };
         }
@@ -501,7 +540,7 @@ pub fn canvas(
     let down_this = this_id.to_string();
     let on_down = cx.listener(move |_pane: &mut ComputersPane, event: &MouseDownEvent, _, cx| {
         let empty = Layout3::default();
-        let doc_now = computers::layout3();
+        let doc_now = Some(display_base());
         let started = down_state.borrow_mut().begin_drag(doc_now.as_ref().unwrap_or(&empty), &down_this, event.position);
         if started {
             cx.stop_propagation();
@@ -511,7 +550,7 @@ pub fn canvas(
     let move_state = state.clone();
     let on_move = cx.listener(move |_pane: &mut ComputersPane, event: &MouseMoveEvent, _, cx| {
         let empty = Layout3::default();
-        let doc_now = computers::layout3();
+        let doc_now = Some(display_base());
         if move_state.borrow_mut().drag_to(doc_now.as_ref().unwrap_or(&empty), event.position) {
             cx.notify();
         }
@@ -544,7 +583,7 @@ pub fn canvas(
             _ => return,
         };
         cx.stop_propagation();
-        let Some(doc_now) = computers::layout3() else { return };
+        let doc_now = display_base();
         if let Some((id, pos)) = key_state.borrow_mut().nudge(&doc_now, &key_chosen, &key_this, dx, dy) {
             commit(pane, cx, &id, pos);
         }
@@ -587,7 +626,17 @@ pub fn canvas(
                 .text_color(scheme.on_surface_variant)
                 .child(t("pill.devices.canvas.keyboardHint")),
         );
-    if !chosen_touching {
+    // Un celular solo sirve pegado a ESTE equipo: pegado a otro equipo no
+    // hay cruce desde aquí, y el aviso lo dice corto.
+    let phone_not_touching = phone_ids.contains(chosen) && !touches(&display, this_id, chosen);
+    if phone_not_touching {
+        column = column.child(
+            div()
+                .type_emphasized(type_scale::BODY_MEDIUM)
+                .text_color(scheme.on_surface_variant)
+                .child(t("pill.devices.canvas.phoneNotTouching")),
+        );
+    } else if !chosen_touching {
         column = column.child(
             div()
                 .type_emphasized(type_scale::BODY_MEDIUM)

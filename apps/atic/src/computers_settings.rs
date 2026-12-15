@@ -418,14 +418,22 @@ impl ComputersPane {
                     .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(hint)),
             );
         if on_canvas {
-            let names: BTreeMap<String, String> =
+            let mut names: BTreeMap<String, String> =
                 self.status.peers.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+            // Los celulares (con la opción prendida) salen en el mismo
+            // lienzo: su documento es una copia local, el compartido no
+            // los trae.
+            let (merged, _, phones) = computers::canvas_doc();
+            for (id, name, _) in &phones {
+                names.entry(id.clone()).or_insert_with(|| name.clone());
+            }
             zone = zone.child(crate::layout_canvas::canvas(
                 index,
                 &peer.id,
-                doc.unwrap(),
+                merged,
                 &this_id,
                 &names,
+                &phones,
                 self.canvas_state.clone(),
                 window,
                 cx,
@@ -450,6 +458,43 @@ impl ComputersPane {
             ));
         }
         zone.into_any_element()
+    }
+
+    /// El lienzo cuando no hay ningún computador vinculado pero sí un
+    /// celular con «Pasar el mouse al celular» prendido: el mismo lienzo
+    /// de siempre, con este equipo y el celular. `None` si no hay celular
+    /// que mostrar.
+    fn phones_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (doc, this_id, phones) = computers::canvas_doc();
+        let first = phones.first()?;
+        let mut names: BTreeMap<String, String> = phones.iter().map(|(id, name, _)| (id.clone(), name.clone())).collect();
+        names.insert(this_id.clone(), String::new());
+        let zone = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.devices.canvas.phonesTitle")))
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(t("pill.devices.canvas.phonesHint"))),
+            )
+            .child(crate::layout_canvas::canvas(
+                8,
+                &first.0,
+                doc,
+                &this_id,
+                &names,
+                &phones,
+                self.canvas_state.clone(),
+                window,
+                cx,
+            ));
+        Some(card().child(zone).into_any_element())
     }
 
     /// «Olvidar este equipo» al fondo del detalle, en rojo y en dos pasos:
@@ -1137,6 +1182,14 @@ impl Render for ComputersPane {
         // sigue sobre 4,5:1 en claro (y en oscuro también), sin bajarlo a gris.
         let mut rest = div().flex().flex_col().opacity(if paused { 0.8 } else { 1. });
         rest = rest.child(div().pt(px(16.)).child(self.this_card(&status, cx)));
+
+        // Sin ningún computador vinculado, el lienzo del celular se ve acá
+        // (con equipos, el celular sale en el lienzo del detalle de cada uno).
+        if status.peers.is_empty() {
+            if let Some(phones) = self.phones_editor(window, cx) {
+                rest = rest.child(div().pt(px(16.)).child(phones));
+            }
+        }
 
         if !status.peers.is_empty() {
             rest = rest.child(heading(t("pill.kvm.pairedList")));
