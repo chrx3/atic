@@ -548,6 +548,10 @@ pub enum InputEvent {
     Combo { mods: Vec<KeyModifier>, key: ComboKey },
     /// Poner el puntero de 0 a 1 sobre el cuadro de la pantalla compartida.
     PointerTo { x: f32, y: f32 },
+    /// Un dedo sobre la pantalla compartida del PC: `x`, `y` de 0 a 1 sobre el cuadro mostrado
+    /// (el espacio de la imagen, ya con la rotación aplicada: el celular no necesita saber cómo está girado el PC).
+    /// Solo a quien anuncia [`feature::TOUCH`]. `id`: el dedo (0..10). `pressure`: 0..1 (1 si no se sabe).
+    Touch { id: u32, phase: TouchPhase, x: f32, y: f32, pressure: f32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +561,17 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+}
+
+/// En qué va un dedo de un [`InputEvent::Touch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
 }
 
 /// Teclas sueltas y atajos que cambian según el sistema: cada PC los traduce.
@@ -629,9 +644,18 @@ impl InputEvent {
         match self {
             Self::Text { text } => !text.is_empty() && text.len() <= MAX_INPUT_TEXT,
             Self::Combo { mods, key } => !mods.is_empty() && mods.len() <= MAX_COMBO_MODS && key.valid(),
+            Self::Touch { id, x, y, pressure, .. } => {
+                *id < 10 && en_el_cuadro(*x) && en_el_cuadro(*y) && (0.0..=1.0).contains(pressure)
+            }
             _ => true,
         }
     }
+}
+
+/// Un valor de 0 a 1 sobre el cuadro compartido, con un margen chico por el
+/// redondeo al tocar el borde. NaN e infinito no caen en el rango.
+fn en_el_cuadro(v: f32) -> bool {
+    (-0.001..=1.001).contains(&v)
 }
 
 /// Cuántos modificadores trae un [`InputEvent::Combo`], como mucho: con los cinco
@@ -685,6 +709,16 @@ pub mod feature {
     pub const SCREEN_OUT: &str = "screen_out";
     /// Controlar la pantalla que comparte el celular.
     pub const SCREEN_CONTROL: &str = "screen_control";
+    /// Tocar la pantalla del PC con dedos de verdad ([`super::InputEvent::Touch`]):
+    /// lo anuncia el PC que sabe recibirlos y el celular que sabe mandarlos, y solo
+    /// va si los dos lo tienen. Pide además [`REMOTE`] (y [`SCREEN_OUT`] para mirar),
+    /// como [`KEY_COMBOS`].
+    pub const TOUCH: &str = "touch";
+    /// El celular dibuja el puntero del PC por su cuenta ([`super::ToPhone::Cursor`]):
+    /// lo anuncia solo el celular que sabe dibujarlo. Con él, el PC captura su
+    /// pantalla sin el puntero y lo manda aparte; sin él, el puntero va quemado en
+    /// los cuadros como siempre.
+    pub const SCREEN_CURSOR: &str = "screen_cursor";
     /// El PC le pide al celular que comparta su pantalla, y de paso que abra la app de
     /// una notificación ([`super::ToPhone::ShareScreen`]). El celular decide: Android
     /// pide su confirmación para grabar la pantalla en cada sesión.
@@ -719,7 +753,7 @@ pub mod feature {
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -1040,6 +1074,9 @@ pub enum ToDesktop {
 pub enum ToPhone {
     /// Entrada sobre la pantalla del celular.
     Input { event: InputEvent },
+    /// Dónde está el puntero del PC sobre el cuadro que se le muestra al celular (0..1; fuera del cuadro: visible = false).
+    /// A ~60 Hz como mucho, solo a quien anunció [`feature::SCREEN_CURSOR`] y mientras mira la pantalla.
+    Cursor { x: f32, y: f32, visible: bool },
     #[serde(rename_all = "camelCase")]
     Welcome {
         desktop_name: String,
@@ -1395,6 +1432,57 @@ mod tests {
         assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl], key: ComboKey::Char { ch: "ab".into() } }.valid());
         assert!(!InputEvent::Combo { mods: vec![KeyModifier::Ctrl], key: ComboKey::Char { ch: "\n".into() } }.valid());
         assert!(InputEvent::Combo { mods: vec![KeyModifier::Primary], key: ComboKey::Named { key: PcKey::Enter } }.valid());
+    }
+
+    #[tokio::test]
+    async fn el_toque_y_el_puntero_van_y_vuelven() {
+        // El JSON que ve Kotlin: el dedo, su fase y su presión.
+        let touch = InputEvent::Touch { id: 2, phase: TouchPhase::Move, x: 0.5, y: 0.25, pressure: 0.75 };
+        let json = serde_json::to_string(&touch).unwrap();
+        assert_eq!(json, r#"{"kind":"touch","id":2,"phase":"move","x":0.5,"y":0.25,"pressure":0.75}"#);
+        for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up, TouchPhase::Cancel] {
+            let event = InputEvent::Touch { id: 2, phase, x: 0.5, y: 0.25, pressure: 0.75 };
+            assert!(event.valid(), "{event:?}");
+            let msg = ToDesktop::Input { event };
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        for msg in [
+            ToPhone::Cursor { x: 0.5, y: 0.25, visible: true },
+            ToPhone::Cursor { x: 0.0, y: 1.0, visible: false },
+        ] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        let cursor: ToPhone = serde_json::from_str(r#"{"type":"cursor","x":0.5,"y":0.25,"visible":true}"#).unwrap();
+        assert_eq!(cursor, ToPhone::Cursor { x: 0.5, y: 0.25, visible: true });
+        assert!(feature::all().iter().any(|f| f == feature::TOUCH));
+        assert!(feature::all().iter().any(|f| f == feature::SCREEN_CURSOR));
+        // Una variante que este lado no conoce se rechaza al leer, como siempre:
+        // por eso cada mensaje nuevo sale solo a quien anunció su función.
+        assert!(serde_json::from_str::<ToPhone>(r#"{"type":"cursorX","x":0.5,"y":0.25,"visible":true}"#).is_err());
+        assert!(serde_json::from_str::<ToDesktop>(r#"{"type":"input","event":{"kind":"touchX","id":0,"phase":"down","x":0.5,"y":0.5,"pressure":1}}"#).is_err());
+    }
+
+    #[test]
+    fn el_toque_vale_solo_en_el_cuadro() {
+        let toque = |id, x, y, pressure| InputEvent::Touch { id, phase: TouchPhase::Down, x, y, pressure };
+        // Los bordes y el dedo más alto que vale; el margen chico también.
+        assert!(toque(0, 0.0, 0.0, 0.0).valid());
+        assert!(toque(9, 1.0, 1.0, 1.0).valid());
+        assert!(toque(0, -0.001, 1.001, 0.5).valid());
+        // Fuera del margen, sin número, con el dedo de más o presión fuera de rango.
+        assert!(!toque(0, -0.002, 0.5, 0.5).valid());
+        assert!(!toque(0, 0.5, 1.002, 0.5).valid());
+        assert!(!toque(0, f32::NAN, 0.5, 0.5).valid());
+        assert!(!toque(0, 0.5, f32::INFINITY, 0.5).valid());
+        assert!(!toque(0, 0.5, 0.5, f32::NAN).valid());
+        assert!(!toque(0, 0.5, 0.5, f32::NEG_INFINITY).valid());
+        assert!(!toque(10, 0.5, 0.5, 0.5).valid());
+        assert!(!toque(0, 0.5, 0.5, -0.1).valid());
+        assert!(!toque(0, 0.5, 0.5, 1.1).valid());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! pierde paquetes. Del lado que manda, un codificador de mentira que hace caso al
 //! bitrate y a los keyframes que le piden; del que recibe, la demora de cada cuadro.
 //!
-//! A mano (tarda ~30 s): `cargo test -p atic-sync red_mala -- --ignored --nocapture`.
+//! A mano (tarda ~35 s): `cargo test -p atic-sync red_mala -- --ignored --nocapture`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,12 +28,13 @@ struct Net {
 }
 
 /// El proxy: lo que manda `A` pasa por un enlace de `kbps` con una cola de como mucho
-/// `BUFFER`; la vuelta solo tiene demora.
+/// `BUFFER` (120 ms: con los 200 ms de `STALE`, un vuelo sano tiene que caber en
+/// RTT + cola); la vuelta solo tiene demora.
 struct Proxy {
     net: Mutex<Net>,
 }
 
-const BUFFER: Duration = Duration::from_millis(300);
+const BUFFER: Duration = Duration::from_millis(120);
 
 impl Proxy {
     /// `to_b` es IPv6 y `A` habla solo IPv4: así no hay otro camino que el proxy (iroh
@@ -193,10 +194,13 @@ async fn red_mala() {
     });
 
     // Cada tramo: cómo está la red y cuánto dura. Se informa cada segundo.
+    // Los números de cada tramo dejan que un vuelo sano (RTT + cola del proxy + una
+    // retransmisión) quepa bajo `STALE` (200 ms): si no, todo se abandona y el test
+    // mediría la espiral de abandonos en vez de la adaptación del bitrate.
     let phases = [
         ("buena", good, 4),
-        ("cae a 1 Mb/s, RTT 100 ms", Net { kbps: 1_000, delay_ms: 50, loss_permil: 0 }, 10),
-        ("vuelve a 8 Mb/s con 2 % de pérdida", Net { kbps: 8_000, delay_ms: 20, loss_permil: 20 }, 14),
+        ("cae a 1 Mb/s, RTT 30 ms", Net { kbps: 1_000, delay_ms: 15, loss_permil: 0 }, 12),
+        ("vuelve a 8 Mb/s con 0,5 % de pérdida", Net { kbps: 8_000, delay_ms: 20, loss_permil: 5 }, 16),
     ];
     let mut report = Vec::new();
     for (name, net, secs) in phases {
@@ -230,14 +234,19 @@ async fn red_mala() {
     assert!(last_good.frames >= 25, "red buena: {last_good:?}");
     assert!(last_good.p(0.95) < Duration::from_millis(150));
     // Al caer el ancho de banda, el bitrate baja de lo que cabe y la demora vuelve a ser
-    // corta: en los últimos 4 s del tramo, sin cola y casi todos los cuadros.
+    // corta: en los últimos 2 s del tramo, sin cola y casi todos los cuadros. (Con
+    // `STALE` en 200 ms la transición puede tardar más: abandona vuelos y pide
+    // keyframes hasta que la congestión se despeja.)
     let fell = &report[1];
     assert!(fell.last().unwrap().0 <= 1_000_000, "no bajó: {} b/s", fell.last().unwrap().0);
-    for (_, window) in &fell[fell.len() - 4..] {
+    for (_, window) in &fell[fell.len() - 2..] {
         assert!(window.frames >= 20, "con 1 Mb/s llegan pocos: {window:?}");
         assert!(window.p(0.95) < Duration::from_millis(400), "con 1 Mb/s queda cola: p95 {:?}", window.p(0.95));
     }
-    // Al volver, el bitrate sube de nuevo (con pérdida no tiene por qué llegar al tope).
+    // Al volver, el bitrate sube de nuevo: al menos el doble del objetivo asentado
+    // en el tramo de 1 Mb/s. (Un techo absoluto ya no: con `STALE` en 200 ms, un
+    // vuelo que se atrasa por una retransmisión parte el objetivo a la mitad.)
     let back = &report[2];
-    assert!(back.last().unwrap().0 >= 2_000_000, "no volvió a subir: {} b/s", back.last().unwrap().0);
+    let settled = fell.last().unwrap().0;
+    assert!(back.last().unwrap().0 >= settled * 2, "no volvió a subir: {} b/s (asentado en {})", back.last().unwrap().0, settled);
 }

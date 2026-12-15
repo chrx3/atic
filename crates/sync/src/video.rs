@@ -64,7 +64,7 @@ const HEAD_2: usize = 9;
 /// v2: cuadros en camino como mucho; con más, quien manda espera (y su cola se llena).
 const MAX_IN_FLIGHT: usize = 12;
 /// v2: un cuadro común que lleva esto sin confirmarse ya no sirve: se abandona.
-const STALE: Duration = Duration::from_millis(500);
+const STALE: Duration = Duration::from_millis(200);
 /// v2: el bitrate más bajo al que se baja.
 const MIN_BITRATE: u32 = 300_000;
 /// v2: el bitrate de partida si el camino va por relay.
@@ -635,6 +635,11 @@ pub struct ScreenRequest {
     pub max_width: u32,
     /// La pantalla que pide (`ScreenInfo::index`); `None`, la principal.
     pub monitor: Option<u32>,
+    /// Si los cuadros llevan el puntero quemado: `false` si quien mira anunció
+    /// [`crate::feature::SCREEN_CURSOR`] (el puntero va aparte por el canal de
+    /// mensajes y el celular lo dibuja, más fluido y sin esperar el cuadro), `true`
+    /// si no, como siempre.
+    pub draw_cursor: bool,
 }
 
 /// Lo que entrega quien comparte la pantalla del PC: los cuadros (H.264 Annex-B, con
@@ -659,6 +664,9 @@ pub type ScreenHandler = dyn Fn(ScreenRequest) -> std::result::Result<ScreenSour
 pub(crate) struct DesktopVideo {
     pub show: std::result::Result<Arc<VideoHandler>, String>,
     pub share: std::result::Result<Arc<ScreenHandler>, String>,
+    /// Como [`ScreenRequest::draw_cursor`]: `false` si quien mira anunció
+    /// [`crate::feature::SCREEN_CURSOR`] (el puntero va aparte).
+    pub draw_cursor: bool,
 }
 
 /// Atiende una conexión `atic/video/1` en el PC.
@@ -675,7 +683,7 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     }
     let wire = Wire::of(&conn);
     if hello.direction == VideoDirection::Receive {
-        return share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor }, video.share).await;
+        return share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor, draw_cursor: video.draw_cursor }, video.share).await;
     }
     let decided = video.show;
     let handler = match decided {
@@ -822,7 +830,8 @@ pub async fn serve_screen(conn: Connection, share: std::result::Result<Arc<Scree
         return Ok(());
     }
     let wire = Wire::of(&conn);
-    share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor }, share).await
+    // Otro computador no dibuja un puntero aparte: lo lleva quemado en los cuadros.
+    share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor, draw_cursor: true }, share).await
 }
 
 /// Pide la pantalla de otro computador (`remote`) por `endpoint`, como lo hace el
@@ -1260,6 +1269,8 @@ mod tests {
         assert_eq!((monitors.len(), monitor), (2, 1));
         let req = request.recv().await.unwrap();
         assert_eq!((req.max_width, req.monitor), (1280, Some(1)));
+        // Entre computadores el puntero va quemado en los cuadros.
+        assert!(req.draw_cursor);
 
         let format = VideoFrame { flags: flags::FORMAT, pts_us: 0, data: serde_json::to_vec(&VideoFormat { width: 2560, height: 1440, rotation: 0 }).unwrap() };
         let key = VideoFrame { flags: flags::KEY | flags::CONFIG, pts_us: 1, data: vec![0, 0, 0, 1, 0x67] };
