@@ -815,9 +815,14 @@ pub(crate) fn decode_loop(
         }
     };
     #[cfg(target_os = "macos")]
-    let (mut hardware, mut failures) = (hardware.then(|| atic_capture::stream::HardwareDecoder::new()), 0);
-    #[cfg(target_os = "macos")]
     let mut decoder = if hardware { None } else { software() };
+    #[cfg(target_os = "macos")]
+    let (mut hardware, mut failures) = (hardware.then(atic_capture::stream::HardwareDecoder::new), 0);
+    // Sin ningún decodificador no hay nada que mostrar (el error ya salió por `wake`).
+    #[cfg(target_os = "macos")]
+    if hardware.is_none() && decoder.is_none() {
+        return;
+    }
     #[cfg(not(target_os = "macos"))]
     let Some(mut decoder) = software() else { return };
     // El último cuadro con SPS/PPS, por si hay que cambiar de decodificador a mitad.

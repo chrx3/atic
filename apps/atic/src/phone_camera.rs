@@ -18,7 +18,8 @@
 //! y un `CameraStateInfo` de ejemplo, como si llegara del celular.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use atic_sync::audio::{AudioControl, AudioLink};
@@ -40,13 +41,24 @@ const CONTROLS_H: f32 = 48.;
 const TAB_RED: u32 = 0xe8826a;
 
 /// Los videos que llegaron y todavía no tienen ventana.
-static INCOMING: Mutex<Vec<VideoLink>> = Mutex::new(Vec::new());
+static INCOMING: Mutex<Vec<Incoming>> = Mutex::new(Vec::new());
+
+/// Una cámara recién llegada, con el número de su sesión.
+pub struct Incoming {
+    session: u64,
+    link: VideoLink,
+}
+
+/// El número de la próxima sesión de cámara: el cierre de una ventana vieja no
+/// puede apagar la cámara nueva del mismo celular.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// Lo que se está recibiendo de cada celular, para el tab de la pill, para
 /// silenciar el micrófono desde la ventana y para soltarlo al apagar.
 struct Live {
     name: String,
-    camera: bool,
+    /// La sesión de cámara vigente, si llega alguna.
+    camera: Option<u64>,
     mic: bool,
     mic_muted: bool,
     state: Option<CameraStateInfo>,
@@ -54,13 +66,13 @@ struct Live {
     mic_handle: Option<Arc<atic_audio::RemoteMic>>,
 }
 
-static LIVE: Mutex<HashMap<String, Live>> = Mutex::new(HashMap::new());
+static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Mutex::default);
 
 fn with_live<R>(device: &str, name: Option<String>, f: impl FnOnce(&mut Live) -> R) -> R {
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = live.entry(device.to_string()).or_insert_with(move || Live {
         name: name.unwrap_or_else(|| shown_name_of(device)),
-        camera: false,
+        camera: None,
         mic: false,
         mic_muted: false,
         state: None,
@@ -77,29 +89,41 @@ fn shown_name_of(device: &str) -> String {
 
 /// Quita la entrada si ya no llega nada de ese celular.
 fn prune(device: &str, live: &mut HashMap<String, Live>) {
-    if live.get(device).is_some_and(|e| !e.camera && !e.mic && e.mic_handle.is_none()) {
+    if live.get(device).is_some_and(|e| e.camera.is_none() && !e.mic && e.mic_handle.is_none()) {
         live.remove(device);
     }
 }
 
-fn mark_camera(device: &str, on: bool) {
-    with_live(device, None, |e| e.camera = on);
+/// Terminó esa sesión de cámara. `false` si ya no era la vigente: otra la
+/// reemplazó y lo de ahora no es suyo.
+fn end_camera(device: &str, session: u64) -> bool {
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = live.get_mut(device) else { return false };
+    if entry.camera != Some(session) {
+        return false;
+    }
+    entry.camera = None;
     prune(device, &mut live);
+    true
 }
 
 /// Quien recibe la cámara en el canal (`Desktop::on_camera`): lo deja para la pill.
 pub fn accept(link: VideoLink) -> Result<(), String> {
-    mark_camera(&link.device_id, true);
-    // Una sesión nueva no hereda el estado de la anterior (p. ej. un
-    // «detenido» viejo cerraría la ventana recién abierta).
-    with_live(&link.device_id, None, |e| e.state = None);
-    INCOMING.lock().unwrap_or_else(|e| e.into_inner()).push(link);
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    with_live(&link.device_id, None, |e| {
+        e.camera = Some(session);
+        // Una sesión nueva no hereda el final de la anterior. Uno de «prendiendo»
+        // o «en vivo» sí vale: viaja por otro canal y puede llegar antes que el video.
+        if e.state.as_ref().is_some_and(|s| matches!(s.status, CameraStatus::Denied | CameraStatus::Stopped)) {
+            e.state = None;
+        }
+    });
+    INCOMING.lock().unwrap_or_else(|e| e.into_inner()).push(Incoming { session, link });
     Ok(())
 }
 
 /// Lo que llegó desde el último cuadro (la pill abre una ventana por cada uno).
-pub fn take_incoming() -> Vec<VideoLink> {
+pub fn take_incoming() -> Vec<Incoming> {
     std::mem::take(&mut *INCOMING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -124,7 +148,7 @@ fn state_for(device: &str) -> Option<CameraStateInfo> {
 /// Los celulares de los que se está recibiendo cámara y/o micrófono ahora.
 pub fn live_devices() -> Vec<String> {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ids: Vec<String> = live.iter().filter(|(_, e)| e.camera || e.mic).map(|(id, _)| id.clone()).collect();
+    let mut ids: Vec<String> = live.iter().filter(|(_, e)| e.camera.is_some() || e.mic).map(|(id, _)| id.clone()).collect();
     ids.sort();
     ids
 }
@@ -142,11 +166,11 @@ fn short_name(name: &str) -> String {
 /// micrófono después. Lo consume `computers::tab_status` en su lugar.
 pub fn tab_status() -> Option<(String, u32)> {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries: Vec<&Live> = live.values().filter(|e| e.camera || e.mic).collect();
+    let mut entries: Vec<&Live> = live.values().filter(|e| e.camera.is_some() || e.mic).collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let entry = entries.first()?;
     let name = short_name(&entry.name);
-    if entry.camera {
+    if entry.camera.is_some() {
         Some((tf("pill.phoneCamera.tabCamera", &[("name", &name)]), TAB_RED))
     } else {
         Some((tf("pill.phoneCamera.tabMic", &[("name", &name)]), TAB_RED))
@@ -291,7 +315,7 @@ pub fn test_link() -> Option<VideoLink> {
         monitor: None,
     };
     let link = VideoLink { device_id: "prueba".into(), hello, frames, control };
-    with_live("prueba", Some("Celular de prueba".into()), |e| e.camera = true);
+    with_live("prueba", Some("Celular de prueba".into()), |_| ());
     Some(link)
 }
 
@@ -318,7 +342,10 @@ fn example_state() -> CameraStateInfo {
 }
 
 /// Abre la ventana de una cámara que llegó.
-pub fn open_window(link: VideoLink, cx: &mut App) -> anyhow::Result<WindowHandle<PhoneCamera>> {
+pub fn open_window(incoming: Incoming, cx: &mut App) -> anyhow::Result<WindowHandle<PhoneCamera>> {
+    let Incoming { session, link } = incoming;
+    // Una cámara por celular: la ventana de la sesión anterior (quizá ya cortada) sobra.
+    close_camera_windows_for(&link.device_id, cx);
     let (w, h) = if link.hello.rotation % 180 == 90 {
         (link.hello.height, link.hello.width)
     } else {
@@ -338,7 +365,7 @@ pub fn open_window(link: VideoLink, cx: &mut App) -> anyhow::Result<WindowHandle
     };
     let handle = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
-        cx.new(|cx| PhoneCamera::new(link, cx))
+        cx.new(|cx| PhoneCamera::new(session, link, cx))
     })?;
     let _ = handle.update(cx, |_, window, _| crate::win::bring_to_front(window));
     Ok(handle)
@@ -447,6 +474,7 @@ fn flip_rgba(buffer: &mut image::RgbaImage, width: u32) {
 
 /// La ventana de la cámara del celular.
 pub struct PhoneCamera {
+    session: u64,
     device_id: String,
     name: String,
     control: tokio::sync::mpsc::UnboundedSender<VideoControl>,
@@ -473,7 +501,7 @@ pub struct PhoneCamera {
 }
 
 impl PhoneCamera {
-    fn new(link: VideoLink, cx: &mut Context<Self>) -> Self {
+    fn new(session: u64, link: VideoLink, cx: &mut Context<Self>) -> Self {
         let VideoLink { device_id, hello, frames, control } = link;
         let _ = hello;
         let name = with_live(&device_id, None, |e| e.name.clone());
@@ -510,7 +538,7 @@ impl PhoneCamera {
                     break;
                 }
             }
-            mark_camera(&wake_device, false);
+            end_camera(&wake_device, session);
             let _ = this.update(cx, |view, cx| {
                 if view.ended.is_none() {
                     view.ended = Some(t("pill.phoneCamera.ended").into());
@@ -557,6 +585,7 @@ impl PhoneCamera {
         })
         .detach();
         Self {
+            session,
             device_id,
             name,
             control,
@@ -646,24 +675,34 @@ impl PhoneCamera {
 
     /// Detener: corta cámara y micrófono en el celular y cierra la ventana.
     fn stop_and_close(&mut self, window: &mut Window, _: &mut Context<Self>) {
-        self.stopped = true;
-        let _ = self.control.send(VideoControl::Stop);
-        crate::phone::stop_camera(&self.device_id);
+        self.stop();
         window.remove_window();
+    }
+}
+
+impl PhoneCamera {
+    /// Corta esta cámara y, si sigue siendo la vigente del celular, también su
+    /// micrófono. Una ventana vieja solo corta lo suyo.
+    fn stop(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
+        let _ = self.control.send(VideoControl::Stop);
+        let replaced = LIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.device_id)
+            .is_some_and(|e| e.camera.is_some_and(|now| now != self.session));
+        end_camera(&self.device_id, self.session);
+        if !replaced {
+            crate::phone::stop_camera(&self.device_id);
+        }
     }
 }
 
 impl Drop for PhoneCamera {
     fn drop(&mut self) {
-        mark_camera(&self.device_id, false);
-        if !self.stopped {
-            // Cerrar la ventana corta cámara y micrófono: el celular apaga
-            // ambos al dejar de recibir el video y el `stop_camera` de la
-            // pill lo pide también por el canal de mensajes.
-            self.stopped = true;
-            let _ = self.control.send(VideoControl::Stop);
-            crate::phone::stop_camera(&self.device_id);
-        }
+        self.stop();
     }
 }
 
@@ -735,6 +774,8 @@ impl Render for PhoneCamera {
                         // Sobre el video (negro siempre): blanco fijo, legible
                         // en tema claro y oscuro.
                         .text_color(gpui::white())
+                        // Cortada, el último cuadro queda detrás: se oscurece para que se lea.
+                        .bg(gpui::black().opacity(0.6))
                         .child(text),
                 )
             });
@@ -908,6 +949,17 @@ mod tests {
         assert_eq!(controles_visibles(&unknown).zoom, Some((1.0, 4.0, 1.0)));
         unknown.zoom = 99.0;
         assert_eq!(controles_visibles(&unknown).zoom, Some((1.0, 4.0, 4.0)));
+    }
+
+    #[test]
+    fn el_final_de_una_sesion_vieja_no_toca_a_la_nueva() {
+        let device = "sesiones-de-prueba";
+        with_live(device, Some("Celular".into()), |e| e.camera = Some(8));
+        assert!(!end_camera(device, 7), "la 7 ya no es la vigente");
+        assert!(live_devices().contains(&device.to_string()));
+        assert!(end_camera(device, 8));
+        assert!(!live_devices().contains(&device.to_string()));
+        assert!(!end_camera(device, 8), "ya no está");
     }
 
     #[test]

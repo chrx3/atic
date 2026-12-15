@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use atic_core::{AppDirs, Config, MutexExt};
@@ -210,7 +210,7 @@ pub fn request_screen(device: &str, open: Option<&str>) -> bool {
 const CAMERA_WAIT: Duration = Duration::from_secs(30);
 
 /// Pedidos de cámara/micrófono en espera, por celular: cuándo se pidieron.
-static CAMERA_PENDING: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
+static CAMERA_PENDING: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
 /// Si la espera terminó con este estado: el celular ya empezó a transmitir
 /// (`Live`), o no va a transmitir (`Denied`, `Stopped`). Mientras está
