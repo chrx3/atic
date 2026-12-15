@@ -12,6 +12,10 @@ cpal = "0.15"
 hound = "3.5"
 # Pure Rust RNNoise; sin features default (CLI/hound) para no arrastrar clap.
 nnnoiseless = { version = "0.5.2", default-features = false }
+# Decodificador Opus para micrófonos remotos (red). `opusic-sys` compila
+# libopus estático con cmake (el repo ya lo exige por whisper-rs-sys): no pide
+# nada instalado en la máquina del usuario.
+opus = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -26,6 +26,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use thiserror::Error;
 
 mod noise;
+pub mod remote;
 #[cfg(target_os = "macos")]
 mod screencapturekit;
 #[cfg(windows)]
@@ -33,6 +34,7 @@ mod wasapi;
 use noise::MicNoiseProcessor;
 
 pub use noise::NoiseLevel;
+pub use remote::RemoteMic;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -290,6 +292,9 @@ pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, AudioError> {
     }
 
     sort_device_infos(&mut out);
+    // Micrófonos remotos registrados (el celular por red): van después de
+    // los locales, con id `remote:<id>`.
+    out.extend(remote::device_infos());
     Ok(out)
 }
 
@@ -1273,6 +1278,7 @@ fn control_loop(
             &config.mic_device_id,
             config.stt_tap.clone(),
             origin,
+            config.english,
         ) {
             Ok((stream, writer, name)) => {
                 mic_stream = Some(stream);
@@ -1334,7 +1340,10 @@ fn control_loop(
 
     let _ = ready_tx.send(Ok(()));
     let started = Instant::now();
-    let mut mic_checked = mic_stream.is_none();
+    // Un micrófono remoto no se reemplaza por otro si no entrega audio: su
+    // desconexión la avisa el consumidor remoto y la pista sigue con silencio.
+    let mic_is_remote = matches!(mic_stream, Some(MicStream::Remote(_)));
+    let mut mic_checked = mic_stream.is_none() || mic_is_remote;
 
     loop {
         match stop_rx.recv_timeout(Duration::from_millis(100)) {
@@ -1438,6 +1447,15 @@ impl LevelMeter {
     }
 }
 
+/// Pista de micrófono activa: stream local de cpal o consumidor remoto.
+/// El valor no se lee nunca: tenerlo mantiene la captura viva (RAII), igual
+/// que [`SystemStream`].
+#[allow(dead_code)]
+enum MicStream {
+    Cpal(cpal::Stream),
+    Remote(remote::RemoteStreamGuard),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_mic_stream(
     host: &cpal::Host,
@@ -1448,7 +1466,26 @@ fn start_mic_stream(
     mic_device_id: &str,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
     origin: Instant,
-) -> Result<(cpal::Stream, TrackWriter, String), AudioError> {
+    english: bool,
+) -> Result<(MicStream, TrackWriter, String), AudioError> {
+    // Micrófono remoto (`remote:<id>`): sin cpal, lo alimenta el hilo
+    // consumidor desde el buffer de jitter. Si el id no está registrado, el
+    // mismo error que un micrófono local que no está.
+    if let Some(remote_id) = remote::parse_remote_id(mic_device_id) {
+        let (guard, writer, name) = remote::start_remote_mic(
+            path,
+            meter,
+            events,
+            noise_suppression,
+            remote_id,
+            mic_device_id.trim(),
+            stt_tap,
+            origin,
+            english,
+        )?;
+        return Ok((MicStream::Remote(guard), writer, name));
+    }
+    let _ = english;
     let device = resolve_input_device(host, mic_device_id)?;
     let supported = resolve_input_config(&device)?;
     let name = device.name().unwrap_or_default();
@@ -1498,7 +1535,7 @@ fn start_mic_stream(
         origin,
     )?;
     stream.play()?;
-    Ok((stream, writer, name))
+    Ok((MicStream::Cpal(stream), writer, name))
 }
 
 /// Micrófonos a probar cuando el elegido no entrega audio: los demás que
@@ -1506,7 +1543,13 @@ fn start_mic_stream(
 fn fallback_mics(devices: Vec<InputDeviceInfo>, dead_name: &str) -> Vec<InputDeviceInfo> {
     devices
         .into_iter()
-        .filter(|d| d.name != dead_name && !d.is_bluetooth && !d.may_not_open)
+        .filter(|d| {
+            d.name != dead_name
+                && !d.is_bluetooth
+                && !d.may_not_open
+                // Los remotos no son reemplazo silencioso de un local muerto.
+                && remote::parse_remote_id(&d.id).is_none()
+        })
         .collect()
 }
 
@@ -1520,7 +1563,7 @@ fn replace_dead_mic(
     events: &Sender<CaptureEvent>,
     dead_name: &str,
     origin: Instant,
-) -> Option<(cpal::Stream, TrackWriter, String)> {
+) -> Option<(MicStream, TrackWriter, String)> {
     let candidates = fallback_mics(list_input_devices().ok()?, dead_name);
     for candidate in candidates {
         let before = meter.buffers();
@@ -1533,6 +1576,7 @@ fn replace_dead_mic(
             &candidate.id,
             config.stt_tap.clone(),
             origin,
+            config.english,
         );
         let (stream, writer, name) = match opened {
             Ok(opened) => opened,
@@ -1599,9 +1643,30 @@ pub fn monitor_inputs() -> Result<InputMonitor, AudioError> {
             let origin = Instant::now();
             let (events, _) = mpsc::channel::<CaptureEvent>();
             let mut streams = Vec::new();
+            let mut remote_monitors: Vec<(
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+                JoinHandle<()>,
+            )> = Vec::new();
             let mut inputs = Vec::new();
             for info in devices {
                 let meter = LevelMeter::new();
+                // Micrófono remoto: sin abrir nada local; su nivel lo publica
+                // un consumidor liviano que decodifica desde el buffer.
+                if let Some(remote_id) = remote::parse_remote_id(&info.id) {
+                    let remote_id = remote_id.to_string();
+                    let listening = remote::lookup(&remote_id).is_some();
+                    if listening {
+                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let join = remote::spawn_monitor_feeder(
+                            remote_id,
+                            meter.clone(),
+                            std::sync::Arc::clone(&stop),
+                        );
+                        remote_monitors.push((stop, join));
+                    }
+                    inputs.push(MonitoredInput { info, listening, meter });
+                    continue;
+                }
                 let stream = (!info.is_bluetooth && !info.may_not_open)
                     .then(|| {
                         let device = resolve_input_device(&host, &info.id)?;
@@ -1631,6 +1696,10 @@ pub fn monitor_inputs() -> Result<InputMonitor, AudioError> {
             // Hasta que suelten el monitor.
             let _ = stop_rx.recv();
             drop(streams);
+            for (stop, join) in remote_monitors {
+                stop.store(true, Ordering::Relaxed);
+                let _ = join.join();
+            }
         })
         .map_err(AudioError::Io)?;
     let inputs = ready_rx.recv().map_err(|_| AudioError::CaptureThreadGone)?;
