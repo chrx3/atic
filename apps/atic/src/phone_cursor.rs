@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Instant};
+use std::time::{Duration, Instant};
 
 use atic_core::MutexExt;
 use atic_kvm::keys;
@@ -56,6 +56,10 @@ struct Translator {
     keys: HashSet<u16>,
     caps: bool,
 }
+
+/// Lo que es ⌘ o la tecla Windows en el celular: en Mac, ⌘ es la de los
+/// atajos (⌘C copia), que allá es Ctrl (`Primary`); la de Windows es Meta.
+const META: KeyModifier = if cfg!(target_os = "macos") { KeyModifier::Primary } else { KeyModifier::Meta };
 
 impl Translator {
     fn ctrl(&self) -> bool {
@@ -90,7 +94,7 @@ impl Translator {
             mods.push(KeyModifier::Shift);
         }
         if self.meta() {
-            mods.push(KeyModifier::Meta);
+            mods.push(META);
         }
         mods
     }
@@ -105,7 +109,8 @@ impl Translator {
 /// (F1…, Re Pág…) el celular no lo conoce como tecla suelta.
 fn named_key(hid: u16) -> Option<PcKey> {
     Some(match hid {
-        0x28 => PcKey::Enter,
+        // Enter, el de siempre y el del teclado numérico.
+        0x28 | 0x58 => PcKey::Enter,
         0x29 => PcKey::Escape,
         0x2A => PcKey::Backspace,
         0x2B => PcKey::Tab,
@@ -219,10 +224,17 @@ fn translate_key(hid: u16, down: bool, tr: &mut Translator, combos: bool, text: 
             None => Vec::new(),
         };
     }
+    // Se traduce también en las teclas con nombre: así una tecla muerta en
+    // espera se consume aquí y no se le pega a la letra siguiente.
+    let typed = text(hid, tr.shift(), tr.alt(), tr.altgr(), tr.caps);
     if let Some(key) = named_key(hid) {
+        // ´ + espacio escribe el acento solo.
+        if let (PcKey::Space, Some(accent)) = (key, typed.filter(|text| !text.trim().is_empty())) {
+            return vec![Action::Input(InputEvent::Text { text: accent })];
+        }
         return vec![Action::Input(InputEvent::Key { key })];
     }
-    match text(hid, tr.shift(), tr.alt(), tr.altgr(), tr.caps) {
+    match typed {
         Some(text) if !text.is_empty() && text.len() <= atic_sync::MAX_INPUT_TEXT => {
             vec![Action::Input(InputEvent::Text { text })]
         }
@@ -270,11 +282,14 @@ struct Pushed {
 struct Bridge {
     phones: HashMap<String, PhoneState>,
     pushed: HashMap<String, Pushed>,
+    /// Lo que kvm no aceptó (falta el permiso…) y cuándo: se reintenta cada
+    /// [`RETRY`], no en cada tick.
+    failed: HashMap<String, (VirtualDevice, Instant)>,
     /// La opción prendida aquí, tal como se leyó en el último [`refresh`]
     /// (el tick la mira sin leer archivos).
     enabled: bool,
     /// Sube con cada novedad de un celular: el tick reconcilia al tiro si
-    //  cambió, o cada tanto por las dudas.
+    /// cambió, o cada tanto por las dudas.
     gen: u64,
     reconciled_gen: u64,
     last_reconcile: Option<Instant>,
@@ -282,6 +297,14 @@ struct Bridge {
     /// había): si cambió, lo puesto hay que reponerlo todo.
     service_ptr: usize,
 }
+
+/// Cada cuánto se vuelve a intentar poner un celular que kvm no aceptó.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// Una reconciliación a la vez: la piden el hilo de la ventana, el del
+/// celular y el que arranca kvm, y dos juntas pondrían el mismo virtual dos
+/// veces (y la segunda devuelve el cursor si ya estaba allá).
+static REFRESH: Mutex<()> = Mutex::new(());
 
 static BRIDGE: LazyLock<Mutex<Bridge>> = LazyLock::new(|| Mutex::new(Bridge::default()));
 
@@ -361,9 +384,8 @@ pub(crate) fn is_connected(id: &str) -> bool {
 pub fn tick() {
     let due = {
         let bridge = BRIDGE.lock_or_recover();
-        (bridge.enabled || !bridge.phones.is_empty())
-            && (bridge.gen != bridge.reconciled_gen
-                || bridge.last_reconcile.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1)))
+        bridge.gen != bridge.reconciled_gen
+            || (bridge.enabled && bridge.last_reconcile.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)))
     };
     if !due {
         return;
@@ -381,6 +403,7 @@ pub fn tick() {
 /// otra. Con las dos copias en la mano ya no hace falta ningún candado de
 /// ellos.
 pub fn refresh() {
+    let _one = REFRESH.lock_or_recover();
     // 1. El lado del celular: escritorio, opción y nombres, sin tocar kvm.
     let desktop = crate::phone::desktop_handle();
     let enabled = crate::phone::cursor_enabled();
@@ -392,10 +415,13 @@ pub fn refresh() {
     if desktop.is_none() || paired.is_empty() {
         // Sin canal no hay celular que poner: se quita lo puesto si kvm
         // está arriba (abajo se pide su copia recién ahí).
-        if let Some(service) = crate::computers::service_handle() {
+        let mut service_ptr = 0;
+        if let Some((service, runtime)) = crate::computers::service_handle() {
+            let _enter = runtime.enter();
             remove_unwanted(&service, &[]);
+            service_ptr = Arc::as_ptr(&service).cast::<u8>() as usize;
         }
-        mark_reconciled(crate::computers::service_handle().map(|s| Arc::as_ptr(&s).cast::<u8>() as usize).unwrap_or(0));
+        mark_reconciled(service_ptr);
         return;
     }
     let desktop = desktop.expect("recién mirado");
@@ -411,7 +437,7 @@ pub fn refresh() {
 
     // 3. El lado de kvm: el servicio y el documento, sin el escritorio.
     let service = crate::computers::service_handle();
-    let Some(service) = service else {
+    let Some((service, runtime)) = service else {
         // Todavía no arrancó: si algún celular ya está en condiciones (le
         // falta solo el servicio), que arranque por el celular. Sin la
         // opción o en pausa, `ensure_started_for_phone` no hace nada.
@@ -428,8 +454,7 @@ pub fn refresh() {
         return;
     };
     let service_ptr = Arc::as_ptr(&service).cast::<u8>() as usize;
-    let doc = crate::computers::layout3_or_prefs();
-    let this_id = crate::computers::this_id_text().unwrap_or_default();
+    let (doc, this_id) = crate::computers::placing_doc();
 
     // 4. Lo deseado y su aplicación, con las copias ya sueltas de todo lo
     // demás. Solo queda el estado propio.
@@ -457,39 +482,43 @@ pub fn refresh() {
     }
     // Si el servicio es otro que el de la vez anterior, lo puesto se
     // repone entero (el nuevo parte sin virtuales).
-    let new_service = {
+    {
         let mut bridge = BRIDGE.lock_or_recover();
-        let changed = bridge.service_ptr != service_ptr;
-        if changed {
+        if bridge.service_ptr != service_ptr {
             bridge.pushed.clear();
+            bridge.failed.clear();
             bridge.service_ptr = service_ptr;
         }
-        changed
-    };
-    let _ = new_service;
-    for (id, device, save) in &desired {
+    }
+    for (id, _, save) in &desired {
         if let Some(rect) = save {
             crate::computers::store_phone_rect(id, rect);
         }
     }
     let wanted_ids: Vec<String> = desired.iter().map(|(id, _, _)| id.clone()).collect();
+    let _enter = runtime.enter();
     remove_unwanted(&service, &wanted_ids);
     for (id, device, _) in &desired {
         let Ok(peer) = id.parse::<EndpointId>() else { continue };
-        let already = {
+        let skip = {
             let bridge = BRIDGE.lock_or_recover();
             bridge.pushed.get(id).is_some_and(|pushed| pushed.device == *device && pushed.desktop == desktop_ptr)
+                || bridge.failed.get(id).is_some_and(|(failed, at)| failed == device && at.elapsed() < RETRY)
         };
-        if already {
+        if skip {
             continue;
         }
         let sink = sink_for(desktop.clone(), id.clone());
         match service.set_virtual(peer, Some(device.clone()), Some(sink)) {
             Ok(()) => {
-                BRIDGE.lock_or_recover().pushed.insert(id.clone(), Pushed { device: device.clone(), desktop: desktop_ptr });
+                let mut bridge = BRIDGE.lock_or_recover();
+                bridge.failed.remove(id);
+                bridge.pushed.insert(id.clone(), Pushed { device: device.clone(), desktop: desktop_ptr });
             }
             Err(error) => {
                 tracing::warn!(%error, equipo = %id, "celular: no se pudo poner en el lienzo");
+                BRIDGE.lock_or_recover().failed.insert(id.clone(), (device.clone(), Instant::now()));
+                crate::computers::notice_permission();
             }
         }
     }
@@ -529,7 +558,6 @@ fn mark_reconciled(service_ptr: usize) {
 fn sink_for(desktop: Arc<Desktop>, device_id: String) -> Arc<dyn Fn(VirtualInput) + Send + Sync> {
     Arc::new(move |input: VirtualInput| {
         let entering = matches!(input, VirtualInput::Enter { .. });
-        let leaving = matches!(input, VirtualInput::Leave);
         let actions = {
             let mut bridge = BRIDGE.lock_or_recover();
             let Some(state) = bridge.phones.get_mut(&device_id) else { return };
@@ -853,14 +881,41 @@ mod tests {
             })]
         );
         let _ = translate(VirtualInput::Key { hid: keys::LEFT_CTRL, down: false }, &mut tr, true, &cell_text);
-        // Cmd en Mac es el Meta del HID: lo mismo, como Meta.
+        // Cmd en Mac es el Meta del HID: va como el modificador principal.
         let _ = translate(VirtualInput::Key { hid: keys::LEFT_META, down: true }, &mut tr, true, &cell_text);
         assert_eq!(
             translate(VirtualInput::Key { hid: 0x04, down: true }, &mut tr, true, &cell_text),
             vec![Action::Input(InputEvent::Combo {
-                mods: vec![KeyModifier::Meta],
+                mods: vec![META],
                 key: ComboKey::Char { ch: "a".into() },
             })]
+        );
+    }
+
+    #[test]
+    fn la_tecla_muerta_se_consume_con_las_teclas_con_nombre() {
+        let mut tr = Translator::default();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let accent = |hid: u16, _: bool, _: bool, _: bool, _: bool| {
+            seen.borrow_mut().push(hid);
+            (hid == 0x2C).then(|| "´".to_string())
+        };
+        // ´ + espacio: el acento solo.
+        assert_eq!(
+            translate(VirtualInput::Key { hid: 0x2C, down: true }, &mut tr, false, &accent),
+            vec![Action::Input(InputEvent::Text { text: "´".into() })]
+        );
+        // Enter sigue siendo Enter, pero pasa por la traducción (bota la muerta).
+        assert_eq!(
+            translate(VirtualInput::Key { hid: 0x58, down: true }, &mut tr, false, &accent),
+            vec![Action::Input(InputEvent::Key { key: PcKey::Enter })]
+        );
+        assert_eq!(*seen.borrow(), vec![0x2C, 0x58]);
+        // Un espacio sin muerta es la tecla de siempre.
+        let space = |_: u16, _: bool, _: bool, _: bool, _: bool| Some(" ".to_string());
+        assert_eq!(
+            translate(VirtualInput::Key { hid: 0x2C, down: true }, &mut tr, false, &space),
+            vec![Action::Input(InputEvent::Key { key: PcKey::Space })]
         );
     }
 

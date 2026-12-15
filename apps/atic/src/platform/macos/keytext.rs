@@ -10,7 +10,7 @@
 //! hilo. El estado de tecla muerta de `UCKeyTranslate` vive entre llamadas
 //! aquí mismo, no en el sistema.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::sync::Mutex;
 
 use atic_core::MutexExt;
@@ -22,6 +22,7 @@ static DEAD: Mutex<u32> = Mutex::new(0);
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
     fn TISGetInputSourceProperty(source: *const c_void, property: *const c_void) -> *const c_void;
     fn UCKeyTranslate(
@@ -49,21 +50,19 @@ extern "C" {
     fn CFRelease(cf: *const c_void);
     fn CFDataGetLength(data: *const c_void) -> usize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
-    fn CFStringCreateWithCString(alloc: *const c_void, c_str: *const c_char, encoding: u32) -> *const c_void;
 }
 
 /// `kUCKeyActionDown`.
 const KEY_ACTION_DOWN: u16 = 0;
-/// `kCFStringEncodingUTF8`.
-const UTF8: u32 = 0x0800_0100;
 /// `kCGEventSourceStateCombinedSessionState` y la bandera de Bloq Mayús
 /// (`kCGEventFlagMaskAlphaShift`).
 const COMBINED: i32 = 0;
 const FLAG_CAPS: u64 = 0x0001_0000;
-const FLAG_SHIFT: u32 = 0x0002_0000;
-const FLAG_CONTROL: u32 = 0x0004_0000;
-const FLAG_OPTION: u32 = 0x0008_0000;
-const FLAG_COMMAND: u32 = 0x0010_0000;
+/// Los modificadores como los pide `UCKeyTranslate`: los de Carbon
+/// (`shiftKey`, `alphaLock`, `optionKey`) corridos 8 bits, no los de CGEvent.
+const MOD_SHIFT: u32 = 0x02;
+const MOD_CAPS: u32 = 0x04;
+const MOD_OPTION: u32 = 0x08;
 
 /// Refresca la copia de la distribución. Solo en el hilo principal (TIS lo
 /// pide): fuera de él no hace nada. Llamarla seguido es barato y así un
@@ -79,13 +78,7 @@ pub fn refresh_layout() {
         if source.is_null() {
             return;
         }
-        let key = CFStringCreateWithCString(std::ptr::null(), c"UnicodeKeyLayoutData".as_ptr(), UTF8);
-        if key.is_null() {
-            CFRelease(source);
-            return;
-        }
-        let data = TISGetInputSourceProperty(source, key);
-        CFRelease(key);
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
         if data.is_null() {
             CFRelease(source);
             return;
@@ -114,7 +107,7 @@ pub fn refresh_layout() {
 /// Bloq Mayús, en la distribución guardada. `None`: sin texto (tecla sin
 /// carácter, o una muerta quedando en espera de la siguiente).
 pub fn text_for(hid: u16, shift: bool, alt: bool, altgr: bool, caps: bool) -> Option<String> {
-    let Some(code) = atic_kvm::keys::mac_from_hid(hid) else { return None };
+    let code = atic_kvm::keys::mac_from_hid(hid)?;
     let layout = LAYOUT.lock_or_recover();
     let bytes = layout.as_deref()?;
     let mut dead = DEAD.lock_or_recover();
@@ -127,7 +120,7 @@ pub fn text_for(hid: u16, shift: bool, alt: bool, altgr: bool, caps: bool) -> Op
             bytes.as_ptr(),
             code,
             KEY_ACTION_DOWN,
-            modifiers(shift, alt || altgr, false, false, caps),
+            modifiers(shift, alt || altgr, caps),
             LMGetKbdType(),
             0,
             &mut *dead,
@@ -157,22 +150,31 @@ pub fn caps_on() -> bool {
     (unsafe { CGEventSourceFlagsState(COMBINED) } & FLAG_CAPS) != 0
 }
 
-fn modifiers(shift: bool, option: bool, control: bool, command: bool, caps: bool) -> u32 {
-    let mut state = 0u32;
-    if caps {
-        state |= 0x0001_0000;
-    }
+fn modifiers(shift: bool, option: bool, caps: bool) -> u32 {
+    let mut state = 0;
     if shift {
-        state |= FLAG_SHIFT;
+        state |= MOD_SHIFT;
     }
-    if control {
-        state |= FLAG_CONTROL;
+    if caps {
+        state |= MOD_CAPS;
     }
     if option {
-        state |= FLAG_OPTION;
-    }
-    if command {
-        state |= FLAG_COMMAND;
+        state |= MOD_OPTION;
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Los valores de Carbon (`Events.h`), corridos 8 bits como pide
+    /// `UCKeyTranslate`: con los de CGEvent, Mayús y Opción no harían nada.
+    #[test]
+    fn los_modificadores_son_los_de_carbon() {
+        assert_eq!(modifiers(true, false, false), 0x0200 >> 8);
+        assert_eq!(modifiers(false, false, true), 0x0400 >> 8);
+        assert_eq!(modifiers(false, true, false), 0x0800 >> 8);
+        assert_eq!(modifiers(true, true, true), 0x0E);
+    }
 }

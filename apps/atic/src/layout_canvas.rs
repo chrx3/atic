@@ -539,9 +539,7 @@ pub fn canvas(
     let down_state = state.clone();
     let down_this = this_id.to_string();
     let on_down = cx.listener(move |_pane: &mut ComputersPane, event: &MouseDownEvent, _, cx| {
-        let empty = Layout3::default();
-        let doc_now = Some(display_base());
-        let started = down_state.borrow_mut().begin_drag(doc_now.as_ref().unwrap_or(&empty), &down_this, event.position);
+        let started = down_state.borrow_mut().begin_drag(&display_base(), &down_this, event.position);
         if started {
             cx.stop_propagation();
             cx.notify();
@@ -549,9 +547,11 @@ pub fn canvas(
     });
     let move_state = state.clone();
     let on_move = cx.listener(move |_pane: &mut ComputersPane, event: &MouseMoveEvent, _, cx| {
-        let empty = Layout3::default();
-        let doc_now = Some(display_base());
-        if move_state.borrow_mut().drag_to(doc_now.as_ref().unwrap_or(&empty), event.position) {
+        // Sin arrastre no se arma el documento (lee archivos).
+        if move_state.borrow().drag.is_none() {
+            return;
+        }
+        if move_state.borrow_mut().drag_to(&display_base(), event.position) {
             cx.notify();
         }
     });

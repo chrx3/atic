@@ -1328,9 +1328,16 @@ pub(crate) fn ensure_started_for_phone() {
 }
 
 /// Copia del servicio, sin retener `RUNNING` (para el puente del celular:
-/// los dos `RUNNING` jamás se tienen tomados a la vez).
-pub(crate) fn service_handle() -> Option<Arc<Service>> {
-    RUNNING.lock_or_recover().as_ref().map(|running| running.service.clone())
+/// los dos `RUNNING` jamás se tienen tomados a la vez). Va con su runtime:
+/// poner un virtual instala el gancho, que lanza tareas, y hay que entrar a
+/// él porque el puente corre en el hilo de la ventana o en el del celular.
+pub(crate) fn service_handle() -> Option<(Arc<Service>, tokio::runtime::Handle)> {
+    RUNNING.lock_or_recover().as_ref().map(|running| (running.service.clone(), running.rt.handle().clone()))
+}
+
+/// El gancho no se pudo instalar para el celular: falta el permiso.
+pub(crate) fn notice_permission() {
+    set_notice(Some(Notice::Permission));
 }
 
 /// El celular devolvió el cursor: trae el cursor de vuelta por kvm si
@@ -2505,6 +2512,20 @@ pub(crate) fn remove_phone_rect(id: &str) {
     });
 }
 
+/// El documento vigente con este equipo siempre presente (en sus pantallas
+/// si no está guardado, como lo hace kvm al juntar los virtuales) y su id.
+/// El lienzo y el puente del celular parten de aquí, para que el celular
+/// quede en el mismo lugar en los dos.
+pub(crate) fn placing_doc() -> (Layout3, String) {
+    let mut doc = layout3_or_prefs();
+    let this_id = this_id_text().unwrap_or_else(|| "este-pc".to_string());
+    if !doc.devices.iter().any(|d| d.id == this_id) {
+        let r = atic_kvm::sys::screens().bounds().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        doc.devices.insert(0, DeviceRect { id: this_id.clone(), x: r.x, y: r.y, w: r.w, h: r.h, rot: 0 });
+    }
+    (doc, this_id)
+}
+
 /// El documento para el lienzo: el vigente más los celulares vinculados
 /// como rectángulos (con la opción prendida), con el id de este equipo y
 /// la lista de celulares (id, nombre, conectado). El documento compartido
@@ -2512,12 +2533,7 @@ pub(crate) fn remove_phone_rect(id: &str) {
 /// guardar la posición de un equipo se vuelve a leer el documento del
 /// servicio (sin celulares) y la del celular va a su campo aparte.
 pub fn canvas_doc() -> (Layout3, String, Vec<(String, String, bool)>) {
-    let mut doc = layout3_or_prefs();
-    let this_id = this_id_text().unwrap_or_else(|| "este-pc".to_string());
-    if !doc.devices.iter().any(|d| d.id == this_id) {
-        let r = atic_kvm::sys::screens().bounds().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
-        doc.devices.insert(0, DeviceRect { id: this_id.clone(), x: r.x, y: r.y, w: r.w, h: r.h, rot: 0 });
-    }
+    let (doc, this_id) = placing_doc();
     let mut phones: Vec<(String, String, bool)> = Vec::new();
     let mut rects: Vec<(String, DeviceRect)> = Vec::new();
     if crate::phone::cursor_enabled() {
