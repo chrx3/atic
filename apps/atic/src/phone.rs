@@ -118,6 +118,14 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         features.push(feature::PROMPT);
         features.push(STEER);
     }
+    // La cámara y el micrófono del celular: apagados de fábrica, porque son
+    // entrada en vivo a este PC (y el celular pide permiso en cada sesión).
+    if devices.camera {
+        features.push(feature::CAMERA);
+    }
+    if devices.mic {
+        features.push(feature::MIC);
+    }
     if devices.control {
         features.push(feature::CONTROL);
         features.push(feature::REMOTE);
@@ -195,6 +203,64 @@ pub fn notice_dismiss(device: &str, key: &str) {
 /// conectado o no tiene la versión que lo entiende.
 pub fn request_screen(device: &str, open: Option<&str>) -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.request_screen(device, open.map(str::to_string)))
+}
+
+/// Cuánto se espera la respuesta del celular a un pedido de cámara o micrófono
+/// antes de dejar de mostrar «Esperando que aceptes…».
+const CAMERA_WAIT: Duration = Duration::from_secs(30);
+
+/// Pedidos de cámara/micrófono en espera, por celular: cuándo se pidieron.
+static CAMERA_PENDING: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
+
+/// Si la espera terminó con este estado: el celular ya empezó a transmitir
+/// (`Live`), o no va a transmitir (`Denied`, `Stopped`). Mientras está
+/// `Starting`, todavía se espera la imagen.
+fn wait_finished(status: atic_sync::CameraStatus) -> bool {
+    !matches!(status, atic_sync::CameraStatus::Starting)
+}
+
+/// Si pasaron los 30 s desde el pedido sin respuesta.
+fn wait_expired(at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(at).is_some_and(|elapsed| elapsed >= CAMERA_WAIT)
+}
+
+/// Los celulares con un pedido de cámara/micrófono todavía en espera (los
+/// vencidos se olvidan aquí, al mirar el estado).
+fn camera_waiting() -> Vec<String> {
+    let now = Instant::now();
+    let mut pending = CAMERA_PENDING.lock_or_recover();
+    pending.retain(|_, at| !wait_expired(*at, now));
+    let mut ids: Vec<String> = pending.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+/// Le pide al celular su cámara y/o su micrófono. En el celular hay que
+/// aceptar cada vez. `false` si no está conectado o no tiene la versión que
+/// lo entiende (o la opción está apagada aquí).
+pub fn request_camera(device: &str, camera: bool, mic: bool) -> bool {
+    let sent = RUNNING
+        .lock_or_recover()
+        .as_ref()
+        .is_some_and(|running| running.desktop.request_camera(device, camera, mic));
+    if sent {
+        CAMERA_PENDING.lock_or_recover().insert(device.to_string(), Instant::now());
+    }
+    sent
+}
+
+/// Le pide al celular que pare su cámara y su micrófono, y suelta lo que
+/// llegaba de él (el micrófono remoto deja de existir). La ventana de la
+/// cámara la cierra quien tiene la ventana a mano (`phone_camera`).
+pub fn stop_camera(device: &str) -> bool {
+    CAMERA_PENDING.lock_or_recover().remove(device);
+    crate::phone_camera::release_mic(device);
+    RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.stop_camera(device))
+}
+
+/// El nombre con que se muestra un celular vinculado, si se conoce.
+pub fn device_name(device: &str) -> Option<String> {
+    load_devices().devices.iter().find(|d| d.id == device).map(|d| d.shown_name())
 }
 
 /// «Permitir» o «Negar» lo que pidió el celular. Permitir lo prende como el
@@ -297,6 +363,13 @@ struct Devices {
     /// El celular puede poner a Claude en «Omitir permisos».
     #[serde(default)]
     bypass: bool,
+    /// El celular puede usar su cámara en este PC (`feature::CAMERA`): apagado
+    /// de fábrica; el celular pide permiso en cada sesión.
+    #[serde(default)]
+    camera: bool,
+    /// El micrófono del celular en este PC (`feature::MIC`): apagado de fábrica.
+    #[serde(default)]
+    mic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +424,18 @@ pub struct Status {
     pub apps: Vec<(String, String, bool, Option<PathBuf>)>,
     /// Los celulares conectados a los que se les puede pedir la pantalla (`request_screen`).
     pub can_screen: Vec<String>,
+    /// Usar el celular como cámara (`feature::CAMERA` prendida aquí).
+    pub camera: bool,
+    /// Usar el micrófono del celular (`feature::MIC` prendida aquí).
+    pub mic: bool,
+    /// Conectados que anuncian la cámara y la tienen prendida aquí: se les puede pedir.
+    pub can_camera: Vec<String>,
+    /// Conectados que anuncian el micrófono y lo tienen prendido aquí.
+    pub can_mic: Vec<String>,
+    /// A estos celulares se les pidió la cámara o el micrófono y se espera su respuesta.
+    pub camera_waiting: Vec<String>,
+    /// De estos celulares se está recibiendo cámara y/o micrófono ahora.
+    pub camera_live: Vec<String>,
     /// Bajar archivos de los proyectos desde el celular.
     pub files: bool,
     /// «Omitir permisos» desde el celular.
@@ -420,6 +505,8 @@ fn salvage_devices(raw: &str) -> Devices {
         control: flag("control"),
         files: flag("files"),
         bypass: flag("bypass"),
+        camera: flag("camera"),
+        mic: flag("mic"),
         ..Devices::default()
     }
 }
@@ -487,6 +574,26 @@ pub fn status() -> Status {
             .cloned()
             .collect()
     });
+    let can_camera = guard.as_ref().map_or_else(Vec::new, |running| {
+        if !devices.camera {
+            return Vec::new();
+        }
+        connected
+            .iter()
+            .filter(|id| running.desktop.phone_features(id).iter().any(|f| f == feature::CAMERA))
+            .cloned()
+            .collect()
+    });
+    let can_mic = guard.as_ref().map_or_else(Vec::new, |running| {
+        if !devices.mic {
+            return Vec::new();
+        }
+        connected
+            .iter()
+            .filter(|id| running.desktop.phone_features(id).iter().any(|f| f == feature::MIC))
+            .cloned()
+            .collect()
+    });
     let mut apps: Vec<(String, String, bool, Option<PathBuf>)> = devices
         .known_apps
         .iter()
@@ -508,6 +615,12 @@ pub fn status() -> Status {
         pending: guard.as_ref().and_then(|r| r.pending.clone()),
         apps,
         can_screen,
+        camera: devices.camera,
+        mic: devices.mic,
+        can_camera,
+        can_mic,
+        camera_waiting: camera_waiting(),
+        camera_live: crate::phone_camera::live_devices(),
         files: devices.files,
         bypass: devices.bypass,
         devices: devices
@@ -571,6 +684,28 @@ pub fn set_allowed(prompt: bool, control: bool) -> Result<(), String> {
     save_devices(&devices)?;
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    Ok(())
+}
+
+/// Prende o apaga usar el celular como cámara y/o micrófono. Vale al tiro:
+/// apagarlos corta lo que llegue en curso (`Desktop::enable` manda `Stop` y
+/// cierra el audio) y suelta el micrófono remoto; la ventana de la cámara la
+/// cierra quien la tenga a mano (`phone_camera::close_camera_windows`).
+pub fn set_camera_access(camera: bool, mic: bool) -> Result<(), String> {
+    let mut devices = load_devices();
+    let (was_camera, was_mic) = (devices.camera, devices.mic);
+    devices.camera = camera;
+    devices.mic = mic;
+    save_devices(&devices)?;
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    if was_mic && !mic {
+        crate::phone_camera::release_mic_all();
+    }
+    if was_camera && !camera {
+        crate::phone_camera::clear_camera_state();
     }
     Ok(())
 }
@@ -742,6 +877,14 @@ async fn ensure_running() -> Result<Arc<Desktop>, String> {
     .await
     .map_err(|e| format!("{e:#}"))?;
     desktop.on_video(crate::phone_screen::accept);
+    desktop.on_camera(crate::phone_camera::accept);
+    desktop.on_audio(|link| {
+        let Some(rt) = runtime() else {
+            return Err("Atic no está listo para el micrófono del celular.".into());
+        };
+        rt.spawn(crate::phone_camera::run_audio(link));
+        Ok(())
+    });
     desktop.on_screen_request(crate::phone_screen::share);
     let desktop = Arc::new(desktop);
     *RUNNING.lock_or_recover() = Some(Running { desktop: desktop.clone(), connected: HashSet::new(), pending: None, pending_install: None });
@@ -808,6 +951,7 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 });
                 alerts_changed();
                 stop_watch(&device_id);
+                CAMERA_PENDING.lock_or_recover().remove(&device_id);
                 // Lo que sonaba en ese celular ya no se puede controlar.
                 if PHONE_MEDIA_DEVICE.lock_or_recover().as_deref() == Some(device_id.as_str()) {
                     show_phone_media(device_id, None, None);
@@ -887,6 +1031,12 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                         .await;
                 if let Ok(Err(error)) = decided {
                     tracing::warn!(%error, "celular: no se pudo contestar el permiso");
+                }
+            }
+            DesktopEvent::CameraState { device_id, state } => {
+                crate::phone_camera::note_state(&device_id, state.clone());
+                if wait_finished(state.status) {
+                    CAMERA_PENDING.lock_or_recover().remove(&device_id);
                 }
             }
             DesktopEvent::PhoneMedia { device_id, media, art } => show_phone_media(device_id, media, art),
@@ -2696,6 +2846,34 @@ mod tests {
     fn el_pc_anuncia_que_puede_pedir_el_control() {
         // Sin anunciarlo, el pedido no sale aunque el celular lo entienda.
         assert!(enabled_features(&Devices::default()).iter().any(|f| f == feature::CONTROL_REQUEST));
+    }
+
+    #[test]
+    fn la_camara_y_el_microfono_van_apagados_de_fabrica() {
+        let off = enabled_features(&Devices::default());
+        assert!(!off.iter().any(|f| f == feature::CAMERA));
+        assert!(!off.iter().any(|f| f == feature::MIC));
+        let cam = enabled_features(&Devices { camera: true, ..Devices::default() });
+        assert!(cam.iter().any(|f| f == feature::CAMERA) && !cam.iter().any(|f| f == feature::MIC));
+        let mic = enabled_features(&Devices { mic: true, ..Devices::default() });
+        assert!(mic.iter().any(|f| f == feature::MIC) && !mic.iter().any(|f| f == feature::CAMERA));
+        // Un phone.json de antes (sin las claves) se lee apagado.
+        let old: Devices = serde_json::from_str("{}").unwrap();
+        assert!(!old.camera && !old.mic);
+    }
+
+    #[test]
+    fn la_espera_de_la_camara_termina_al_empezar_o_al_negarse() {
+        use atic_sync::CameraStatus;
+        assert!(!wait_finished(CameraStatus::Starting));
+        assert!(wait_finished(CameraStatus::Live));
+        assert!(wait_finished(CameraStatus::Denied));
+        assert!(wait_finished(CameraStatus::Stopped));
+        let at = Instant::now();
+        assert!(!wait_expired(at, at));
+        assert!(!wait_expired(at, at + Duration::from_secs(29)));
+        assert!(wait_expired(at, at + Duration::from_secs(30)));
+        assert!(wait_expired(at, at + Duration::from_secs(90)));
     }
 
     #[test]

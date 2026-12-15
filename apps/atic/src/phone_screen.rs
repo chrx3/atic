@@ -83,7 +83,7 @@ pub fn test_link() -> Option<VideoLink> {
 }
 
 /// Las unidades NAL de un Annex-B, cada una con su prefijo `00 00 00 01`.
-fn split_annex_b(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_annex_b(bytes: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 < bytes.len() {
@@ -285,7 +285,7 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
 
 /// El tamaño de la ventana para un cuadro de `w × h`: vertical, del alto de un celular
 /// en pantalla; horizontal, de un ancho cómodo. Con su proporción y la barra arriba.
-fn window_size(w: u32, h: u32) -> gpui::Size<gpui::Pixels> {
+pub(crate) fn window_size(w: u32, h: u32) -> gpui::Size<gpui::Pixels> {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     if h >= w {
         let height = 820f32;
@@ -298,17 +298,17 @@ fn window_size(w: u32, h: u32) -> gpui::Size<gpui::Pixels> {
 
 /// Un cuadro decodificado: en macOS, por hardware y listo para `gpui::surface` (NV12 en
 /// la GPU, sin convertir ni subir nada); si no, BGRA de OpenH264 para una imagen.
-enum Decoded {
+pub(crate) enum Decoded {
     Image(atic_capture::h264::Frame),
     #[cfg(target_os = "macos")]
     Surface(atic_capture::stream::HardwareFrame),
 }
 
 /// El último cuadro decodificado, que deja el hilo y toma la ventana.
-type Latest = Arc<Mutex<Option<Decoded>>>;
+pub(crate) type Latest = Arc<Mutex<Option<Decoded>>>;
 
 /// Lo que muestra la ventana.
-enum Shown {
+pub(crate) enum Shown {
     Image(Arc<RenderImage>),
     #[cfg(target_os = "macos")]
     Surface(atic_capture::stream::HardwareFrame),
@@ -377,7 +377,7 @@ impl PhoneScreen {
         let thread_control = control.clone();
         std::thread::Builder::new()
             .name("atic-pantalla-celular".into())
-            .spawn(move || decode_loop(frames, thread_latest, thread_control, wake))
+            .spawn(move || decode_loop(frames, thread_latest, thread_control, wake, true))
             .ok();
         cx.spawn(async move |this, cx| {
             while let Some(event) = woken.next().await {
@@ -794,12 +794,15 @@ const HARDWARE_FAILURES: u32 = 3;
 /// En macOS decodifica VideoToolbox; si falla varias veces seguidas, sigue OpenH264 por
 /// el resto de la sesión, con los SPS/PPS que ya llegaron (el celular los manda una
 /// sola vez, al empezar).
-fn decode_loop(
+pub(crate) fn decode_loop(
     mut frames: tokio::sync::mpsc::Receiver<VideoFrame>,
     latest: Latest,
     control: tokio::sync::mpsc::UnboundedSender<VideoControl>,
     wake: futures::channel::mpsc::UnboundedSender<Result<(), String>>,
+    hardware: bool,
 ) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = hardware;
     let publish = |decoded: Decoded| {
         *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded);
         wake.unbounded_send(Ok(())).is_ok()
@@ -812,9 +815,9 @@ fn decode_loop(
         }
     };
     #[cfg(target_os = "macos")]
-    let (mut hardware, mut failures) = (Some(atic_capture::stream::HardwareDecoder::new()), 0);
+    let (mut hardware, mut failures) = (hardware.then(|| atic_capture::stream::HardwareDecoder::new()), 0);
     #[cfg(target_os = "macos")]
-    let mut decoder = None;
+    let mut decoder = if hardware { None } else { software() };
     #[cfg(not(target_os = "macos"))]
     let Some(mut decoder) = software() else { return };
     // El último cuadro con SPS/PPS, por si hay que cambiar de decodificador a mitad.

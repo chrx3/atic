@@ -75,6 +75,7 @@ mod liquid;
 mod live_loupe;
 mod peeks;
 mod phone;
+mod phone_camera;
 mod phone_screen;
 mod screen_keys;
 mod pomodoro;
@@ -5488,6 +5489,12 @@ impl Pill {
                 tracing::warn!(%error, "no se pudo abrir la pantalla del celular");
             }
         }
+        // La cámara que comparte el celular, en su ventana (o el video de prueba).
+        for link in phone_camera::take_incoming() {
+            if let Err(error) = phone_camera::open_window(link, cx) {
+                tracing::warn!(%error, "no se pudo abrir la cámara del celular");
+            }
+        }
         // Otro computador pide vincularse: su código se muestra grande en el
         // notch, en Computadores (Ajustes también lo muestra si está abierto).
         if computers::take_pair_code() {
@@ -8874,6 +8881,10 @@ fn main() {
         // `ATIC_SCREEN_TEST=<archivo.h264>`: la ventana de la pantalla del celular con un video de archivo.
         if let Some(link) = phone_screen::test_link() {
             let _ = phone_screen::accept(link);
+        }
+        // `ATIC_CAMERA_TEST=<archivo.h264>`: la ventana de la cámara del celular con un video de archivo.
+        if let Some(link) = phone_camera::test_link() {
+            let _ = phone_camera::accept(link);
         }
         // `MEETINGS_ALONE=1`: solo la ventana de Reuniones, sin la pill.
         if std::env::var_os("MEETINGS_ALONE").is_some() {
