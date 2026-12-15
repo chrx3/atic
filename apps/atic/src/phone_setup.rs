@@ -23,7 +23,7 @@ use crate::theme::SmallText;
 
 /// Los márgenes de las filas, como las del panel de Agentes.
 const SIDE_PAD: f32 = 8.0;
-const HEADER_H: f32 = 30.0;
+pub(crate) const HEADER_H: f32 = 30.0;
 const ROW_H: f32 = 40.0;
 const NOTE_H: f32 = 34.0;
 const PENDING_H: f32 = 48.0;
