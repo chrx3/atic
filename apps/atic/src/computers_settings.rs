@@ -1,14 +1,17 @@
-//! La sección Computadores de la ventana de Ajustes: prender el mouse y el
-//! teclado compartidos, buscar y vincular otros computadores, de qué lado de
-//! este está cada uno y el portapapeles. El servicio vive en `computers.rs`;
-//! aquí se mira su estado cada segundo.
+//! La sección Equipos de la ventana de Ajustes: pausar todo de una vez, este
+//! equipo con su código para vincular y, por equipo vinculado, un acordeón
+//! con su lado, el mouse compartido y los permisos de pantalla y portapapeles.
+//! El servicio vive en `computers.rs`; aquí se mira su estado cada segundo.
 
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Context, Entity, Focusable, SharedString, Window};
+use gpui::{canvas, div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Context, Entity, Focusable, Pixels, SharedString, Window};
 
-use crate::computers::{self, Notice, PairWindow, PeerRow, ScreenAccess, ScreenAsk, Status};
+use crate::anim::{cubic_bezier, segment};
+use crate::computers::{self, Notice, PairWindow, PeerRow, Route, ScreenAccess, ScreenAsk, Status};
 use atic_kvm::invite::InviteCode;
 use crate::received_files::{self, ReceivedFile};
 use crate::hover::HoverExt;
@@ -48,6 +51,27 @@ const SCREEN_CONTROL_IDS: [&str; 8] = [
     "kvm-screen-control-7",
 ];
 
+/// Los interruptores de «Portapapeles y archivos» en el detalle de cada
+/// equipo: el ajuste es uno solo para todos (`set_clipboard`), el id es por fila.
+const CLIPBOARD_IDS: [&str; 8] = [
+    "kvm-clipboard-peer-0",
+    "kvm-clipboard-peer-1",
+    "kvm-clipboard-peer-2",
+    "kvm-clipboard-peer-3",
+    "kvm-clipboard-peer-4",
+    "kvm-clipboard-peer-5",
+    "kvm-clipboard-peer-6",
+    "kvm-clipboard-peer-7",
+];
+
+/// El acordeón de un equipo (prototipo, sección 3): el contenedor crece en
+/// ~620 ms y el contenido entra en el segundo tramo, 300 ms después. El
+/// resorte va críticamente amortiguado (sin rebote) y se asienta un poco
+/// después del fundido, así el contenido nunca queda a medio entrar.
+const ACC_OPEN_SECS: f32 = 0.62;
+const ACC_CONTENT_DELAY_SECS: f32 = 0.30;
+const ACC_SPRING: gpui_m3::Spring = gpui_m3::Spring { stiffness: 120., damping_ratio: 1. };
+
 /// El tamaño de cada lado en el dibujo de dónde está el otro.
 const SLOT_W: f32 = 84.;
 const SLOT_H: f32 = 48.;
@@ -63,6 +87,20 @@ pub struct ComputersPane {
     asked: bool,
     copied: bool,
     error: Option<SharedString>,
+    /// El equipo cuyo acordeón está abierto (uno solo a la vez).
+    open_peer: Option<String>,
+    /// Cuándo empezó a abrirse ese acordeón: de ahí sale el fundido del
+    /// contenido (el progreso sale del estado, no de cuándo se dibujó).
+    acc_since: Instant,
+    /// Ya se tomó el primer equipo como abierto inicial.
+    acc_init: bool,
+    /// El equipo que espera la segunda toca de «Olvidar» (su confirmación).
+    forget_armed: Option<String>,
+    /// Si se muestra la tarjeta de «Vincular otro equipo».
+    show_add: bool,
+    /// Alturas naturales de cada acordeón, medidas al dibujarlo (de ahí sale
+    /// el alto que anima `motion::expand`), una por índice de fila.
+    acc_heights: [Rc<Cell<Pixels>>; 8],
 }
 
 pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
@@ -84,7 +122,20 @@ pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
         .detach();
         let code = cx.new(|cx| TextInput::new("000000", hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let peer_id = cx.new(|cx| TextInput::new(t("pill.kvm.idPlaceholder"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
-        ComputersPane { status: computers::status(), code, peer_id, asked: false, copied: false, error: None }
+        ComputersPane {
+            status: computers::status(),
+            code,
+            peer_id,
+            asked: false,
+            copied: false,
+            error: None,
+            open_peer: None,
+            acc_since: Instant::now(),
+            acc_init: false,
+            forget_armed: None,
+            show_add: true,
+            acc_heights: std::array::from_fn(|_| Rc::default()),
+        }
     })
 }
 
@@ -164,52 +215,186 @@ impl ComputersPane {
         )
     }
 
-    /// El código corto para vincular desde otra red, grande para dictarlo.
-    fn invite_code_block(&self, code: &str, minutes: u64) -> impl IntoElement {
-        // Con espacios para leerlo en grupos, como el de 6 dígitos.
-        let spaced = code.replace('-', " ");
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(10.))
-            .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.kvm.inviteCodeTitle")))
-            .child(
-                div()
-                    // El dato que hay que dictar: grande y enfatizado, como el de 6 dígitos.
-                    .type_emphasized(type_scale::DISPLAY_SMALL)
-                    .font_family(crate::fonts::MONO)
-                    .text_color(hsla(TEXT))
-                    .child(spaced),
-            )
-            .child(
-                div()
-                    .type_style(type_scale::BODY_MEDIUM)
-                    .text_color(hsla(MUTED))
-                    .child(tf("pill.kvm.inviteCodeHint", &[("minutes", &minutes)])),
-            )
+    /// Abre o cierra el acordeón de un equipo. Al abrir arranca el reloj del
+    /// segundo tramo (el contenido entra 300 ms después de que el contenedor
+    /// empezó a crecer); «Olvidar» a medias de otro equipo se desarma.
+    fn toggle_peer(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.open_peer.as_deref() == Some(id) {
+            self.open_peer = None;
+        } else {
+            self.open_peer = Some(id.to_string());
+            self.acc_since = Instant::now();
+        }
+        if self.forget_armed.as_deref() != Some(id) {
+            self.forget_armed = None;
+        }
+        cx.notify();
     }
 
-    /// Un equipo vinculado: su estado, si se usa este mouse y teclado en él y de qué lado está.
-    fn peer(&self, index: usize, peer: &PeerRow, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match (peer.connected, peer.mac) {
-            (true, true) => t("pill.kvm.connectedMac"),
-            (true, false) => t("pill.kvm.connectedPc"),
-            (false, _) => t("pill.kvm.offline"),
+    /// La opacidad del contenido del acordeón abierto: 0 hasta los 300 ms y
+    /// después entra con la curva emphasized decelerate hasta los 620 ms,
+    /// calculado desde `acc_since`. Cerrando vale 1 (el contenido se va con
+    /// el contenedor, recortado por él). Con movimiento reducido, directo.
+    fn acc_fade(&self, open: bool, cx: &mut Context<Self>) -> f32 {
+        if !open || crate::anim::reduced_motion() || gpui_m3::MotionSettings::get(cx).reduced {
+            return 1.;
+        }
+        let elapsed = self.acc_since.elapsed().as_secs_f32();
+        let tramo = segment(elapsed, ACC_CONTENT_DELAY_SECS, ACC_OPEN_SECS - ACC_CONTENT_DELAY_SECS);
+        cubic_bezier(0.05, 0.7, 0.1, 1., tramo)
+    }
+
+    /// «Este equipo» primero: su nombre, si está visible en la red y el código
+    /// corto para vincularlo desde cualquier red, siempre a mano (sin abrir
+    /// nada más). Sin código publicado, el botón que abre el vínculo un rato.
+    fn this_card(&self, status: &Status, cx: &mut Context<Self>) -> impl IntoElement {
+        let scheme = *gpui_m3::Theme::of(cx);
+        let name = if status.this_name.trim().is_empty() {
+            t("pill.kvm.thisComputer").to_string()
+        } else {
+            status.this_name.clone()
         };
-        let forget_id = peer.id.clone();
-        let share_id = peer.id.clone();
-        let sharing = peer.sharing;
-        let share_hint = match (sharing, peer.side) {
-            (true, Some(side)) => tf("pill.kvm.sharingHint", &[("side", &side_edge(side))]),
-            _ => t("pill.kvm.shareHint").to_string(),
+        let state = if status.paused {
+            t("pill.devices.settings.thisPaused")
+        } else if status.running {
+            t("pill.devices.settings.thisReady")
+        } else {
+            t("pill.kvm.starting")
         };
+        let on_soft = scheme.on_primary_container;
+        let code_label = div()
+            .type_style(type_scale::LABEL_MEDIUM)
+            .text_color(on_soft.opacity(0.8))
+            .child(t("pill.devices.settings.linkCode"));
+        let code_area: gpui::AnyElement = if let Some(code) = &status.invite_code {
+            // Con espacios para leerlo en grupos, como el de 6 dígitos.
+            let spaced = code.replace('-', " ");
+            let minutes_hint = match &status.pair_window {
+                PairWindow::Open { minutes } => Some(
+                    div()
+                        .type_style(type_scale::LABEL_SMALL)
+                        .text_color(on_soft.opacity(0.8))
+                        .child(tf("pill.kvm.inviteCodeHint", &[("minutes", minutes)])),
+                ),
+                _ => None,
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .child(code_label)
+                .child(div().type_emphasized(type_scale::TITLE_MEDIUM).font_family(crate::fonts::MONO).text_color(on_soft).child(spaced))
+                .children(minutes_hint)
+                .child(
+                    gpui_m3::Button::new("kvm-this-code-close", t("pill.kvm.pairClose"))
+                        .text()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .on_click(cx.listener(|pane, _: &ClickEvent, _, cx| {
+                            computers::close_pairing();
+                            pane.refresh(cx);
+                        })),
+                )
+                .into_any_element()
+        } else if matches!(status.pair_window, PairWindow::Open { .. }) {
+            // Puerta abierta pero código sin publicar todavía (se deriva y se
+            // publica en segundos): que se sepa que viene en camino.
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .child(code_label)
+                .child(div().type_style(type_scale::BODY_SMALL).text_color(on_soft.opacity(0.8)).child(t("pill.kvm.invitePreparing")))
+                .child(div().type_style(type_scale::LABEL_SMALL).text_color(on_soft.opacity(0.8)).child(t("pill.kvm.invitePreparingHint")))
+                .into_any_element()
+        } else if let PairWindow::Locked { minutes } = status.pair_window {
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .child(code_label)
+                .child(div().type_style(type_scale::BODY_SMALL).text_color(on_soft).child(tf("pill.kvm.pairLocked", &[("minutes", &minutes)])))
+                .child(div().type_style(type_scale::LABEL_SMALL).text_color(on_soft.opacity(0.8)).child(t("pill.kvm.pairLockedHint")))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .child(code_label)
+                .child(
+                    gpui_m3::Button::new("kvm-this-show-code", t("pill.devices.settings.showLinkCode"))
+                        .tonal()
+                        .size(gpui_m3::ButtonSize::Small)
+                        .disabled(status.paused || !status.running)
+                        .on_click(cx.listener(|pane, _: &ClickEvent, _, cx| {
+                            computers::open_pairing();
+                            pane.refresh(cx);
+                        })),
+                )
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .px(px(18.))
+            .py(px(16.))
+            .rounded(gpui_m3::corner::XL)
+            .bg(scheme.primary_container)
+            .text_color(on_soft)
+            .child(
+                div()
+                    .size(px(46.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(gpui_m3::corner::L)
+                    .bg(scheme.primary)
+                    .text_color(scheme.on_primary)
+                    .type_emphasized(type_scale::BODY_LARGE)
+                    .child(initials(&name)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().type_emphasized(type_scale::BODY_LARGE).truncate().child(name))
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(on_soft.opacity(0.85)).child(state)),
+            )
+            .child(div().flex_none().child(code_area))
+    }
+
+    /// La zona del orden de pantallas de un equipo. Por ahora es el selector
+    /// de lado actual (la cruz de siempre); acá irá el lienzo arrastrable de
+    /// pantallas, que reemplaza esta función entera sin tocar el acordeón.
+    fn layout_editor(&self, index: usize, peer: &PeerRow, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut zone = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.kvm.where")))
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(tf("pill.kvm.whereHint", &[("name", &peer.name)]))),
+            )
+            .child(side_picker(index, peer, window, cx));
         // El otro dice otra cosa y no se pone de acuerdo solo (versión anterior).
-        let claim = peer.claim.map(|side| {
+        if let Some(side) = peer.claim {
             let claim_id = peer.id.clone();
-            row(
+            zone = zone.child(row(
                 tf(claim_key(side), &[("name", &peer.name)]),
                 t("pill.kvm.claimHint"),
                 button(
@@ -220,77 +405,255 @@ impl ComputersPane {
                         pane.refresh(cx);
                     }),
                 ),
-            )
-        });
-        // Con pantalla compatible, el visor junto a «Olvidar».
-        let view_id = peer.id.clone();
-        let view_name = peer.name.clone();
-        let view_entity = cx.entity().downgrade();
-        let view_button = peer.screen.then(move || {
-            button(
-                SharedString::from(format!("kvm-view-screen-{index}")),
-                t("pill.screen.view"),
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    computers::view_screen(&view_id, &view_name, cx);
-                    let _ = view_entity.update(cx, |pane, cx| pane.refresh(cx));
-                },
-            )
-        });
-        card()
-            .child(row(
-                peer.name.clone(),
-                status,
+            ));
+        }
+        zone.into_any_element()
+    }
+
+    /// «Olvidar este equipo» al fondo del detalle, en rojo y en dos pasos:
+    /// la primera toca arma la confirmación; la segunda olvida de verdad.
+    fn forget_area(&self, index: usize, peer: &PeerRow, scheme: gpui_m3::Scheme, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let armed = self.forget_armed.as_deref() == Some(peer.id.as_str());
+        let mut area = div().px(px(16.)).pt(px(10.)).flex().flex_col().items_start().gap(px(8.));
+        if !armed {
+            let forget_id = peer.id.clone();
+            area = area.child(danger_text_button(
+                SharedString::from(format!("kvm-forget-{index}")),
+                t("pill.devices.settings.forgetThis"),
+                scheme.error,
+                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                    pane.forget_armed = Some(forget_id);
+                    cx.notify();
+                }),
+                window,
+                cx,
+            ));
+            return area.into_any_element();
+        }
+        let confirm_id = peer.id.clone();
+        area = area
+            .child(
                 div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(view_button)
-                    .child(button(
-                        SharedString::from(format!("kvm-forget-{index}")),
-                        t("pill.kvm.forget"),
-                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            computers::forget(&forget_id);
-                            pane.refresh(cx);
-                        }),
-                    )),
-            ))
-            // Lo principal: dónde está el otro respecto de esta pantalla.
+                    .type_style(type_scale::BODY_MEDIUM)
+                    .text_color(hsla(MUTED))
+                    .child(tf("pill.devices.settings.forgetConfirm", &[("name", &peer.name)])),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(button(
+                        SharedString::from(format!("kvm-forget-cancel-{index}")),
+                        t("pill.kvm.cancel"),
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            pane.forget_armed = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(danger_text_button(
+                        SharedString::from(format!("kvm-forget-yes-{index}")),
+                        t("pill.kvm.forget"),
+                        scheme.error,
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::forget(&confirm_id);
+                            pane.forget_armed = None;
+                            if pane.open_peer.as_deref() == Some(confirm_id.as_str()) {
+                                pane.open_peer = None;
+                            }
+                            pane.refresh(cx);
+                        }),
+                        window,
+                        cx,
+                    )),
+            );
+        area.into_any_element()
+    }
+
+    /// Un equipo vinculado, como acordeón: cabecera con su estado y, abierto,
+    /// el orden de pantallas y sus permisos. Uno abierto a la vez.
+    fn peer(&self, index: usize, peer: &PeerRow, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scheme = *gpui_m3::Theme::of(cx);
+        let open = self.open_peer.as_deref() == Some(peer.id.as_str());
+        let toggle_id = peer.id.clone();
+        // La cabecera manda el toggle: punto de estado, nombre y estado a la
+        // izquierda, y el chevrón que gira con resorte al abrir o cerrar.
+        let head_id: gpui::ElementId = SharedString::from(format!("kvm-acc-head-{index}")).into();
+        let turn = gpui_m3::motion::animate_f32(
+            gpui_m3::motion::key(&head_id, "chevron"),
+            gpui_m3::Spring::SPATIAL_FAST,
+            if open { std::f32::consts::PI } else { 0. },
+            window,
+            cx,
+        );
+        let dot = if peer.connected {
+            scheme.success
+        } else if peer.connecting {
+            scheme.warning
+        } else {
+            scheme.outline
+        };
+        let header = div()
+            .id(head_id.clone())
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(14.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |pane, _: &ClickEvent, _, cx| pane.toggle_peer(&toggle_id, cx)))
+            .child(div().size(px(9.)).flex_none().rounded(gpui_m3::corner::FULL).bg(dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().type_style(type_scale::BODY_LARGE).child(t("pill.kvm.where")))
-                            .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(tf("pill.kvm.whereHint", &[("name", &peer.name)]))),
-                    )
-                    .child(side_picker(index, peer, window, cx)),
+                    .gap(px(2.))
+                    .child(div().type_emphasized(type_scale::BODY_LARGE).truncate().child(peer.name.clone()))
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(scheme.on_surface_variant).truncate().child(peer_status_text(peer))),
             )
-            .children(claim)
-            .child(row(
-                t("pill.kvm.share"),
-                share_hint,
-                switch(
-                    SHARE_IDS.get(index).copied().unwrap_or("kvm-share-x"),
-                    sharing,
-                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::set_sharing(&share_id, !sharing);
-                        pane.refresh(cx);
-                    }),
-                ),
-            ))
-            // Quién puede ver la pantalla de este equipo.
-            .child(stacked(t("pill.screen.access").to_string(), t("pill.screen.accessHint"), self.screen_access_picker(index, peer, cx)))
-            // Si además puede controlarla mientras la mira (apagado sin ver,
-            // o si el otro no tiene Atic al día para entenderlo).
-            .child(self.screen_control_row(index, peer, cx))
+            .child(gpui_m3::Icon::new("chevron-down").size(px(16.)).color(scheme.on_surface_variant).rotate(turn))
+            .map(|el| gpui_m3::interaction::keyboard_focus(el, &head_id, gpui::Corners::all(gpui_m3::corner::L), false, window, cx))
+            .fx(SharedString::from(format!("kvm-acc-head-{index}-fx")), move |el, h| {
+                el.bg(scheme.on_surface.opacity(crate::settings::state_layer(&h)))
+            });
+        // El cuerpo solo se arma mientras el acordeón está abierto o
+        // cerrándose: crece desde la cabecera (container transform, ~620 ms),
+        // recortado por el marco, y el contenido entra en el segundo tramo.
+        // `motion::expand` pide cuadros solo mientras se mueve.
+        let expand = if let Some(height) = self.acc_heights.get(index) {
+            gpui_m3::motion::expand(
+                SharedString::from(format!("kvm-acc-expand-{index}")),
+                open,
+                height.get(),
+                ACC_SPRING,
+                window,
+                cx,
+            )
+        } else if open {
+            gpui_m3::motion::Expand::Natural
+        } else {
+            gpui_m3::motion::Expand::Hidden
+        };
+        let mut acc = div()
+            .flex()
+            .flex_col()
+            .rounded(gpui_m3::corner::XL)
+            .bg(scheme.surface_container)
+            .overflow_hidden()
+            .child(header);
+        if expand != gpui_m3::motion::Expand::Hidden {
+            let fade = self.acc_fade(open, cx);
+            let mut body = div().flex().flex_col().pb(px(10.));
+            if peer.connected {
+                body = body.child(self.layout_editor(index, peer, window, cx));
+                // Con pantalla compatible, el visor de su pantalla.
+                if peer.screen {
+                    let view_id = peer.id.clone();
+                    let view_name = peer.name.clone();
+                    let view_entity = cx.entity().downgrade();
+                    body = body.child(row(
+                        t("pill.screen.view"),
+                        tf("pill.devices.settings.viewPeer", &[("name", &peer.name)]),
+                        button(
+                            SharedString::from(format!("kvm-view-screen-{index}")),
+                            t("pill.screen.view"),
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                computers::view_screen(&view_id, &view_name, cx);
+                                let _ = view_entity.update(cx, |pane, cx| pane.refresh(cx));
+                            },
+                        ),
+                    ));
+                }
+                let sharing = peer.sharing;
+                let share_hint: SharedString = match (sharing, peer.side) {
+                    (true, Some(side)) => tf("pill.devices.settings.shareToPeer", &[("side", &side_edge(side))]).into(),
+                    _ => t("pill.kvm.shareHint").into(),
+                };
+                let share_id = peer.id.clone();
+                // El portapapeles es uno solo para todos los equipos: la fila
+                // lo dice en su ayuda y manda el mismo ajuste desde cualquier
+                // acordeón.
+                let clipboard = self.status.clipboard;
+                body = body
+                    .child(row(
+                        t("pill.devices.settings.shareTitle"),
+                        share_hint,
+                        switch(
+                            SHARE_IDS.get(index).copied().unwrap_or("kvm-share-x"),
+                            sharing,
+                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                computers::set_sharing(&share_id, !sharing);
+                                pane.refresh(cx);
+                            }),
+                        ),
+                    ))
+                    // Quién puede ver la pantalla de este equipo.
+                    .child(stacked(
+                        t("pill.devices.settings.screenAccessTitle").to_string(),
+                        t("pill.screen.accessHint"),
+                        self.screen_access_picker(index, peer, cx),
+                    ))
+                    // Si además puede controlarla mientras la mira (apagado sin
+                    // ver, o si el otro no tiene Atic al día para entenderlo).
+                    .child(self.screen_control_row(index, peer, cx))
+                    .child(row(
+                        t("pill.devices.settings.clipboardFiles"),
+                        t("pill.devices.settings.clipboardFilesHint"),
+                        switch(
+                            CLIPBOARD_IDS.get(index).copied().unwrap_or("kvm-clipboard-x"),
+                            clipboard,
+                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                computers::set_clipboard(!clipboard);
+                                pane.refresh(cx);
+                            }),
+                        ),
+                    ));
+            } else {
+                let retry_id = peer.id.clone();
+                let text = if peer.connecting {
+                    t("pill.devices.settings.connectingBody")
+                } else {
+                    t("pill.devices.settings.offlineBody")
+                };
+                body = body.child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(text))
+                        .child(div().child(button(
+                            SharedString::from(format!("kvm-retry-{index}")),
+                            t("pill.devices.settings.retry"),
+                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                computers::retry(&retry_id);
+                                pane.refresh(cx);
+                            }),
+                        ))),
+                );
+            }
+            body = body.child(self.forget_area(index, peer, scheme, window, cx));
+            // Medir el alto natural (el marco de `dictation_settings`): de ahí
+            // sale el alto que anima el acordeón en el cuadro siguiente.
+            let measure: Option<gpui::AnyElement> = self.acc_heights.get(index).map(|height| {
+                let height = height.clone();
+                canvas(move |bounds, _, _| height.set(bounds.size.height), |_, _, _, _| {}).absolute().size_full().into_any_element()
+            });
+            let inner: gpui::AnyElement = match measure {
+                Some(measure) => div().relative().child(body).child(measure).into_any_element(),
+                None => body.into_any_element(),
+            };
+            let wrapped = match expand {
+                gpui_m3::motion::Expand::Clipped(h) => div().h(h).overflow_hidden().child(inner).opacity(fade).into_any_element(),
+                _ => div().child(inner).opacity(fade).into_any_element(),
+            };
+            acc = acc.child(wrapped);
+        }
+        acc
     }
 
     /// «Puede controlar mi pantalla»: el permiso de usar este mouse y este
@@ -525,32 +888,6 @@ impl ComputersPane {
             .into_any_element()
     }
 
-    /// Si este equipo atiende a otro que pida vincularse, cuánto le queda y el
-    /// botón para abrirlo o cerrarlo.
-    fn pair_window(&self, window: PairWindow, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match window {
-            PairWindow::Closed => row(
-                t("pill.kvm.pairClosed"),
-                t("pill.kvm.pairClosedHint"),
-                button("kvm-pair-open".into(), t("pill.kvm.allowPair"), cx.listener(|pane, _: &ClickEvent, _, cx| {
-                    computers::open_pairing();
-                    pane.refresh(cx);
-                })),
-            )
-            .into_any_element(),
-            PairWindow::Open { minutes } => row(
-                if minutes == 1 { t("pill.kvm.pairOpenOne").to_string() } else { tf("pill.kvm.pairOpen", &[("minutes", &minutes)]) },
-                t("pill.kvm.pairOpenHint"),
-                button("kvm-pair-close".into(), t("pill.kvm.pairClose"), cx.listener(|pane, _: &ClickEvent, _, cx| {
-                    computers::close_pairing();
-                    pane.refresh(cx);
-                })),
-            )
-            .into_any_element(),
-            PairWindow::Locked { minutes } => row(tf("pill.kvm.pairLocked", &[("minutes", &minutes)]), t("pill.kvm.pairLockedHint"), div()).into_any_element(),
-        }
-    }
-
     /// Buscar en la red, vincular por id y el id propio.
     fn add(&self, status: &Status, cx: &mut Context<Self>) -> impl IntoElement {
         let search_control = if status.searching {
@@ -558,21 +895,9 @@ impl ComputersPane {
         } else {
             button("kvm-search".into(), t("pill.kvm.searchButton"), cx.listener(|pane, _: &ClickEvent, _, cx| pane.search(cx)))
         };
-        let mut add = card()
-            .child(self.pair_window(status.pair_window, cx))
-            .child(row(t("pill.kvm.search"), t("pill.kvm.searchHint"), search_control));
-
-        // El código corto para vincular desde otra red, mientras se espera.
-        if let (PairWindow::Open { minutes }, Some(code)) = (&status.pair_window, &status.invite_code) {
-            add = add.child(self.invite_code_block(code, *minutes));
-        }
-        // Puerta abierta pero código sin publicar todavía (se deriva y se
-        // publica en segundos): que se sepa que viene en camino.
-        if let PairWindow::Open { .. } = &status.pair_window {
-            if status.invite_code.is_none() {
-                add = add.child(row(t("pill.kvm.invitePreparing"), t("pill.kvm.invitePreparingHint"), div()));
-            }
-        }
+        // La ventana de vínculo y su código viven en «Este equipo» (arriba);
+        // acá queda el flujo de siempre para sumar otro equipo.
+        let mut add = card().child(row(t("pill.kvm.search"), t("pill.kvm.searchHint"), search_control));
 
         // Lo que encontró la búsqueda.
         match &status.nearby {
@@ -654,21 +979,24 @@ impl ComputersPane {
                 }),
         ));
 
-        let own: String = status.id.clone();
-        let shown = if own.len() > 20 { format!("{}…{}", &own[..10], &own[own.len() - 6..]) } else { own.clone() };
-        add.child(row(
-            t("pill.kvm.ownId"),
-            shown,
-            button(
-                "kvm-copy-id".into(),
-                if self.copied { t("pill.kvm.copied") } else { t("pill.kvm.copy") },
-                cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(own.clone()));
-                    pane.copied = true;
-                    cx.notify();
-                }),
-            ),
-        ))
+        if !status.id.is_empty() {
+            let own: String = status.id.clone();
+            let shown = if own.len() > 20 { format!("{}…{}", &own[..10], &own[own.len() - 6..]) } else { own.clone() };
+            add = add.child(row(
+                t("pill.kvm.ownId"),
+                shown,
+                button(
+                    "kvm-copy-id".into(),
+                    if self.copied { t("pill.kvm.copied") } else { t("pill.kvm.copy") },
+                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(own.clone()));
+                        pane.copied = true;
+                        cx.notify();
+                    }),
+                ),
+            ));
+        }
+        add
     }
 
     fn notice(&self, notice: &Notice, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -703,22 +1031,38 @@ impl Render for ComputersPane {
         }
         self.asked = asking;
 
-        let enabled = status.enabled;
-        let mut body = div().flex().flex_col().child(
-            card().child(row(
-                t("pill.kvm.enable"),
-                if status.starting { t("pill.kvm.starting") } else { t("pill.kvm.enableHint") },
-                switch(
-                    "kvm-enabled",
-                    enabled,
-                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::set_enabled(!enabled);
-                        pane.error = None;
-                        pane.refresh(cx);
-                    }),
-                ),
-            )),
-        );
+        // La primera vez, el primer equipo va abierto (sin animar: ya lleva
+        // abierto más de lo que dura el fundido y `expand` parte en reposo).
+        if !self.acc_init && !status.peers.is_empty() {
+            self.acc_init = true;
+            self.open_peer = Some(status.peers[0].id.clone());
+            self.acc_since = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
+        }
+
+        // Sin interruptor global: «Pausar»/«Reanudar» corta todo de una vez.
+        let paused = status.paused;
+        let pause_label = if paused {
+            t("pill.devices.settings.resume")
+        } else {
+            t("pill.devices.settings.pause")
+        };
+        let mut body = div().flex().flex_col().child(card().child(row(
+            pause_label,
+            if paused {
+                t("pill.devices.settings.resumeHint")
+            } else {
+                t("pill.devices.settings.pauseHint")
+            },
+            gpui_m3::Button::new("kvm-pause-toggle", pause_label)
+                .tonal()
+                .size(gpui_m3::ButtonSize::Small)
+                .disabled(status.starting)
+                .on_click(cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                    computers::set_paused(!paused);
+                    pane.error = None;
+                    pane.refresh(cx);
+                })),
+        )));
 
         if let Some((name, code)) = &status.pair_code {
             body = body.child(div().pt(px(16.)).child(self.pair_code(name, code)));
@@ -729,9 +1073,6 @@ impl Render for ComputersPane {
         if let Some(error) = self.error.clone() {
             body = body.child(div().pt(px(12.)).child(warning("kvm-error", error)));
         }
-        if !status.running {
-            return body;
-        }
 
         if !status.watched_by.is_empty() || status.controlled_by.is_some() {
             body = body.child(div().pt(px(12.)).child(self.screen_watching(cx)));
@@ -740,49 +1081,129 @@ impl Render for ComputersPane {
             body = body.child(div().pt(px(12.)).child(self.screen_ask(ask, cx)));
         }
 
+        // El resto, atenuado en pausa pero legible: a 0,8 el texto secundario
+        // sigue sobre 4,5:1 en claro (y en oscuro también), sin bajarlo a gris.
+        let mut rest = div().flex().flex_col().opacity(if paused { 0.8 } else { 1. });
+        rest = rest.child(div().pt(px(16.)).child(self.this_card(&status, cx)));
+
         if !status.peers.is_empty() {
-            body = body.child(heading(t("pill.kvm.pairedList")));
+            rest = rest.child(heading(t("pill.kvm.pairedList")));
             let mut list = div().flex().flex_col().gap(px(12.));
             for (index, peer) in status.peers.iter().enumerate() {
                 list = list.child(self.peer(index, peer, window, cx));
             }
-            body = body.child(list);
+            rest = rest.child(list);
         }
 
-        body = self.received_section(body, &status, cx);
+        rest = self.received_section(rest, &status, cx);
 
-        let clipboard = status.clipboard;
+        // «Vincular otro equipo», con el flujo de siempre (buscar, código, id).
+        let show_add = self.show_add;
+        rest = rest.child(div().pt(px(16.)).child(
+            gpui_m3::Button::new("kvm-add-toggle", t("pill.devices.settings.addAnother"))
+                .tonal()
+                .full_width(true)
+                .trailing(svg().path(if show_add { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }).size(px(14.)).text_color(hsla(MUTED)))
+                .on_click(cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                    pane.show_add = !pane.show_add;
+                    cx.notify();
+                })),
+        ));
+        if show_add {
+            rest = rest.child(div().pt(px(12.)).child(self.add(&status, cx)));
+        }
+
         let cross_fx = status.cross_fx;
-        body.child(heading(t("pill.kvm.add")))
-            .child(self.add(&status, cx))
+        let rest = rest
             .child(heading(t("pill.kvm.more")))
-            .child(card()
-                .child(row(
-                    t("pill.kvm.clipboard"),
-                    t("pill.kvm.clipboardHint"),
-                    switch(
-                        "kvm-clipboard",
-                        clipboard,
-                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            computers::set_clipboard(!clipboard);
-                            pane.refresh(cx);
-                        }),
-                    ),
-                ))
-                .child(row(
-                    t("pill.kvm.crossFx"),
-                    t("pill.kvm.crossFxHint"),
-                    switch(
-                        "kvm-cross-fx",
-                        cross_fx,
-                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            computers::set_cross_fx(!cross_fx);
-                            pane.refresh(cx);
-                        }),
-                    ),
-                )))
-            .child(note(t(if cfg!(target_os = "macos") { "pill.kvm.escapeMac" } else { "pill.kvm.escape" }).to_string()))
+            .child(card().child(row(
+                t("pill.kvm.crossFx"),
+                t("pill.kvm.crossFxHint"),
+                switch(
+                    "kvm-cross-fx",
+                    cross_fx,
+                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                        computers::set_cross_fx(!cross_fx);
+                        pane.refresh(cx);
+                    }),
+                ),
+            )))
+            .child(note(t(if cfg!(target_os = "macos") { "pill.kvm.escapeMac" } else { "pill.kvm.escape" }).to_string()));
+        body.child(rest)
     }
+}
+
+/// El estado de un equipo para su cabecera: «Conectado · a la derecha ·
+/// Directo · 4 ms», «Conectando…» o «Sin conexión · visto hace 2 días».
+fn peer_status_text(peer: &PeerRow) -> String {
+    if peer.connected {
+        let mut parts = vec![t("pill.devices.settings.connected").to_string()];
+        match peer.side {
+            Some(side) => parts.push(tf("pill.devices.settings.connectedSide", &[("side", &side_phrase(side))])),
+            None => parts.push(if peer.mac { "Mac".to_string() } else { "PC".to_string() }),
+        }
+        match peer.route {
+            Some(Route::Direct) => parts.push(t("pill.devices.settings.routeDirect").to_string()),
+            Some(Route::Relay) => parts.push(t("pill.devices.settings.routeRelay").to_string()),
+            None => {}
+        }
+        if let Some(ms) = peer.rtt_ms {
+            parts.push(format!("{ms} ms"));
+        }
+        parts.join(" · ")
+    } else if peer.connecting {
+        t("pill.devices.settings.connecting").to_string()
+    } else {
+        match peer.last_seen {
+            Some(at) => tf("pill.devices.settings.offlineSeen", &[("ago", &computers::ago_text(at))]),
+            None => t("pill.kvm.offlineShort").to_string(),
+        }
+    }
+}
+
+/// «a la derecha», «arriba»: el lado como frase para «Conectado · …».
+fn side_phrase(side: Side) -> &'static str {
+    match side {
+        Side::Left => t("pill.devices.settings.sideLeft"),
+        Side::Right => t("pill.devices.settings.sideRight"),
+        Side::Top => t("pill.devices.settings.sideTop"),
+        Side::Bottom => t("pill.devices.settings.sideBottom"),
+    }
+}
+
+/// Las iniciales del avatar de «Este equipo» (las dos primeras palabras).
+fn initials(name: &str) -> String {
+    let text: String = name.split_whitespace().filter_map(|word| word.chars().next()).take(2).collect::<String>().to_uppercase();
+    if text.is_empty() { "?".to_string() } else { text }
+}
+
+/// Un botón de texto en el color de error del esquema, con su capa de estado
+/// al pasar el cursor: para acciones destructivas como «Olvidar».
+fn danger_text_button(
+    id: SharedString,
+    label: &'static str,
+    error: gpui::Hsla,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut Context<ComputersPane>,
+) -> gpui::AnyElement {
+    let slot_id: gpui::ElementId = id.clone().into();
+    div()
+        .id(slot_id.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(gpui_m3::corner::FULL)
+        .type_style(type_scale::LABEL_LARGE)
+        .text_color(error)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+        .map(|el| gpui_m3::interaction::keyboard_focus(el, &slot_id, gpui::Corners::all(gpui_m3::corner::FULL), false, window, cx))
+        .fx(SharedString::from(format!("{id}-fx")), move |el, h| el.bg(error.opacity(crate::settings::state_layer(&h))))
+        .into_any_element()
 }
 
 /// Un texto suelto bajo las tarjetas.
