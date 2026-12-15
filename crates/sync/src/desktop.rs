@@ -111,6 +111,10 @@ pub enum DesktopEvent {
     /// Lo que pide o cuenta el celular con las funciones que este PC prendió con
     /// [`Desktop::enable`]. Sin prender ninguna, no llega nada de esto.
     Phone { device_id: String, request: PhoneRequest },
+    /// Cámara y micrófono del celular ([`ToDesktop::CameraState`]): en qué van,
+    /// qué ofrecen y cómo están de zoom, linterna y silencio. Solo llega con
+    /// [`feature::CAMERA`] o [`feature::MIC`] prendida y con el mensaje válido.
+    CameraState { device_id: String, state: crate::proto::CameraStateInfo },
 }
 
 /// Lo nuevo que manda el celular, cada cosa detrás de su [`feature`].
@@ -242,6 +246,17 @@ struct Shared {
     video: Mutex<Option<Arc<crate::video::VideoHandler>>>,
     /// Quién comparte la pantalla del PC ([`Desktop::on_screen_request`]).
     screen: Mutex<Option<Arc<crate::video::ScreenHandler>>>,
+    /// Quién muestra la cámara del celular ([`Desktop::on_camera`]).
+    camera: Mutex<Option<Arc<crate::video::VideoHandler>>>,
+    /// Quién recibe el audio del celular ([`Desktop::on_audio`]).
+    audio: Mutex<Option<Arc<crate::audio::AudioHandler>>>,
+    /// Las cámaras en curso, para cortarlas al apagar la opción o revocar.
+    cameras: crate::video::CameraCutMap,
+    /// Los audios en curso, por equipo: al apagar [`feature::MIC`] o revocar se
+    /// cierra la conexión (y uno nuevo reemplaza al anterior).
+    audios: Mutex<HashMap<EndpointId, (u64, Connection)>>,
+    /// Tokens de sesión para no borrar el reemplazo al terminar uno viejo.
+    tokens: AtomicU64,
     /// Los archivos de proyecto que cada celular puede pedir, por agente ([`check_fetch`]).
     offered: Mutex<HashMap<(EndpointId, String), Offered>>,
     /// Los archivos ofrecidos a un celular que esperan su respuesta ([`feature::FILE_OFFER`]).
@@ -297,7 +312,7 @@ impl Desktop {
             .collect::<Result<HashSet<_>>>()?;
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::from_bytes(&config.secret_key))
-            .alpns(vec![ALPN.to_vec(), crate::video::VIDEO_ALPN_2.to_vec(), crate::video::VIDEO_ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), crate::video::VIDEO_ALPN_2.to_vec(), crate::video::VIDEO_ALPN.to_vec(), crate::audio::AUDIO_ALPN.to_vec()])
             // Para la pantalla del PC en el celular; los mensajes y archivos no pierden nada.
             .transport_config(crate::video::bbr_transport())
             .bind()
@@ -328,6 +343,11 @@ impl Desktop {
             cursors: Mutex::new(HashMap::new()),
             video: Mutex::new(None),
             screen: Mutex::new(None),
+            camera: Mutex::new(None),
+            audio: Mutex::new(None),
+            cameras: Arc::new(Mutex::new(HashMap::new())),
+            audios: Mutex::new(HashMap::new()),
+            tokens: AtomicU64::new(1),
             offered: Mutex::new(HashMap::new()),
             file_answers: Default::default(),
             file_limit: AtomicU64::new(crate::proto::MAX_FILE_BYTES),
@@ -348,13 +368,30 @@ impl Desktop {
     /// A los celulares conectados que lo entienden ([`feature::ACCESS`]) se les
     /// avisa al tiro: no hace falta reconectar para usar lo recién prendido.
     pub fn enable(&self, features: Vec<String>, inbox: Option<PathBuf>) {
-        let changed = {
+        let (changed, camera_off, mic_off) = {
             let mut current = self.shared.features.lock_or_recover();
+            let was = current.clone();
             let changed = *current != features;
             *current = features.clone();
-            changed
+            let camera_off = was.iter().any(|f| f == feature::CAMERA) && !features.iter().any(|f| f == feature::CAMERA);
+            let mic_off = was.iter().any(|f| f == feature::MIC) && !features.iter().any(|f| f == feature::MIC);
+            (changed, camera_off, mic_off)
         };
         *self.shared.inbox.lock_or_recover() = inbox;
+        // Apagar cámara o micrófono corta lo que venga en curso: el video de
+        // cámara recibe `Stop` y el audio se cierra. La pantalla sigue su curso.
+        if camera_off {
+            let cuts: Vec<_> = self.shared.cameras.lock_or_recover().drain().map(|(_, (_, tx))| tx).collect();
+            for tx in cuts {
+                let _ = tx.send(crate::video::VideoControl::Stop);
+            }
+        }
+        if mic_off {
+            let cuts: Vec<_> = self.shared.audios.lock_or_recover().drain().map(|(_, (_, conn))| conn).collect();
+            for conn in cuts {
+                conn.close(0u32.into(), b"mic off");
+            }
+        }
         if !changed {
             return;
         }
@@ -465,6 +502,46 @@ impl Desktop {
     /// del celular tiene que aceptar: si no acepta, no pasa nada.
     pub fn request_screen(&self, device_id: &str, open: Option<String>) -> bool {
         self.send_if(device_id, feature::SCREEN_REQUEST, ToPhone::ShareScreen { open })
+    }
+
+    /// Le pide al celular su cámara y/o su micrófono ([`feature::CAMERA`] y
+    /// [`feature::MIC`]). Solo sale a quien anuncia lo que se pide y si este PC
+    /// tiene prendida cada función pedida. El usuario del celular acepta en cada
+    /// sesión. Pedir ninguno de los dos es parar ([`Desktop::stop_camera`]).
+    pub fn request_camera(&self, device_id: &str, camera: bool, mic: bool) -> bool {
+        if !camera && !mic {
+            return self.stop_camera(device_id);
+        }
+        let Ok(to) = device_id.parse::<EndpointId>() else {
+            return false;
+        };
+        let phone = self
+            .shared
+            .phone_features
+            .lock_or_recover()
+            .get(&to)
+            .cloned()
+            .unwrap_or_default();
+        let wanted = |on: bool, f: &str| !on || (self.shared.enabled(f) && phone.iter().any(|x| x == f));
+        wanted(camera, feature::CAMERA)
+            && wanted(mic, feature::MIC)
+            && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: true, camera, mic })).is_ok()
+    }
+
+    /// Le pide al celular que pare su cámara y su micrófono (`open: false`).
+    /// Sale a quien anunció alguna de las dos, tenga este PC prendida la opción o no
+    /// (apagar la opción igual tiene que poder cortarla).
+    pub fn stop_camera(&self, device_id: &str) -> bool {
+        let Ok(to) = device_id.parse::<EndpointId>() else {
+            return false;
+        };
+        let knows = self
+            .shared
+            .phone_features
+            .lock_or_recover()
+            .get(&to)
+            .is_some_and(|fs| fs.iter().any(|f| f == feature::CAMERA || f == feature::MIC));
+        knows && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: false, camera: false, mic: false })).is_ok()
     }
 
     /// Le pide al celular que deje controlarlo ([`feature::CONTROL_REQUEST`]). Decide el
@@ -635,6 +712,21 @@ impl Desktop {
         *self.shared.video.lock_or_recover() = Some(Arc::new(handler));
     }
 
+    /// Quién muestra la cámara de un celular ([`crate::video::VideoLink`] con
+    /// `hello.source == Camera`): recibe cada pedido y decide. Distinto de
+    /// [`Desktop::on_video`] (la pantalla) y exige [`feature::CAMERA`] prendida.
+    /// Sin quién, se rechaza.
+    pub fn on_camera(&self, handler: impl Fn(crate::video::VideoLink) -> std::result::Result<(), String> + Send + Sync + 'static) {
+        *self.shared.camera.lock_or_recover() = Some(Arc::new(handler));
+    }
+
+    /// Quién recibe el audio del micrófono de un celular ([`crate::audio`]): recibe
+    /// cada pedido y decide. Exige [`feature::MIC`] prendida y equipo de confianza.
+    /// Un audio por equipo: uno nuevo reemplaza al anterior. Sin quién, se rechaza.
+    pub fn on_audio(&self, handler: impl Fn(crate::audio::AudioLink) -> std::result::Result<(), String> + Send + Sync + 'static) {
+        *self.shared.audio.lock_or_recover() = Some(Arc::new(handler));
+    }
+
     /// Quién comparte la pantalla del PC con un celular que la pide ([`crate::video`]):
     /// recibe cada pedido y entrega los cuadros. Sin quién, se rechaza.
     pub fn on_screen_request(
@@ -751,6 +843,13 @@ impl Desktop {
         self.shared.phone_features.lock_or_recover().remove(&id);
         self.shared.cursors.lock_or_recover().remove(&id);
         self.shared.offered.lock_or_recover().retain(|(d, _), _| *d != id);
+        // Revocar corta también la cámara y el audio en curso de ese equipo.
+        if let Some((_, tx)) = self.shared.cameras.lock_or_recover().remove(&device_id.to_string()) {
+            let _ = tx.send(crate::video::VideoControl::Stop);
+        }
+        if let Some((_, conn)) = self.shared.audios.lock_or_recover().remove(&id) {
+            conn.close(CLOSE_REVOKED.into(), b"revoked");
+        }
         if let Some(conn) = live {
             conn.close(CLOSE_REVOKED.into(), b"revoked");
             // La sesión ya no es la vigente y no lo avisaría: quien hospeda
@@ -791,24 +890,51 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                 Err(e) => return debug!("conexión rechazada: {e:#}"),
             };
             let device = conn.remote_id();
+            let allowed = |f: &str, off: &str| {
+                if !shared.is_trusted(&device) {
+                    Err("Este celular no está pareado.".to_string())
+                } else if !shared.enabled(f) {
+                    Err(off.to_string())
+                } else {
+                    Ok(())
+                }
+            };
+            let not_ready = || "Atic no está listo para el video ahora.".to_string();
+            // El audio va por su propia conexión (`atic/audio/1`), de confianza y
+            // con `mic` prendido. Un audio por equipo: el nuevo reemplaza al anterior.
+            if crate::audio::is_audio_alpn(conn.alpn()) {
+                let token = shared.tokens.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut audios = shared.audios.lock_or_recover();
+                    if let Some((_, old)) = audios.insert(device, (token, conn.clone())) {
+                        old.close(0u32.into(), b"replaced");
+                    }
+                }
+                let handler = shared.audio.lock_or_recover().clone();
+                let decided = allowed(feature::MIC, "El micrófono del celular está apagado en Ajustes de Atic.")
+                    .and_then(|()| handler.ok_or_else(not_ready));
+                if let Err(e) = crate::audio::serve_audio(conn, decided).await {
+                    debug!("audio de {device} terminó: {e:#}");
+                }
+                let mut audios = shared.audios.lock_or_recover();
+                if audios.get(&device).is_some_and(|(t, _)| *t == token) {
+                    audios.remove(&device);
+                }
+                return;
+            }
             // El video va por su propia conexión (`atic/video/1` o `/2`).
             if crate::video::is_video_alpn(conn.alpn()) {
-                let allowed = |f: &str, off: &str| {
-                    if !shared.is_trusted(&device) {
-                        Err("Este celular no está pareado.".to_string())
-                    } else if !shared.enabled(f) {
-                        Err(off.to_string())
-                    } else {
-                        Ok(())
-                    }
-                };
-                let not_ready = || "Atic no está listo para el video ahora.".to_string();
                 let show = shared.video.lock_or_recover().clone();
                 let share = shared.screen.lock_or_recover().clone();
+                let camera = shared.camera.lock_or_recover().clone();
                 // El celular que dibuja el puntero aparte lo quiere fuera de los cuadros.
                 let draw_cursor = !shared.phone_features.lock_or_recover().get(&device).is_some_and(|fs| fs.iter().any(|f| f == feature::SCREEN_CURSOR));
                 let video = crate::video::DesktopVideo {
                     show: allowed(feature::SCREEN, "La pantalla del celular está apagada en Ajustes de Atic.").and_then(|()| show.ok_or_else(not_ready)),
+                    camera: allowed(feature::CAMERA, "La cámara del celular está apagada en Ajustes de Atic.")
+                        .and_then(|()| camera.ok_or_else(not_ready)),
+                    camera_cut: shared.cameras.clone(),
+                    camera_token: shared.tokens.fetch_add(1, Ordering::Relaxed),
                     share: allowed(feature::SCREEN_OUT, "Compartir la pantalla del PC está apagado en Ajustes de Atic.").and_then(|()| share.ok_or_else(not_ready)),
                     draw_cursor,
                 };
@@ -1163,8 +1289,15 @@ async fn session(
                 None => return Ok(()),
                 // Un equipo revocado con la sesión abierta ya no decide ni copia nada.
                 Some(_) if !shared.is_trusted(&device) => {}
-                Some(ToDesktop::Features { features }) if shared.enabled(feature::SCREEN_CONTROL) => {
+                Some(ToDesktop::Features { features })
+                    if shared.enabled(feature::SCREEN_CONTROL) || shared.enabled(feature::CAMERA) || shared.enabled(feature::MIC) =>
+                {
                     shared.phone_features.lock_or_recover().insert(device, features);
+                }
+                Some(ToDesktop::CameraState { state }) if shared.enabled(feature::CAMERA) || shared.enabled(feature::MIC) => {
+                    if state.valid() {
+                        shared.emit(DesktopEvent::CameraState { device_id: device.to_string(), state });
+                    }
                 }
                 Some(ToDesktop::Decide { agent_id, permission_id, decision }) => {
                     shared.emit(DesktopEvent::Decide {

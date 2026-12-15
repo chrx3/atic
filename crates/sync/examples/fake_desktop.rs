@@ -166,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 DesktopEvent::ClipImage { id, data, .. } => println!("→ Imagen {id} del celular: {} bytes", data.len()),
                 DesktopEvent::ClipDelete { ids, .. } => println!("→ Borrados en el celular: {ids:?}"),
+                DesktopEvent::CameraState { state, .. } => println!("→ Cámara del celular: {state:?}"),
                 DesktopEvent::Paired { device_id, device_name, .. } => {
                     println!("→ Pareado: {device_name} ({device_id})");
                     save_trusted(&device_id);

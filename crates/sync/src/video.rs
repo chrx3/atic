@@ -175,6 +175,18 @@ pub enum VideoControl {
     SetBitrate { bps: u32 },
     /// Pasar a ver otra pantalla del PC (`ScreenInfo::index`).
     SetMonitor { index: u32 },
+    /// Cámara del celular: pasar al lente frontal (`front`) o al trasero.
+    /// Solo en un video con `source: Camera`.
+    SetLens { front: bool },
+    /// Cámara del celular: prender o apagar la linterna.
+    SetTorch { on: bool },
+    /// Cámara del celular: zoom pedido (1.0 = sin zoom); el celular lo recorta a
+    /// su rango y lo cuenta de vuelta en `CameraStateInfo::zoom`.
+    SetZoom { ratio: f32 },
+    /// Cámara del celular: alto en píxeles y cuadros por segundo pedidos; el
+    /// celular elige la resolución ofrecida más parecida y la cuenta en
+    /// `CameraStateInfo::resolution`. Solo en un video con `source: Camera`.
+    SetSize { height: u32, fps: u32 },
     Stop,
 }
 
@@ -686,11 +698,24 @@ pub struct ScreenSource {
 /// Quien comparte la pantalla del PC: recibe cada pedido y decide (`Err(motivo)` lo rechaza).
 pub type ScreenHandler = dyn Fn(ScreenRequest) -> std::result::Result<ScreenSource, String> + Send + Sync;
 
+/// Las cámaras en curso del PC, para cortarlas ([`DesktopVideo::camera_cut`]),
+/// por `device_id`: el último token gana (una conexión nueva reemplaza a la anterior).
+pub(crate) type CameraCutMap = Arc<std::sync::Mutex<std::collections::HashMap<String, (u64, mpsc::UnboundedSender<VideoControl>)>>>;
+
 /// Lo que puede hacer el PC con una conexión de video: quién muestra el video que llega
 /// y quién comparte su pantalla, si el equipo y las funciones lo permiten (lo sabe
 /// `desktop.rs`; `Err` lleva el motivo).
 pub(crate) struct DesktopVideo {
     pub show: std::result::Result<Arc<VideoHandler>, String>,
+    /// Quien muestra la cámara del celular ([`Desktop::on_camera`]): un video con
+    /// `source: Camera` va aquí, jamás al de la pantalla.
+    pub camera: std::result::Result<Arc<VideoHandler>, String>,
+    /// Por dónde se corta una cámara en curso (al apagar la opción o al revocar
+    /// el equipo): `device_id` → (token de la sesión, canal de control). Al
+    /// mandar `Stop` por el canal, el bucle de [`serve_desktop`] termina.
+    pub camera_cut: CameraCutMap,
+    /// El token de esta conexión si es cámara (manda el anterior si se reemplaza).
+    pub camera_token: u64,
     pub share: std::result::Result<Arc<ScreenHandler>, String>,
     /// Como [`ScreenRequest::draw_cursor`]: `false` si quien mira anunció
     /// [`crate::feature::SCREEN_CURSOR`] (el puntero va aparte).
@@ -713,7 +738,11 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     if hello.direction == VideoDirection::Receive {
         return share_screen(&conn, wire, send, recv, ScreenRequest { device_id, max_width: hello.width, monitor: hello.monitor, draw_cursor: video.draw_cursor }, video.share).await;
     }
-    let decided = video.show;
+    // Pantalla y cámara nunca se mezclan: cada una exige su función en el PC
+    // (la decide `desktop.rs` con `feature::SCREEN` o `feature::CAMERA`) y va a
+    // su handler. Una cámara no entra por el permiso de pantalla, ni al revés.
+    let es_camara = hello.source == VideoSource::Camera;
+    let decided = if es_camara { video.camera } else { video.show };
     let handler = match decided {
         Ok(handler) => handler,
         Err(reason) => {
@@ -725,6 +754,13 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     };
     let (frames_tx, frames) = mpsc::channel(QUEUE);
     let (control, mut control_rx) = mpsc::unbounded_channel();
+    if es_camara {
+        video
+            .camera_cut
+            .lock()
+            .map(|mut m| m.insert(device_id.clone(), (video.camera_token, control.clone())))
+            .ok();
+    }
     if let Err(reason) = handler(VideoLink { device_id: device_id.clone(), hello: hello.clone(), frames, control: control.clone() }) {
         write_frame(&mut send, &refuse(reason)).await?;
         send.finish()?;
@@ -734,7 +770,8 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     // Para empezar a mostrar hace falta un keyframe.
     write_frame(&mut send, &VideoControl::RequestKeyframe).await?;
     let mut waiting_key = true;
-    let mut incoming = spawn_reader(wire, conn.clone(), recv, "pantalla del celular");
+    let label = if es_camara { "cámara del celular" } else { "pantalla del celular" };
+    let mut incoming = spawn_reader(wire, conn.clone(), recv, label);
     loop {
         tokio::select! {
             got = incoming.recv() => {
@@ -769,6 +806,13 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
                 let Some(control) = control else { return Ok(()) };
                 write_frame(&mut send, &control).await?;
                 if control == VideoControl::Stop {
+                    if es_camara {
+                        if let Ok(mut m) = video.camera_cut.lock() {
+                            if m.get(&device_id).is_some_and(|(t, _)| *t == video.camera_token) {
+                                m.remove(&device_id);
+                            }
+                        }
+                    }
                     send.finish().ok();
                     return Ok(());
                 }
@@ -1136,6 +1180,16 @@ mod tests {
         );
         assert_eq!(serde_json::to_string(&VideoControl::SetBitrate { bps: 4_000_000 }).unwrap(), r#"{"type":"set_bitrate","bps":4000000}"#);
         assert_eq!(serde_json::to_string(&VideoControl::RequestKeyframe).unwrap(), r#"{"type":"request_keyframe"}"#);
+        // Los controles de cámara (solo en videos `source: Camera`) viajan como los demás.
+        for (control, json) in [
+            (VideoControl::SetLens { front: true }, r#"{"type":"set_lens","front":true}"#),
+            (VideoControl::SetTorch { on: true }, r#"{"type":"set_torch","on":true}"#),
+            (VideoControl::SetZoom { ratio: 2.5 }, r#"{"type":"set_zoom","ratio":2.5}"#),
+            (VideoControl::SetSize { height: 720, fps: 30 }, r#"{"type":"set_size","height":720,"fps":30}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&control).unwrap(), json);
+            assert_eq!(serde_json::from_str::<VideoControl>(json).unwrap(), control);
+        }
     }
 
     /// Un cuadro común de `bytes` que tardó `delay` en confirmarse, entregado en `at`.
