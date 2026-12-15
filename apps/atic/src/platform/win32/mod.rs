@@ -6,6 +6,7 @@ pub mod drag;
 pub mod glass;
 pub mod hotkeys;
 pub mod key_guard;
+pub mod keytext;
 pub mod ocr;
 pub mod paste;
 pub mod privacy;

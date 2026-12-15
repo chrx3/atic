@@ -29,6 +29,11 @@
 //!   Mac, un `NSStatusItem`.
 //! - `control`: lo que el celular controla del sistema (volumen, bloquear,
 //!   diapositivas): `control::run` con `control::Action`.
+//! - `keytext`: el texto de una tecla HID con la distribución ACTUAL
+//!   (`text_for(hid, shift, alt, altgr, caps)`, con las teclas muertas ya
+//!   compuestas), `refresh_layout` para refrescar la distribución guardada
+//!   (en Mac, desde el hilo principal), `reset_dead` al entrar o salir del
+//!   celular y `caps_on` para partir desde el Bloq Mayús real.
 //!
 //! Pendiente: `capture.rs` todavía mezcla la mira (UI) con llamadas a Win32;
 //! la parte nativa tiene que pasar aquí antes de portar Capturas.
@@ -37,13 +42,13 @@ pub mod control;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
-pub use win32::{autostart, drag, glass, hotkeys, key_guard, ocr, paste, privacy, running, screen_record, tray_icon, win};
+pub use win32::{autostart, drag, glass, hotkeys, key_guard, keytext, ocr, paste, privacy, running, screen_record, tray_icon, win};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::prepare_dev_start;
 #[cfg(target_os = "macos")]
-pub use macos::{autostart, drag, glass, hotkeys, ocr, paste, privacy, running, screen_record, tray_icon, win};
+pub use macos::{autostart, drag, glass, hotkeys, keytext, ocr, paste, privacy, running, screen_record, tray_icon, win};
 #[cfg(target_os = "macos")]
 pub use macos::{apple, audio_tap, bundle_id, bundle_path, bundled, cg, coreaudio, keys, main_thread, permissions, ready, reopen_after_exit, popup_menu, running_name, segmented, startup, video_surface, window_glass, window_list, hot_reload};
 #[cfg(target_os = "macos")]

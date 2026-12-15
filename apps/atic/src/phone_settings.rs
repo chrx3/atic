@@ -347,6 +347,7 @@ impl Render for PhonePane {
             let (prompt, control) = (status.prompt, status.control);
             let (files, bypass) = (status.files, status.bypass);
             let (camera, mic) = (status.camera, status.mic);
+            let cursor_in = status.cursor_in;
             body = body
                 .child(heading(t("settings.phone.devices")))
                 .child(devices)
@@ -460,6 +461,24 @@ impl Render for PhonePane {
                                 mic,
                                 cx.listener(move |pane, _: &ClickEvent, _, cx| {
                                     if let Err(error) = phone::set_camera_access(camera, !mic) {
+                                        pane.error = Some(error.into());
+                                    }
+                                    pane.status = phone::status();
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        // Pasar el mouse y el teclado del PC al celular: el
+                        // celular es un rectángulo más en «Dónde está cada
+                        // equipo» (Computadores). Apagado de fábrica.
+                        .child(row(
+                            t("pill.phone.cursorIn"),
+                            t("pill.phone.cursorInHint"),
+                            switch(
+                                "phone-cursor-in",
+                                cursor_in,
+                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                    if let Err(error) = phone::set_cursor_access(!cursor_in) {
                                         pane.error = Some(error.into());
                                     }
                                     pane.status = phone::status();

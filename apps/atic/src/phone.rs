@@ -126,6 +126,11 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     if devices.mic {
         features.push(feature::MIC);
     }
+    // Pasar el mouse y el teclado del PC a este celular (`phone_cursor.rs`):
+    // apagado de fábrica, como la cámara y el micrófono.
+    if devices.cursor_in {
+        features.push(feature::CURSOR_IN);
+    }
     if devices.control {
         features.push(feature::CONTROL);
         features.push(feature::REMOTE);
@@ -390,6 +395,10 @@ struct Devices {
     /// El micrófono del celular en este PC (`feature::MIC`): apagado de fábrica.
     #[serde(default)]
     mic: bool,
+    /// Pasar el mouse y el teclado del PC a este celular
+    /// (`feature::CURSOR_IN`): apagado de fábrica. Allá también hay que prenderlo.
+    #[serde(default)]
+    cursor_in: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +465,8 @@ pub struct Status {
     pub camera_waiting: Vec<String>,
     /// De estos celulares se está recibiendo cámara y/o micrófono ahora.
     pub camera_live: Vec<String>,
+    /// Pasar el mouse y el teclado del PC al celular (`feature::CURSOR_IN`).
+    pub cursor_in: bool,
     /// Bajar archivos de los proyectos desde el celular.
     pub files: bool,
     /// «Omitir permisos» desde el celular.
@@ -527,6 +538,7 @@ fn salvage_devices(raw: &str) -> Devices {
         bypass: flag("bypass"),
         camera: flag("camera"),
         mic: flag("mic"),
+        cursor_in: flag("cursor_in"),
         ..Devices::default()
     }
 }
@@ -637,6 +649,7 @@ pub fn status() -> Status {
         can_screen,
         camera: devices.camera,
         mic: devices.mic,
+        cursor_in: devices.cursor_in,
         can_camera,
         can_mic,
         camera_waiting: camera_waiting(),
@@ -728,6 +741,47 @@ pub fn set_camera_access(camera: bool, mic: bool) -> Result<(), String> {
         crate::phone_camera::clear_camera_state();
     }
     Ok(())
+}
+
+/// Prende o apaga pasar el mouse y el teclado del PC a los celulares
+/// (`phone_cursor.rs` lo pone en el lienzo de kvm). Vale al tiro: el
+/// escritorio anuncia o deja de anunciar `CURSOR_IN` y el puente reconcilia.
+pub fn set_cursor_access(on: bool) -> Result<(), String> {
+    let mut devices = load_devices();
+    devices.cursor_in = on;
+    save_devices(&devices)?;
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    crate::phone_cursor::refresh();
+    Ok(())
+}
+
+/// Si pasar el mouse al celular está prendido aquí.
+pub(crate) fn cursor_enabled() -> bool {
+    load_devices().cursor_in
+}
+
+/// Si el puente debería andar: opción prendida, algún celular vinculado y
+/// la pill de siempre (la de desarrollo no abre el canal del celular).
+pub(crate) fn cursor_wanted() -> bool {
+    let devices = load_devices();
+    devices.cursor_in && !devices.devices.is_empty() && !crate::dev::on()
+}
+
+/// Copia del escritorio del celular, sin retener `RUNNING` (el puente la
+/// usa fuera de todo candado de este módulo; ver `phone_cursor.rs`).
+pub(crate) fn desktop_handle() -> Option<std::sync::Arc<Desktop>> {
+    RUNNING.lock_or_recover().as_ref().map(|running| running.desktop.clone())
+}
+
+/// Los celulares vinculados (id y nombre mostrable), para el puente.
+pub(crate) fn paired_phones() -> Vec<(String, String)> {
+    load_devices()
+        .devices
+        .iter()
+        .map(|device| (device.id.clone(), device.shown_name()))
+        .collect()
 }
 
 /// Prende o apaga bajar archivos de los proyectos y «Omitir permisos» desde el
@@ -840,13 +894,19 @@ pub fn rename(device_id: &str, alias: &str) -> Result<(), String> {
     let alias = alias.trim();
     let device = devices.devices.iter_mut().find(|d| d.id == device_id).ok_or("ese celular ya no está vinculado")?;
     device.alias = (!alias.is_empty() && alias != device.name).then(|| alias.to_string());
-    save_devices(&devices)
+    save_devices(&devices)?;
+    // El nombre del lienzo («Dónde está cada equipo») sigue al nuevo.
+    crate::phone_cursor::refresh();
+    Ok(())
 }
 
 pub fn unpair(device_id: &str) -> Result<(), String> {
     let mut devices = load_devices();
     devices.devices.retain(|d| d.id != device_id);
     save_devices(&devices)?;
+    // Su rectángulo en el lienzo de kvm sale con él.
+    crate::computers::remove_phone_rect(device_id);
+    crate::phone_cursor::forget(device_id);
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.revoke(device_id).map_err(|e| e.to_string())?;
     }
@@ -957,8 +1017,9 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                     }
                 }
                 if let Some(running) = RUNNING.lock_or_recover().as_mut() {
-                    running.connected.insert(device_id);
+                    running.connected.insert(device_id.clone());
                 }
+                crate::phone_cursor::note_connected(&device_id, &features);
             }
             DesktopEvent::Disconnected { device_id } => {
                 tracing::info!(equipo = %device_id, "celular desconectado");
@@ -974,8 +1035,9 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 CAMERA_PENDING.lock_or_recover().remove(&device_id);
                 // Lo que sonaba en ese celular ya no se puede controlar.
                 if PHONE_MEDIA_DEVICE.lock_or_recover().as_deref() == Some(device_id.as_str()) {
-                    show_phone_media(device_id, None, None);
+                    show_phone_media(device_id.clone(), None, None);
                 }
+                crate::phone_cursor::note_disconnected(&device_id);
             }
             DesktopEvent::Clip { item, .. } if CLIPBOARD_ON.load(Ordering::Relaxed) => {
                 let text = item.text.trim().to_string();
@@ -1061,6 +1123,16 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
             }
             DesktopEvent::PhoneMedia { device_id, media, art } => show_phone_media(device_id, media, art),
             DesktopEvent::Phone { device_id, request } => handle_request(device_id, request).await,
+            // El tamaño del celular tal como está girado: el puente ajusta
+            // su rectángulo en el lienzo de kvm (`phone_cursor.rs`).
+            DesktopEvent::PhoneDisplay { device_id, width, height } => {
+                crate::phone_cursor::note_display(&device_id, width, height);
+            }
+            // El cursor salió del celular (lo tocó su dueño, se bloqueó…):
+            // el puente lo trae de vuelta por el camino de kvm.
+            DesktopEvent::CursorLeft { device_id, reason } => {
+                crate::phone_cursor::note_cursor_left(&device_id, reason);
+            }
             // Las preguntas con opciones se contestan en la consola.
             _ => {}
         }
