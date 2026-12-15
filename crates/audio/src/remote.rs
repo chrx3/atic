@@ -109,6 +109,9 @@ const PLC_MAX_GAP: i64 = 3;
 const PTS_RESYNC_US: u64 = 2_000_000;
 /// Para detectar reinicio también hace falta que el `seq` retroceda esto.
 const SEQ_REGRESSION: i64 = 20;
+/// Un `seq` adelantado más que esto (1 minuto) abre una época nueva: rellenar el hueco
+/// con silencio dejaría a un emisor con fallas escribir horas de WAV de una vez.
+const SEQ_MAX_AHEAD: i64 = 3_000;
 /// Muestra máxima de entrada al decodificar (120 ms a 48 kHz).
 const DECODE_CAPACITY: usize = 5_760;
 /// Ventana de estimación del tránsito mínimo (llegada − pts).
@@ -476,15 +479,18 @@ impl JitterBuffer {
                 .last_played
                 .map(|(_, pts)| pts)
                 .or_else(|| self.predicted_pts(next));
-            if previous_pts.is_some_and(|prev| pts_us + 400_000 < prev) {
+            if previous_pts.is_some_and(|prev| pts_us.saturating_add(400_000) < prev) {
                 return self.resync(seq_ext, pts_us, opus, arrival);
             }
+        }
+        if seq_ext > highest + SEQ_MAX_AHEAD {
+            return self.resync(seq_ext, pts_us, opus, arrival);
         }
         // Reinicio del celular: el `pts` salta lejos de lo predicho.
         if let Some(predicted) = self.predicted_pts(seq_ext) {
             let pts_jump = predicted.abs_diff(pts_us);
             let seq_regressed = seq_ext + SEQ_REGRESSION < next
-                && pts_us + 1_000_000 < predicted;
+                && pts_us.saturating_add(1_000_000) < predicted;
             if pts_jump > PTS_RESYNC_US && seq_ext >= next {
                 return self.resync(seq_ext, pts_us, opus, arrival);
             }
@@ -596,7 +602,7 @@ impl JitterBuffer {
             self.next_seq = Some(lowest);
             self.last_played = Some((
                 lowest - 1,
-                pts + ((lowest - 1 - next) as u64) * FRAME_MS * 1_000,
+                pts.saturating_add(((lowest - 1 - next) as u64).saturating_mul(FRAME_MS * 1_000)),
             ));
             return Some(Playout::Silence {
                 seq: next as u32,
@@ -2108,5 +2114,20 @@ mod tests {
         assert!(summary.mic_written);
         let _ = std::fs::remove_dir_all(mic_path.parent().unwrap());
         drop(mic);
+    }
+
+    #[test]
+    fn un_salto_enorme_no_rellena_horas_ni_desborda() {
+        let mut b = JitterBuffer::new();
+        let at = Duration::from_secs(1);
+        assert_eq!(b.push(0, 0, &[1], at), PushOutcome::Accepted);
+        // `seq` y `pts` saltan juntos: el `pts` calza con lo predicho.
+        let lejos = 1_000_000u32;
+        assert_eq!(b.push(lejos, u64::from(lejos) * 20_000, &[1], at), PushOutcome::Restarted);
+        assert_eq!(b.buffered_len(), 1);
+        // Un `pts` al tope no desborda las sumas.
+        assert_eq!(b.push(lejos + 1, u64::MAX, &[1], at), PushOutcome::Restarted);
+        let _ = b.pop_due(at + Duration::from_secs(1));
+        let _ = b.push(lejos - 100, u64::MAX - 1, &[1], at + Duration::from_secs(1));
     }
 }
