@@ -10,9 +10,9 @@
 //! sistema marca como sensible (contraseñas de los gestores) ni lo que llegó
 //! del otro equipo (no rebota).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
@@ -20,6 +20,8 @@ use atic_clipboard::{
     clipboard_is_sensitive, clipboard_sequence, encode_png_rgba, set_system_image, set_system_text, try_clipboard_read, with_clipboard_write,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::proto::{Msg, MAX_CLIP_PNG, MAX_CLIP_TEXT};
@@ -40,6 +42,168 @@ pub enum Copied {
 pub enum ClipKind {
     Text,
     Image,
+}
+
+/// De qué era cada cosa copiada que cruza con [`crate::proto::CAP_CLIP2`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipItemKind {
+    Text,
+    Image,
+    Files,
+    /// De una versión más nueva: no se entiende.
+    #[serde(other)]
+    Other,
+}
+
+/// Una entrada del historial de los últimos copiados (los últimos 5, lo más
+/// nuevo primero).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEntry {
+    pub seq: u64,
+    /// `None`: se copió en este equipo; `Some`: llegó de ese equipo (id y nombre).
+    pub from: Option<(EndpointId, String)>,
+    pub kind: ClipItemKind,
+    pub size: u64,
+    /// Texto: las primeras ~120 letras en una línea; imagen: «ancho×alto»;
+    /// archivos: nombres de las raíces separados por «, ».
+    pub preview: String,
+    pub at: SystemTime,
+    /// A qué equipos llegó (por [`Msg::ClipAck`](crate::proto::Msg::ClipAck)).
+    pub delivered_to: Vec<EndpointId>,
+    /// Si se puede volver a copiar (`Service::recopy`).
+    pub can_recopy: bool,
+}
+
+/// El contenido guardado de una entrada, para poder volver a copiarla.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ClipContent {
+    Text(String),
+    Image(Vec<u8>),
+    Files(Vec<PathBuf>),
+}
+
+/// Una entrada del historial con su contenido (si se puede volver a copiar).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClipRecord {
+    pub entry: ClipEntry,
+    pub content: Option<ClipContent>,
+}
+
+/// Lo más que se guarda de una imagen para poder volver a copiarla.
+pub(crate) const MAX_RECOPIABLE_PNG: usize = 5 * 1024 * 1024;
+/// Cuántas entradas guarda el historial.
+pub(crate) const MAX_CLIP_HISTORY: usize = 5;
+
+/// Si este contenido se puede volver a dejar en el portapapeles.
+pub(crate) fn can_recopy_content(content: &Option<ClipContent>) -> bool {
+    match content {
+        Some(ClipContent::Text(_)) => true,
+        Some(ClipContent::Image(png)) => png.len() <= MAX_RECOPIABLE_PNG,
+        Some(ClipContent::Files(_)) => true,
+        None => false,
+    }
+}
+
+/// Arma el registro de una entrada ya con su `can_recopy` calculado.
+pub(crate) fn clip_record(seq: u64, from: Option<(EndpointId, String)>, kind: ClipItemKind, size: u64, preview: String, at: SystemTime, content: Option<ClipContent>) -> ClipRecord {
+    let can_recopy = can_recopy_content(&content);
+    ClipRecord { entry: ClipEntry { seq, from, kind, size, preview, at, delivered_to: Vec::new(), can_recopy }, content }
+}
+
+/// Las primeras ~120 letras del texto, en una sola línea.
+pub(crate) fn text_preview(text: &str) -> String {
+    text.chars()
+        .take(120)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Las dimensiones de un PNG desde su cabecera IHDR, sin decodificarlo.
+pub(crate) fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    // Firma (8) + largo (4) + «IHDR» (4) + ancho y alto.
+    if png.len() < 24 || png.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
+    Some((w, h))
+}
+
+/// La vista previa de una imagen: «ancho×alto».
+pub(crate) fn image_preview(png: &[u8]) -> String {
+    png_dimensions(png).map_or_else(String::new, |(w, h)| format!("{w}×{h}"))
+}
+
+/// Los nombres de las raíces de unos archivos copiados, separados por «, ».
+pub(crate) fn files_preview(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.to_string()).unwrap_or_else(|| p.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Lo que pesan en total unas rutas (los enlaces no se siguen, como al mandar).
+pub(crate) fn paths_size(paths: &[PathBuf]) -> u64 {
+    fn walk(path: &Path, total: &mut u64) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    walk(&entry.path(), total);
+                }
+            }
+        } else {
+            *total += meta.len();
+        }
+    }
+    let mut total = 0;
+    for path in paths {
+        walk(path, &mut total);
+    }
+    total
+}
+
+/// Si `record` es lo mismo que ya estaba en el historial (mismo origen, tipo
+/// y contenido): al copiarse de nuevo sube al principio en vez de duplicarse.
+fn same_as(record: &ClipRecord, from: &Option<(EndpointId, String)>, kind: ClipItemKind, content: &Option<ClipContent>) -> bool {
+    if record.entry.from != *from || record.entry.kind != kind {
+        return false;
+    }
+    match (&record.content, content) {
+        (Some(ClipContent::Text(a)), Some(ClipContent::Text(b))) => a == b,
+        (Some(ClipContent::Image(a)), Some(ClipContent::Image(b))) => a == b,
+        (Some(ClipContent::Files(a)), Some(ClipContent::Files(b))) => a == b,
+        _ => false,
+    }
+}
+
+/// El `seq` de una entrada idéntica a lo que se quiere anotar, si ya está.
+pub(crate) fn find_clip_seq(history: &[ClipRecord], from: &Option<(EndpointId, String)>, kind: ClipItemKind, content: &Option<ClipContent>) -> Option<u64> {
+    history.iter().find(|r| same_as(r, from, kind, content)).map(|r| r.entry.seq)
+}
+
+/// Anota `record` en el historial: lo más nuevo primero y a lo más 5. Si ya
+/// estaba algo idéntico, esa entrada sube al principio (con su `seq` de
+/// siempre, su entrega reiniciada y la hora nueva) en vez de duplicarse.
+pub(crate) fn push_clip_record(history: &mut Vec<ClipRecord>, record: ClipRecord) {
+    let existing = history.iter().position(|r| same_as(r, &record.entry.from, record.entry.kind, &record.content));
+    match existing {
+        Some(pos) => {
+            let mut old = history.remove(pos);
+            old.entry.at = record.entry.at;
+            old.entry.delivered_to.clear();
+            history.insert(0, old);
+        }
+        None => history.insert(0, record),
+    }
+    history.truncate(MAX_CLIP_HISTORY);
 }
 
 /// Lo que se encontró al mirar el portapapeles.
@@ -159,4 +323,96 @@ fn read() -> Option<Noticed> {
         }
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn record(seq: u64, content: ClipContent) -> ClipRecord {
+        let (kind, preview) = match &content {
+            ClipContent::Text(t) => (ClipItemKind::Text, text_preview(t)),
+            ClipContent::Image(png) => (ClipItemKind::Image, image_preview(png)),
+            ClipContent::Files(paths) => (ClipItemKind::Files, files_preview(paths)),
+        };
+        let size = match &content {
+            ClipContent::Text(t) => t.len() as u64,
+            ClipContent::Image(png) => png.len() as u64,
+            ClipContent::Files(paths) => paths_size(paths),
+        };
+        clip_record(seq, None, kind, size, preview, SystemTime::UNIX_EPOCH, Some(content))
+    }
+
+    #[test]
+    fn el_historial_guarda_los_ultimos_5_lo_mas_nuevo_primero() {
+        let mut history = Vec::new();
+        for seq in 1..=6 {
+            push_clip_record(&mut history, record(seq, ClipContent::Text(format!("texto {seq}"))));
+        }
+        assert_eq!(history.len(), MAX_CLIP_HISTORY);
+        let seqs: Vec<u64> = history.iter().map(|r| r.entry.seq).collect();
+        assert_eq!(seqs, vec![6, 5, 4, 3, 2], "el 1 quedó fuera y lo más nuevo va primero");
+    }
+
+    #[test]
+    fn copiar_algo_igual_lo_sube_al_principio_sin_duplicar() {
+        let peer = SecretKey::generate().public();
+        let mut history = Vec::new();
+        push_clip_record(&mut history, record(10, ClipContent::Text("hola".into())));
+        push_clip_record(&mut history, record(11, ClipContent::Text("otro".into())));
+        // El historial ya dice que «hola» llegó a `peer`.
+        history[1].entry.delivered_to.push(peer);
+        push_clip_record(&mut history, record(12, ClipContent::Text("hola".into())));
+
+        assert_eq!(history.len(), 2, "no se duplica");
+        assert_eq!(history[0].entry.seq, 10, "conserva su seq y sube al principio");
+        assert!(history[0].entry.delivered_to.is_empty(), "la entrega vuelve a empezar");
+        assert_eq!(history[1].entry.seq, 11);
+
+        // Lo mismo pero de otro origen es otra entrada.
+        let mut from_peer = record(13, ClipContent::Text("otro".into()));
+        from_peer.entry.from = Some((peer, "Mac".into()));
+        push_clip_record(&mut history, from_peer);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].entry.seq, 13);
+    }
+
+    #[test]
+    fn la_vista_previa_del_texto_es_corta_y_en_una_linea() {
+        let long = "a".repeat(300);
+        let preview = text_preview(&long);
+        assert_eq!(preview.chars().count(), 120);
+        assert_eq!(preview, "a".repeat(120));
+        // Los saltos y tabulaciones quedan en una línea.
+        assert_eq!(text_preview("uno\ndos\r\ntres\tcuatro"), "uno dos  tres cuatro");
+        assert_eq!(text_preview("  con espacios  "), "  con espacios");
+    }
+
+    #[test]
+    fn una_imagen_grande_no_se_puede_volver_a_copiar() {
+        let png = |len: usize| {
+            // Cabecera PNG mínima con ancho y alto, rellenada hasta `len`.
+            let mut bytes = vec![0u8; len];
+            bytes[12..16].copy_from_slice(b"IHDR");
+            bytes[16..20].copy_from_slice(&800u32.to_be_bytes());
+            bytes[20..24].copy_from_slice(&600u32.to_be_bytes());
+            bytes
+        };
+        let chica = record(1, ClipContent::Image(png(1024)));
+        assert!(chica.entry.can_recopy);
+        assert_eq!(chica.entry.preview, "800×600");
+
+        let grande = record(2, ClipContent::Image(png(MAX_RECOPIABLE_PNG + 1)));
+        assert!(!grande.entry.can_recopy, "sobre 5 MB no se guarda para recopy");
+        assert_eq!(grande.entry.preview, "800×600");
+        assert!(!can_recopy_content(&None));
+    }
+
+    #[test]
+    fn la_vista_previa_de_archivos_lista_las_raices() {
+        let paths = vec![PathBuf::from("/tmp/foto.png"), PathBuf::from("/tmp/Carpeta"), PathBuf::from("suelto")];
+        assert_eq!(files_preview(&paths), "foto.png, Carpeta, suelto");
+        assert_eq!(files_preview(&[]), "");
+    }
 }

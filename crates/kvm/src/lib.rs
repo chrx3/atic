@@ -40,4 +40,4 @@ pub use iroh::EndpointId;
 pub use link::{PairingState, Peer};
 pub use proto::{Button, ControlState, Msg, Os, YieldReason};
 pub use service::{Event, LinkQuality, Placement, ReturnReason, Route, ScreenInput, Service, Share};
-pub use clip::ClipKind;
+pub use clip::{ClipEntry, ClipItemKind, ClipKind};

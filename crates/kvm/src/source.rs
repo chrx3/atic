@@ -38,9 +38,84 @@ pub enum Verdict {
     Swallow,
 }
 
-/// Se llama cuando un arrastre llega al borde hacia el otro equipo, con el
-/// equipo destino de ese borde (`None` en el modo viejo de un solo lado).
-type DragHook = Box<dyn Fn(Option<EndpointId>) + Send + Sync>;
+/// Lo que le pasa a un arrastre de archivos en el borde de salida: se arma
+/// al llegar, se desarma al alejarse y se concreta solo al soltar el botón
+/// estando todavía cerca del borde. El equipo es el destino de ese borde
+/// (`None` en el modo viejo de un solo lado).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragEdge {
+    Armed(Option<EndpointId>),
+    Disarmed,
+    Dropped(Option<EndpointId>),
+}
+
+/// El gancho del arrastre al borde: ver [`DragEdge`].
+type DragHook = Box<dyn Fn(DragEdge) + Send + Sync>;
+
+/// A cuántos píxeles del borde por donde se armó un arrastre sigue «armado»
+/// (en las coordenadas de esa pantalla); más lejos se desarma.
+pub(crate) const DRAG_EDGE_PX: f64 = 48.0;
+
+/// Máquina de estados pura del arrastre al borde: se arma cuando el arrastre
+/// (botón izquierdo apretado) llega al borde de salida, se desarma si el
+/// cursor se aleja más de [`DRAG_EDGE_PX`] del borde por donde se armó (o el
+/// arrastre termina fuera) y se concreta al soltar estando todavía cerca.
+/// Después de desarmarse o soltarse se puede volver a armar en el mismo
+/// arrastre si el cursor vuelve al borde.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DragMachine {
+    armed: Option<(Option<EndpointId>, Side, Rect)>,
+}
+
+/// La distancia de `(x, y)` al borde `side` de `screen` (el punto se sujeta
+/// a la pantalla, como en `approach_near`).
+fn drag_edge_distance(screen: &Rect, side: Side, x: f64, y: f64) -> f64 {
+    let (cx, cy) = screen_clamp(screen, x, y);
+    match side {
+        Side::Left => cx - screen.x,
+        Side::Right => screen_right(screen) - cx,
+        Side::Top => cy - screen.y,
+        Side::Bottom => screen_bottom(screen) - cy,
+    }
+}
+
+impl DragMachine {
+    /// Un movimiento: `dragging` si el botón izquierdo va apretado (solo),
+    /// `edge` el borde de salida que contiene al punto empujando hacia fuera
+    /// (equipo, lado y pantalla). Devuelve lo que cambió, en orden.
+    pub(crate) fn on_move(&mut self, dragging: bool, edge: Option<(Option<EndpointId>, Side, Rect)>, x: f64, y: f64) -> Vec<DragEdge> {
+        let mut events = Vec::new();
+        if let Some((_, side, screen)) = self.armed {
+            if !dragging || drag_edge_distance(&screen, side, x, y) > DRAG_EDGE_PX {
+                self.armed = None;
+                events.push(DragEdge::Disarmed);
+            }
+        }
+        if self.armed.is_none() && dragging {
+            if let Some((peer, side, screen)) = edge {
+                self.armed = Some((peer, side, screen));
+                events.push(DragEdge::Armed(peer));
+            }
+        }
+        events
+    }
+
+    /// Se soltó el botón izquierdo, en `pos` (la última posición conocida del
+    /// cursor): `Dropped` si sigue cerca del borde donde estaba armado;
+    /// `Disarmed` si se soltó lejos.
+    pub(crate) fn on_release(&mut self, pos: Option<(f64, f64)>) -> Option<DragEdge> {
+        let (peer, side, screen) = self.armed.take()?;
+        match pos {
+            Some((x, y)) if drag_edge_distance(&screen, side, x, y) > DRAG_EDGE_PX => Some(DragEdge::Disarmed),
+            _ => Some(DragEdge::Dropped(peer)),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.is_some()
+    }
+}
 
 /// Una salida de este equipo hacia otro, ya resuelta desde el documento:
 /// por qué franja de este lado (`lo`..`hi`, fracción de este lado) se cruza
@@ -244,8 +319,11 @@ struct State {
     /// Dónde salió (fracción del borde), para devolver ahí con el atajo.
     exit_along: f64,
     local_buttons: HashSet<Button>,
-    /// Este arrastre ya avisó que llegó al borde (una vez por arrastre).
-    drag_told: bool,
+    /// El estado del arrastre en el borde (ver [`DragMachine`]).
+    drag: DragMachine,
+    /// La última posición local conocida del cursor: el soltar del botón no
+    /// trae coordenadas, así que de aquí sale si fue cerca del borde.
+    last_pos: Option<(f64, f64)>,
     local_keys: HashSet<u16>,
     remote_keys: HashSet<u16>,
     /// Vigilar si alguien usa este equipo localmente (mientras otro lo
@@ -322,7 +400,8 @@ impl Grab {
                 remote: false,
                 exit_along: 0.5,
                 local_buttons: HashSet::new(),
-                drag_told: false,
+                drag: DragMachine::default(),
+                last_pos: None,
                 local_keys: HashSet::new(),
                 remote_keys: HashSet::new(),
                 watch_local: false,
@@ -342,9 +421,10 @@ impl Grab {
         }
     }
 
-    /// Qué hacer cuando un arrastre (botón izquierdo apretado) llega al borde
-    /// hacia el otro: mandar los archivos que se arrastran, si hay.
-    pub fn on_drag_edge(&self, hook: impl Fn(Option<EndpointId>) + Send + Sync + 'static) {
+    /// Qué hacer cuando un arrastre (botón izquierdo apretado) llega al
+    /// borde hacia el otro, se aleja de él o se suelta ahí mismo (ver
+    /// [`DragEdge`]): los archivos recién se mandan al soltar.
+    pub fn on_drag_edge(&self, hook: impl Fn(DragEdge) + Send + Sync + 'static) {
         *self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
@@ -521,6 +601,8 @@ impl Grab {
         // El aviso de uso local se dispara al final, fuera del candado: acá
         // solo se anota si el detector dijo que sí (sin cambiar veredictos).
         let mut local_use = false;
+        // Lo del arrastre en el borde se dispara igual, al final.
+        let mut drag_events: Vec<DragEdge> = Vec::new();
         let verdict = 'salida: {
             let mut s = self.lock();
             if s.remote {
@@ -541,6 +623,7 @@ impl Grab {
             if s.watch_local {
                 local_use = s.local_use.feed(LocalInput::Move { dx, dy }, Instant::now());
             }
+            s.last_pos = Some((x, y));
             if s.exit_count() == 0 {
                 break 'salida Verdict::Pass;
             }
@@ -629,16 +712,12 @@ impl Grab {
                     }
                 }
             }
-            if s.connected && dragging && !s.drag_told {
-                if let Some(exit) = drag_exit {
-                    s.drag_told = true;
-                    let peer = exit.peer;
-                    drop(s);
-                    if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        hook(peer);
-                    }
-                    break 'salida Verdict::Pass;
-                }
+            // El arrastre en el borde se arma, se desarma al alejarse más de
+            // `DRAG_EDGE_PX` del borde por donde se armó y recién se concreta
+            // al soltar el botón ahí mismo (ver `DragMachine`).
+            if s.connected {
+                let edge = drag_exit.and_then(|exit| nearest_screen(&s.screens, x, y).map(|screen| (exit.peer, exit.side, *screen)));
+                drag_events.extend(s.drag.on_move(dragging, edge, x, y));
             }
             let Some((exit, along)) = crossing else { break 'salida Verdict::Pass };
             if !s.connected {
@@ -665,6 +744,13 @@ impl Grab {
             tracing::info!(along, "el cursor pasa al otro equipo");
             Verdict::Swallow
         };
+        if !drag_events.is_empty() {
+            if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                for event in &drag_events {
+                    hook(*event);
+                }
+            }
+        }
         if local_use {
             self.fire_local_use();
         }
@@ -673,6 +759,7 @@ impl Grab {
 
     pub fn on_button(&self, button: Button, down: bool) -> Verdict {
         let mut local_use = false;
+        let mut drag_event: Option<DragEdge> = None;
         let verdict = {
             let mut s = self.lock();
             if s.remote {
@@ -692,12 +779,20 @@ impl Grab {
                 } else {
                     s.local_buttons.remove(&button);
                     if button == Button::Left {
-                        s.drag_told = false;
+                        // Soltar estando armado (y cerca del borde) concreta
+                        // el arrastre; lejos, lo desarma.
+                        let last_pos = s.last_pos;
+                        drag_event = s.drag.on_release(last_pos);
                     }
                 }
                 Verdict::Pass
             }
         };
+        if let Some(event) = drag_event {
+            if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                hook(event);
+            }
+        }
         if local_use {
             self.fire_local_use();
         }
@@ -900,24 +995,71 @@ mod tests {
     }
 
     #[test]
-    fn un_arrastre_contra_el_borde_avisa_una_vez() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn un_arrastre_contra_el_borde_arma_se_aleja_y_suelta() {
         let (g, _rx) = grab();
-        let told = std::sync::Arc::new(AtomicUsize::new(0));
-        let counter = told.clone();
-        g.on_drag_edge(move |_| {
-            counter.fetch_add(1, Ordering::Relaxed);
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        g.on_drag_edge(move |event| {
+            seen.lock().unwrap().push(event);
         });
         g.on_button(Button::Left, true);
         assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+        // Seguir en el borde no repite el aviso.
         assert_eq!(g.on_move(1919., 541., 5., 0., true), Verdict::Pass);
         assert!(!g.is_remote());
-        assert_eq!(told.load(Ordering::Relaxed), 1);
-        // Otro arrastre vuelve a avisar.
+        assert_eq!(*events.lock().unwrap(), vec![DragEdge::Armed(None)]);
+        // Alejarse más de 48 px desarma.
+        assert_eq!(g.on_move(1800., 540., -5., 0., true), Verdict::Pass);
+        assert_eq!(*events.lock().unwrap(), vec![DragEdge::Armed(None), DragEdge::Disarmed]);
+        // Volver al borde en el mismo arrastre vuelve a armar…
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+        assert_eq!(events.lock().unwrap().len(), 3);
+        // …y soltar ahí mismo concreta.
         g.on_button(Button::Left, false);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![DragEdge::Armed(None), DragEdge::Disarmed, DragEdge::Armed(None), DragEdge::Dropped(None)]
+        );
+        // Otro arrastre vuelve a armar y a concretar.
         g.on_button(Button::Left, true);
         g.on_move(1919., 540., 5., 0., true);
-        assert_eq!(told.load(Ordering::Relaxed), 2);
+        g.on_button(Button::Left, false);
+        assert_eq!(events.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn la_maquina_del_arrastre_arma_desaarma_y_suelta_a_los_48_px() {
+        let screen = Rect { x: 0., y: 0., w: 1920., h: 1080. };
+        let peer = None;
+        let mut machine = DragMachine::default();
+        // Sin arrastrar no arma, aunque esté en el borde.
+        assert!(machine.on_move(false, Some((peer, Side::Right, screen)), 1919., 540.).is_empty());
+        // Arma una vez al llegar al borde.
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), vec![DragEdge::Armed(None)]);
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), Vec::<DragEdge>::new());
+        // A 48 px sigue armado; a 49, se desarma.
+        assert!(machine.on_move(true, None, 1871., 540.).is_empty(), "1919 − 1871 = 48 px");
+        assert!(machine.is_armed());
+        assert_eq!(machine.on_move(true, None, 1870., 540.), vec![DragEdge::Disarmed]);
+        assert!(!machine.is_armed());
+        // Soltar desarmado no dice nada.
+        assert_eq!(machine.on_release(Some((1919., 540.))), None);
+        // Vuelve a armar en el mismo arrastre al volver al borde…
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), vec![DragEdge::Armed(None)]);
+        // …y soltar cerca (a 48 px) concreta.
+        assert_eq!(machine.on_release(Some((1871., 540.))), Some(DragEdge::Dropped(None)));
+        // Soltar lejos desarma en vez de concretar.
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), vec![DragEdge::Armed(None)]);
+        assert_eq!(machine.on_release(Some((1800., 540.))), Some(DragEdge::Disarmed));
+        // Terminar el arrastre (deja de arrastrar) estando armado desarma.
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), vec![DragEdge::Armed(None)]);
+        assert_eq!(machine.on_move(false, None, 1919., 540.), vec![DragEdge::Disarmed]);
+        // Alejarse y volver al borde en el mismo movimiento: desarma y rearma.
+        assert_eq!(machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.), vec![DragEdge::Armed(None)]);
+        assert_eq!(
+            machine.on_move(true, Some((peer, Side::Right, screen)), 1919., 540.),
+            Vec::<DragEdge>::new(),
+        );
     }
 
     #[test]
