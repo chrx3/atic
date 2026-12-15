@@ -36,6 +36,18 @@ const SCREEN_ACCESS_IDS: [&str; 8] = [
     "kvm-screen-access-7",
 ];
 
+/// Los interruptores de «Puede controlar mi pantalla», uno por equipo.
+const SCREEN_CONTROL_IDS: [&str; 8] = [
+    "kvm-screen-control-0",
+    "kvm-screen-control-1",
+    "kvm-screen-control-2",
+    "kvm-screen-control-3",
+    "kvm-screen-control-4",
+    "kvm-screen-control-5",
+    "kvm-screen-control-6",
+    "kvm-screen-control-7",
+];
+
 /// El tamaño de cada lado en el dibujo de dónde está el otro.
 const SLOT_W: f32 = 84.;
 const SLOT_H: f32 = 48.;
@@ -276,6 +288,33 @@ impl ComputersPane {
             ))
             // Quién puede ver la pantalla de este equipo.
             .child(stacked(t("pill.screen.access").to_string(), t("pill.screen.accessHint"), self.screen_access_picker(index, peer, cx)))
+            // Si además puede controlarla mientras la mira (apagado sin ver,
+            // o si el otro no tiene Atic al día para entenderlo).
+            .child(self.screen_control_row(index, peer, cx))
+    }
+
+    /// «Puede controlar mi pantalla»: el permiso de usar este mouse y este
+    /// teclado mientras ese equipo mira. Deshabilitado si no puede ver la
+    /// pantalla o si no entiende controlar todavía.
+    fn screen_control_row(&self, index: usize, peer: &PeerRow, cx: &mut Context<Self>) -> impl IntoElement {
+        let disabled = peer.screen_access == ScreenAccess::Never || !peer.can_control;
+        let hint: SharedString = if peer.can_control {
+            t("pill.screen.controlAccessHint").into()
+        } else {
+            tf("pill.screen.controlUpdate", &[("name", &peer.name)]).into()
+        };
+        let control_id = peer.id.clone();
+        let view = cx.entity().downgrade();
+        row(
+            t("pill.screen.controlAccess"),
+            hint,
+            gpui_m3::Switch::new(SCREEN_CONTROL_IDS.get(index).copied().unwrap_or("kvm-screen-control-x"), peer.screen_control)
+                .disabled(disabled)
+                .on_toggle(move |on, _, cx| {
+                    computers::set_screen_control(&control_id, on);
+                    let _ = view.update(cx, |pane, cx| pane.refresh(cx));
+                }),
+        )
     }
 
     /// «No / Preguntar cada vez / Siempre»: si ese equipo puede ver esta
@@ -309,8 +348,12 @@ impl ComputersPane {
     fn screen_ask(&self, ask: &ScreenAsk, cx: &mut Context<Self>) -> impl IntoElement {
         let ask_id = ask.ask;
         card().child(stacked(
-            tf("pill.screen.askTitle", &[("name", &ask.name)]),
-            t("pill.screen.askHint"),
+            if ask.control {
+                tf("pill.screen.askTitleControl", &[("name", &ask.name)])
+            } else {
+                tf("pill.screen.askTitle", &[("name", &ask.name)])
+            },
+            if ask.control { t("pill.screen.askHintControl") } else { t("pill.screen.askHint") },
             div()
                 .flex()
                 .flex_wrap()
@@ -347,10 +390,15 @@ impl ComputersPane {
     /// El aviso de que otro equipo está viendo esta pantalla, con el botón
     /// para dejar de compartir: el mismo aviso de error de la sección.
     fn screen_watching(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = match &self.status.controlled_by {
+            Some((name, true)) => tf("pill.screen.watchingControlPaused", &[("name", name)]),
+            Some((name, false)) => tf("pill.screen.watchingControl", &[("name", name)]),
+            None => crate::computers_notch::watching_text(&self.status.watched_by),
+        };
         gpui_m3::Banner::new("kvm-screen-watching")
             .warning()
             .icon("alert")
-            .text(crate::computers_notch::watching_text(&self.status.watched_by))
+            .text(text)
             .action(button("kvm-screen-stop".into(), t("pill.screen.stop"), cx.listener(|pane, _: &ClickEvent, _, cx| {
                 computers::stop_screen_share();
                 pane.refresh(cx);
@@ -685,7 +733,7 @@ impl Render for ComputersPane {
             return body;
         }
 
-        if !status.watched_by.is_empty() {
+        if !status.watched_by.is_empty() || status.controlled_by.is_some() {
             body = body.child(div().pt(px(12.)).child(self.screen_watching(cx)));
         }
         for ask in &status.screen_asks {
