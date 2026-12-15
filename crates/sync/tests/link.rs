@@ -1292,3 +1292,276 @@ async fn el_pc_se_entera_de_si_se_abrio_su_enlace() {
     phone.shutdown().await;
     desktop.shutdown().await;
 }
+
+/// Espera a que el PC vea (o deje de ver) que el celular anuncia `f`.
+async fn wait_phone_feature(pc: &Desktop, device: &str, f: &str, want: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while pc.phone_features(device).iter().any(|x| x == f) != want {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("el PC no quedó viendo {f}={want} en {device}"));
+}
+
+/// Un par listo para cámara y micrófono: el PC prendió `camera` y `mic` y el
+/// celular prendió sus dos interruptores y ya se anunció.
+async fn camera_ready() -> (Desktop, UnboundedReceiver<DesktopEvent>, Phone, UnboundedReceiver<PhoneEvent>, String) {
+    use atic_sync::feature;
+    let (desktop, desk_events, phone, mut events, device) = paired_pair().await;
+    desktop.enable(vec![feature::ACCESS.into(), feature::CAMERA.into(), feature::MIC.into()], None);
+    next(&mut events, "cámara prendida en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::CAMERA))
+    })
+    .await;
+    phone.set_camera_enabled(true);
+    phone.set_mic_enabled(true);
+    wait_phone_feature(&desktop, &device, feature::CAMERA, true).await;
+    wait_phone_feature(&desktop, &device, feature::MIC, true).await;
+    (desktop, desk_events, phone, events, device)
+}
+
+fn camera_hello() -> atic_sync::video::VideoHello {
+    atic_sync::video::VideoHello {
+        source: atic_sync::video::VideoSource::Camera,
+        direction: atic_sync::video::VideoDirection::Send,
+        codec: "h264".into(),
+        width: 720,
+        height: 1280,
+        rotation: 0,
+        monitor: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn la_camara_se_pide_acepta_manda_cuadros_y_recibe_controles() {
+    use atic_sync::video::{flags, VideoControl};
+    use atic_sync::{CameraResolution, CameraStateInfo, CameraStatus, Lens};
+    let (desktop, mut desk_events, phone, mut events, device) = camera_ready().await;
+    let id = desktop.id();
+
+    // El pedido llega al celular, y el estado de vuelta al PC.
+    assert!(desktop.request_camera(&device, true, true));
+    let got = next(&mut events, "pedido de cámara", |e| matches!(e, PhoneEvent::ShareCamera { .. })).await;
+    assert_eq!(got, PhoneEvent::ShareCamera { open: true, camera: true, mic: true });
+    let state = CameraStateInfo {
+        status: CameraStatus::Live,
+        lenses: vec![Lens::Front, Lens::Back],
+        lens: Some(Lens::Back),
+        torch_available: true,
+        torch_on: true,
+        zoom_min: 1.0,
+        zoom_max: 10.0,
+        zoom: 2.0,
+        resolutions: vec![CameraResolution { height: 720, fps: 30 }],
+        resolution: Some(CameraResolution { height: 720, fps: 30 }),
+        mic_active: true,
+        mic_muted: false,
+    };
+    assert!(phone.send_camera_state(&id, state.clone()));
+    let got = next(&mut desk_events, "estado de la cámara", |e| matches!(e, DesktopEvent::CameraState { .. })).await;
+    let DesktopEvent::CameraState { state: back, .. } = got else { unreachable!() };
+    assert_eq!(back, state);
+    // Un estado fuera de rango ni sale.
+    assert!(!phone.send_camera_state(&id, CameraStateInfo { zoom_min: 1.0, zoom_max: 2.0, zoom: 9.0, ..CameraStateInfo::default() }));
+
+    // Y se puede parar desde el PC, sin prender nada.
+    assert!(desktop.stop_camera(&device));
+    let got = next(&mut events, "parada de cámara", |e| matches!(e, PhoneEvent::ShareCamera { open: false, .. })).await;
+    assert_eq!(got, PhoneEvent::ShareCamera { open: false, camera: false, mic: false });
+
+    // La cámara va a su handler, no al de la pantalla.
+    let (link_tx, mut link_rx) = unbounded_channel();
+    let screen_tx = link_tx.clone();
+    desktop.on_video(move |link| {
+        let _ = screen_tx.send(link);
+        Ok(())
+    });
+    let (cam_tx, mut cam_rx) = unbounded_channel();
+    desktop.on_camera(move |link| {
+        let _ = cam_tx.send(link);
+        Ok(())
+    });
+    let (ctl_tx, mut ctl_rx) = unbounded_channel::<VideoControl>();
+    let (end_tx, mut end_rx) = unbounded_channel::<Option<String>>();
+    let sender = phone
+        .start_video(&id, camera_hello(), 4_000_000, move |c| {
+            let _ = ctl_tx.send(c);
+        }, move |reason| {
+            let _ = end_tx.send(reason);
+        })
+        .expect("la cámara parte");
+    let mut link = tokio::time::timeout(Duration::from_secs(10), cam_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(link.hello.source, atic_sync::video::VideoSource::Camera);
+    assert!(link_rx.try_recv().is_err(), "la cámara entró por el permiso de pantalla");
+
+    assert!(sender.send(flags::KEY | flags::CONFIG, 0, vec![0, 0, 0, 1, 0x67]));
+    assert!(sender.send(0, 33_366, vec![1, 2, 3]));
+    let first = tokio::time::timeout(Duration::from_secs(10), link.frames.recv()).await.unwrap().unwrap();
+    assert_eq!((first.pts_us, first.data.as_slice()), (0, &[0, 0, 0, 1, 0x67][..]));
+    let second = tokio::time::timeout(Duration::from_secs(10), link.frames.recv()).await.unwrap().unwrap();
+    assert_eq!((second.pts_us, second.data.as_slice()), (33_366, &[1, 2, 3][..]));
+
+    // Los controles llegan al celular (entremedio puede haber pedidos internos del transporte).
+    for control in [
+        VideoControl::SetLens { front: true },
+        VideoControl::SetTorch { on: true },
+        VideoControl::SetZoom { ratio: 2.0 },
+        VideoControl::SetSize { height: 720, fps: 30 },
+    ] {
+        assert!(link.control.send(control).is_ok());
+        let mut found = false;
+        while !found {
+            let got = tokio::time::timeout(Duration::from_secs(10), ctl_rx.recv()).await.unwrap().unwrap();
+            found = got == control;
+        }
+    }
+
+    // Cerrar desde el celular: suelta el emisor y el PC se entera por los cuadros.
+    drop(sender);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), end_rx.recv()).await.unwrap().unwrap(), None);
+    let mut closed = false;
+    while !closed {
+        closed = tokio::time::timeout(Duration::from_secs(10), link.frames.recv()).await.unwrap().is_none();
+    }
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sin_la_opcion_no_hay_camara_ni_audio_y_apagar_corta_lo_que_anda() {
+    use atic_sync::feature;
+    use atic_sync::video::flags;
+    let (desktop, mut desk_events, phone, mut events, device) = paired_pair().await;
+    let id = desktop.id();
+    // El celular prendió todo, pero el PC no anunció nada de esto: no sale nada.
+    phone.set_camera_enabled(true);
+    phone.set_mic_enabled(true);
+    desktop.enable(vec![feature::ACCESS.into(), feature::SCREEN.into()], None);
+    next(&mut events, "solo pantalla en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::SCREEN))
+    })
+    .await;
+    assert!(phone.start_video(&id, camera_hello(), 4_000_000, |_| {}, |_| {}).is_none(), "con solo `screen` la cámara no parte");
+    assert!(phone.start_audio(&id, |_| {}, |_| {}).is_none());
+    assert!(!desktop.request_camera(&device, true, true));
+    assert!(!phone.send_camera_state(&id, atic_sync::CameraStateInfo::default()));
+
+    // Prendido en el PC, el celular se reanuncia solo (sus interruptores ya iban prendidos).
+    desktop.enable(vec![feature::ACCESS.into(), feature::CAMERA.into(), feature::MIC.into()], None);
+    next(&mut events, "cámara prendida en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::CAMERA))
+    })
+    .await;
+    wait_phone_feature(&desktop, &device, feature::CAMERA, true).await;
+    wait_phone_feature(&desktop, &device, feature::MIC, true).await;
+
+    let (cam_tx, mut cam_rx) = unbounded_channel();
+    desktop.on_camera(move |link| {
+        let _ = cam_tx.send(link);
+        Ok(())
+    });
+    let (audio_tx, mut audio_rx) = unbounded_channel();
+    desktop.on_audio(move |link| {
+        let _ = audio_tx.send(link);
+        Ok(())
+    });
+
+    // Cámara andando…
+    let (end_tx, mut end_rx) = unbounded_channel::<Option<String>>();
+    let sender = phone.start_video(&id, camera_hello(), 4_000_000, |_| {}, move |r| {
+        let _ = end_tx.send(r);
+    }).unwrap();
+    let mut link = tokio::time::timeout(Duration::from_secs(10), cam_rx.recv()).await.unwrap().unwrap();
+    assert!(sender.send(flags::KEY, 0, vec![1]));
+    let _frame = tokio::time::timeout(Duration::from_secs(10), link.frames.recv()).await.unwrap().unwrap();
+    // …y apagar la opción en el PC la corta.
+    desktop.enable(vec![feature::ACCESS.into()], None);
+    let end = tokio::time::timeout(Duration::from_secs(15), end_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(end, None, "apagar la cámara cortó el video");
+
+    // Audio andando, y apagar `mic` lo corta igual.
+    desktop.enable(vec![feature::ACCESS.into(), feature::MIC.into()], None);
+    next(&mut events, "micrófono prendido en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::MIC))
+    })
+    .await;
+    let (aend_tx, mut aend_rx) = unbounded_channel::<Option<String>>();
+    let audio = phone.start_audio(&id, |_| {}, move |r| {
+        let _ = aend_tx.send(r);
+    }).unwrap();
+    let mut alink = tokio::time::timeout(Duration::from_secs(10), audio_rx.recv()).await.unwrap().unwrap();
+    assert!(audio.send(0, vec![9, 9]));
+    let packet = tokio::time::timeout(Duration::from_secs(10), alink.packets.recv()).await.unwrap().unwrap();
+    assert_eq!(packet.data, vec![9, 9]);
+    desktop.enable(vec![feature::ACCESS.into()], None);
+    let end = tokio::time::timeout(Duration::from_secs(15), aend_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(end, None, "apagar el micrófono cortó el audio");
+    drop(audio);
+    drop(alink);
+    drop(sender);
+    drop(link);
+    phone.shutdown().await;
+    desktop.shutdown().await;
+    let _ = &mut desk_events;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_audio_llega_en_orden_sincronizado_y_uno_nuevo_reemplaza_al_anterior() {
+    use atic_sync::audio::{AudioControl, AudioHello};
+    let (desktop, _desk_events, phone, _events, _device) = camera_ready().await;
+    let id = desktop.id();
+    let (link_tx, mut link_rx) = unbounded_channel();
+    desktop.on_audio(move |link| {
+        let _ = link_tx.send(link);
+        Ok(())
+    });
+
+    let (ctl_tx, mut ctl_rx) = unbounded_channel::<AudioControl>();
+    let (end_tx, mut end_rx) = unbounded_channel::<Option<String>>();
+    let first = phone.start_audio(&id, move |c| {
+        let _ = ctl_tx.send(c);
+    }, move |r| {
+        let _ = end_tx.send(r);
+    }).expect("el audio parte");
+    let mut link = tokio::time::timeout(Duration::from_secs(10), link_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(link.hello, AudioHello::default());
+    for i in 0..100u64 {
+        assert!(first.send(i * 20_000, vec![i as u8; 3]));
+    }
+    for i in 0..100u64 {
+        let packet = tokio::time::timeout(Duration::from_secs(10), link.packets.recv()).await.unwrap().unwrap();
+        assert_eq!((packet.seq, packet.pts_us, packet.data.as_slice()), (i as u32, i * 20_000, &vec![i as u8; 3][..]), "paquete {i}");
+    }
+    // El PC silencia, y el celular se entera.
+    assert!(link.control.send(AudioControl::Mute { on: true }).is_ok());
+    let ctl = tokio::time::timeout(Duration::from_secs(10), ctl_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ctl, AudioControl::Mute { on: true });
+
+    // Un audio nuevo del mismo equipo reemplaza al anterior.
+    let (ctl2_tx, mut ctl2_rx) = unbounded_channel::<AudioControl>();
+    let (end2_tx, mut end2_rx) = unbounded_channel::<Option<String>>();
+    let second = phone.start_audio(&id, move |c| {
+        let _ = ctl2_tx.send(c);
+    }, move |r| {
+        let _ = end2_tx.send(r);
+    }).expect("el segundo audio parte");
+    let mut link2 = tokio::time::timeout(Duration::from_secs(10), link_rx.recv()).await.unwrap().unwrap();
+    let end_first = tokio::time::timeout(Duration::from_secs(15), end_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(end_first, None, "el audio viejo terminó al llegar el nuevo");
+    assert!(second.send(5_000_000, vec![7]));
+    let packet = tokio::time::timeout(Duration::from_secs(10), link2.packets.recv()).await.unwrap().unwrap();
+    assert_eq!((packet.seq, packet.pts_us), (0, 5_000_000));
+
+    // Cerrar desde el PC: `stop` llega al celular y su audio termina.
+    assert!(link2.control.send(AudioControl::Stop).is_ok());
+    let ctl = tokio::time::timeout(Duration::from_secs(10), ctl2_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ctl, AudioControl::Stop);
+    let end = tokio::time::timeout(Duration::from_secs(15), end2_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(end, None);
+    drop(first);
+    drop(second);
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}

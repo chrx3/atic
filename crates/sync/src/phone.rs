@@ -136,6 +136,11 @@ pub enum PhoneEvent {
     /// El PC pide ver la pantalla del celular. Con clave, también abrir la app de ese aviso
     /// una vez que el usuario acepte compartir.
     ShareScreen { open: Option<String> },
+    /// El PC pide la cámara y/o el micrófono del celular ([`feature::CAMERA`] y
+    /// [`feature::MIC`]). `open` en `false`: parar. El usuario decide en cada
+    /// sesión antes de prender nada; un pedido de algo apagado en el interruptor
+    /// del celular ni siquiera llega acá.
+    ShareCamera { open: bool, camera: bool, mic: bool },
     /// El PC pide controlar el celular: preguntarle al usuario y, si acepta, habilitar el control.
     ControlRequested,
     /// Lo nuevo que escribió el agente que se mira, por partes; todo si `reset`.
@@ -229,6 +234,22 @@ impl ScreenControl {
         self.enabled && self.only.as_deref().is_none_or(|only| only == desktop)
     }
 }
+
+/// Qué tanto cámara y micrófono este celular ofrece a los PCs. Apagados por
+/// defecto: el PC solo puede pedir lo que va prendido acá, y cada sesión la
+/// acepta el usuario en la app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CameraMic {
+    camera: bool,
+    mic: bool,
+}
+
+impl CameraMic {
+    /// Solo pasa un pedido de lo prendido (o de parar).
+    fn allows(&self, open: bool, camera: bool, mic: bool) -> bool {
+        !open || ((camera || mic) && (!camera || self.camera) && (!mic || self.mic))
+    }
+}
 /// La conexión abierta y lo que sabe hacer ese PC; `None` sin sesión.
 type Live = Arc<Mutex<Option<(Connection, Vec<String>)>>>;
 
@@ -252,6 +273,8 @@ pub struct Phone {
     device_name: String,
     install_id: Option<String>,
     screen_control: Arc<Mutex<ScreenControl>>,
+    /// Cámara y micrófono ofrecidos ([`Phone::set_camera_enabled`]).
+    camera_mic: Arc<Mutex<CameraMic>>,
     inbox: Option<PathBuf>,
     /// Tope de un archivo que manda un PC ([`Phone::set_file_limit`]).
     file_limit: Arc<AtomicU64>,
@@ -272,6 +295,7 @@ impl Phone {
             device_name: config.device_name,
             install_id: config.install_id,
             screen_control: Default::default(),
+            camera_mic: Default::default(),
             inbox: config.inbox,
             file_limit: Arc::new(AtomicU64::new(MAX_FILE_BYTES)),
             sessions: Mutex::new(HashMap::new()),
@@ -303,7 +327,60 @@ impl Phone {
             let compatible = session.live.lock_or_recover().as_ref().is_some_and(|(_, fs)| fs.iter().any(|f| f == feature::SCREEN_CONTROL));
             if compatible {
                 if let Some(tx) = session.outbox.lock_or_recover().as_ref() {
-                    let _ = tx.send(ToDesktop::Features { features: phone_features(control.allows(id)) });
+                    let _ = tx.send(ToDesktop::Features { features: phone_features(control.allows(id), *self.camera_mic.lock_or_recover()) });
+                }
+            }
+        }
+    }
+
+    /// Prende o apaga ofrecer la cámara a los PCs ([`feature::CAMERA`]). Apagada
+    /// por defecto: no se anuncia y ningún pedido de cámara llega. Vale en vivo:
+    /// se reanuncia con [`ToDesktop::Features`] a los PCs que aceptan ese aviso por
+    /// cámara o micrófono. Que esté prendido no enciende la cámara sola: cada
+    /// sesión la acepta el usuario ([`PhoneEvent::ShareCamera`]).
+    pub fn set_camera_enabled(&self, enabled: bool) {
+        let cm = {
+            let mut guard = self.camera_mic.lock_or_recover();
+            guard.camera = enabled;
+            *guard
+        };
+        self.apply_camera_mic(cm);
+    }
+
+    /// Prende o apaga ofrecer el micrófono a los PCs ([`feature::MIC`]). Como
+    /// [`Phone::set_camera_enabled`]: apagado por defecto y reanuncia en vivo.
+    pub fn set_mic_enabled(&self, enabled: bool) {
+        let cm = {
+            let mut guard = self.camera_mic.lock_or_recover();
+            guard.mic = enabled;
+            *guard
+        };
+        self.apply_camera_mic(cm);
+    }
+
+    /// Si la cámara va ofrecida a los PCs ahora.
+    pub fn camera_enabled(&self) -> bool {
+        self.camera_mic.lock_or_recover().camera
+    }
+
+    /// Si el micrófono va ofrecido a los PCs ahora.
+    pub fn mic_enabled(&self) -> bool {
+        self.camera_mic.lock_or_recover().mic
+    }
+
+    /// Reanuncia cámara/micrófono a los PCs conectados que entienden el aviso
+    /// (anuncian [`feature::CAMERA`] o [`feature::MIC`]); un PC viejo no recibe
+    /// el mensaje nuevo y no se entera, como corresponde.
+    fn apply_camera_mic(&self, cm: CameraMic) {
+        for (id, session) in self.sessions.lock_or_recover().iter() {
+            let compatible = session.live.lock_or_recover().as_ref().is_some_and(|(_, fs)| {
+                fs.iter().any(|f| f == feature::CAMERA || f == feature::MIC)
+            });
+            if compatible {
+                if let Some(tx) = session.outbox.lock_or_recover().as_ref() {
+                    // El control de pantalla no depende de este interruptor.
+                    let control = self.screen_control.lock_or_recover().allows(id);
+                    let _ = tx.send(ToDesktop::Features { features: phone_features(control, cm) });
                 }
             }
         }
@@ -334,6 +411,7 @@ impl Phone {
                 device_name: self.device_name.clone(),
                 install_id: self.install_id.clone(),
                 screen_control: self.screen_control.clone(),
+                camera_mic: self.camera_mic.clone(),
                 inbox: self.inbox.clone(),
                 file_limit: self.file_limit.clone(),
                 events: events.clone(),
@@ -564,7 +642,13 @@ impl Phone {
             let session = sessions.get(desktop)?;
             let live = session.live.lock_or_recover();
             let (conn, features) = live.as_ref()?;
-            if !features.iter().any(|f| f == feature::SCREEN) {
+            // Pantalla y cámara exigen su función en el PC, por separado: una
+            // cámara con `screen` prendida no pasa, ni una pantalla con `camera`.
+            let wanted = match hello.source {
+                crate::video::VideoSource::Screen => feature::SCREEN,
+                crate::video::VideoSource::Camera => feature::CAMERA,
+            };
+            if !features.iter().any(|f| f == wanted) {
                 return None;
             }
             conn.remote_id()
@@ -576,6 +660,39 @@ impl Phone {
             if screen { sharing.fetch_sub(1, Ordering::SeqCst); }
             on_end(reason);
         })))
+    }
+
+    /// Le cuenta a ese PC cómo van la cámara y el micrófono ([`ToDesktop::CameraState`]):
+    /// estado, lentes, linterna, zoom, resoluciones y silencio. `false` si el estado
+    /// no pasa [`CameraStateInfo::valid`] o si ese PC no anunció [`feature::CAMERA`]
+    /// ni [`feature::MIC`] (un PC viejo no conoce el mensaje y cortaría la sesión).
+    pub fn send_camera_state(&self, desktop: &str, state: crate::proto::CameraStateInfo) -> bool {
+        state.valid()
+            && (self.supports(desktop, feature::CAMERA) || self.supports(desktop, feature::MIC))
+            && self.send_to(desktop, ToDesktop::CameraState { state })
+    }
+
+    /// Empieza a mandar el micrófono a ese PC ([`crate::audio`]: paquetes Opus con
+    /// `pts_us` del mismo reloj monotónico que el video). `None` si ese PC no está
+    /// conectado o no anunció [`feature::MIC`]. Lo que pide el PC (parar, silenciar)
+    /// llega a `on_control` y el final, a `on_end`. Hace falta estar dentro de un runtime de tokio.
+    pub fn start_audio(
+        &self,
+        desktop: &str,
+        on_control: impl Fn(crate::audio::AudioControl) + Send + Sync + 'static,
+        on_end: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> Option<crate::audio::AudioSender> {
+        let remote = {
+            let sessions = self.sessions.lock_or_recover();
+            let session = sessions.get(desktop)?;
+            let live = session.live.lock_or_recover();
+            let (conn, features) = live.as_ref()?;
+            if !features.iter().any(|f| f == feature::MIC) {
+                return None;
+            }
+            conn.remote_id()
+        };
+        Some(crate::audio::start_sender(self.endpoint.clone(), remote, Arc::new(on_control), Box::new(on_end)))
     }
 
     /// Pide la pantalla de ese PC (`monitor`: cuál de las suyas; `None`, la principal), a
@@ -897,8 +1014,16 @@ fn screen_input_allowed(enabled: bool, sharing: bool, event: &InputEvent) -> boo
     enabled && sharing && event.valid()
 }
 
-fn phone_features(control: bool) -> Vec<String> {
-    feature::all().into_iter().filter(|f| control || f != feature::SCREEN_CONTROL).collect()
+fn phone_features(control: bool, camera_mic: CameraMic) -> Vec<String> {
+    // CAMERA y MIC no van en `feature::all`: solo se anuncian prendidas acá.
+    let mut features: Vec<String> = feature::all().into_iter().filter(|f| control || f != feature::SCREEN_CONTROL).collect();
+    if camera_mic.camera {
+        features.push(feature::CAMERA.to_string());
+    }
+    if camera_mic.mic {
+        features.push(feature::MIC.to_string());
+    }
+    features
 }
 
 enum Ended {
@@ -914,6 +1039,7 @@ struct Ctx {
     device_name: String,
     install_id: Option<String>,
     screen_control: Arc<Mutex<ScreenControl>>,
+    camera_mic: Arc<Mutex<CameraMic>>,
     inbox: Option<PathBuf>,
     file_limit: Arc<AtomicU64>,
     events: mpsc::UnboundedSender<PhoneEvent>,
@@ -929,6 +1055,11 @@ impl Ctx {
     /// Si este PC puede manejar la pantalla del celular ahora.
     fn control(&self) -> bool {
         self.screen_control.lock_or_recover().allows(&self.desktop)
+    }
+
+    /// El interruptor de cámara/micrófono, copiado (sin guard cruzando un `await`).
+    fn cm(&self) -> CameraMic {
+        *self.camera_mic.lock_or_recover()
     }
 }
 
@@ -999,12 +1130,12 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
         Target::Ticket(t) => ToDesktop::Pair {
             token: t.token.clone(),
             device_name: ctx.device_name.clone(),
-            features: phone_features(ctx.control()),
+            features: phone_features(ctx.control(), ctx.cm()),
             install_id: ctx.install_id.clone(),
         },
         Target::Known(_) => ToDesktop::Hello {
             device_name: ctx.device_name.clone(),
-            features: phone_features(ctx.control()),
+            features: phone_features(ctx.control(), ctx.cm()),
             install_id: ctx.install_id.clone(),
         },
     };
@@ -1042,8 +1173,8 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     *ctx.outbox.lock_or_recover() = Some(tx.clone());
-    if features.iter().any(|f| f == feature::SCREEN_CONTROL) {
-        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control()) }).await?;
+    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC) {
+        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.cm()) }).await?;
     }
     // Lectura en tarea propia: dentro del `select!` se cortaría a medias.
     let (mut incoming, _reader) = crate::proto::spawn_reader::<_, ToPhone>(recv);
@@ -1068,11 +1199,18 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::TakePhoto) => emit(PhoneEvent::TakePhoto),
                 Some(ToPhone::RequestControl) => emit(PhoneEvent::ControlRequested),
                 Some(ToPhone::ShareScreen { open }) => emit(PhoneEvent::ShareScreen { open }),
+                // El pedido de cámara/micrófono solo pasa si está prendido lo que
+                // pide (parar siempre pasa): apagado acá, ni el aviso llega.
+                Some(ToPhone::ShareCamera { open, camera, mic })
+                    if ctx.cm().allows(open, camera, mic) =>
+                {
+                    emit(PhoneEvent::ShareCamera { open, camera, mic })
+                }
                 // Se prendió o apagó algo en el PC: el mismo aviso de conectado,
                 // con lo nuevo, y lo que se puede mandar cambia desde ya.
                 Some(ToPhone::Features { features }) => {
-                    if features.iter().any(|f| f == feature::SCREEN_CONTROL) {
-                        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control()) }).await?;
+                    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC) {
+                        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.cm()) }).await?;
                     }
                     if let Some((_, current)) = ctx.live.lock_or_recover().as_mut() {
                         *current = features.clone();
@@ -1151,15 +1289,27 @@ mod tests {
         assert!(!screen_input_allowed(false, true, &event));
         assert!(!screen_input_allowed(true, false, &event));
         assert!(!screen_input_allowed(true, true, &InputEvent::Text { text: String::new() }));
-        assert!(!phone_features(false).iter().any(|f| f == feature::SCREEN_CONTROL));
-        assert!(phone_features(true).iter().any(|f| f == feature::SCREEN_CONTROL));
+        let off = CameraMic::default();
+        assert!(!phone_features(false, off).iter().any(|f| f == feature::SCREEN_CONTROL));
+        assert!(phone_features(true, off).iter().any(|f| f == feature::SCREEN_CONTROL));
         // El toque real es entrada válida mientras se comparte, y estas funciones
         // las anuncia el celular siempre (van en `feature::all`).
         let touch = InputEvent::Touch { id: 0, phase: crate::TouchPhase::Down, x: 0.5, y: 0.5, pressure: 1.0 };
         assert!(screen_input_allowed(true, true, &touch));
         assert!(!screen_input_allowed(true, true, &InputEvent::Touch { id: 0, phase: crate::TouchPhase::Down, x: f32::NAN, y: 0.5, pressure: 1.0 }));
-        assert!(phone_features(false).iter().any(|f| f == feature::TOUCH));
-        assert!(phone_features(false).iter().any(|f| f == feature::SCREEN_CURSOR));
+        assert!(phone_features(false, off).iter().any(|f| f == feature::TOUCH));
+        assert!(phone_features(false, off).iter().any(|f| f == feature::SCREEN_CURSOR));
+        // Cámara y micrófono van apagados por defecto y no salen en `all`: solo
+        // prendidos se anuncian, y un pedido de lo apagado no pasa.
+        assert!(!phone_features(false, off).iter().any(|f| f == feature::CAMERA || f == feature::MIC));
+        assert!(!feature::all().iter().any(|f| f == feature::CAMERA || f == feature::MIC));
+        let on = CameraMic { camera: true, mic: true };
+        assert!(phone_features(false, on).iter().any(|f| f == feature::CAMERA));
+        assert!(phone_features(false, on).iter().any(|f| f == feature::MIC));
+        assert!(!off.allows(true, true, false));
+        assert!(!off.allows(true, false, true));
+        assert!(off.allows(false, false, false));
+        assert!(on.allows(true, true, true));
     }
 
     #[test]

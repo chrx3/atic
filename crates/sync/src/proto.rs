@@ -750,8 +750,19 @@ pub mod feature {
     pub const FILE_OFFER: &str = "file_offer";
     /// El celular cuenta si abrió el enlace que le mandó el PC ([`super::ToDesktop::UrlResult`]).
     pub const LINK_RESULT: &str = "link_result";
+    /// El celular puede mandar su cámara al PC ([`super::ToPhone::ShareCamera`], el
+    /// video con `VideoSource::Camera` en `atic/video/2`). Apagada por defecto en los
+    /// dos lados: el PC la anuncia solo si el usuario la prendió en sus ajustes y el
+    /// celular solo si la prendió en la app ([`crate::phone::Phone::set_camera_enabled`]).
+    /// Por eso no va en [`all`].
+    pub const CAMERA: &str = "camera";
+    /// El micrófono del celular en el PC, por la conexión de audio aparte
+    /// (`atic/audio/1`, ver [`crate::audio`]). Como [`CAMERA`]: apagada por defecto
+    /// en los dos lados y no va en [`all`].
+    pub const MIC: &str = "mic";
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
+    /// CAMERA y MIC no van: salen solo prendidas a propósito en cada lado.
     pub fn all() -> Vec<String> {
         [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
     }
@@ -870,6 +881,108 @@ pub fn safe_file_name(name: &str) -> String {
 /// se ve como `fooexe.jpg`.
 fn is_format_char(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// En qué va la cámara del celular ([`CameraStateInfo::status`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum CameraStatus {
+    /// Prendiendo la cámara; todavía no mandan cuadros.
+    Starting,
+    /// Mandando video.
+    Live,
+    /// El usuario (o el sistema) negó el permiso.
+    Denied,
+    #[default]
+    Stopped,
+}
+
+/// Un lente del celular ([`CameraStateInfo::lenses`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum Lens {
+    /// La frontal, la de las selfies.
+    Front,
+    #[default]
+    Back,
+}
+
+/// Una resolución que ofrece la cámara: alto en píxeles y cuadros por segundo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct CameraResolution {
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// Lentes como mucho en un [`CameraStateInfo`].
+pub const MAX_CAMERA_LENSES: usize = 4;
+/// Resoluciones como mucho en un [`CameraStateInfo`].
+pub const MAX_CAMERA_RESOLUTIONS: usize = 16;
+
+/// Lo que el celular cuenta de su cámara y su micrófono ([`ToDesktop::CameraState`],
+/// [`feature::CAMERA`]/[`feature::MIC`]): reemplaza al mensaje anterior.
+/// Todo es opcional: un celular que no sabe un dato lo deja en su valor de siempre
+/// (0, `false`, vacío) y el PC lo muestra como «no se sabe».
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct CameraStateInfo {
+    #[serde(default)]
+    pub status: CameraStatus,
+    /// Los lentes que tiene (frontal, trasera…).
+    #[serde(default)]
+    pub lenses: Vec<Lens>,
+    /// El lente en uso, si se sabe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "uniffi", uniffi(default))]
+    pub lens: Option<Lens>,
+    #[serde(default)]
+    pub torch_available: bool,
+    #[serde(default)]
+    pub torch_on: bool,
+    /// Zoom óptico-digital: mínimo, máximo y actual (1.0 = sin zoom). 0 si no se sabe.
+    #[serde(default)]
+    pub zoom_min: f32,
+    #[serde(default)]
+    pub zoom_max: f32,
+    #[serde(default)]
+    pub zoom: f32,
+    /// Las resoluciones que ofrece (alto y fps).
+    #[serde(default)]
+    pub resolutions: Vec<CameraResolution>,
+    /// La resolución en uso, si se sabe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "uniffi", uniffi(default))]
+    pub resolution: Option<CameraResolution>,
+    /// Si el micrófono del celular está mandando audio ([`crate::audio`]).
+    #[serde(default)]
+    pub mic_active: bool,
+    /// Si ese micrófono va silenciado.
+    #[serde(default)]
+    pub mic_muted: bool,
+}
+
+impl CameraStateInfo {
+    /// Rangos sanos: listas con tope, zoom finito y dentro de su rango, y
+    /// resoluciones posibles. Un mensaje que no pasa se descarta entero.
+    pub fn valid(&self) -> bool {
+        fn resolucion_ok(r: &CameraResolution) -> bool {
+            (16..=8640).contains(&r.height) && (1..=240).contains(&r.fps)
+        }
+        self.lenses.len() <= MAX_CAMERA_LENSES
+            && self.resolutions.len() <= MAX_CAMERA_RESOLUTIONS
+            && self.resolutions.iter().all(resolucion_ok)
+            && self.resolution.as_ref().is_none_or(resolucion_ok)
+            && self.zoom_min.is_finite()
+            && self.zoom_max.is_finite()
+            && self.zoom.is_finite()
+            && self.zoom_min >= 0.0
+            && self.zoom_max >= self.zoom_min
+            && (self.zoom == 0.0 || (self.zoom >= self.zoom_min && self.zoom <= self.zoom_max))
+    }
 }
 
 /// Tope de un enlace para abrir en el otro equipo.
@@ -1066,6 +1179,10 @@ pub enum ToDesktop {
     /// Qué pasó con el enlace que el PC mandó a abrir ([`ToPhone::OpenUrl`]): se abrió,
     /// o el usuario del celular dijo que no ([`feature::LINK_RESULT`]).
     UrlResult { url: String, opened: bool },
+    /// Cámara y micrófono del celular: en qué van, qué lentes y resoluciones
+    /// ofrecen y cómo van de zoom, linterna y silencio ([`feature::CAMERA`] o
+    /// [`feature::MIC`]). Reemplaza al mensaje anterior.
+    CameraState { state: CameraStateInfo },
 }
 
 /// Del escritorio al celular.
@@ -1148,6 +1265,18 @@ pub enum ToPhone {
     ShareScreen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open: Option<String>,
+    },
+    /// Pedirle al celular su cámara y/o su micrófono ([`feature::CAMERA`] y
+    /// [`feature::MIC`]): `open` en `true` pide prenderlos y en `false` pide parar
+    /// (el celular no vuelve a abrirlos hasta otro pedido con `open`). `camera` y
+    /// `mic` dicen qué se pide. El usuario del celular acepta en cada sesión
+    /// (Android no deja prender salida cámara/micrófono escondido) y el celular
+    /// decide antes de mostrar el aviso.
+    #[serde(rename_all = "camelCase")]
+    ShareCamera {
+        open: bool,
+        camera: bool,
+        mic: bool,
     },
     /// Respuesta a [`ToDesktop::FetchImage`]. Sin `data`: ya no existe.
     Image {
@@ -1748,6 +1877,61 @@ mod tests {
         small.diff = None;
         small.cap();
         assert!(!small.truncated);
+    }
+
+    #[tokio::test]
+    async fn el_pedido_de_camara_y_el_estado_van_y_vuelven() {
+        for msg in [
+            ToPhone::ShareCamera { open: true, camera: true, mic: true },
+            ToPhone::ShareCamera { open: true, camera: false, mic: true },
+            ToPhone::ShareCamera { open: false, camera: false, mic: false },
+        ] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        let json = serde_json::to_string(&ToPhone::ShareCamera { open: true, camera: true, mic: false }).unwrap();
+        assert_eq!(json, r#"{"type":"shareCamera","open":true,"camera":true,"mic":false}"#);
+
+        let state = CameraStateInfo {
+            status: CameraStatus::Live,
+            lenses: vec![Lens::Front, Lens::Back],
+            lens: Some(Lens::Back),
+            torch_available: true,
+            torch_on: true,
+            zoom_min: 1.0,
+            zoom_max: 10.0,
+            zoom: 2.5,
+            resolutions: vec![CameraResolution { height: 720, fps: 30 }, CameraResolution { height: 1080, fps: 30 }],
+            resolution: Some(CameraResolution { height: 720, fps: 30 }),
+            mic_active: true,
+            mic_muted: true,
+        };
+        assert!(state.valid());
+        let msg = ToDesktop::CameraState { state: state.clone() };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).await.unwrap();
+        assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains(r#""status":"live""#), "{json}");
+        assert!(json.contains(r#""zoomMin":1.0"#), "{json}");
+        assert!(json.contains(r#""micMuted":true"#), "{json}");
+
+        // Lo que manda un celular que no sabe nada: sin campos, y se lee igual.
+        let bare: CameraStateInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare, CameraStateInfo::default());
+        assert!(bare.valid());
+        let bare_msg: ToDesktop = serde_json::from_str(r#"{"type":"cameraState","state":{}}"#).unwrap();
+        assert_eq!(bare_msg, ToDesktop::CameraState { state: CameraStateInfo::default() });
+
+        // Fuera de rango no vale: zoom infinito o fuera de su rango, listas largas o fps imposible.
+        assert!(!CameraStateInfo { zoom: f32::INFINITY, ..state.clone() }.valid());
+        assert!(!CameraStateInfo { zoom: 11.0, ..state.clone() }.valid());
+        assert!(!CameraStateInfo { lenses: vec![Lens::Front; MAX_CAMERA_LENSES + 1], ..state.clone() }.valid());
+        assert!(!CameraStateInfo { resolutions: vec![CameraResolution { height: 720, fps: 0 }], resolution: None, ..state }.valid());
+
+        // Van apagadas por defecto: no salen en `all` y el celular las anuncia solo prendidas.
+        assert!(!feature::all().iter().any(|f| f == feature::CAMERA || f == feature::MIC));
     }
 
     #[test]
