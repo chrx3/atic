@@ -121,6 +121,9 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     if devices.control {
         features.push(feature::CONTROL);
         features.push(feature::REMOTE);
+        // El toque con dedos de verdad sobre la pantalla compartida: el mismo
+        // permiso que el panel táctil (`REMOTE`).
+        features.push(feature::TOUCH);
         // Atajos con modificadores y copiar/pegar: tan sensibles como controlarlo.
         features.push(feature::KEY_COMBOS);
         // Ver la pantalla del PC en el celular (y tocarla) es tan sensible como controlarlo.
@@ -216,7 +219,7 @@ pub fn access_answer(device: &str, allow: bool) {
     let allow = allow && {
         let devices = load_devices();
         let prompt = devices.prompt || features.iter().any(|f| f == feature::PROMPT);
-        let control = devices.control || features.iter().any(|f| f == feature::CONTROL || f == feature::REMOTE || f == feature::KEY_COMBOS);
+        let control = devices.control || features.iter().any(|f| f == feature::CONTROL || f == feature::REMOTE || f == feature::TOUCH || f == feature::KEY_COMBOS);
         set_allowed(prompt, control).map_err(|error| tracing::warn!(%error, "celular: no se pudo guardar el permiso")).is_ok()
     };
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
@@ -1065,7 +1068,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 .into_iter()
                 .filter(|f| match f.as_str() {
                     feature::PROMPT => !devices.prompt,
-                    feature::CONTROL | feature::REMOTE | feature::KEY_COMBOS => !devices.control,
+                    feature::CONTROL | feature::REMOTE | feature::TOUCH | feature::KEY_COMBOS => !devices.control,
                     _ => false,
                 })
                 .collect();
@@ -2049,6 +2052,13 @@ pub fn media_control(control: Control) {
 /// Entrada hacia el celular que comparte pantalla.
 pub fn phone_input(device: &str, event: atic_sync::InputEvent) -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|r| r.desktop.phone_input(device, event))
+}
+
+/// El puntero del PC sobre el cuadro que ese celular mira (0..1; fuera del cuadro,
+/// `visible: false`), para que lo dibuje encima del video. Solo sale a quien
+/// anunció [`feature::SCREEN_CURSOR`] y a ~60 Hz como mucho (lo frena `atic-sync`).
+pub fn phone_cursor(device: &str, x: f32, y: f32, visible: bool) -> bool {
+    RUNNING.lock_or_recover().as_ref().is_some_and(|r| r.desktop.send_cursor(device, x, y, visible))
 }
 
 pub fn phone_screen_control(device: &str) -> bool {

@@ -8,8 +8,11 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
-use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
+use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey, TouchPhase};
+use crate::touch_input::{AccionToque, FaseToque, MaquinaToque};
 
 pub fn run(action: Action) {
     match action {
@@ -60,7 +63,60 @@ pub fn input(event: InputEvent) {
             PcKey::BlackScreen => key(B, 0),
         },
         InputEvent::Combo { mods, key: combo } => combo_keys(&mods, &combo),
+        InputEvent::Touch { id, phase, x, y, pressure } => toque(id, phase, x, y, pressure),
     }
+}
+
+/// El toque emulado (`touch_input`): macOS no tiene inyección táctil pública,
+/// así que un dedo mueve el puntero y aprieta el botón izquierdo; dos dedos
+/// desplazan con la rueda según su centro.
+static TOQUE: Mutex<MaquinaToque> = Mutex::new(MaquinaToque::new());
+
+fn toque(id: u32, phase: TouchPhase, x: f32, y: f32, pressure: f32) {
+    let fase = match phase {
+        TouchPhase::Down => FaseToque::Down,
+        TouchPhase::Move => FaseToque::Move,
+        TouchPhase::Up => FaseToque::Up,
+        TouchPhase::Cancel => FaseToque::Cancel,
+    };
+    let acciones = TOQUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evento(id, fase, x, y, pressure, Instant::now());
+    ejecutar(acciones);
+}
+
+/// Las acciones de la máquina, en orden: primero el puntero (`HELD` ya sabe si va
+/// arrastrando), después el botón o la rueda.
+fn ejecutar(acciones: Vec<AccionToque>) {
+    for accion in acciones {
+        match accion {
+            AccionToque::MoverA { x, y } => pointer_to(x as f64, y as f64),
+            AccionToque::BajarIzquierdo => mouse_button(MouseButton::Left, true),
+            AccionToque::SubirIzquierdo => mouse_button(MouseButton::Left, false),
+            AccionToque::Rueda { dx, dy } => scroll(dx, dy),
+        }
+    }
+}
+
+/// Dónde está el puntero ahora (espacio de Quartz, en puntos): solo leer.
+pub fn cursor_position() -> Option<(f64, f64)> {
+    let at = cursor();
+    (at.x.is_finite() && at.y.is_finite()).then_some((at.x, at.y))
+}
+
+/// Suelta el toque emulado y, si el botón izquierdo quedó abajo por cualquier
+/// entrada del celular, también ese.
+pub fn soltar_todo() {
+    ejecutar(TOQUE.lock().unwrap_or_else(|e| e.into_inner()).soltar_todo());
+    if HELD.load(Ordering::Relaxed) & 1 != 0 {
+        mouse_button(MouseButton::Left, false);
+    }
+}
+
+/// Vence el plazo del primer dedo (ver `TOQUE`): lo llama quien comparte.
+pub fn tick_toque() {
+    ejecutar(TOQUE.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now()));
 }
 
 const Q: u16 = 0x0C;

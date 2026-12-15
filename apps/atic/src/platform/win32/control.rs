@@ -11,9 +11,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, VkKeyScanW,
 };
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use std::sync::Mutex;
+use std::time::Instant;
 
-use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::UI::Input::Pointer::{
+    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_NONE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_CXSCREEN, SM_CYSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
+};
+
+use super::super::control::{Action, ComboKey, InputEvent, KeyModifier, MouseButton, PcKey, TouchPhase};
+use crate::touch_input::{AccionToque, FaseToque, MaquinaToque};
 
 const VK_B: VIRTUAL_KEY = 0x42;
 const VK_D: VIRTUAL_KEY = 0x44;
@@ -79,6 +91,178 @@ pub fn input(event: InputEvent) {
             PcKey::BlackScreen => tap(VK_B),
         },
         InputEvent::Combo { mods, key: combo } => combo_keys(&mods, &combo),
+        InputEvent::Touch { id, phase, x, y, pressure } => toque(id, phase, x, y, pressure),
+    }
+}
+
+/// El toque del celular: inyección de verdad (hasta 10 contactos) con respaldo
+/// emulado. La cuenta de contactos la lleva la misma máquina de `touch_input` en
+/// los dos caminos; aquí solo se traduce el retrato a `POINTER_TOUCH_INFO` (o a
+/// mouse y rueda si inyectar no se pudo).
+struct EstadoToque {
+    maquina: MaquinaToque,
+    /// `InitializeTouchInjection` ya se intentó una vez.
+    iniciado: bool,
+    /// Inyectar salió bien hasta ahora; si falla, se sigue emulando siempre.
+    inyecta: bool,
+    /// (id, x, y, presión) inyectados en la última llamada: los que ya no están
+    /// salen una vez con `UP`.
+    previos: Vec<(u32, f32, f32, f32)>,
+    frame: u32,
+}
+
+static TOQUE: Mutex<EstadoToque> = Mutex::new(EstadoToque {
+    maquina: MaquinaToque::new(),
+    iniciado: false,
+    inyecta: false,
+    previos: Vec::new(),
+    frame: 0,
+});
+
+fn toque(id: u32, phase: TouchPhase, x: f32, y: f32, pressure: f32) {
+    if id >= 10 || !x.is_finite() || !y.is_finite() || !pressure.is_finite() {
+        return;
+    }
+    let fase = match phase {
+        TouchPhase::Down => FaseToque::Down,
+        TouchPhase::Move => FaseToque::Move,
+        TouchPhase::Up => FaseToque::Up,
+        TouchPhase::Cancel => FaseToque::Cancel,
+    };
+    let mut estado = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !estado.iniciado {
+        estado.iniciado = true;
+        // SAFETY: una sola vez por proceso alcanza; sin verificación visual (es
+        // entrada remota, no un dedo sobre esta pantalla).
+        estado.inyecta = unsafe { InitializeTouchInjection(10, TOUCH_FEEDBACK_NONE) } != 0;
+        if !estado.inyecta {
+            tracing::warn!("celular: InitializeTouchInjection no salió; el toque se emula con mouse");
+        }
+    }
+    let acciones = estado.maquina.evento(id, fase, x, y, pressure, Instant::now());
+    if estado.inyecta && inyectar(&mut estado) {
+        return;
+    }
+    // Sin inyección (o acaba de fallar): la emulación con mouse y rueda. Los
+    // contactos ya inyectados no se reinyectan; la máquina sigue desde aquí.
+    estado.inyecta = false;
+    ejecutar(acciones);
+}
+
+/// Manda el retrato completo de contactos (`InjectTouchInput` quiere todos, cada
+/// vez): los nuevos con `DOWN`, los que siguen con `UPDATE` y los que se levantaron
+/// una vez más con `UP`. `false` si la llamada no salió.
+fn inyectar(estado: &mut EstadoToque) -> bool {
+    let contactos = estado.maquina.contactos();
+    let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::new();
+    for contacto in &contactos {
+        let ya_estaba = estado.previos.iter().any(|(previo, _, _, _)| *previo == contacto.id);
+        let flags = (if ya_estaba { POINTER_FLAG_UPDATE } else { POINTER_FLAG_DOWN })
+            | POINTER_FLAG_INCONTACT
+            | POINTER_FLAG_INRANGE;
+        infos.push(info_contacto(contacto.id, flags, contacto.x, contacto.y, contacto.pressure, estado.frame));
+    }
+    for &(id, x, y, pressure) in &estado.previos {
+        if !contactos.iter().any(|c| c.id == id) {
+            infos.push(info_contacto(id, POINTER_FLAG_UP, x, y, pressure, estado.frame));
+        }
+    }
+    estado.frame = estado.frame.wrapping_add(1);
+    if infos.is_empty() {
+        estado.previos.clear();
+        return true;
+    }
+    // SAFETY: `infos` vive durante la llamada y cada estructura va completa
+    // (cerada antes de llenar los campos que usa la inyección).
+    let ok = unsafe { InjectTouchInput(infos.len() as u32, infos.as_ptr()) } != 0;
+    if ok {
+        estado.previos = contactos.iter().map(|c| (c.id, c.x, c.y, c.pressure)).collect();
+    }
+    ok
+}
+
+fn info_contacto(id: u32, flags: u32, x: f32, y: f32, pressure: f32, frame: u32) -> POINTER_TOUCH_INFO {
+    let (px, py) = pixel_en_pantalla(x, y);
+    // SAFETY: estructura de datos puros, cerada y llenada campo a campo abajo.
+    let mut info: POINTER_TOUCH_INFO = unsafe { std::mem::zeroed() };
+    info.pointerInfo.pointerType = PT_TOUCH;
+    info.pointerInfo.pointerId = id;
+    info.pointerInfo.frameId = frame;
+    info.pointerInfo.pointerFlags = flags;
+    info.pointerInfo.ptPixelLocation = POINT { x: px, y: py };
+    info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+    info.rcContact = RECT { left: px - 8, top: py - 8, right: px + 8, bottom: py + 8 };
+    info.rcContactRaw = info.rcContact;
+    info.orientation = 90;
+    info.pressure = (pressure.clamp(0.0, 1.0) * 1024.0).round() as u32;
+    info
+}
+
+/// El píxel físico de (`x`, `y`) 0..1 sobre la pantalla compartida, como
+/// `pointer_to`: la compartida si hay, si no la principal.
+fn pixel_en_pantalla(x: f32, y: f32) -> (i32, i32) {
+    let (x, y) = (x.clamp(0.0, 1.0) as f64, y.clamp(0.0, 1.0) as f64);
+    match super::super::control::pointer_screen() {
+        Some((bx, by, bw, bh)) => (
+            bx + (x * (bw.max(1) - 1) as f64).round() as i32,
+            by + (y * (bh.max(1) - 1) as f64).round() as i32,
+        ),
+        None => {
+            // SAFETY: `GetSystemMetrics` no tiene precondiciones.
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN).max(2), GetSystemMetrics(SM_CYSCREEN).max(2)) };
+            ((x * (w - 1) as f64).round() as i32, (y * (h - 1) as f64).round() as i32)
+        }
+    }
+}
+
+/// La emulación de respaldo: las acciones de la máquina como mouse y rueda.
+fn ejecutar(acciones: Vec<AccionToque>) {
+    for accion in acciones {
+        match accion {
+            AccionToque::MoverA { x, y } => send(&[pointer_to(x, y)]),
+            AccionToque::BajarIzquierdo => send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)]),
+            AccionToque::SubirIzquierdo => send(&[mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0)]),
+            AccionToque::Rueda { dx, dy } => scroll(dx, dy),
+        }
+    }
+}
+
+/// Dónde está el puntero ahora (píxeles físicos del escritorio virtual): solo leer.
+pub fn cursor_position() -> Option<(f64, f64)> {
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: `point` es un `POINT` válido para escribir.
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((f64::from(point.x), f64::from(point.y)))
+}
+
+/// Suelta todo el toque: los contactos inyectados salen con `UP` y la emulación,
+/// si era el camino, suelta el botón.
+pub fn soltar_todo() {
+    let mut estado = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    let acciones = estado.maquina.soltar_todo();
+    if estado.inyecta {
+        if !estado.previos.is_empty() {
+            let frame = estado.frame;
+            let infos: Vec<POINTER_TOUCH_INFO> = estado
+                .previos
+                .iter()
+                .map(|&(id, x, y, pressure)| info_contacto(id, POINTER_FLAG_UP, x, y, pressure, frame))
+                .collect();
+            // SAFETY: `infos` vive durante la llamada.
+            unsafe { InjectTouchInput(infos.len() as u32, infos.as_ptr()) };
+            estado.previos.clear();
+        }
+    } else {
+        ejecutar(acciones);
+    }
+}
+
+/// Vence el plazo del primer dedo solo en el camino emulado (inyectando, el
+/// contacto real no espera a nadie).
+pub fn tick_toque() {
+    let mut estado = TOQUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !estado.inyecta {
+        let acciones = estado.maquina.tick(Instant::now());
+        ejecutar(acciones);
     }
 }
 

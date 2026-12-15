@@ -101,6 +101,7 @@ mod secrets;
 mod selftest;
 mod screen_audio;
 mod screen_cursor;
+mod touch_input;
 mod recording_editor;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod edit_project;

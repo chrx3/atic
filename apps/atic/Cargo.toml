@@ -192,6 +192,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_UI_Input_KeyboardAndMouse",
+    # Inyectar el toque del celular (`win32/control.rs`): InitializeTouchInjection.
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

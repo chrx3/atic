@@ -3,7 +3,7 @@
 //! `atic_sync::InputEvent`), con lo propio de cada sistema en
 //! `win32/control.rs` y `macos/control.rs`.
 
-pub use atic_sync::{ComboKey, InputEvent, KeyModifier, MouseButton, PcKey};
+pub use atic_sync::{ComboKey, InputEvent, KeyModifier, MouseButton, PcKey, TouchPhase};
 
 use std::sync::Mutex;
 
@@ -53,4 +53,44 @@ pub fn input(event: InputEvent) {
     super::macos::control::input(event);
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = event;
+}
+
+/// Dónde está el puntero del sistema ahora, en el espacio del cursor (puntos en
+/// macOS, píxeles físicos del escritorio virtual en Windows): solo leer, jamás
+/// moverlo. Lo usa quien comparte la pantalla para mandarle la posición al celular
+/// que dibuja el puntero aparte (`phone_screen.rs`).
+pub fn cursor_position() -> Option<(f64, f64)> {
+    #[cfg(windows)]
+    {
+        return super::win32::control::cursor_position();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return super::macos::control::cursor_position();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        return None;
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Suelta todo lo que el toque del celular dejó apretado (el botón emulado y los
+/// contactos inyectados): al terminar de compartir o perderse la conexión, para que
+/// nada quede pegado.
+pub fn soltar_todo() {
+    #[cfg(windows)]
+    super::win32::control::soltar_todo();
+    #[cfg(target_os = "macos")]
+    super::macos::control::soltar_todo();
+}
+
+/// Vence el plazo del primer dedo del toque emulado, si lo hay (ver `touch_input`).
+/// Lo llama el hilo que comparte la pantalla en su vuelta, ~cada 20 ms.
+pub fn tick_toque() {
+    #[cfg(windows)]
+    super::win32::control::tick_toque();
+    #[cfg(target_os = "macos")]
+    super::macos::control::tick_toque();
 }
