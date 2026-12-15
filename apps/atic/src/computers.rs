@@ -439,6 +439,8 @@ impl Transfer {
 /// mandar N archivos a X»): lo dice el tab y, si el notch está abierto, él.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DragHint {
+    /// El equipo destino (su id): para ubicar su lado en el borde.
+    pub id: String,
     pub name: String,
     pub count: usize,
 }
@@ -576,6 +578,9 @@ pub struct Status {
     pub clip_history: Vec<ClipEntryRow>,
     /// Hay un arrastre de archivos en el borde, listo para soltar.
     pub drag_hint: Option<DragHint>,
+    /// Una entrada del historial se está volviendo a copiar ahora (en segundo
+    /// plano): su fila se muestra apretada apenas se toca, antes del aviso.
+    pub clip_recopying: Option<u64>,
 }
 
 /// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
@@ -698,6 +703,8 @@ struct State {
     transfers: Vec<Transfer>,
     /// El historial del portapapeles, del más nuevo al más viejo (máx. 5).
     clip: Vec<ClipEntryRow>,
+    /// La entrada que se está recopiendo en segundo plano, si hay una.
+    clip_recopying: Option<u64>,
 }
 
 /// Anota `activity` al principio de la lista (lo más nuevo primero, máximo 5).
@@ -749,6 +756,11 @@ fn transfer_start(
     now: Instant,
 ) {
     if let Some(t) = list.iter_mut().find(|t| t.xfer == xfer) {
+        // Un envío ya terminado no vuelve: el reanude llega con el mismo id
+        // solo para uno en curso o en pausa (el entrante lo reusa el servicio).
+        if matches!(t.state, TransferState::Done | TransferState::Cancelled | TransferState::Failed) {
+            return;
+        }
         t.name = name.to_string();
         t.outgoing = outgoing;
         t.count = count;
@@ -756,6 +768,10 @@ fn transfer_start(
         t.state = TransferState::Running;
         t.reason = None;
         t.changed = now;
+        // La barra sigue donde iba (`have` no se toca): la próxima animación
+        // parte de la fracción actual, no de cero ni de un paso atrás.
+        t.from_fraction = t.fraction();
+        t.progress_seq += 1;
         return;
     }
     list.push(Transfer {
@@ -1990,20 +2006,50 @@ pub fn cancel_transfer(xfer: u64) {
 }
 
 /// Vuelve a copiar una entrada del historial al portapapeles («Copiado» en el
-/// notch; si no se puede, el motivo).
-pub fn recopy_clip(seq: u64) -> Result<(), String> {
-    let result = match with_service(|service| service.recopy(seq)) {
-        Some(Ok(())) => Ok(()),
-        Some(Err(error)) => Err(format!("{error:#}")),
-        None => Err(t("pill.kvm.off").to_string()),
+/// notch; si no se puede, el motivo). Corre en segundo plano: `recopy` puede
+/// decodificar una imagen de varios MB y tocar disco, y esto lo llama el hilo
+/// de la ventana. Al tiro queda marcada la fila (`clip_recopying`, para que
+/// se vea apretada); el aviso llega cuando termina, como siempre. Devuelve
+/// si se echó a andar (sin servicio no hay nada que recopiar y el aviso de
+/// error sale en seguida).
+pub fn recopy_clip(seq: u64) -> bool {
+    let started = {
+        let guard = RUNNING.lock_or_recover();
+        guard.as_ref().map(|running| (running.rt.handle().clone(), running.service.clone()))
     };
-    match &result {
-        Ok(()) => set_notice(Some(Notice::Info(t("pill.kvm.copied").to_string()))),
-        Err(reason) => {
-            set_notice(Some(Notice::Error(tf("pill.devices.panel.clipRecopyFailed", &[("reason", reason)]))));
+    let Some((rt, service)) = started else {
+        let off = t("pill.kvm.off");
+        set_notice(Some(Notice::Error(tf("pill.devices.panel.clipRecopyFailed", &[("reason", &off)]))));
+        return false;
+    };
+    {
+        let mut state = STATE.lock_or_recover();
+        if state.clip_recopying == Some(seq) {
+            return true;
         }
+        state.clip_recopying = Some(seq);
     }
-    result
+    rt.spawn(async move {
+        let result = tokio::task::spawn_blocking(move || service.recopy(seq)).await;
+        {
+            let mut state = STATE.lock_or_recover();
+            if state.clip_recopying == Some(seq) {
+                state.clip_recopying = None;
+            }
+        }
+        match result {
+            Ok(Ok(())) => set_notice(Some(Notice::Info(t("pill.kvm.copied").to_string()))),
+            Ok(Err(error)) => {
+                let reason = format!("{error:#}");
+                set_notice(Some(Notice::Error(tf("pill.devices.panel.clipRecopyFailed", &[("reason", &reason)]))));
+            }
+            Err(_) => {
+                let off = t("pill.kvm.off");
+                set_notice(Some(Notice::Error(tf("pill.devices.panel.clipRecopyFailed", &[("reason", &off)]))));
+            }
+        }
+    });
+    true
 }
 
 /// Lo que dice el tab de la pill ahora (texto y color del punto), si algo.
@@ -2128,11 +2174,12 @@ pub fn status() -> Status {
         controlled_by: state.controlled_by.as_ref().map(|(_, name, paused)| (name.clone(), *paused)),
         transfers: state.transfers.clone(),
         clip_history: state.clip.clone(),
-        drag_hint: state
-            .live
-            .drag
-            .as_ref()
-            .map(|(_, name, count)| DragHint { name: name.clone(), count: *count }),
+        drag_hint: state.live.drag.as_ref().map(|(id, name, count)| DragHint {
+            id: id.to_string(),
+            name: name.clone(),
+            count: *count,
+        }),
+        clip_recopying: state.clip_recopying,
     }
 }
 
@@ -2505,6 +2552,24 @@ pub fn retry(id: &str) {
 /// hubo: lo lee el overlay para dibujar la franja que avisa (`cross_overlay.rs`).
 pub fn approach() -> Option<ApproachNow> {
     STATE.lock_or_recover().approach.clone()
+}
+
+/// El arrastre de archivos armado en el borde, si lo hay. Barato a propósito
+/// (sin leer preferencias ni el servicio): la pill lo pregunta en cada sondeo
+/// para abrir el escudo del borde (`edge_drop.rs`) sin esperar al bloque
+/// periódico que lee [`status`].
+pub fn drag_hint_now() -> Option<DragHint> {
+    STATE.lock_or_recover().live.drag.as_ref().map(|(id, name, count)| DragHint {
+        id: id.to_string(),
+        name: name.clone(),
+        count: *count,
+    })
+}
+
+/// Si el servicio está arriba ahora. Barato, para el mismo sondeo del escudo
+/// del borde (`edge_drop.rs`): al apagarse compartir, la ventana se cierra.
+pub fn serving() -> bool {
+    RUNNING.lock_or_recover().is_some()
 }
 
 /// Cuándo fue algo, en palabras cortas: «ahora», «hace 2 min», «hace 3 h»,
@@ -3011,6 +3076,48 @@ mod tests {
         assert_eq!(list[1].reason.as_deref(), Some("sin enlace"));
         assert!(!transfer_expired(&list[1], now + Duration::from_secs(5)));
         assert!(transfer_expired(&list[1], now + TRANSFER_BAD_FOR));
+    }
+
+    #[test]
+    fn al_reanudar_no_se_duplica_la_tarjeta_ni_la_barra_vuelve_a_cero() {
+        let now = Instant::now();
+        let mut list: Vec<Transfer> = Vec::new();
+        // Lo que llega: empieza, avanza la mitad y se corta.
+        transfer_start(&mut list, 9, "a", "Mac", false, 2, 1000, now);
+        transfer_progress(&mut list, 9, false, 500, 1000, 250, now);
+        transfer_pause(&mut list, 9, now);
+        assert_eq!(list[0].state, TransferState::Reconnecting);
+        // Al volver la conexión, el servicio reanuda reusando el id local y
+        // vuelve a avisar `FilesIncoming` con el total: no es un envío nuevo.
+        transfer_start(&mut list, 9, "a", "Mac", false, 2, 1000, now);
+        assert_eq!(list.len(), 1, "sin tarjeta duplicada");
+        let t = &list[0];
+        assert_eq!(t.have, 500, "lo ya pasado se conserva");
+        assert_eq!(t.fraction(), 0.5, "la barra no vuelve a cero");
+        assert_eq!(t.from_fraction, 0.5, "la animación parte de donde iba");
+        assert_eq!(t.state, TransferState::Running);
+        // Y un `FilesIncoming` repetido tras terminar tampoco lo resucita.
+        let _ = transfer_finish(&mut list, 9, TransferState::Done, None, now);
+        transfer_start(&mut list, 9, "a", "Mac", false, 2, 1000, now);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, TransferState::Done);
+    }
+
+    #[test]
+    fn lo_que_llega_en_pausa_se_ve_en_pausa_y_no_se_vence() {
+        let now = Instant::now();
+        let mut list: Vec<Transfer> = Vec::new();
+        transfer_start(&mut list, 11, "a", "Mac", false, 1, 2048, now);
+        transfer_progress(&mut list, 11, false, 1024, 2048, 100, now);
+        // `FilesPaused` de un entrante: la tarjeta queda en pausa (con su
+        // botón de cancelar, que lee este estado) y no se va sola.
+        transfer_pause(&mut list, 11, now);
+        assert_eq!(list[0].state, TransferState::Reconnecting);
+        assert!(!transfer_expired(&list[0], now + Duration::from_secs(3600)));
+        // Cancelado desde ahí: queda cancelado con su tarjeta unos segundos.
+        let _ = transfer_finish(&mut list, 11, TransferState::Cancelled, None, now);
+        assert_eq!(list[0].state, TransferState::Cancelled);
+        assert!(transfer_expired(&list[0], now + TRANSFER_BAD_FOR));
     }
 
     #[test]
