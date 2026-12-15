@@ -224,13 +224,17 @@ fn wait_expired(at: Instant, now: Instant) -> bool {
     now.checked_duration_since(at).is_some_and(|elapsed| elapsed >= CAMERA_WAIT)
 }
 
+/// Ya llegó algo de ese celular (imagen o sonido): no hay nada que esperar.
+pub(crate) fn camera_arrived(device: &str) {
+    CAMERA_PENDING.lock_or_recover().remove(device);
+}
+
 /// Los celulares con un pedido de cámara/micrófono todavía en espera (los
-/// vencidos se olvidan aquí, al mirar el estado).
+/// vencidos los retira la tarea de [`request_camera`]).
 fn camera_waiting() -> Vec<String> {
     let now = Instant::now();
-    let mut pending = CAMERA_PENDING.lock_or_recover();
-    pending.retain(|_, at| !wait_expired(*at, now));
-    let mut ids: Vec<String> = pending.keys().cloned().collect();
+    let pending = CAMERA_PENDING.lock_or_recover();
+    let mut ids: Vec<String> = pending.iter().filter(|(_, at)| !wait_expired(**at, now)).map(|(id, _)| id.clone()).collect();
     ids.sort();
     ids
 }
@@ -244,7 +248,23 @@ pub fn request_camera(device: &str, camera: bool, mic: bool) -> bool {
         .as_ref()
         .is_some_and(|running| running.desktop.request_camera(device, camera, mic));
     if sent {
-        CAMERA_PENDING.lock_or_recover().insert(device.to_string(), Instant::now());
+        let at = Instant::now();
+        CAMERA_PENDING.lock_or_recover().insert(device.to_string(), at);
+        // Sin respuesta a tiempo, el pedido se retira: aceptarlo mucho después
+        // prendería una cámara que aquí ya nadie espera.
+        if let Some(rt) = runtime() {
+            let device = device.to_string();
+            rt.spawn(async move {
+                tokio::time::sleep(CAMERA_WAIT).await;
+                let expired = {
+                    let mut pending = CAMERA_PENDING.lock_or_recover();
+                    pending.get(&device) == Some(&at) && pending.remove(&device).is_some()
+                };
+                if expired {
+                    stop_camera(&device);
+                }
+            });
+        }
     }
     sent
 }

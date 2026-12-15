@@ -111,6 +111,7 @@ fn end_camera(device: &str, session: u64) -> bool {
 /// Quien recibe la cámara en el canal (`Desktop::on_camera`): lo deja para la pill.
 pub fn accept(link: VideoLink) -> Result<(), String> {
     let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    crate::phone::camera_arrived(&link.device_id);
     with_live(&link.device_id, None, |e| {
         e.camera = Some(session);
         // Una sesión nueva no hereda el final de la anterior. Uno de «prendiendo»
@@ -231,6 +232,7 @@ pub fn set_mic_muted(device: &str, muted: bool) -> bool {
 /// se cierra. Al soltarlo, el micrófono desaparece de la lista de entradas.
 pub async fn run_audio(link: AudioLink) {
     let AudioLink { device_id, packets, control, .. } = link;
+    crate::phone::camera_arrived(&device_id);
     let name = shown_name_of(&device_id);
     let mic_name = tf("pill.phoneCamera.micName", &[("name", &name)]);
     let mic = Arc::new(atic_audio::remote::register(&device_id, &mic_name));

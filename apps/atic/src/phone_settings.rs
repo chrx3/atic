@@ -278,11 +278,14 @@ impl Render for PhonePane {
                 } else {
                     if status.can_camera.contains(&id) {
                         let cam_id = id.clone();
+                        // Con el micrófono también permitido van juntos: en el celular se
+                        // ve qué se pide, y se acepta de una vez.
+                        let with_mic = status.can_mic.contains(&id);
                         actions = actions.child(button(
                             SharedString::from(format!("phone-camera-{index}")),
                             t("pill.phone.cameraButton"),
                             cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                pane.error = (!phone::request_camera(&cam_id, true, false)).then(|| t("pill.phone.cameraFailed").into());
+                                pane.error = (!phone::request_camera(&cam_id, true, with_mic)).then(|| t("pill.phone.cameraFailed").into());
                                 pane.status = phone::status();
                                 cx.notify();
                             }),
