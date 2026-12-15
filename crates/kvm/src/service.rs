@@ -15,7 +15,7 @@
 //!
 //! Lo que pasa se avisa por [`Event`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,7 +36,7 @@ use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
 use crate::layout::{Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_YIELD};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_YIELD};
 use crate::source::Grab;
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
@@ -165,7 +165,18 @@ pub enum Event {
     ScreenControl { id: EndpointId, state: ControlState },
     /// Lado que comparte: cambió lo que `id` puede hacer con esta pantalla (On: la controla; Paused: en pausa por uso local; Off: ya no).
     ScreenControlledBy { id: EndpointId, name: String, state: ControlState },
+    /// El cursor de `id` se acerca (o se alejó, `near` = 0) al borde `side` de este equipo.
+    Approach { id: EndpointId, side: Side, along: f64, near: f32 },
 }
+
+/// Por dónde va el vínculo con otro equipo ahora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route { Direct, Relay }
+
+/// La ruta y la latencia del vínculo con otro equipo (`None` en cada campo
+/// si todavía no se conocen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkQuality { pub route: Option<Route>, pub rtt_ms: Option<u32> }
 
 /// Entrada de quien mira y controla la pantalla de otro.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,6 +273,9 @@ struct Shared {
     /// Si el gancho quedó vigilando el uso local por el último aviso que se
     /// le dio (para no prenderlo y apagarlo en cada recalculo).
     watch_local_on: AtomicBool,
+    /// Equipos en pausa con la reanudación ya agendada: el uso local llega
+    /// muchas veces por segundo y basta una espera por equipo.
+    control_resume: Mutex<HashSet<EndpointId>>,
 }
 
 /// La sesión por la que se le mandan cosas a un equipo.
@@ -281,6 +295,8 @@ struct Link {
     screen: bool,
     /// El otro mira y controla pantallas ajenas ([`Msg::PointerAt`], [`Msg::Control`]).
     screen_control: bool,
+    /// El otro entiende [`Msg::Approach`]: se le avisa cuando este cursor se acerca a su borde.
+    approach: bool,
 }
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
@@ -341,6 +357,7 @@ impl Service {
             control_received: Mutex::new(HashMap::new()),
             screen_control_watch: watch::channel(0).0,
             watch_local_on: AtomicBool::new(false),
+            control_resume: Mutex::new(HashSet::new()),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -410,6 +427,21 @@ impl Service {
     /// Los equipos vinculados con una sesión arriba.
     pub fn connected(&self) -> Vec<EndpointId> {
         lock(&self.shared.links).keys().copied().collect()
+    }
+
+    /// La ruta (`Direct` o `Relay`, según el camino que iroh usa ahora) y la
+    /// latencia del vínculo con `peer`; `None` si no hay vínculo con él.
+    pub fn link_quality(&self, peer: &EndpointId) -> Option<LinkQuality> {
+        let links = lock(&self.shared.links);
+        let link = links.get(peer)?;
+        let quality = {
+            let paths = link.conn.paths();
+            paths.iter().find(|p| p.is_selected()).map(|p| LinkQuality {
+                route: Some(if p.is_relay() { Route::Relay } else { Route::Direct }),
+                rtt_ms: u32::try_from(p.rtt().as_millis()).ok(),
+            })
+        };
+        Some(quality.unwrap_or(LinkQuality { route: None, rtt_ms: None }))
     }
 
     /// Los equipos con esto abierto en la red local (los ya vinculados incluidos).
@@ -812,7 +844,10 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                 _ => {}
             }
             if let Some(link) = lock(&pump.links).get(&share.peer) {
-                let _ = link.tx.send(msg);
+                // El aviso de cercanía solo va a quien lo entiende: a uno viejo no se le manda nada nuevo.
+                if link.approach || !matches!(msg, Msg::Approach { .. }) {
+                    let _ = link.tx.send(msg);
+                }
             }
         }
     });
@@ -945,11 +980,15 @@ fn refresh_control(shared: &Arc<Shared>, peer: EndpointId) {
             // A los 1,5 s del último uso local se recalca: si todo sigue,
             // vuelve a `On` solo. Fuera de un runtime no se puede armar.
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shared = shared.clone();
-                handle.spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    refresh_control(&shared, peer);
-                });
+                if lock(&shared.control_resume).insert(peer) {
+                    let shared = shared.clone();
+                    handle.spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        // Si siguió el uso local, el recalculo agenda otra espera.
+                        lock(&shared.control_resume).remove(&peer);
+                        refresh_control(&shared, peer);
+                    });
+                }
             }
         }
     }
@@ -1226,9 +1265,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let screen_control = caps.iter().any(|c| c == CAP_SCREEN_CONTROL);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
+    let approach_cap = caps.iter().any(|c| c == CAP_APPROACH);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen, screen_control };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen, screen_control, approach: approach_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -1307,6 +1347,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let mut controlled = false;
     // Por qué lado de este entró (para dibujar su salida).
     let mut entry_side: Option<Side> = None;
+    // Lo último que el cursor del otro avisó de su cercanía a un borde de
+    // este equipo: al entrar (o al cortarse la sesión) se apaga una vez.
+    let mut last_approach: Option<(Side, f64, f32)> = None;
     let mut local_use = shared.local_use.subscribe();
     let mut control_changed = shared.screen_control_watch.subscribe();
     enum Step {
@@ -1380,6 +1423,12 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 // Lado que mira: el otro dice si puedo controlar su pantalla.
                 lock(&shared.control_received).insert(peer, state);
                 let _ = shared.events.send(Event::ScreenControl { id: peer, state });
+            }
+            Msg::Approach { side, along, near } => {
+                let along = along.clamp(0.0, 1.0);
+                let near = near.clamp(0.0, 1.0);
+                last_approach = Some((side, along, near));
+                let _ = shared.events.send(Event::Approach { id: peer, side, along, near });
             }
             Msg::Ping => {
                 let _ = tx.send(Msg::Pong);
@@ -1472,6 +1521,15 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 let entering = matches!(msg, Msg::Enter { .. });
                 let leaving = matches!(msg, Msg::Leave);
                 let entry = if let Msg::Enter { side, along } = &msg { Some((*side, *along)) } else { None };
+                // Al cruzar, el borde deja de ser solo una cercanía: se apaga
+                // una vez si estaba encendido, para que no quede iluminado
+                // mientras el cursor ya está aquí.
+                if entering && last_approach.is_some_and(|(_, _, near)| near > 0.0) {
+                    last_approach = None;
+                    if let Some((side, along)) = entry {
+                        let _ = shared.events.send(Event::Approach { id: peer, side, along: along.clamp(0.0, 1.0), near: 0.0 });
+                    }
+                }
                 // Si hubo uso local hace menos de 1,5 s, `Target` no deja
                 // entrar (`Busy`, o `Back` a uno viejo).
                 if entering {
@@ -1587,6 +1645,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         if matches!(received, ControlState::On | ControlState::Paused) {
             lock(&shared.control_received).insert(peer, ControlState::Off);
             let _ = shared.events.send(Event::ScreenControl { id: peer, state: ControlState::Off });
+        }
+        // Sin sesión ya no viene ningún «me alejé»: el borde queda apagado.
+        if let Some((side, along, _near)) = last_approach.filter(|(_, _, near)| *near > 0.0) {
+            let _ = shared.events.send(Event::Approach { id: peer, side, along, near: 0.0 });
         }
         let _ = shared.events.send(Event::Disconnected { id: peer, name });
     }
@@ -2555,6 +2617,73 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!grab.is_remote(), "el cursor del PC no volvió");
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// El cursor del PC se acerca a su borde derecho: el Mac recibe el aviso
+    /// con su lado (izquierdo) y la cercanía; al alejarse llega un `near` 0,
+    /// y al cruzar el `Enter` apaga el aviso aunque el PC no mande ese cero.
+    /// De paso, con la sesión arriba hay calidad de enlace que leer.
+    #[tokio::test]
+    async fn la_cercania_al_borde_llega_al_otro_y_al_cruzar_se_apaga() {
+        use crate::layout::{Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-approach-{}", std::process::id()));
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        // Sin vínculo todavía no hay calidad que mostrar.
+        assert_eq!(pc.link_quality(&mac.id()), None);
+
+        pc.share(Some(Share { peer: mac.id(), side: Side::Right })).unwrap();
+        next(&mut pc_rx, |e| matches!(e, Event::Connected { .. })).await;
+        let quality = pc.link_quality(&mac.id()).expect("con la sesión arriba hay calidad");
+        assert!(quality.route.is_some(), "{quality:?}");
+        assert!(quality.rtt_ms.is_some(), "{quality:?}");
+
+        let grab = pc.shared.grab.get().expect("el gancho del PC").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        for _ in 0..250 {
+            if grab.drop_edge().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Si el vínculo no anunció la capacidad (un equipo viejo), el aviso no
+        // cruza: el cursor se acerca y se aleja, y al Mac no le llega nada.
+        lock(&pc.shared.links).get_mut(&mac.id()).expect("el vínculo").approach = false;
+        assert_eq!(grab.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        assert_eq!(grab.on_move(1000., 540., -5., 0., true), Verdict::Pass);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(event) = mac_rx.try_recv() {
+            assert!(!matches!(event, Event::Approach { .. }), "sin la capacidad no debe llegar: {event:?}");
+        }
+        lock(&pc.shared.links).get_mut(&mac.id()).expect("el vínculo").approach = true;
+
+        // A 69 px del borde: el Mac se entera por su lado izquierdo.
+        assert_eq!(grab.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        let Event::Approach { id, side, along, near } = next(&mut mac_rx, |e| matches!(e, Event::Approach { .. })).await else { unreachable!() };
+        assert_eq!(id, pc.id());
+        assert_eq!(side, Side::Left);
+        assert!((along - 540.0 / 1079.0).abs() < 1e-9, "{along}");
+        assert!(near > 0.1 && near < 0.2, "{near}");
+
+        // Al alejarse, el aviso se apaga una vez.
+        assert_eq!(grab.on_move(1000., 540., -5., 0., true), Verdict::Pass);
+        let Event::Approach { near, .. } = next(&mut mac_rx, |e| matches!(e, Event::Approach { near: 0.0, .. })).await else { unreachable!() };
+        assert_eq!(near, 0.0);
+
+        // Acercarse de nuevo y cruzar: el `Enter` apaga el aviso que estaba encendido.
+        assert_eq!(grab.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        let Event::Approach { near, .. } = next(&mut mac_rx, |e| matches!(e, Event::Approach { near, .. } if *near > 0.0)).await else { unreachable!() };
+        assert!(near > 0.0);
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "el cursor no cruzó");
+        let Event::Approach { id, side, near, .. } = next(&mut mac_rx, |e| matches!(e, Event::Approach { near: 0.0, .. })).await else { unreachable!() };
+        assert_eq!((id, side, near), (pc.id(), Side::Left, 0.0));
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+
         pc.stop();
         mac.stop();
         let _ = std::fs::remove_dir_all(base);

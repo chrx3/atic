@@ -94,6 +94,10 @@ pub enum Msg {
     /// El cursor entra por `side` de las pantallas de quien recibe, a `along`
     /// (0 a 1) del largo de ese borde.
     Enter { side: Side, along: f64 },
+    /// El cursor del otro se acerca al borde por el que entraría aquí: `side` es el lado de ESTE equipo
+    /// (el que recibe) por donde entraría, `along` la fracción 0..1 de ese lado (misma semántica que
+    /// Enter.along) y `near` 0..1 (1 = pegado al borde, 0 = se alejó: apagar).
+    Approach { side: Side, along: f64, near: f32 },
     /// Movimiento relativo, en píxeles de quien manda (ya con su aceleración).
     Move { dx: i32, dy: i32 },
     Button { button: Button, down: bool },
@@ -204,9 +208,11 @@ pub const CAP_YIELD: &str = "yield";
 pub const CAP_SCREEN: &str = "screen";
 /// Quien mira la pantalla de otro puede controlarla ([`Msg::PointerAt`] y [`Msg::Control`]).
 pub const CAP_SCREEN_CONTROL: &str = "screen_control";
+/// Entiende Msg::Approach.
+pub const CAP_APPROACH: &str = "approach";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -320,6 +326,7 @@ mod tests {
         let msgs = vec![
             Msg::Hello { name: "Mac de Chris".into(), os: Os::Macos, screens: vec![Rect { x: 0., y: 0., w: 1512., h: 982. }], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0 },
             Msg::Enter { side: Side::Left, along: 0.25 },
+            Msg::Approach { side: Side::Left, along: 0.25, near: 0.5 },
             Msg::Move { dx: -3, dy: 7 },
             Msg::Button { button: Button::Forward, down: true },
             Msg::Wheel { dx: 0., dy: -1.5 },
@@ -524,6 +531,33 @@ mod tests {
         let Msg::Hello { caps, .. } = old else { unreachable!() };
         assert!(caps.is_empty());
         assert!(!caps.iter().any(|c| c == CAP_SCREEN_CONTROL));
+    }
+
+    /// El aviso de cercanía va y vuelve por serde con el JSON esperado, va
+    /// anunciado en el saludo, y una versión anterior lo recibe como mensaje
+    /// desconocido (se salta sin cortar la sesión).
+    #[tokio::test]
+    async fn el_approach_va_y_vuelve_y_uno_viejo_lo_salta() {
+        assert!(caps().iter().any(|c| c == CAP_APPROACH));
+        let msg = Msg::Approach { side: Side::Left, along: 0.25, near: 0.5 };
+        assert_eq!(serde_json::to_string(&msg).unwrap(), r#"{"t":"approach","side":"left","along":0.25,"near":0.5}"#);
+        let m: Msg = serde_json::from_str(r#"{"t":"approach","side":"left","along":0.25,"near":0.5}"#).unwrap();
+        assert_eq!(m, msg);
+        assert_eq!(serde_json::to_string(&Msg::Approach { side: Side::Right, along: 1.0, near: 0.0 }).unwrap(), r#"{"t":"approach","side":"right","along":1.0,"near":0.0}"#);
+
+        // «Viejo» mira el JSON con su propio enum, sin `approach`: no lo entiende.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Ping,
+        }
+        assert!(serde_json::from_str::<Before>(&serde_json::to_string(&msg).unwrap()).is_err());
+
+        // Y al revés: lo que esta versión no conoce se salta sin cortar.
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &serde_json::json!({"t": "approach", "side": "left", "along": 0.25, "near": 0.5, "del_futuro": 1})).await.unwrap();
+        let mut r = buf.as_slice();
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(msg)));
     }
 
     #[test]

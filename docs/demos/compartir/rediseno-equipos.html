@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Atic · Rediseño de Mouse compartido → Equipos</title>
+<style>
+:root{
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --ease:cubic-bezier(.2,0,0,1);          /* M3 emphasized */
+  --ease-dec:cubic-bezier(.05,.7,.1,1);   /* emphasized decelerate */
+  --ease-acc:cubic-bezier(.3,0,.8,.15);   /* emphasized accelerate */
+  --d-fast:160ms; --d-ui:280ms; --d-view:620ms;
+  --r-s:12px; --r-m:20px; --r-l:28px; --r-xl:36px;
+  color-scheme:light;
+  --primary:#6750a4; --on-primary:#fff; --pc:#eaddff; --on-pc:#21005d;
+  --sc:#e8def8; --on-sc:#1d192b; --tc:#ffd8e4; --on-tc:#31111d;
+  --ok:#1f7a3d; --ok-c:#c7f0d2; --on-ok-c:#06260f;
+  --warn:#8a5a00; --warn-c:#ffdeaa;
+  --err:#b3261e; --err-c:#f9dedc;
+  --bg:#fef7ff; --s0:#f7f2fa; --s1:#f3edf7; --s2:#ece6f0; --s3:#e6e0e9;
+  --on:#1d1b20; --onv:#49454f; --ol:#79747e; --olv:#cac4d0;
+  --pill-a:#2a2633; --pill-b:#4a3f66;
+  --shadow:0 2px 6px rgba(0,0,0,.12),0 12px 36px rgba(0,0,0,.14);
+}
+[data-theme="dark"]{
+  color-scheme:dark;
+  --primary:#d0bcff; --on-primary:#381e72; --pc:#4f378b; --on-pc:#eaddff;
+  --sc:#4a4458; --on-sc:#e8def8; --tc:#633b48; --on-tc:#ffd8e4;
+  --ok:#8bd8a0; --ok-c:#1d4d2c; --on-ok-c:#c7f0d2;
+  --warn:#ffc46b; --warn-c:#5a3c00;
+  --err:#f2b8b5; --err-c:#8c1d18;
+  --bg:#141218; --s0:#1d1b20; --s1:#211f26; --s2:#2b2930; --s3:#36343b;
+  --on:#e6e0e9; --onv:#cac4d0; --ol:#938f99; --olv:#49454f;
+  --pill-a:#16141b; --pill-b:#3a2f55;
+  --shadow:0 2px 6px rgba(0,0,0,.5),0 16px 44px rgba(0,0,0,.55);
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--font);background:var(--bg);color:var(--on);font-size:15px;line-height:1.5;-webkit-font-smoothing:antialiased}
+h1,h2,h3,h4{margin:0;letter-spacing:-.015em;text-wrap:balance}
+p{margin:0;text-wrap:pretty}
+button{font:inherit;color:inherit;cursor:pointer}
+.mono{font-family:var(--mono);font-size:.86em}
+.muted{color:var(--onv)}
+.tab{font-variant-numeric:tabular-nums}
+
+/* Barra */
+.top{position:sticky;top:0;z-index:50;display:flex;gap:6px;align-items:center;padding:10px 20px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--olv)}
+.top b{margin-right:auto;font-size:15px}
+.top a{color:var(--onv);text-decoration:none;padding:7px 12px;border-radius:999px;font-size:13.5px;font-weight:600}
+.top a:hover{background:var(--s2);color:var(--on)}
+.iconbtn{border:1px solid var(--olv);background:var(--s1);border-radius:999px;padding:7px 12px;font-size:13px;font-weight:600}
+
+main{max-width:1180px;margin:0 auto;padding:28px 24px 120px}
+section{padding:56px 0 8px;scroll-margin-top:60px}
+.kicker{font-size:12.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--primary)}
+.h1{font-size:44px;line-height:1.08;font-weight:750;margin:8px 0 12px}
+.h2{font-size:30px;font-weight:720;margin:6px 0 8px}
+.lead{font-size:17px;color:var(--onv);max-width:760px}
+.grid2{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:28px;align-items:start;margin-top:26px}
+@media (max-width:980px){.grid2{grid-template-columns:1fr}}
+.note{background:var(--s1);border-radius:var(--r-m);padding:18px 20px}
+.note h4{font-size:15px;margin-bottom:8px}
+.note ul{margin:0;padding-left:18px;color:var(--onv)}
+.note li{margin:5px 0}
+.note li b{color:var(--on)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chip{border:1px solid var(--olv);background:transparent;border-radius:10px;padding:7px 12px;font-size:13px;font-weight:600;color:var(--onv);transition:background var(--d-fast),color var(--d-fast),border-color var(--d-fast)}
+.chip[aria-pressed="true"]{background:var(--sc);color:var(--on-sc);border-color:transparent}
+
+/* Diagnóstico */
+.issues{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:24px}
+@media (max-width:900px){.issues{grid-template-columns:1fr}}
+.issue{background:var(--s1);border-radius:var(--r-m);padding:18px}
+.issue .n{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:var(--tc);color:var(--on-tc);font-weight:800;font-size:14px;margin-bottom:10px}
+.issue h4{font-size:15.5px;margin-bottom:6px}
+.issue p{font-size:14px;color:var(--onv)}
+.issue .fix{margin-top:10px;font-size:13.5px;color:var(--primary);font-weight:600}
+
+/* ---------- Pill (panel) ---------- */
+.pill{position:relative;width:100%;max-width:640px;border-radius:var(--r-xl);padding:18px;background:linear-gradient(170deg,var(--pill-a),var(--pill-b));color:#ece6f4;box-shadow:var(--shadow);overflow:hidden}
+[data-theme="light"] .pill{color:#ece6f4}
+.pill .ph{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.pill .ph h3{font-size:20px;font-weight:750}
+.pill .ph .sum{margin-left:auto;font-size:13px;color:#cfc6dc}
+.pill .ph .pause{border:1px solid #ffffff2a;background:#ffffff12;border-radius:999px;padding:6px 12px;font-size:12.5px;font-weight:650;color:#ece6f4}
+
+.dev{background:#ffffff0f;border:1px solid #ffffff14;border-radius:var(--r-l);padding:14px;display:grid;grid-template-columns:150px minmax(0,1fr);gap:16px;transition:opacity var(--d-ui) var(--ease),filter var(--d-ui) var(--ease)}
+.dev.off .map{filter:saturate(.2);opacity:.55}
+.dev .name{font-size:17px;font-weight:720;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{display:flex;align-items:center;gap:8px;font-size:13.5px;color:#d6cde3;margin-top:2px;min-height:22px}
+.dot{position:relative;width:9px;height:9px;border-radius:50%;background:#8bd8a0;flex:none}
+.dot::after{content:"";position:absolute;inset:-5px;border-radius:50%;border:2px solid currentColor;opacity:0}
+.dot.ok{background:#8bd8a0;color:#8bd8a0}
+.dot.wait{background:#ffc46b;color:#ffc46b}
+.dot.wait::after{animation:ring 1.4s var(--ease) infinite}
+.dot.off{background:#938f99;color:#938f99}
+.dot.live{background:#d0bcff;color:#d0bcff}
+.dot.live::after{animation:ring 1.8s var(--ease) infinite}
+@keyframes ring{0%{transform:scale(.6);opacity:.9}100%{transform:scale(1.6);opacity:0}}
+
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.act{display:inline-flex;align-items:center;gap:8px;border:none;border-radius:999px;padding:10px 16px;font-size:14px;font-weight:680;background:#ffffff14;color:#ece6f4;transition:background var(--d-fast),transform var(--d-fast) var(--ease),border-radius var(--d-ui) var(--ease)}
+.act:hover{background:#ffffff22}
+.act:active{transform:scale(.96);border-radius:14px}
+.act.primary{background:#d0bcff;color:#381e72}
+.act.primary.on{background:#8bd8a0;color:#06260f}
+.act svg{width:18px;height:18px}
+.act[disabled]{opacity:.4;cursor:default}
+.offline{margin-top:10px;font-size:13.5px;color:#d6cde3;background:#00000022;border-radius:16px;padding:10px 12px}
+.offline b{color:#fff}
+.feed{margin-top:14px;display:grid;gap:6px}
+.feed .row{display:flex;align-items:center;gap:10px;font-size:13px;color:#d6cde3;padding:8px 12px;border-radius:14px;background:#ffffff0a}
+.feed .row .t{margin-left:auto;color:#a99fb8;font-size:12px}
+.feed .ic{width:26px;height:26px;border-radius:9px;display:grid;place-items:center;background:#ffffff14;font-size:13px}
+.addrow{display:flex;gap:8px;margin-top:12px}
+.addrow .act{background:transparent;border:1px dashed #ffffff33}
+
+/* mapa de pantallas (mini lienzo) */
+.map{position:relative;height:110px;border-radius:18px;background:#00000026;transition:filter var(--d-ui),opacity var(--d-ui)}
+.scr{position:absolute;border-radius:7px;display:grid;place-items:center;font-size:10.5px;font-weight:700;letter-spacing:.02em;transition:left var(--d-view) var(--ease),top var(--d-view) var(--ease),box-shadow var(--d-ui)}
+.scr.me{background:#d0bcff;color:#381e72}
+.scr.other{background:#ffffff26;color:#fff;border:1.5px solid #ffffff55;cursor:grab}
+.scr.other:active{cursor:grabbing}
+.scr .edge{position:absolute;background:#d0bcff;border-radius:3px;opacity:0;transition:opacity var(--d-ui)}
+.dev.on .scr .edge{opacity:1}
+.map .hint{position:absolute;bottom:6px;left:0;right:0;text-align:center;font-size:10.5px;color:#cfc6dcaa}
+
+.statebar{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+
+/* ---------- Ajustes ---------- */
+.win{border-radius:18px;background:var(--s0);border:1px solid var(--olv);box-shadow:var(--shadow);overflow:hidden}
+.win .bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--s1);font-size:13px;font-weight:650}
+.win .bar i{width:11px;height:11px;border-radius:50%;display:inline-block}
+.set{padding:22px 24px;display:grid;gap:14px}
+.me-card{display:flex;align-items:center;gap:14px;background:var(--pc);color:var(--on-pc);border-radius:var(--r-l);padding:16px 18px}
+.me-card .av{width:46px;height:46px;border-radius:16px;background:var(--primary);color:var(--on-primary);display:grid;place-items:center;font-weight:800}
+.me-card .code{margin-left:auto;text-align:right}
+.me-card .code b{font-family:var(--mono);font-size:20px;letter-spacing:.12em}
+.grp{font-size:13px;font-weight:700;color:var(--primary);margin:6px 4px 0}
+.acc{background:var(--s1);border-radius:var(--r-l);overflow:hidden}
+.acc-h{display:flex;align-items:center;gap:12px;padding:14px 16px;width:100%;border:none;background:none;text-align:left}
+.acc-h .nm{font-weight:700;font-size:15.5px}
+.acc-h .chev{margin-left:auto;transition:transform var(--d-ui) var(--ease)}
+.acc.open .chev{transform:rotate(180deg)}
+.acc-b{display:grid;grid-template-rows:0fr;transition:grid-template-rows var(--d-view) var(--ease)}
+.acc.open .acc-b{grid-template-rows:1fr}
+.acc-b>div{overflow:hidden}
+.acc-in{padding:4px 16px 16px;display:grid;gap:12px}
+.big-map{position:relative;height:170px;border-radius:18px;background:var(--s2)}
+.big-map .scr.me{background:var(--primary);color:var(--on-primary)}
+.big-map .scr.other{background:var(--pc);color:var(--on-pc);border:1.5px dashed var(--primary)}
+.big-map .hint{position:absolute;bottom:8px;left:0;right:0;text-align:center;font-size:12px;color:var(--onv)}
+.line{display:flex;align-items:center;gap:12px;padding:10px 2px}
+.line .tx{flex:1}
+.line .tx b{display:block;font-size:14.5px}
+.line .tx span{font-size:13px;color:var(--onv)}
+.seg{display:inline-flex;border:1px solid var(--ol);border-radius:999px;overflow:hidden}
+.seg button{border:none;background:none;padding:7px 13px;font-size:13px;font-weight:650;color:var(--onv);transition:background var(--d-fast),color var(--d-fast)}
+.seg button+button{border-left:1px solid var(--ol)}
+.seg button[aria-pressed="true"]{background:var(--sc);color:var(--on-sc)}
+.sw{width:52px;height:32px;border-radius:999px;border:2px solid var(--ol);background:var(--s3);position:relative;flex:none;transition:background var(--d-ui),border-color var(--d-ui)}
+.sw::after{content:"";position:absolute;top:6px;left:6px;width:16px;height:16px;border-radius:50%;background:var(--ol);transition:all var(--d-ui) var(--ease)}
+.sw[aria-checked="true"]{background:var(--primary);border-color:var(--primary)}
+.sw[aria-checked="true"]::after{left:24px;top:2px;width:24px;height:24px;background:var(--on-primary)}
+.soon{font-size:11px;font-weight:700;background:var(--s3);color:var(--onv);border-radius:6px;padding:2px 6px;margin-left:6px}
+.danger{border:none;background:none;color:var(--err);font-weight:650;padding:8px 0;justify-self:start}
+
+/* ---------- Ver pantalla ---------- */
+.flow{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.75fr);gap:24px;margin-top:24px}
+@media (max-width:980px){.flow{grid-template-columns:1fr}}
+.viewer{border-radius:18px;overflow:hidden;border:1px solid var(--olv);background:#0c0b10;box-shadow:var(--shadow)}
+.vbar{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--s1);font-size:13px}
+.vbar .tt{font-weight:700}
+.vbar .q{margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--onv);font-size:12.5px}
+.vbar .mini{border:1px solid var(--olv);background:var(--s0);border-radius:999px;padding:4px 10px;font-size:12px;font-weight:650}
+.vbar .mini[aria-pressed="true"]{background:var(--sc);color:var(--on-sc);border-color:transparent}
+.vbar .mini[disabled]{opacity:.45}
+.vscreen{position:relative;aspect-ratio:16/10;overflow:hidden}
+.desk{position:absolute;inset:0;background:radial-gradient(120% 90% at 20% 10%,#6b4fa8,#1c1330 60%,#0d0a16);transition:opacity 500ms var(--ease),filter 500ms var(--ease)}
+.desk .w{position:absolute;border-radius:10px;background:#f4f1f8;box-shadow:0 10px 30px #0008}
+.desk .w::before{content:"";position:absolute;left:0;right:0;top:0;height:18px;border-radius:10px 10px 0 0;background:#e2dcea}
+.desk .w .l{position:absolute;left:14px;right:30%;height:7px;border-radius:4px;background:#cfc6dc}
+.desk .dock{position:absolute;bottom:3%;left:30%;right:30%;height:7%;border-radius:14px;background:#ffffff30;backdrop-filter:blur(6px)}
+.vscreen .skel{position:absolute;inset:0;display:grid;place-items:center;background:#120f19;color:#cfc6dc;font-size:14px;transition:opacity 420ms var(--ease)}
+.vscreen .skel .sp{width:44px;height:44px;border-radius:50%;border:4px solid #d0bcff33;border-top-color:#d0bcff;animation:spin 900ms linear infinite;margin:0 auto 12px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.vscreen.ready .skel{opacity:0;pointer-events:none}
+.vscreen:not(.ready) .desk{opacity:.0;filter:blur(12px)}
+.side{display:grid;gap:16px;align-content:start}
+
+/* pedido en el notch del otro */
+.notch-stage{position:relative;height:230px;border-radius:18px;background:linear-gradient(180deg,#2b2340,#120f19);overflow:hidden}
+.notch{position:absolute;left:50%;top:10px;transform:translateX(-50%);width:150px;height:34px;border-radius:18px;background:#000;color:#fff;overflow:hidden;transition:width var(--d-view) var(--ease),height var(--d-view) var(--ease),border-radius var(--d-view) var(--ease)}
+.notch .nin{opacity:0;padding:14px 16px;transition:opacity 260ms var(--ease) 0ms}
+.notch.ask{width:340px;height:178px;border-radius:30px}
+.notch.ask .nin{opacity:1;transition-delay:300ms}
+.notch.watch{width:270px;height:40px;border-radius:20px}
+.notch .nin h4{font-size:15px}
+.notch .nin p{font-size:13px;color:#cfc6dc;margin-top:3px}
+.notch .btns{display:flex;gap:8px;margin-top:14px;align-items:center}
+.notch .btns button{border:none;border-radius:999px;padding:8px 14px;font-size:13px;font-weight:700}
+.nb-yes{background:#d0bcff;color:#381e72}
+.nb-no{background:#ffffff1a;color:#fff}
+.nb-always{background:none;color:#d0bcff;border:none;padding:8px 4px!important}
+.cd{margin-left:auto;width:30px;height:30px}
+.cd circle{fill:none;stroke-width:3}
+.watchbar{position:absolute;inset:0;display:flex;align-items:center;gap:9px;padding:0 8px 0 14px;font-size:12.5px;font-weight:650;opacity:0;transition:opacity 240ms var(--ease)}
+.notch.watch .watchbar{opacity:1;transition-delay:320ms}
+.notch.watch .nin{display:none}
+.watchbar button{margin-left:auto;border:none;border-radius:999px;background:#f2b8b5;color:#601410;font-size:12px;font-weight:750;padding:5px 10px}
+.glow{position:absolute;inset:0;border-radius:18px;pointer-events:none;box-shadow:inset 0 0 0 0 #d0bcff;transition:box-shadow 600ms var(--ease)}
+.notch-stage.watched .glow{box-shadow:inset 0 0 0 3px #d0bcffaa,inset 0 0 40px #d0bcff33}
+
+/* ---------- Animaciones: cruce ---------- */
+.cross{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:18px;height:300px;margin-top:24px;user-select:none}
+.mon{position:relative;border-radius:16px;background:var(--s2);overflow:hidden;border:2px solid transparent;transition:border-color var(--d-ui),box-shadow var(--d-ui)}
+.mon .lbl{position:absolute;top:10px;left:12px;font-size:12.5px;font-weight:700;color:var(--onv)}
+.mon.has{border-color:var(--primary);box-shadow:0 0 0 6px color-mix(in srgb,var(--primary) 18%,transparent)}
+.edgeglow{position:absolute;top:8%;bottom:8%;width:14px;border-radius:8px;background:linear-gradient(90deg,transparent,var(--primary));opacity:0;pointer-events:none}
+.mon.a .edgeglow{right:0}
+.mon.b .edgeglow{left:0;transform:scaleX(-1)}
+.cur{position:absolute;width:18px;height:18px;pointer-events:none;transform:translate(-2px,-2px)}
+.cur svg{width:18px;height:18px;filter:drop-shadow(0 1px 2px #0008)}
+.drop{position:absolute;width:20px;height:20px;border-radius:50%;background:var(--primary);pointer-events:none;opacity:0}
+.minipill{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);background:#000;color:#fff;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:650;white-space:nowrap;transition:all var(--d-view) var(--ease)}
+.minipill .k{opacity:.65;font-weight:500}
+.spec{width:100%;border-collapse:collapse;margin-top:18px;font-size:14px}
+.spec th,.spec td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--olv);vertical-align:top}
+.spec th{font-size:12.5px;color:var(--onv);font-weight:700}
+.spec td:first-child{font-weight:650}
+
+/* Quién manda */
+.rule{display:flex;gap:16px;align-items:flex-start;background:var(--pc);color:var(--on-pc);border-radius:var(--r-l);padding:20px 22px;margin-top:22px}
+.rule .big{font-size:34px;line-height:1}
+.rule h3{font-size:20px;margin-bottom:4px}
+.sim{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:18px;margin-top:22px}
+@media (max-width:900px){.sim{grid-template-columns:1fr}}
+.box{position:relative;border-radius:18px;background:var(--s2);height:280px;overflow:hidden;border:2px solid transparent;transition:border-color var(--d-ui)}
+.box .lbl{position:absolute;top:10px;left:12px;font-size:12.5px;font-weight:700;color:var(--onv)}
+.box .pchip{position:absolute;top:10px;right:10px;background:#000;color:#fff;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:650;max-width:75%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background var(--d-ui)}
+.box .pchip.warn{background:#5a3c00;color:#ffdeaa}
+.pc{position:absolute;transition:left 520ms var(--ease),top 520ms var(--ease),opacity 400ms var(--ease),filter 400ms}
+.pc svg{width:22px;height:22px;filter:drop-shadow(0 1px 2px #0008)}
+.pc .tagc{position:absolute;left:20px;top:16px;font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;white-space:nowrap}
+.pc.vis .tagc{background:var(--primary);color:var(--on-primary)}
+.pc.loc .tagc{background:#fff;color:#000}
+.pc.ghost{opacity:.32;filter:grayscale(.6)}
+.pc.ghost .tagc::after{content:" · en pausa"}
+.pc.gone{opacity:0}
+.simctl{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.simctl button{border:1px solid var(--olv);background:var(--s1);border-radius:999px;padding:8px 14px;font-size:13px;font-weight:650}
+.simctl button.p{background:var(--primary);color:var(--on-primary);border-color:transparent}
+.log{margin-top:10px;font-size:13px;color:var(--onv);min-height:40px}
+.cases{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:22px}
+@media (max-width:900px){.cases{grid-template-columns:1fr}}
+.case{background:var(--s1);border-radius:var(--r-m);padding:16px 18px;display:grid;gap:6px}
+.case h4{font-size:15px;display:flex;gap:8px;align-items:baseline}
+.case h4 .id{font-family:var(--mono);font-size:12px;color:var(--primary)}
+.case .r{font-size:13.5px;color:var(--onv)}
+.case .r b{color:var(--on)}
+.case .tg{justify-self:start;font-size:11px;font-weight:750;border-radius:6px;padding:2px 7px;margin-top:4px}
+.tg.hoy{background:var(--ok-c);color:var(--on-ok-c)}
+.tg.nuevo{background:var(--sc);color:var(--on-sc)}
+.tg.arreglo{background:var(--tc);color:var(--on-tc)}
+.case.star{outline:2px solid var(--primary)}
+
+/* Decisiones */
+.dec{display:grid;gap:12px;margin-top:22px}
+.q{background:var(--s1);border-radius:var(--r-m);padding:16px 18px}
+.q h4{font-size:15.5px}
+.q p{font-size:13.5px;color:var(--onv);margin-top:3px}
+.q .chips{margin-top:10px}
+.copy{margin-top:18px;border:none;border-radius:999px;background:var(--primary);color:var(--on-primary);font-weight:750;padding:12px 20px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,30px);opacity:0;background:var(--on);color:var(--bg);padding:10px 16px;border-radius:999px;font-weight:650;font-size:14px;transition:all var(--d-ui) var(--ease)}
+.toast.show{transform:translate(-50%,0);opacity:1}
+@media (prefers-reduced-motion:reduce){*{transition-duration:1ms!important;animation-duration:1ms!important}}
+</style>
+</head>
+<body>
+<nav class="top">
+  <b>Rediseño · Equipos</b>
+  <a href="#hoy">Qué falla</a><a href="#panel">Panel</a><a href="#ajustes">Ajustes</a><a href="#ver">Ver pantalla</a><a href="#manda">Quién manda</a><a href="#mov">Movimiento</a><a href="#decidir">Decidir</a>
+  <button class="iconbtn" id="theme">☀︎ Claro</button>
+</nav>
+<main>
+  <div class="kicker">Propuesta · 14 dic 2026</div>
+  <h1 class="h1">De «Mouse compartido» a <span style="color:var(--primary)">Equipos</span></h1>
+  <p class="lead">Hoy el módulo es un par de interruptores y una cruz de botones. La propuesta pone a cada computador como protagonista: dónde está, qué puedes hacer con él y qué está pasando ahora. «Ver pantalla» entra como una acción más, junto a llevar el mouse y mandar archivos. Todo lo de abajo es interactivo.</p>
+
+  <!-- 1. Diagnóstico -->
+  <section id="hoy">
+    <div class="kicker">1 · Qué falla hoy</div>
+    <h2 class="h2">Lo que se ve en tus capturas</h2>
+    <div class="issues">
+      <div class="issue"><div class="n">1</div><h4>Dos interruptores que dicen casi lo mismo</h4><p>«Usar el mouse en otro computador» (global) y «Usar este mouse y teclado en él» (por equipo). No queda claro cuál manda ni qué pasa si uno está prendido y el otro no.</p><div class="fix">→ Un solo control por equipo, más «Pausar» global.</div></div>
+      <div class="issue"><div class="n">2</div><h4>El estado no dice qué hacer</h4><p>«Ninguno conectado: abre Atic en el otro» va en una caja con borde que parece botón, pero no hace nada. No dice cuándo se vio el equipo por última vez ni da cómo reintentar.</p><div class="fix">→ Estado con color, última vez visto y una acción concreta.</div></div>
+      <div class="issue"><div class="n">3</div><h4>La cruz de lados es abstracta</h4><p>Arriba, Izquierda, Este y «MacB…» cortado. No se ve el tamaño de cada pantalla ni dónde está el borde por el que se cruza.</p><div class="fix">→ Mini lienzo: arrastras su pantalla junto a la tuya.</div></div>
+      <div class="issue"><div class="n">4</div><h4>Mucho espacio vacío en el panel</h4><p>Media tarjeta del panel queda en blanco, y abajo aparece «Abrir Mouse compartido», que repite lo que ya estás viendo.</p><div class="fix">→ Actividad reciente: portapapeles, archivos, quién controla.</div></div>
+      <div class="issue"><div class="n">5</div><h4>No se nota nada al cruzar</h4><p>Cuando el cursor pasa al otro equipo, lo único que cambia es un texto. No sabes desde dónde controlas ni cómo volver.</p><div class="fix">→ Borde que avisa, gota que cruza y chip con la salida.</div></div>
+      <div class="issue"><div class="n">6</div><h4>«Olvidar» al nivel del nombre</h4><p>La acción más destructiva es el botón más visible de la tarjeta.</p><div class="fix">→ Al fondo del detalle, en rojo y como texto.</div></div>
+    </div>
+  </section>
+
+  <!-- 2. Panel -->
+  <section id="panel">
+    <div class="kicker">2 · Panel de la pill</div>
+    <h2 class="h2">Cada equipo, una tarjeta que se usa</h2>
+    <p class="lead">El mapa de la izquierda es real: arrastra la pantalla del otro equipo a cualquier lado de la tuya y se pega al borde. El borde iluminado es por donde cruza el cursor. Usa los chips para ver cada estado.</p>
+    <div class="grid2">
+      <div>
+        <div class="pill">
+          <div class="ph">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="14" height="10" rx="2"/><rect x="12" y="10" width="10" height="10" rx="2" fill="#ffffff22"/></svg>
+            <h3>Equipos</h3>
+            <span class="sum" id="sum">1 conectado</span>
+            <button class="pause" id="pauseBtn">⏸ Pausar</button>
+          </div>
+          <div class="dev" id="dev">
+            <div class="map" id="map">
+              <div class="scr me" id="meS" style="left:30px;top:22px;width:62px;height:40px">ESTE</div>
+              <div class="scr other" id="otS" style="width:50px;height:33px">MAC
+                <span class="edge" id="edgeS"></span>
+              </div>
+              <div class="hint">arrástrala</div>
+            </div>
+            <div style="min-width:0">
+              <div class="name">MacBook Air de Marko</div>
+              <div class="status" id="st"><span class="dot ok"></span><span id="stTx">Conectado · directo · 4 ms</span></div>
+              <div class="acts" id="acts">
+                <button class="act primary" id="mouseBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 3l14 7-6 2-2 6z"/></svg><span>Llevar el mouse</span></button>
+                <button class="act" id="seeBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/></svg>Ver pantalla</button>
+                <button class="act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4m0 0l-4 4m4-4l4 4M5 20h14"/></svg>Enviar</button>
+              </div>
+              <div class="offline" id="offl" hidden>Visto por última vez <b>hace 3 h</b>. Abre Atic en ese computador o revisa que esté despierto. <button class="act" style="padding:6px 12px;margin-left:6px;font-size:12.5px">Reintentar</button></div>
+            </div>
+          </div>
+          <div class="feed" id="feed">
+            <div class="row"><span class="ic">⧉</span>Copiaste texto en MacBook · «npm run dev»<span class="t">hace 2 min</span></div>
+            <div class="row"><span class="ic">↓</span>Recibiste captura-2026-12-14.png<span class="t">hace 9 min</span></div>
+          </div>
+          <div class="addrow"><button class="act">＋ Vincular otro equipo</button><button class="act">⚙ Ajustes</button></div>
+        </div>
+        <div class="statebar" id="states">
+          <button class="chip" aria-pressed="true" data-s="ok">Conectado</button>
+          <button class="chip" aria-pressed="false" data-s="wait">Conectando</button>
+          <button class="chip" aria-pressed="false" data-s="live">Controlando</button>
+          <button class="chip" aria-pressed="false" data-s="off">Sin conexión</button>
+          <button class="chip" aria-pressed="false" data-s="far">Lejos (relay)</button>
+        </div>
+      </div>
+      <div class="note">
+        <h4>Qué cambia</h4>
+        <ul>
+          <li><b>Sin interruptor global.</b> Cada equipo tiene un botón principal, «Llevar el mouse», que se ve verde cuando está activo. Arriba, «Pausar» corta todo de una vez y también se activa con el atajo.</li>
+          <li><b>El estado se lee de un vistazo:</b> un punto de color con anillo, la ruta (directo o por internet), la latencia y la última vez visto.</li>
+          <li><b>Acciones a la vista:</b> llevar el mouse, ver la pantalla (nuevo) y enviar archivos. Si el otro equipo no tiene Atic al día, «Ver pantalla» aparece apagado con «Actualiza Atic en MacBook».</li>
+          <li><b>Lejos:</b> si la conexión va por relay, el estado dice «Por internet · 48 ms». No pierdes nada: el mouse y la pantalla siguen andando.</li>
+          <li><b>Actividad reciente</b> en el espacio que hoy queda vacío.</li>
+          <li><b>Se va «Abrir Mouse compartido»,</b> que repetía la vista. Queda «Ajustes» como acción secundaria.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Ajustes -->
+  <section id="ajustes">
+    <div class="kicker">3 · Ajustes</div>
+    <h2 class="h2">Tu equipo arriba; los demás, como acordeón con su detalle</h2>
+    <div class="grid2">
+      <div class="win">
+        <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>&nbsp; Ajustes › Equipos</div>
+        <div class="set">
+          <div class="me-card">
+            <div class="av">CH</div>
+            <div><b style="font-size:16px">Este Mac</b><div style="font-size:13px;opacity:.8">Visible en la red · listo para recibir</div></div>
+            <div class="code"><div style="font-size:12px;opacity:.75">Código para vincular</div><b>4F7-K2Q</b></div>
+          </div>
+          <div class="grp">Vinculados</div>
+          <div class="acc open" id="acc">
+            <button class="acc-h" id="accH"><span class="dot ok"></span><span><span class="nm">MacBook Air de Marko</span><br><span class="muted" style="font-size:13px">Conectado · a la derecha</span></span><span class="chev">⌄</span></button>
+            <div class="acc-b"><div><div class="acc-in">
+              <div class="big-map" id="bigMap">
+                <div class="scr me" style="left:calc(50% - 120px);top:40px;width:140px;height:88px">Este Mac</div>
+                <div class="scr other" id="bigOt" style="left:calc(50% + 24px);top:50px;width:110px;height:70px">MacBook</div>
+                <div class="hint">Arrastra para ordenar · el borde de cruce se ilumina</div>
+              </div>
+              <div class="line"><div class="tx"><b>Llevar mi mouse y teclado a este equipo</b><span>Pasas al otro equipo por el borde de la derecha.</span></div><button class="sw" role="switch" aria-checked="true"></button></div>
+              <div class="line"><div class="tx"><b>Puede ver mi pantalla</b><span>Cuando lo pide, te avisamos para que aceptes.</span></div>
+                <div class="seg" data-group="see"><button aria-pressed="false">No</button><button aria-pressed="true">Preguntar</button><button aria-pressed="false">Siempre</button></div></div>
+              <div class="line"><div class="tx"><b>Puede controlar mi pantalla <span class="soon">Fase 2</span></b><span>Mientras te mira, también usa su mouse y su teclado aquí.</span></div><button class="sw" role="switch" aria-checked="false" disabled style="opacity:.5"></button></div>
+              <div class="line"><div class="tx"><b>Portapapeles y archivos</b><span>Copiar, pegar y arrastrar entre los dos.</span></div><button class="sw" role="switch" aria-checked="true"></button></div>
+              <button class="danger">Olvidar este equipo</button>
+            </div></div></div>
+          </div>
+          <div class="acc" id="acc2">
+            <button class="acc-h"><span class="dot off"></span><span><span class="nm">LENOVOIDEAPAD3</span><br><span class="muted" style="font-size:13px">Sin conexión · visto hace 2 días</span></span><span class="chev">⌄</span></button>
+            <div class="acc-b"><div><div class="acc-in"><p class="muted">Cuando vuelva a conectarse vas a ver aquí sus opciones.</p></div></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="note">
+        <h4>Qué cambia</h4>
+        <ul>
+          <li><b>Tu equipo primero</b>, con el código para vincular siempre a mano: sirve para equipos en otra red.</li>
+          <li><b>Un acordeón por equipo</b>, que se abre con un container transform de ~620 ms. Muestra el lienzo grande, los permisos de ese equipo y, al final, «Olvidar».</li>
+          <li><b>Los permisos van separados:</b> llevar el mouse, ver mi pantalla (No / <u>Preguntar</u> / Siempre) y controlar mi pantalla (fase 2).</li>
+          <li><b>Lienzo en vez de la cruz:</b> el tamaño de cada pantalla es proporcional y el borde de cruce se ilumina.</li>
+          <li>Los interruptores apagados y los textos secundarios deben leerse en claro y en oscuro: prueba el botón ☀︎ de arriba.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Ver pantalla -->
+  <section id="ver">
+    <div class="kicker">4 · Ver pantalla (fase 1, en curso)</div>
+    <h2 class="h2">Pides, el otro acepta y lo ves</h2>
+    <p class="lead">Toca <b>Simular pedido</b>. A la derecha está el otro computador: su notch se abre con el pedido y una cuenta regresiva de 20 s. Si nadie contesta, se rechaza. Cuando acepta, el video entra con un fundido y el notch del otro queda como un indicador con «Detener».</p>
+    <div class="flow">
+      <div class="viewer">
+        <div class="vbar">
+          <span class="dot live" style="color:#d0bcff"></span><span class="tt">MacBook Air de Marko</span>
+          <button class="mini" aria-pressed="true">Pantalla 1</button><button class="mini" aria-pressed="false">Pantalla 2</button>
+          <button class="mini" disabled title="Fase 2">🖱 Controlar</button>
+          <span class="q tab" id="q">Esperando…</span>
+          <button class="mini">⤢</button>
+        </div>
+        <div class="vscreen" id="vs">
+          <div class="desk">
+            <div class="w" style="left:8%;top:12%;width:52%;height:58%"><div class="l" style="top:34px"></div><div class="l" style="top:50px;right:45%"></div><div class="l" style="top:66px;right:38%"></div></div>
+            <div class="w" style="left:48%;top:30%;width:42%;height:48%"><div class="l" style="top:34px;right:20%"></div><div class="l" style="top:50px"></div></div>
+            <div class="dock"></div>
+          </div>
+          <div class="skel"><div><div class="sp"></div><span id="skTx">Pídele permiso a MacBook…</span></div></div>
+        </div>
+      </div>
+      <div class="side">
+        <div class="notch-stage" id="ns">
+          <div class="glow"></div>
+          <div class="notch" id="notch">
+            <div class="nin">
+              <h4>Christian quiere ver tu pantalla</h4>
+              <p>Desde «Este Mac» · solo ver, sin controlar</p>
+              <div class="btns">
+                <button class="nb-yes" id="yes">Permitir</button>
+                <button class="nb-no" id="no">Rechazar</button>
+                <svg class="cd" viewBox="0 0 36 36"><circle cx="18" cy="18" r="15" stroke="#ffffff22"/><circle id="cdc" cx="18" cy="18" r="15" stroke="#d0bcff" stroke-dasharray="94.2" stroke-dashoffset="0" transform="rotate(-90 18 18)" stroke-linecap="round"/><text id="cdt" x="18" y="22.5" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">20</text></svg>
+              </div>
+              <button class="nb-always" id="always" style="font-size:12.5px;font-weight:650;margin-top:6px">Permitir siempre a este equipo</button>
+            </div>
+            <div class="watchbar"><span class="dot live"></span>Christian está viendo tu pantalla<button id="stop">Detener</button></div>
+          </div>
+          <div style="position:absolute;bottom:10px;left:14px;font-size:12px;color:#cfc6dc">El otro computador (MacBook)</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="act primary" id="simAsk" style="color:#381e72">▶ Simular pedido</button>
+          <button class="act" id="simReset" style="background:var(--s2);color:var(--on)">Reiniciar</button>
+        </div>
+        <div class="note">
+          <h4>Reglas</h4>
+          <ul>
+            <li><b>Preguntar</b> es lo que viene por defecto. Sin respuesta en 20 s, se rechaza.</li>
+            <li><b>Mientras te miran, siempre se nota:</b> el indicador en el notch y un brillo suave en el borde de la pantalla. «Detener» corta al tiro.</li>
+            <li>En la ventana se ven la calidad y la ruta («Directo · 1080p · 30 fps» o «Por internet · 720p»).</li>
+            <li>Si lo rechazan o se corta, la ventana lo dice y ofrece «Pedir de nuevo». Nunca queda negra sin explicación.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4b. Quién manda -->
+  <section id="manda">
+    <div class="kicker">4b · Quién tiene el mouse</div>
+    <h2 class="h2">El que está frente al equipo siempre gana</h2>
+    <p class="lead">Lo que te pasó: el mouse quedó en el otro PC y no podías traerlo de vuelta. Hoy kvm no decide quién manda. Si alguien mueve el mouse del equipo controlado, ese mouse pelea con el que llega por la red. Y para volver solo existen el borde, <span class="mono">Ctrl+Alt+Esc</span> (que casi nadie conoce) o que se corte la conexión. La propuesta hace lo mismo que AnyDesk.</p>
+    <div class="rule"><div class="big">✋</div><div><h3>Regla: el mouse y el teclado físicos del equipo controlado tienen prioridad</h3>
+      <p>Si alguien toca el mouse, el trackpad o el teclado de ese equipo, el visitante cede al tiro. Con el mouse compartido, el cursor del visitante <b>vuelve solo a su pantalla</b>. Al ver y controlar la pantalla (fase 2), su puntero <b>queda transparente</b> en pausa y vuelve después de 1,5 s sin uso local. Y desde el equipo del visitante siempre hay más de una salida: nadie queda atrapado.</p></div></div>
+
+    <div class="sim">
+      <div>
+        <div class="box" id="boxA"><span class="lbl">Tu Mac (visitante: Christian)</span><span class="pchip" id="chA">Aquí estás</span>
+          <div class="pc vis gone" id="homeCur" style="left:60%;top:55%"><svg viewBox="0 0 24 24"><path d="M4 2l16 9-7 2-3 7z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg><span class="tagc">tú</span></div>
+        </div>
+        <div class="simctl">
+          <button class="chip" aria-pressed="true" data-m="kvm">Mouse compartido</button>
+          <button class="chip" aria-pressed="false" data-m="view">Ver y controlar (fase 2)</button>
+        </div>
+      </div>
+      <div>
+        <div class="box" id="boxB"><span class="lbl">MacBook de Marko (controlado)</span><span class="pchip" id="chB">Nadie lo controla</span>
+          <div class="pc loc" id="locCur" style="left:20%;top:62%"><svg viewBox="0 0 24 24"><path d="M4 2l16 9-7 2-3 7z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg><span class="tagc">Marko</span></div>
+          <div class="pc vis gone" id="visCur" style="left:15%;top:30%"><svg viewBox="0 0 24 24"><path d="M4 2l16 9-7 2-3 7z" fill="#d0bcff" stroke="#000" stroke-width="1.4"/></svg><span class="tagc">Christian</span></div>
+        </div>
+        <div class="simctl">
+          <button class="p" id="sEnter">1 · Christian entra</button>
+          <button id="sVis">Christian mueve</button>
+          <button id="sLoc">Marko toca su mouse</button>
+          <button id="sIdle">Marko suelta (1,5 s)</button>
+          <button id="sEsc">Christian: ⌃⌥Esc</button>
+          <button id="sShake">Christian sacude el mouse</button>
+          <button id="sCut">Se corta la red</button>
+        </div>
+        <div class="log" id="slog">Empieza con «Christian entra».</div>
+      </div>
+    </div>
+
+    <h3 style="margin-top:34px;font-size:20px">Casos borde</h3>
+    <p class="muted" style="margin-top:4px">La etiqueta dice cómo está hoy: <span class="tg hoy">ya funciona</span> <span class="tg arreglo">hay que arreglarlo</span> <span class="tg nuevo">nuevo</span>.</p>
+    <div class="cases">
+      <div class="case star"><h4><span class="id">C1</span>Los dos mueven a la vez</h4><div class="r"><b>Pasa:</b> los dos mouse pelean por el cursor y el visitante no logra volver al borde.</div><div class="r"><b>Nuevo:</b> el movimiento físico local gana. El equipo controlado detecta que la entrada no es inyectada (Windows: la marca <span class="mono">LLMHF_INJECTED</span>; macOS: un sello en <span class="mono">eventSourceUserData</span> de lo que inyectamos) y manda <span class="mono">Yield</span>. Tu cursor vuelve a tu pantalla donde salió.</div><div class="r"><b>Ves:</b> tu chip dice «Marko está usando su MacBook: volviste aquí». En el MacBook, tu cursor se desvanece como un fantasma.</div><span class="tg arreglo">hay que arreglarlo · tu caso</span></div>
+      <div class="case star"><h4><span class="id">C2</span>No encuentro el borde para volver</h4><div class="r"><b>Pasa:</b> con varios monitores o con el layout distinto en cada equipo, el borde de vuelta no queda donde crees.</div><div class="r"><b>Nuevo:</b> mientras estás afuera, el borde de vuelta brilla en el equipo controlado y vale en <b>todo el lado</b>, en cualquier monitor. Hay además tres salidas más: <span class="mono">⌃⌥Esc</span>, sacudir el mouse (3 vaivenes rápidos) y el botón «Volver» del chip de tu pill.</div><div class="r"><b>Ves:</b> el chip «En MacBook · ⌃⌥Esc o sacude para volver», siempre visible en tu equipo.</div><span class="tg arreglo">hay que arreglarlo</span></div>
+      <div class="case"><h4><span class="id">C3</span>Marko escribe en su teclado</h4><div class="r"><b>Nuevo:</b> cuenta como uso local, igual que el mouse. Las teclas que el visitante tenía apretadas se sueltan en los dos lados, para que no quede un Cmd o un Shift pegado.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C4</span>Roce sin querer (palma en el trackpad)</h4><div class="r"><b>Nuevo:</b> el mouse solo cuenta como uso si se mueve más de 6 px en 150 ms. Un clic o una tecla cuentan siempre. Así un roce no te expulsa.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C5</span>Arrastre a medias cuando Marko toma el mouse</h4><div class="r"><b>Nuevo:</b> el botón se suelta en el MacBook antes de cederle el mouse, y el aviso te lo dice («se soltó lo que arrastrabas»). Si era un archivo hacia tu equipo, el envío se cancela.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C6</span>Quieres volver a entrar mientras Marko lo usa</h4><div class="r"><b>Nuevo:</b> si hubo uso local hace menos de 1,5 s, el borde de tu pantalla se pone ámbar y no te deja cruzar. El chip dice «MacBook en uso». Cuando Marko suelta, el borde vuelve al color normal.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C7</span>El controlado no puede recibir el mouse</h4><div class="r"><b>Pasa:</b> una ventana de administrador, el aviso de UAC o Ctrl+Alt+Supr en Windows; o en Mac, falta el permiso de Accesibilidad.</div><div class="r"><b>Hoy:</b> sin permiso te devuelve (<span class="mono">Back</span>) y con una ventana de administrador lo avisa (<span class="mono">Blocked</span>). <b>Nuevo:</b> si el bloqueo dura más de 2 s, vuelves solo con el motivo en el chip.</div><span class="tg hoy">en parte</span></div>
+      <div class="case"><h4><span class="id">C8</span>Se corta la red o el otro se duerme o cierra Atic</h4><div class="r"><b>Hoy:</b> si en 3 s no llega <span class="mono">Held</span>, recuperas el mouse. <b>Nuevo:</b> el chip lo explica («Se cortó la conexión: volviste») y nunca queda el cursor escondido.</div><span class="tg hoy">ya funciona</span></div>
+      <div class="case"><h4><span class="id">C9</span>Pantalla bloqueada o protector en el controlado</h4><div class="r"><b>Nuevo:</b> vuelves solo. No se puede escribir la contraseña de otro equipo a ciegas.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C10</span>Los dos equipos cruzan al mismo tiempo, uno hacia el otro</h4><div class="r"><b>Nuevo:</b> un equipo que está siendo controlado no puede mandar su cursor afuera. Solo cuenta lo que se mueve físicamente, nunca lo inyectado. Así no hay ping-pong ni bucles.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C11</span>Aprietas «Pausar» estando afuera</h4><div class="r"><b>Nuevo:</b> primero vuelves y después se pausa. Pausar nunca te deja atrapado.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C12</span>Tu propio equipo se duerme estando afuera</h4><div class="r"><b>Hoy:</b> se cae la sesión. <b>Nuevo:</b> al despertar, el cursor reaparece en tu pantalla y el chip explica qué pasó.</div><span class="tg hoy">en parte</span></div>
+      <div class="case"><h4><span class="id">C13</span>Ver y controlar (fase 2) mientras Marko usa su mouse</h4><div class="r"><b>Nuevo:</b> como AnyDesk. Tu puntero queda transparente en la ventana y en su pantalla, tus clics y teclas se descartan, y la barra dice «Marko está usando su equipo». A los 1,5 s sin uso local, vuelves a controlar solo.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C14</span>Equipo sin nadie, lejos (soporte remoto)</h4><div class="r"><b>Nuevo:</b> no hay uso local, así que nunca te expulsa. Si alguien llega y toca el equipo, gana él, y le aparece el aviso «Christian estaba controlando este equipo». Por ahora no hay opción para «bloquear el mouse de allá». Es delicado y lo decidimos después.</div><span class="tg nuevo">nuevo</span></div>
+      <div class="case"><h4><span class="id">C15</span>Equipo viejo (Atic sin esta versión)</h4><div class="r"><b>Nuevo:</b> la capacidad <span class="mono">yield</span> va en el saludo. Con un equipo viejo todo sigue como hoy, pero tus salidas (⌃⌥Esc, sacudir, el botón Volver) funcionan igual, porque dependen solo de tu equipo.</div><span class="tg nuevo">nuevo</span></div>
+    </div>
+  </section>
+
+  <!-- 5. Movimiento -->
+  <section id="mov">
+    <div class="kicker">5 · Movimiento</div>
+    <h2 class="h2">El cruce, que se sienta físico</h2>
+    <p class="lead">Mueve tu mouse en la pantalla de la izquierda y acércate al borde derecho. El borde empieza a brillar antes de que llegues (<span class="mono">Approach</span>). Al cruzar, una gota pasa al otro lado, la pantalla de destino se marca y el chip te dice cómo volver.</p>
+    <div class="cross" id="cross">
+      <div class="mon a has" id="monA"><span class="lbl">Este Mac</span><div class="edgeglow" id="egA"></div><div class="minipill" id="mpA">Aquí estás</div></div>
+      <div class="mon b" id="monB"><span class="lbl">MacBook Air de Marko</span><div class="edgeglow" id="egB"></div><div class="minipill" id="mpB" style="opacity:.0">—</div></div>
+      <div class="cur" id="cur"><svg viewBox="0 0 24 24"><path d="M4 2l16 9-7 2-3 7z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg></div>
+      <div class="drop" id="drop"></div>
+    </div>
+    <table class="spec">
+      <tr><th>Momento</th><th>Qué se ve</th><th>Tiempo y curva</th></tr>
+      <tr><td>Te acercas al borde</td><td>El borde del destino brilla según qué tan cerca estás (a menos de 80 px). Ya no hace falta adivinar dónde está el paso.</td><td>Sigue al cursor, máximo 30 fps, quieto en reposo</td></tr>
+      <tr><td>Cruzas</td><td>Una gota de 20 px viaja por el borde y se abre en el destino, cuyo marco toma el color primario.</td><td>~620 ms en dos tramos, emphasized decelerate, sin rebote</td></tr>
+      <tr><td>Controlas el otro</td><td>El chip del notch cambia a «En MacBook · ⌃⌥ ← para volver» y aparece un anillo en el equipo de origen.</td><td>Morph del notch, 620 ms</td></tr>
+      <tr><td>Estado de la conexión</td><td>Un punto que pulsa mientras conecta y queda fijo al conectarse. Gris y con la última vez visto si está desconectado.</td><td>Anillo de 1,4 s, solo mientras conecta</td></tr>
+      <tr><td>Abrir el detalle</td><td>El acordeón crece desde la tarjeta (container transform) y el contenido entra en un segundo tiempo.</td><td>620 ms; el contenido con 300 ms de retraso</td></tr>
+      <tr><td>Pedido y video</td><td>El notch se abre con el pedido; el video entra con un fundido y un desenfoque que se va. Nada aparece de golpe.</td><td>620 ms; fundido de 500 ms</td></tr>
+    </table>
+    <p class="muted" style="margin-top:12px;font-size:13.5px">Se implementa con la skill <span class="mono">transiciones-fluidas</span>: un solo dueño por elemento, vistas hermanas (no en la raíz de la pill) y revisión cuadro a cuadro a 30 fps.</p>
+  </section>
+
+  <!-- 6. Decisiones -->
+  <section id="decidir">
+    <div class="kicker">6 · Para aprobar</div>
+    <h2 class="h2">Elige y copia tus respuestas</h2>
+    <div class="dec" id="dec">
+      <div class="q" data-k="Nombre del módulo"><h4>Nombre del módulo</h4><p>Ya no es solo el mouse: ahora también está la pantalla, los archivos y el portapapeles.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Equipos</button><button class="chip" aria-pressed="false">Mis equipos</button><button class="chip" aria-pressed="false">Mantener «Mouse compartido»</button></div></div>
+      <div class="q" data-k="Interruptor global"><h4>Interruptor global</h4><p>Quitarlo y dejar «Llevar el mouse» por equipo, más «Pausar».</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Quitar y poner Pausar</button><button class="chip" aria-pressed="false">Mantenerlo</button></div></div>
+      <div class="q" data-k="Ubicar pantallas"><h4>Cómo ubicar las pantallas</h4><p>Este lienzo es simple: solo los cuatro lados. El layout libre del plan anterior (solape real, más de dos equipos) es más trabajo.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Lienzo simple ahora</button><button class="chip" aria-pressed="false">Layout libre de una vez</button><button class="chip" aria-pressed="false">Mantener la cruz</button></div></div>
+      <div class="q" data-k="Actividad reciente"><h4>Actividad reciente en el panel</h4>
+        <div class="chips"><button class="chip" aria-pressed="true">Sí</button><button class="chip" aria-pressed="false">No</button></div></div>
+      <div class="q" data-k="Animaciones del cruce"><h4>Animaciones del cruce</h4>
+        <div class="chips"><button class="chip" aria-pressed="true">Borde + gota + chip</button><button class="chip" aria-pressed="false">Solo borde y chip</button><button class="chip" aria-pressed="false">Ninguna</button></div></div>
+      <div class="q" data-k="Indicador al ser visto"><h4>Indicador cuando te miran</h4>
+        <div class="chips"><button class="chip" aria-pressed="true">Notch + brillo en el borde</button><button class="chip" aria-pressed="false">Solo notch</button></div></div>
+      <div class="q" data-k="Prioridad del mouse local"><h4>Cuando el dueño toca su mouse (mouse compartido)</h4><p>C1: qué pasa con el visitante.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Vuelve solo a su pantalla</button><button class="chip" aria-pressed="false">Queda transparente y en pausa, como en fase 2</button></div></div>
+      <div class="q" data-k="Salidas de emergencia"><h4>Salidas para volver</h4><p>C2: además del borde.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">⌃⌥Esc + sacudir + botón Volver</button><button class="chip" aria-pressed="false">⌃⌥Esc + botón Volver</button></div></div>
+      <div class="q" data-k="Cuándo hacer lo de quién manda"><h4>Cuándo arreglar lo de quién tiene el mouse</h4><p>Es un bug que te pasa hoy y no depende del rediseño.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Junto con la fase 1, antes del rediseño</button><button class="chip" aria-pressed="false">Dentro del rediseño</button></div></div>
+      <div class="q" data-k="Orden"><h4>Orden de trabajo</h4><p>La fase 1 de «Ver pantalla» ya está en marcha con la UI actual.</p>
+        <div class="chips"><button class="chip" aria-pressed="true">Terminar fase 1 y después rediseñar</button><button class="chip" aria-pressed="false">Rediseñar ya y meter Ver pantalla adentro</button></div></div>
+    </div>
+    <button class="copy" id="copy">Copiar respuestas</button>
+  </section>
+</main>
+<div class="toast" id="toast">Copiado: pégalo en el chat</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+// tema
+$('#theme').onclick=()=>{const r=document.documentElement;const d=r.dataset.theme==='dark';r.dataset.theme=d?'light':'dark';$('#theme').textContent=d?'☾ Oscuro':'☀︎ Claro'};
+
+// chips de opción única por grupo
+$$('.chips').forEach(g=>g.addEventListener('click',e=>{const b=e.target.closest('.chip');if(!b||g.parentElement.id==='states')return;g.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-pressed',c===b))}));
+$$('.seg').forEach(g=>g.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;g.querySelectorAll('button').forEach(c=>c.setAttribute('aria-pressed',c===b))}));
+$$('.sw').forEach(s=>s.onclick=()=>{if(!s.disabled)s.setAttribute('aria-checked',s.getAttribute('aria-checked')!=='true')});
+
+// mini mapa arrastrable que se pega a un lado
+function snapMap(map,me,ot,edge){
+  const place=(side)=>{
+    const m={x:me.offsetLeft,y:me.offsetTop,w:me.offsetWidth,h:me.offsetHeight};const w=ot.offsetWidth,h=ot.offsetHeight,g=4;
+    let x,y;
+    if(side==='right'){x=m.x+m.w+g;y=m.y+(m.h-h)/2}
+    if(side==='left'){x=m.x-w-g;y=m.y+(m.h-h)/2}
+    if(side==='top'){x=m.x+(m.w-w)/2;y=m.y-h-g}
+    if(side==='bottom'){x=m.x+(m.w-w)/2;y=m.y+m.h+g}
+    ot.style.left=x+'px';ot.style.top=y+'px';ot.dataset.side=side;
+    if(edge){const e=edge.style;e.width=e.height=e.left=e.top=e.right=e.bottom='';
+      if(side==='right'){e.left='-4px';e.top='15%';e.width='3px';e.height='70%'}
+      if(side==='left'){e.right='-4px';e.top='15%';e.width='3px';e.height='70%'}
+      if(side==='top'){e.bottom='-4px';e.left='15%';e.height='3px';e.width='70%'}
+      if(side==='bottom'){e.top='-4px';e.left='15%';e.height='3px';e.width='70%'}}
+  };
+  // centrar "me"
+  const center=()=>{me.style.left=(map.clientWidth-me.offsetWidth)/2+'px';me.style.top=(map.clientHeight-me.offsetHeight)/2-6+'px'};
+  me.style.transition=ot.style.transition='none';
+  center();place('right');
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{me.style.transition=ot.style.transition=''}));
+  let drag=null;
+  ot.addEventListener('pointerdown',e=>{drag={dx:e.clientX-ot.offsetLeft,dy:e.clientY-ot.offsetTop};ot.setPointerCapture(e.pointerId);ot.style.transition='none'});
+  ot.addEventListener('pointermove',e=>{if(!drag)return;ot.style.left=e.clientX-drag.dx+'px';ot.style.top=e.clientY-drag.dy+'px'});
+  ot.addEventListener('pointerup',()=>{if(!drag)return;drag=null;ot.style.transition='';
+    const cx=ot.offsetLeft+ot.offsetWidth/2-(me.offsetLeft+me.offsetWidth/2),cy=ot.offsetTop+ot.offsetHeight/2-(me.offsetTop+me.offsetHeight/2);
+    place(Math.abs(cx)/me.offsetWidth>Math.abs(cy)/me.offsetHeight?(cx>0?'right':'left'):(cy>0?'bottom':'top'))});
+  addEventListener('resize',()=>{me.style.transition='none';center();place(ot.dataset.side);requestAnimationFrame(()=>{me.style.transition=''})});
+}
+snapMap($('#map'),$('#meS'),$('#otS'),$('#edgeS'));
+(()=>{const bm=$('#bigMap');const me=bm.querySelector('.me');const ot=$('#bigOt');const e=document.createElement('span');e.className='edge';e.style.background='var(--primary)';e.style.opacity=1;ot.appendChild(e);snapMap(bm,me,ot,e)})();
+
+// estados de la tarjeta
+const S={ok:['ok','Conectado · directo · 4 ms','1 conectado'],wait:['wait','Conectando…','buscando'],live:['live','Lo controlas desde aquí · ⌃⌥← para volver','controlando MacBook'],off:['off','Sin conexión','ninguno conectado'],far:['ok','Por internet (relay) · 48 ms','1 conectado · lejos']};
+let mouseOn=false;
+function setState(s){const [d,t,sum]=S[s];const dev=$('#dev');
+  $('#st .dot').className='dot '+d;$('#stTx').textContent=t;$('#sum').textContent=sum;
+  dev.classList.toggle('off',s==='off');$('#acts').hidden=s==='off';$('#offl').hidden=s!=='off';
+  if(s==='live'){mouseOn=true}
+  syncMouse();
+  $$('#states .chip').forEach(c=>c.setAttribute('aria-pressed',c.dataset.s===s))}
+function syncMouse(){const b=$('#mouseBtn');b.classList.toggle('on',mouseOn);b.querySelector('span').textContent=mouseOn?'Mouse activo':'Llevar el mouse';$('#dev').classList.toggle('on',mouseOn)}
+$('#states').onclick=e=>{const b=e.target.closest('.chip');if(b)setState(b.dataset.s)};
+$('#mouseBtn').onclick=()=>{mouseOn=!mouseOn;syncMouse()};
+$('#pauseBtn').onclick=e=>{const p=e.currentTarget.textContent.includes('Pausar');e.currentTarget.textContent=p?'▶ Reanudar':'⏸ Pausar';$('#dev').style.opacity=p?.5:1};
+$('#seeBtn').onclick=()=>{location.hash='#ver';setTimeout(ask,450)};
+
+// acordeón
+$$('.acc-h').forEach(h=>h.onclick=()=>h.parentElement.classList.toggle('open'));
+
+// ver pantalla
+let timer=null;
+function ask(){reset();const n=$('#notch');n.classList.add('ask');$('#skTx').textContent='Esperando que MacBook acepte…';$('#q').textContent='Pidiendo permiso…';
+  let left=20;const c=$('#cdc');c.style.transition='none';c.style.strokeDashoffset=0;requestAnimationFrame(()=>{c.style.transition='stroke-dashoffset 20s linear';c.style.strokeDashoffset=94.2});
+  timer=setInterval(()=>{left--;$('#cdt').textContent=left;if(left<=0){refuse('Nadie respondió a tiempo')}},1000)}
+function accept(){clearInterval(timer);const n=$('#notch');n.classList.remove('ask');n.classList.add('watch');$('#ns').classList.add('watched');
+  $('#skTx').textContent='Conectando video…';setTimeout(()=>{$('#vs').classList.add('ready');$('#q').textContent='Directo · 1080p · 30 fps · 32 ms'},700)}
+function refuse(why){clearInterval(timer);$('#notch').classList.remove('ask');$('#skTx').innerHTML=why+'. <u style="cursor:pointer" onclick="ask()">Pedir de nuevo</u>';$('#q').textContent='Rechazado'}
+function reset(){clearInterval(timer);const n=$('#notch');n.className='notch';$('#ns').classList.remove('watched');$('#vs').classList.remove('ready');$('#skTx').textContent='Pídele permiso a MacBook…';$('#q').textContent='Esperando…';$('#cdt').textContent='20'}
+$('#simAsk').onclick=ask;$('#simReset').onclick=reset;$('#yes').onclick=accept;$('#always').onclick=accept;$('#no').onclick=()=>refuse('MacBook rechazó el pedido');
+$('#stop').onclick=()=>{reset();$('#skTx').textContent='MacBook dejó de compartir su pantalla.';$('#q').textContent='Terminado'};
+
+// cruce
+(()=>{const cross=$('#cross'),A=$('#monA'),B=$('#monB'),cur=$('#cur'),drop=$('#drop'),gA=$('#egA'),gB=$('#egB');
+  let side='a',busy=false;
+  cross.addEventListener('pointermove',e=>{if(busy)return;const r=cross.getBoundingClientRect(),a=A.getBoundingClientRect(),b=B.getBoundingClientRect();
+    let x=e.clientX-r.left,y=e.clientY-r.top;
+    if(side==='a'){const edge=a.right-r.left;x=Math.min(x,edge-1);const d=edge-x;gB.style.opacity=Math.max(0,1-d/80);gA.style.opacity=Math.max(0,1-d/80)*.6;
+      if(e.clientX>=a.right+4){go('b',y)}}
+    else{const edge=b.left-r.left;x=Math.max(x,edge+1);const d=x-edge;gA.style.opacity=Math.max(0,1-d/80);gB.style.opacity=Math.max(0,1-d/80)*.6;
+      if(e.clientX<=b.left-4){go('a',y)}}
+    if(!busy){cur.style.left=x+'px';cur.style.top=y+'px'}});
+  function go(to,y){busy=true;const r=cross.getBoundingClientRect(),a=A.getBoundingClientRect(),b=B.getBoundingClientRect();
+    const fromX=to==='b'?a.right-r.left-10:b.left-r.left-10,toX=to==='b'?b.left-r.left+6:a.right-r.left-26;
+    cur.style.opacity=0;drop.style.cssText=`left:${fromX}px;top:${y-10}px;opacity:1;transform:scale(.6);transition:none`;
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{drop.style.transition='left 340ms cubic-bezier(.3,0,.8,.15),transform 340ms';drop.style.left=toX+'px';drop.style.transform='scale(1)';
+      setTimeout(()=>{drop.style.transition='transform 280ms cubic-bezier(.05,.7,.1,1),opacity 280ms';drop.style.transform='scale(2.4)';drop.style.opacity=0;
+        side=to;A.classList.toggle('has',to==='a');B.classList.toggle('has',to==='b');
+        $('#mpA').innerHTML=to==='a'?'Aquí estás':'Controlando MacBook <span class="k">· ⌃⌥← volver</span>';
+        $('#mpB').style.opacity=to==='b'?1:0;$('#mpB').innerHTML='Christian controla aquí';
+        cur.style.left=(to==='b'?toX+14:toX)+'px';cur.style.top=y+'px';cur.style.opacity=1;gA.style.opacity=gB.style.opacity=0;setTimeout(()=>busy=false,200)},340)}))}
+  cur.style.left='80px';cur.style.top='150px';
+})();
+
+// quién manda
+(()=>{let mode='kvm',inB=false,localBusy=false,t=null;
+  const vis=$('#visCur'),home=$('#homeCur'),loc=$('#locCur'),chA=$('#chA'),chB=$('#chB'),log=$('#slog'),A=$('#boxA'),B=$('#boxB');
+  const say=s=>log.innerHTML=s;
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  function paint(){A.style.borderColor=inB?'transparent':'var(--primary)';B.style.borderColor=inB?'var(--primary)':'transparent';chA.classList.remove('warn')}
+  function goHome(msg){inB=false;vis.classList.add('ghost');setTimeout(()=>{vis.classList.add('gone');vis.classList.remove('ghost')},500);
+    home.classList.remove('gone');chA.textContent=msg;chA.classList.add('warn');chB.textContent='Nadie lo controla';A.style.borderColor='var(--primary)';B.style.borderColor='transparent'}
+  $$('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;$$('[data-m]').forEach(c=>c.setAttribute('aria-pressed',c===b));reset()});
+  function reset(){inB=false;localBusy=false;clearTimeout(t);vis.className='pc vis gone';home.className='pc vis';chA.textContent='Aquí estás';chB.textContent='Nadie lo controla';paint();say('Empieza con «Christian entra».')}
+  $('#sEnter').onclick=()=>{if(localBusy&&mode==='kvm'){chA.textContent='MacBook en uso · espera';chA.classList.add('warn');A.style.borderColor='#ffc46b';say('C6: Marko lo usó hace menos de 1,5 s, así que el borde está ámbar y no te deja cruzar.');return}
+    inB=true;vis.className='pc vis';home.className='pc vis gone';paint();
+    chA.textContent=mode==='kvm'?'En MacBook · ⌃⌥Esc o sacude para volver':'Viendo y controlando MacBook';
+    chB.textContent=mode==='kvm'?'Christian controla aquí':'Christian ve y controla';say('Christian controla el MacBook. En su equipo, el chip muestra cómo volver.')};
+  $('#sVis').onclick=()=>{if(!inB){say('Christian está en su propia pantalla.');return}
+    if(vis.classList.contains('ghost')){say('C13: el puntero está en pausa, así que los clics de Christian se descartan mientras Marko usa su equipo.');return}
+    vis.style.left=rnd(10,75)+'%';vis.style.top=rnd(18,75)+'%';say('El cursor de Christian se mueve en el MacBook.')};
+  $('#sLoc').onclick=()=>{localBusy=true;clearTimeout(t);loc.style.left=rnd(10,75)+'%';loc.style.top=rnd(18,75)+'%';
+    if(!inB){say('Marko usa su MacBook. Nadie más lo controla.');return}
+    if(mode==='kvm'){goHome('Marko usa su MacBook: volviste aquí');say('C1: el mouse físico de Marko gana. El cursor de Christian se desvanece allá y vuelve solo a su pantalla. Nadie pelea.')}
+    else{vis.classList.add('ghost');chB.textContent='Marko usa su equipo';chA.textContent='Marko usa su equipo · en pausa';chA.classList.add('warn');say('C13: igual que AnyDesk. El puntero de Christian queda transparente y en pausa.')}};
+  $('#sIdle').onclick=()=>{localBusy=false;
+    if(mode==='view'&&inB){vis.classList.remove('ghost');chA.textContent='Viendo y controlando MacBook';chA.classList.remove('warn');chB.textContent='Christian ve y controla';say('Pasaron 1,5 s sin uso local, así que Christian retoma el control.')}
+    else{chA.classList.remove('warn');if(!inB)chA.textContent='Aquí estás';A.style.borderColor=inB?'transparent':'var(--primary)';say('Marko soltó su mouse. Christian puede volver a cruzar.')}};
+  $('#sEsc').onclick=()=>{if(!inB){say('Ya estás en tu pantalla.');return}goHome('Volviste con ⌃⌥Esc');say('C2: el atajo de emergencia trae el cursor desde tu propio equipo, sin depender del otro.')};
+  $('#sShake').onclick=()=>{if(!inB){say('Ya estás en tu pantalla.');return}
+    let i=0;const x0=parseFloat(vis.style.left);const iv=setInterval(()=>{vis.style.transition='left 70ms';vis.style.left=(x0+(i%2?-4:4))+'%';if(++i>5){clearInterval(iv);vis.style.transition='';goHome('Volviste al sacudir el mouse');say('C2: tres vaivenes rápidos te traen de vuelta. No necesitas acordarte de ningún atajo.')}},80)};
+  $('#sCut').onclick=()=>{if(!inB){say('Sin sesión, el mouse ya está contigo.');return}goHome('Se cortó la conexión: volviste');say('C8: si en 3 s no llega Held, recuperas el mouse y el chip te dice por qué.')};
+  reset();
+})();
+
+// copiar decisiones
+$('#copy').onclick=()=>{const t=$$('#dec .q').map(q=>`- ${q.dataset.k}: ${q.querySelector('.chip[aria-pressed="true"]').textContent}`).join('\n');
+  navigator.clipboard.writeText('Decisiones del rediseño de Equipos:\n'+t).then(()=>{const s=$('#toast');s.classList.add('show');setTimeout(()=>s.classList.remove('show'),1800)})};
+</script>
+</body>
+</html>

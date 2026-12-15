@@ -29,6 +29,24 @@
         ],
         "createdAt": "2026-11-29T15:37:35.572Z",
         "reason": "agent: la página muestra pantallas de equipos (marcos) con indicadores flotantes encima; el anidado es el mock, no el diseño. Sin confirmación explícita del usuario"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "docs/demos/compartir/rediseno-equipos.html"
+        ],
+        "createdAt": "2026-12-15T00:04:38.702Z",
+        "reason": "orchestrator: verbatim copy of the approved Mis equipos prototype, kept as reference; not shipped UI"
+      },
+      {
+        "rule": "undersized-ui-text",
+        "value": "*",
+        "files": [
+          "docs/demos/compartir/rediseno-equipos.html"
+        ],
+        "createdAt": "2026-12-15T00:04:38.719Z",
+        "reason": "orchestrator: verbatim copy of the approved Mis equipos prototype, kept as reference; not shipped UI"
       }
     ]
   }
