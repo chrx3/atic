@@ -1,6 +1,21 @@
 # Control entre dispositivos: plan
 
-Estado al 2026-11-28. Es un plan: no hay código escrito. Sale de tres revisiones
+Estado al 2026-11-28. Es un plan: no hay código escrito.
+
+**Avance al 2026-12-14** (sin probar con dos equipos reales ni en Windows):
+
+- Fase 1: `Msg::Approach` (borde que avisa, ≤30/s, `CAP_APPROACH`), franja en
+  el borde de entrada, gota del cruce a ~620 ms sin rebote, brillo rojo cuando
+  te miran, ruta y latencia del enlace (`Service::link_quality`). Falta
+  normalizar DPI y sincronizar modificadores y Bloq Mayús.
+- Fase 2: documento `layout3` compartido (`CAP_LAYOUT3`, `Msg::Layout3`,
+  `Msg::Exit`), cruce solo en el solape, varios equipos a la vez
+  (`Service::set_share`), cadena A–B–C y lienzo arrastrable en Ajustes
+  (`layout_canvas.rs`). Pendiente: la rotación quedó a medias (el `Exit` de
+  un equipo girado no se des-rota y los `Move` no se rotan; hoy nada pone
+  `rot` ≠ 0), en una esquina un empuje en diagonal avisa un solo lado, y un
+  equipo olvidado puede volver al documento si otro lo sigue mandando (no se
+  muestra ni se cruza a él). «Identificar» no está. Sale de tres revisiones
 de solo lectura del repo (mejoras al control entre equipos, celular como monitor,
 celular como cámara y micrófono) y de los prototipos de `docs/demos/compartir/`,
 cuyo README lista lo que cada uno pediría al protocolo. Las rutas y líneas son
