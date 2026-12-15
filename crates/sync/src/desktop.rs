@@ -43,6 +43,9 @@ const MAX_CONNECTIONS: usize = 32;
 /// enorme en la consola no puede pasar el tope del mensaje y cortar la sesión.
 const MAX_OUTPUT_LINE: usize = 8 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1 << 20;
+/// El puntero aparte ([`ToPhone::Cursor`]) llega a ~60 Hz como mucho: lo que cae
+/// dentro de este plazo del anterior para el mismo celular se descarta.
+const CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(12);
 
 pub struct DesktopConfig {
     pub secret_key: [u8; 32],
@@ -233,6 +236,8 @@ struct Shared {
     inbox: Mutex<Option<PathBuf>>,
     /// Lo que sabe hacer cada celular conectado.
     phone_features: Mutex<HashMap<EndpointId, Vec<String>>>,
+    /// El último puntero mandado a cada celular y cuándo ([`Desktop::send_cursor`]).
+    cursors: Mutex<HashMap<EndpointId, (Instant, bool)>>,
     /// Quién muestra el video de un celular ([`Desktop::on_video`]).
     video: Mutex<Option<Arc<crate::video::VideoHandler>>>,
     /// Quién comparte la pantalla del PC ([`Desktop::on_screen_request`]).
@@ -320,6 +325,7 @@ impl Desktop {
             features: Mutex::new(config.features),
             inbox: Mutex::new(config.inbox),
             phone_features: Mutex::new(HashMap::new()),
+            cursors: Mutex::new(HashMap::new()),
             video: Mutex::new(None),
             screen: Mutex::new(None),
             offered: Mutex::new(HashMap::new()),
@@ -395,6 +401,32 @@ impl Desktop {
     /// Entrada al celular; nunca se manda a pares antiguos.
     pub fn phone_input(&self, device_id: &str, event: InputEvent) -> bool {
         event.valid() && self.send_if(device_id, feature::SCREEN_CONTROL, ToPhone::Input { event })
+    }
+
+    /// El puntero del PC sobre el cuadro que ese celular mira (0..1; fuera del
+    /// cuadro, `visible: false`), para que lo dibuje encima del video.
+    /// `false` si ese celular no anunció [`feature::SCREEN_CURSOR`], no está
+    /// conectado o el anterior salió hace menos de 12 ms (salvo que cambie
+    /// `visible`). Este lado no necesita anunciar nada: quien dibuja es el celular.
+    pub fn send_cursor(&self, device_id: &str, x: f32, y: f32, visible: bool) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let Ok(to) = device_id.parse::<EndpointId>() else {
+            return false;
+        };
+        if !self.shared.phone_features.lock_or_recover().get(&to).is_some_and(|fs| fs.iter().any(|f| f == feature::SCREEN_CURSOR)) {
+            return false;
+        }
+        let mut cursors = self.shared.cursors.lock_or_recover();
+        if !cursor_fresh(cursors.get(&to).copied(), Instant::now(), visible) {
+            return false;
+        }
+        if self.shared.notices.send((Some(to), ToPhone::Cursor { x, y, visible })).is_err() {
+            return false;
+        }
+        cursors.insert(to, (Instant::now(), visible));
+        true
     }
 
     /// Contestar una notificación del celular.
@@ -717,6 +749,7 @@ impl Desktop {
         self.shared.trusted.lock_or_recover().remove(&id);
         let live = self.shared.live.lock_or_recover().remove(&id);
         self.shared.phone_features.lock_or_recover().remove(&id);
+        self.shared.cursors.lock_or_recover().remove(&id);
         self.shared.offered.lock_or_recover().retain(|(d, _), _| *d != id);
         if let Some(conn) = live {
             conn.close(CLOSE_REVOKED.into(), b"revoked");
@@ -772,9 +805,12 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                 let not_ready = || "Atic no está listo para el video ahora.".to_string();
                 let show = shared.video.lock_or_recover().clone();
                 let share = shared.screen.lock_or_recover().clone();
+                // El celular que dibuja el puntero aparte lo quiere fuera de los cuadros.
+                let draw_cursor = !shared.phone_features.lock_or_recover().get(&device).is_some_and(|fs| fs.iter().any(|f| f == feature::SCREEN_CURSOR));
                 let video = crate::video::DesktopVideo {
                     show: allowed(feature::SCREEN, "La pantalla del celular está apagada en Ajustes de Atic.").and_then(|()| show.ok_or_else(not_ready)),
                     share: allowed(feature::SCREEN_OUT, "Compartir la pantalla del PC está apagado en Ajustes de Atic.").and_then(|()| share.ok_or_else(not_ready)),
+                    draw_cursor,
                 };
                 if let Err(e) = crate::video::serve_desktop(conn, video).await {
                     debug!("video de {device} terminó: {e:#}");
@@ -852,6 +888,7 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
         if current {
             live.remove(&device);
             shared.phone_features.lock_or_recover().remove(&device);
+            shared.cursors.lock_or_recover().remove(&device);
             shared.offered.lock_or_recover().retain(|(d, _), _| *d != device);
         }
         current
@@ -895,6 +932,16 @@ async fn receive_from_phone(mut stream: RecvStream, dir: &Path, offers: bool, li
 
 /// Tope del id de un archivo ofrecido: vuelve en la respuesta.
 const MAX_FILE_ID: usize = 128;
+
+/// Si un puntero nuevo puede salir: el anterior para ese celular trae cuándo
+/// salió y si era visible. Menos de [`CURSOR_MIN_INTERVAL`] después se descarta,
+/// salvo un cambio de `visible`, que sale al tiro.
+fn cursor_fresh(last: Option<(Instant, bool)>, now: Instant, visible: bool) -> bool {
+    match last {
+        None => true,
+        Some((at, was_visible)) => visible != was_visible || now.duration_since(at) >= CURSOR_MIN_INTERVAL,
+    }
+}
 
 /// Recorta la salida de un agente para que quepa en un mensaje: cada línea a
 /// [`MAX_OUTPUT_LINE`] y, si el lote pasa [`MAX_OUTPUT_BYTES`], quedan las últimas.
@@ -1197,8 +1244,10 @@ async fn session(
                 Some(ToDesktop::Input { event }) if shared.enabled(feature::REMOTE) => {
                     // El combo pide además `key_combos` en los dos lados: un PC viejo
                     // nunca lo manda (no lo anuncia) y uno nuevo no lo oye sin él.
+                    // El toque real pide lo mismo con `touch`.
                     let combos_ok = !matches!(&event, InputEvent::Combo { .. }) || shared.both(&device, feature::KEY_COMBOS);
-                    if combos_ok && event.valid() {
+                    let touch_ok = !matches!(&event, InputEvent::Touch { .. }) || shared.both(&device, feature::TOUCH);
+                    if combos_ok && touch_ok && event.valid() {
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::Input(event) });
                     }
                 }
@@ -1374,6 +1423,20 @@ mod tests {
         let out = cap_output(many);
         assert!(out.iter().map(|l| l.len()).sum::<usize>() <= MAX_OUTPUT_BYTES);
         assert!(out.last().unwrap().starts_with("0999"));
+    }
+
+    #[test]
+    fn el_puntero_se_frena_a_12_ms_salvo_si_cambia_la_visibilidad() {
+        let at = Instant::now();
+        let last = Some((at, true));
+        // Sin anterior sale; recién salió uno igual y se descarta.
+        assert!(cursor_fresh(None, at, true));
+        assert!(!cursor_fresh(last, at + Duration::from_millis(5), true));
+        assert!(!cursor_fresh(last, at + Duration::from_millis(11), true));
+        // Un cambio de visibilidad sale al tiro, y pasado el plazo todo sale.
+        assert!(cursor_fresh(last, at + Duration::from_millis(5), false));
+        assert!(cursor_fresh(last, at + CURSOR_MIN_INTERVAL, true));
+        assert!(cursor_fresh(last, at + Duration::from_millis(30), true));
     }
 
     fn scratch(what: &str) -> PathBuf {

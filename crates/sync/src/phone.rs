@@ -95,6 +95,9 @@ pub enum LinkStatus {
 pub enum PhoneEvent {
     /// Entrada del PC sobre la pantalla compartida.
     ScreenInput(InputEvent),
+    /// El puntero del PC sobre el cuadro que este celular mira (0..1), para
+    /// dibujarlo encima del video ([`feature::SCREEN_CURSOR`]).
+    ScreenCursor { x: f32, y: f32, visible: bool },
     Status(LinkStatus),
     Agents(Vec<AgentCard>),
     /// El ticket funcionó: hay que guardar este escritorio.
@@ -469,13 +472,17 @@ impl Phone {
     }
 
     /// El puntero o el teclado de ese PC, si tiene [`feature::REMOTE`]. El combo
-    /// ([`InputEvent::Combo`]) solo sale si además anuncia [`feature::KEY_COMBOS`]:
-    /// un PC viejo no lo conoce y cortaría la sesión al leerlo.
+    /// ([`InputEvent::Combo`]) solo sale si además anuncia [`feature::KEY_COMBOS`] y
+    /// el toque real ([`InputEvent::Touch`]) si anuncia [`feature::TOUCH`]: un PC
+    /// viejo no los conoce y cortaría la sesión al leerlos.
     pub fn input(&self, desktop: &str, event: InputEvent) -> bool {
         if !event.valid() {
             return false;
         }
         if matches!(&event, InputEvent::Combo { .. }) && !self.supports(desktop, feature::KEY_COMBOS) {
+            return false;
+        }
+        if matches!(&event, InputEvent::Touch { .. }) && !self.supports(desktop, feature::TOUCH) {
             return false;
         }
         self.supports(desktop, feature::REMOTE) && self.send_to(desktop, ToDesktop::Input { event })
@@ -1057,6 +1064,7 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::Ring { on }) => emit(PhoneEvent::Ring(on)),
                 Some(ToPhone::OpenUrl { url }) if crate::is_web_url(&url) => emit(PhoneEvent::OpenUrl(url)),
                 Some(ToPhone::Input { event }) if screen_input_allowed(ctx.control(), ctx.sharing.load(Ordering::SeqCst) > 0, &event) => emit(PhoneEvent::ScreenInput(event)),
+                Some(ToPhone::Cursor { x, y, visible }) => emit(PhoneEvent::ScreenCursor { x, y, visible }),
                 Some(ToPhone::TakePhoto) => emit(PhoneEvent::TakePhoto),
                 Some(ToPhone::RequestControl) => emit(PhoneEvent::ControlRequested),
                 Some(ToPhone::ShareScreen { open }) => emit(PhoneEvent::ShareScreen { open }),
@@ -1145,6 +1153,13 @@ mod tests {
         assert!(!screen_input_allowed(true, true, &InputEvent::Text { text: String::new() }));
         assert!(!phone_features(false).iter().any(|f| f == feature::SCREEN_CONTROL));
         assert!(phone_features(true).iter().any(|f| f == feature::SCREEN_CONTROL));
+        // El toque real es entrada válida mientras se comparte, y estas funciones
+        // las anuncia el celular siempre (van en `feature::all`).
+        let touch = InputEvent::Touch { id: 0, phase: crate::TouchPhase::Down, x: 0.5, y: 0.5, pressure: 1.0 };
+        assert!(screen_input_allowed(true, true, &touch));
+        assert!(!screen_input_allowed(true, true, &InputEvent::Touch { id: 0, phase: crate::TouchPhase::Down, x: f32::NAN, y: 0.5, pressure: 1.0 }));
+        assert!(phone_features(false).iter().any(|f| f == feature::TOUCH));
+        assert!(phone_features(false).iter().any(|f| f == feature::SCREEN_CURSOR));
     }
 
     #[test]

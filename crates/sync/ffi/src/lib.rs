@@ -185,6 +185,9 @@ pub enum CodeEvent {
 pub trait PhoneListener: Send + Sync {
     /// Entrada sobre la pantalla compartida.
     fn on_screen_input(&self, desktop_id: String, event: InputEvent);
+    /// El puntero del PC sobre el cuadro que se mira (0..1), para dibujarlo encima
+    /// del video. Solo llega si este celular anunció "screen_cursor".
+    fn on_screen_cursor(&self, desktop_id: String, x: f32, y: f32, visible: bool);
     /// Foto completa de los agentes de ese PC.
     fn on_agents(&self, desktop_id: String, agents: Vec<AgentCard>);
     fn on_link(&self, desktop_id: String, state: LinkState);
@@ -281,6 +284,20 @@ pub fn peer_id(peer_json: String) -> Result<String, SyncError> {
 #[uniffi::export]
 pub fn is_web_url(url: String) -> bool {
     atic_sync::is_web_url(&url)
+}
+
+/// La función con que un PC anuncia que sabe recibir toques reales (`InputEvent::Touch`):
+/// para saber si se pueden mandar con `input`.
+#[uniffi::export]
+pub fn feature_touch() -> String {
+    atic_sync::feature::TOUCH.to_string()
+}
+
+/// La función con que este celular anuncia que dibuja el puntero del PC por su
+/// cuenta (`on_screen_cursor`): ya va en las funciones anunciadas.
+#[uniffi::export]
+pub fn feature_screen_cursor() -> String {
+    atic_sync::feature::SCREEN_CURSOR.to_string()
 }
 
 /// El id de un PC guardado (lo que llegó en `on_paired`).
@@ -767,6 +784,7 @@ impl AticPhone {
                     PhoneEvent::ShareScreen { open } => listener.on_share_screen(d, open),
                     PhoneEvent::AccessAnswer { features, granted } => listener.on_access_answer(d, features, granted),
                     PhoneEvent::ScreenInput(event) => listener.on_screen_input(d, event),
+                    PhoneEvent::ScreenCursor { x, y, visible } => listener.on_screen_cursor(d, x, y, visible),
                     PhoneEvent::AgentEntries { agent_id, entries, reset } => listener.on_agent_entries(d, agent_id, entries, reset),
                     PhoneEvent::AgentOutput { agent_id, lines, reset } => {
                         listener.on_agent_output(d, agent_id, lines, reset)

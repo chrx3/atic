@@ -697,6 +697,78 @@ async fn los_combos_solo_van_a_quien_los_anuncia() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn el_toque_solo_viaja_a_quien_anuncia_touch() {
+    use atic_sync::{desktop::PhoneRequest, feature, InputEvent, TouchPhase};
+    let (desktop, mut desk_events, phone, mut events, _) = paired_pair().await;
+    desktop.enable(vec![feature::REMOTE.into(), feature::SCREEN_OUT.into()], None);
+    next(&mut events, "remoto prendido", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::SCREEN_OUT))).await;
+    // Lo de siempre viaja; el toque real, no: este PC no anuncia `touch`.
+    let touch = InputEvent::Touch { id: 1, phase: TouchPhase::Down, x: 0.25, y: 0.75, pressure: 0.6 };
+    assert!(!phone.input(&desktop.id(), touch.clone()));
+    assert!(phone.input(&desktop.id(), InputEvent::PointerTo { x: 0.25, y: 0.75 }));
+    next(&mut desk_events, "puntero", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::PointerTo { .. }), .. })).await;
+    // Prendido en el PC, el toque viaja y se recibe igual.
+    desktop.enable(vec![feature::REMOTE.into(), feature::SCREEN_OUT.into(), feature::TOUCH.into()], None);
+    next(&mut events, "touch prendido", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::TOUCH))).await;
+    assert!(phone.input(&desktop.id(), touch.clone()));
+    next(&mut desk_events, "toque", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::Input(InputEvent::Touch { id: 1, phase: TouchPhase::Down, .. }), .. })).await;
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_puntero_aparte_llega_al_celular_que_lo_dibuja() {
+    let (desktop, _desk_events, phone, mut events, device_id) = paired_pair().await;
+    // Sin id válido o con un número que no es número no sale nada.
+    assert!(!desktop.send_cursor("no-es-un-id", 0.5, 0.5, true));
+    assert!(!desktop.send_cursor(&device_id, f32::NAN, 0.5, true));
+    // El celular de prueba anuncia `screen_cursor` (va en `feature::all`): el primer
+    // puntero sale en cuanto la sesión del PC quedó suscrita, y se recibe.
+    for _ in 0..100 {
+        if desktop.send_cursor(&device_id, 0.5, 0.25, true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    next(&mut events, "puntero", |e| matches!(e, PhoneEvent::ScreenCursor { x, y, visible } if *x == 0.5 && *y == 0.25 && *visible)).await;
+    // Recién salió uno: el siguiente se frena en este lado, salvo que cambie la visibilidad.
+    assert!(!desktop.send_cursor(&device_id, 0.6, 0.25, true));
+    assert!(desktop.send_cursor(&device_id, 0.6, 0.25, false));
+    next(&mut events, "puntero escondido", |e| matches!(e, PhoneEvent::ScreenCursor { x, visible, .. } if *x == 0.6 && !*visible)).await;
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_puntero_aparte_no_va_a_quien_no_lo_anuncia() {
+    use atic_sync::proto::{read_frame, write_frame, ToDesktop, ToPhone, ALPN};
+    use atic_sync::feature;
+    // Un celular de antes, a mano: saluda sin `screen_cursor` y no dibuja nada aparte.
+    let key = iroh::SecretKey::generate();
+    let (desktop, mut desk_events) = desktop(vec![key.public().to_string()], generate_secret_key()).await;
+    desktop.enable(feature::all(), Some(temp_dir("pc")));
+    let ticket = atic_sync::ticket::PairingTicket::decode(&desktop.pairing_ticket().await).unwrap();
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(key).bind().await.unwrap();
+    let conn = endpoint.connect(ticket.addr, ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &ToDesktop::Hello { device_name: "Celular viejo".into(), features: vec![feature::FILES.into()], install_id: None }).await.unwrap();
+    let welcome: ToPhone = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(welcome, ToPhone::Welcome { .. }));
+    let DesktopEvent::Connected { device_id, .. } = next(&mut desk_events, "conectado en el PC", |e| matches!(e, DesktopEvent::Connected { .. })).await else {
+        unreachable!()
+    };
+    // Los tres primeros de la sesión: agentes, estado y historial.
+    for _ in 0..3 {
+        let _: ToPhone = read_frame(&mut recv).await.unwrap().unwrap();
+    }
+    assert!(!desktop.send_cursor(&device_id, 0.5, 0.5, true));
+    // Y no llega nada: el PC no se lo reenvía a quien no anunció la función.
+    let nada = tokio::time::timeout(Duration::from_millis(500), read_frame::<_, ToPhone>(&mut recv)).await;
+    assert!(nada.is_err(), "llegó algo que no debía: {nada:?}");
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn el_celular_pide_un_permiso_y_lo_ve_sin_reconectar() {
     use atic_sync::{desktop::PhoneRequest, feature};
     let (desktop, mut desk_events, phone, mut events, device_id) = paired_pair().await;
