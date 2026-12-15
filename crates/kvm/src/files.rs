@@ -45,6 +45,12 @@ pub struct Offer {
     /// anterior llega sin este campo, con `id` 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub id: u64,
+    /// El `seq` del portapapeles de que trata este envío (solo los copiados):
+    /// viaja aquí adentro en vez de en un `ClipMeta` aparte, para que un
+    /// archivo que no se manda no deje un aviso huérfano que se le pegue al
+    /// envío siguiente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_seq: Option<u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -66,6 +72,10 @@ pub enum XferMsg {
     Ack { have: u64 },
     /// El receptor cancela el envío (y cierra su lectura con [`XFER_CANCELLED`]).
     Cancel,
+    /// El que manda esto no puede seguir (disco lleno, el archivo de origen
+    /// cambió…): el otro termina al tiro, borra lo parcial y avisa la falla
+    /// en vez de esperar como si se hubiera cortado el enlace.
+    Failed { reason: String },
     /// De una versión más nueva: no se entiende y se ignora.
     #[serde(other)]
     Other,
@@ -74,10 +84,16 @@ pub enum XferMsg {
 /// El código con que se resetea/cierra una corriente de envío cancelada: así
 /// el otro lado distingue «cancelado» de «se cortó».
 pub const XFER_CANCELLED: u32 = 20;
+/// El código con que se para la lectura de una corriente que falló de verdad
+/// ([`XferMsg::Failed`]): el otro lado no debe tratarlo como un corte a
+/// reintentar.
+pub const XFER_FAILED: u32 = 21;
 
 impl Offer {
     pub fn total(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        // Saturada: con tamaños ajenos enormes la suma común desborda (y en
+        // release se escaparía del tope `MAX_TOTAL`).
+        self.entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
 }
 
@@ -94,7 +110,7 @@ pub fn tramos_desde(entries: &[Entry], offset: u64) -> Vec<(usize, u64, u64)> {
             continue;
         }
         let start = global;
-        global += entry.size;
+        global = global.saturating_add(entry.size);
         if global <= offset {
             continue;
         }
@@ -117,7 +133,7 @@ pub fn collect(roots: &[PathBuf], purpose: Purpose) -> Result<(Offer, Vec<PathBu
         let name = root.file_name().and_then(|n| n.to_str()).context("un archivo sin nombre")?.to_string();
         walk(root, &name, &mut entries, &mut sources)?;
     }
-    let offer = Offer { purpose, entries, id: 0 };
+    let offer = Offer { purpose, entries, id: 0, clip_seq: None };
     if offer.entries.len() > MAX_ENTRIES {
         bail!("son más de {MAX_ENTRIES} archivos");
     }
@@ -153,6 +169,44 @@ fn walk(path: &Path, rel: &str, entries: &mut Vec<Entry>, sources: &mut Vec<Path
         sources.push(path.to_path_buf());
     }
     Ok(())
+}
+
+/// La huella de un archivo de origen al momento de listarlo: tamaño y fecha
+/// de modificación. Un envío `xfer2` la compara antes de cada intento (y al
+/// leer): si el archivo cambió entre el comienzo y la reanudación, no se
+/// mezclan versiones ni se rellena con ceros, se falla.
+pub(crate) fn source_fingerprint(path: &Path) -> (u64, Option<std::time::SystemTime>) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+/// Reserva una raíz en `dir` creándola de forma exclusiva: devuelve el nombre
+/// elegido y su ruta ya creada (una carpeta vacía o un archivo vacío). Dos
+/// envíos simultáneos con el mismo nombre no pueden quedarse con el mismo:
+/// el que llega segundo prueba el siguiente nombre. Lo que este envío borre
+/// al cancelar son solo raíces que él mismo creó aquí.
+pub(crate) fn reserve_root(dir: &Path, name: &str, is_dir: bool) -> std::io::Result<(String, PathBuf)> {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let candidatos = std::iter::once(name.to_string()).chain((2u64..).map(|n| format!("{stem} ({n}){ext}")));
+    for candidate in candidatos {
+        let path = dir.join(&candidate);
+        let created = if is_dir {
+            std::fs::create_dir(&path).map(|()| ())
+        } else {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map(|_| ())
+        };
+        match created {
+            Ok(()) => return Ok((candidate, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("siempre hay un nombre libre")
 }
 
 /// Manda lo de [`collect`] por una corriente nueva de `conn`.
@@ -215,9 +269,11 @@ async fn write_received(stream: &mut RecvStream, offer: Offer, dest: impl FnOnce
         let root_name = match renames.iter().find(|(from, _)| from == first) {
             Some((_, to)) => to.clone(),
             None => {
-                let free = free_name(&base, first);
+                // Reserva exclusiva: otro envío simultáneo con el mismo
+                // nombre prueba el siguiente, no comparte este.
+                let (free, reserved) = reserve_root(&base, first, entry.dir || parts.len() > 1).with_context(|| format!("no se pudo crear {}", base.join(first).display()))?;
                 renames.push((first.clone(), free.clone()));
-                roots.push(base.join(&free));
+                roots.push(reserved);
                 free
             }
         };
@@ -300,6 +356,7 @@ pub(crate) fn safe_parts(path: &str) -> Option<Vec<String>> {
 }
 
 /// `name`, o `name (2)`, `name (3)`… el primero que no existe en `dir`.
+#[allow(dead_code)]
 pub(crate) fn free_name(dir: &Path, name: &str) -> String {
     if !dir.join(name).exists() {
         return name.to_string();
@@ -362,7 +419,7 @@ mod tests {
         assert_eq!(old.total(), 3);
         assert!(!serde_json::to_string(&old).unwrap().contains("\"id\""));
 
-        let new = Offer { purpose: Purpose::Drop, entries: old.entries.clone(), id: 42 };
+        let new = Offer { purpose: Purpose::Drop, entries: old.entries.clone(), id: 42, clip_seq: None };
         let json = serde_json::to_string(&new).unwrap();
         assert!(json.contains("\"id\":42"), "{json}");
         assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), new);
@@ -377,6 +434,7 @@ mod tests {
             (XferMsg::Progress { have: 9 }, r#"{"t":"progress","have":9}"#),
             (XferMsg::Ack { have: 11 }, r#"{"t":"ack","have":11}"#),
             (XferMsg::Cancel, r#"{"t":"cancel"}"#),
+            (XferMsg::Failed { reason: "se llenó el disco".into() }, r#"{"t":"failed","reason":"se llenó el disco"}"#),
         ] {
             assert_eq!(serde_json::to_string(&msg).unwrap(), json);
             assert_eq!(serde_json::from_str::<XferMsg>(json).unwrap(), msg);
@@ -401,6 +459,53 @@ mod tests {
         assert_eq!(tramos_desde(&entries, 130), [(2, 30, 20), (4, 0, 10)]);
         assert!(tramos_desde(&entries, 160).is_empty());
         assert!(tramos_desde(&entries, 999).is_empty());
+    }
+
+    /// `total()` no desborda con tamaños ajenos enormes: satura y el tope
+    /// `MAX_TOTAL` se sigue aplicando.
+    #[test]
+    fn el_total_satura_y_no_se_escapa_del_tope() {
+        let offer = Offer {
+            purpose: Purpose::Drop,
+            entries: vec![
+                Entry { path: "a".into(), dir: false, size: u64::MAX },
+                Entry { path: "b".into(), dir: false, size: 1 },
+            ],
+            id: 0,
+            clip_seq: None,
+        };
+        assert_eq!(offer.total(), u64::MAX);
+        assert!(offer.total() > MAX_TOTAL);
+    }
+
+    /// Dos raíces con el mismo nombre se reservan distinto y ambas quedan
+    /// creadas en el disco (la reserva es exclusiva).
+    #[test]
+    fn reservar_dos_raices_con_el_mismo_nombre_no_colisiona() {
+        let dir = std::env::temp_dir().join(format!("atic-kvm-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, pa) = reserve_root(&dir, "foto.png", false).unwrap();
+        let (b, pb) = reserve_root(&dir, "foto.png", false).unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("foto.png", "foto (2).png"));
+        assert!(pa.is_file() && pb.is_file());
+        let (c, pc) = reserve_root(&dir, "Carpeta", true).unwrap();
+        let (d, pd) = reserve_root(&dir, "Carpeta", true).unwrap();
+        assert_eq!((c.as_str(), d.as_str()), ("Carpeta", "Carpeta (2)"));
+        assert!(pc.is_dir() && pd.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// El `seq` del portapapeles viaja en el `Offer` solo cuando viene; uno
+    /// anterior llega sin él.
+    #[test]
+    fn el_offer_lleva_el_seq_del_portapapeles_si_viene() {
+        let offer = Offer { purpose: Purpose::Clipboard, entries: vec![], id: 7, clip_seq: Some(99) };
+        let json = serde_json::to_string(&offer).unwrap();
+        assert!(json.contains("\"clip_seq\":99"), "{json}");
+        assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), offer);
+        let old: Offer = serde_json::from_str(r#"{"purpose":"clipboard","entries":[]}"#).unwrap();
+        assert_eq!(old.clip_seq, None);
     }
 
     #[test]
