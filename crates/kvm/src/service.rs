@@ -28,7 +28,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -212,9 +212,12 @@ struct Shared {
     /// vía [`Grab::on_local_use`](crate::source::Grab::on_local_use)): si fue
     /// hace menos de 1,5 s, un `Enter` se rechaza (`Busy`).
     last_local_use: Mutex<Option<Instant>>,
-    /// Aviso a la sesión que está controlando este equipo de que hubo uso
-    /// local: cede el cursor al tiro ([`Msg::Yield`](crate::proto::Msg::Yield)).
-    local_use: Arc<Notify>,
+    /// Aviso a las sesiones de que hubo uso local: la que controla este equipo
+    /// cede el cursor al tiro ([`Msg::Yield`](crate::proto::Msg::Yield)). Es un
+    /// contador en un `watch`: cada sesión ve cada aviso aunque llegue mientras
+    /// atiende un mensaje (con `Notify` despertaba a una sola, quizá la que no
+    /// controla, y el aviso se perdía).
+    local_use: watch::Sender<u64>,
     /// Ya se intentó instalar el gancho solo para vigilar el uso local y
     /// falló (p. ej. sin permiso): no insistir en cada sesión controlada.
     local_watch_failed: AtomicBool,
@@ -293,7 +296,7 @@ impl Service {
             claims: Mutex::new(HashMap::new()),
             controlled_by_peer: AtomicBool::new(false),
             last_local_use: Mutex::new(None),
-            local_use: Arc::new(Notify::new()),
+            local_use: watch::channel(0).0,
             local_watch_failed: AtomicBool::new(false),
             peer_blocked: Mutex::new(None),
             next_screen_ask: AtomicU64::new(1),
@@ -662,7 +665,7 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
         grab.on_local_use(move || {
             let Some(shared) = weak.upgrade() else { return };
             *lock(&shared.last_local_use) = Some(Instant::now());
-            shared.local_use.notify_one();
+            shared.local_use.send_modify(|n| *n = n.wrapping_add(1));
         });
     }
     // Un arrastre de archivos que llega al borde: los archivos van a Descargas del otro.
@@ -1106,6 +1109,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let mut controlled = false;
     // Por qué lado de este entró (para dibujar su salida).
     let mut entry_side: Option<Side> = None;
+    let mut local_use = shared.local_use.subscribe();
     enum Step {
         Incoming(Incoming),
         LocalUse,
@@ -1113,9 +1117,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     }
     loop {
         // Lo que llega del otro, o el aviso de que alguien usó este equipo
-        // localmente mientras el otro lo controla: se cede al tiro (C1). El
-        // aviso usa `notify_one`, así que uno que llega entre mensajes queda
-        // guardado para la próxima vuelta en vez de perderse.
+        // localmente mientras el otro lo controla: se cede al tiro (C1). Un
+        // aviso que llega entre mensajes queda marcado en el `watch` para la
+        // próxima vuelta en vez de perderse.
         let step = tokio::select! {
             got = read_msg(&mut recv) => match got {
                 Ok(Some(incoming)) => Step::Incoming(incoming),
@@ -1125,7 +1129,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     Step::End
                 }
             },
-            _ = shared.local_use.notified() => Step::LocalUse,
+            Ok(()) = local_use.changed() => Step::LocalUse,
         };
         if matches!(step, Step::LocalUse) {
             if controlled {
@@ -1261,7 +1265,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 // `Busy` (ocupado) tampoco entra; sin poder inyectar, `Target`
                 // no acepta el cursor y lo devuelve: no se cuenta como controlado.
                 let refused = entering && matches!(reply, Some(Msg::Back { .. }) | Some(Msg::Yield { .. }));
-                if refused && matches!(reply, Some(Msg::Back { .. }) | Some(Msg::Yield { reason: YieldReason::Blocked })) {
+                // Solo es falta de permiso si de verdad no se puede inyectar: a un equipo viejo
+                // también se le contesta `Back` cuando este está en uso (`Busy`).
+                if refused && !target.can_inject_now() {
                     let _ = shared.events.send(Event::Error("falta el permiso para mover el mouse y el teclado en este equipo".into()));
                 }
                 let entering = entering && !refused;
@@ -1282,6 +1288,8 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     // Mientras lo controla el otro, el gancho vigila si el
                     // dueño usa su equipo (y cede al tiro si pasa).
                     watch_local(&shared, controlled);
+                    // Lo que se usó antes de que entrara no cuenta.
+                    local_use.borrow_and_update();
                     update_connected(&shared);
                     let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: controlled });
                     if let Some((side, along)) = entry.filter(|_| controlled) {

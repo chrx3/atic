@@ -1,7 +1,8 @@
 //! La pantalla del celular en el PC: cuando la app de Android comparte su pantalla
 //! (`atic_sync::video`), se abre una ventana que la muestra. La misma ventana
-//! (`PhoneScreen`, según su `Origin`) muestra solo mirar la pantalla de otro
-//! computador vinculado (`open_computer`), sin toques ni teclado hacia allá.
+//! (`PhoneScreen`, según su `Origin`) muestra la pantalla de otro computador
+//! vinculado (`open_computer`): solo mirar por defecto, y con el botón
+//! «Controlar» también manda su puntero y su teclado hacia allá.
 //!
 //! El canal (`phone.rs`) deja cada video que llega en `INCOMING`; la pill lo abre en
 //! su próximo cuadro (`take_incoming`, con la ventana a mano). Cada ventana decodifica
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use atic_sync::{InputEvent, MouseButton as PhoneButton, PcKey, MAX_INPUT_TEXT};
 
 use atic_capture::h264::Decoder;
+use atic_kvm::{Button as KvmButton, ControlState, ScreenInput};
 use atic_sync::video::{flags, ScreenInfo, VideoControl, VideoFrame, VideoHello, VideoLink};
 use futures::StreamExt;
 use gpui::{div, img, prelude::*, px, size, App, Bounds, Context, ObjectFit, RenderImage, SharedString, Window, WindowHandle};
@@ -149,7 +151,7 @@ pub fn raise(cx: &mut App) -> bool {
 }
 
 /// De quién es la pantalla que muestra la ventana: el celular (con toques) o
-/// otro computador (solo mirar). En el segundo caso, `monitors` se llena
+/// otro computador (mirar, y controlar si él lo permite). En el segundo caso, `monitors` se llena
 /// cuando el otro acepta (sus pantallas y cuál comparte) y `end` cuando
 /// termina: aún corriendo es `None`; ya terminado, `Some(motivo)` trae el
 /// motivo si lo hubo y `Some(None)` es un término limpio.
@@ -181,8 +183,8 @@ fn raise_computer(id: &str, cx: &mut App) -> bool {
     found
 }
 
-/// Abre la ventana que mira la pantalla del computador `id` (solo ver: sin
-/// toques ni teclado hacia allá). Si ya hay una ventana para ese equipo, la
+/// Abre la ventana que mira la pantalla del computador `id` (solo ver por
+/// defecto; el botón «Controlar» manda entrada si él lo permite). Si ya hay una ventana para ese equipo, la
 /// trae al frente. La parte de red vive en `computers::watch_screen`: aquí
 /// solo se arma el canal de cuadros y de control que consume la ventana.
 pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<()> {
@@ -264,6 +266,16 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
         cx.new(|cx| {
             let view = PhoneScreen::new(link, origin, cx);
             window.focus(&view.focus, cx);
+            // Al perder el foco se suelta todo lo apretado hacia el otro
+            // computador, como con el celular.
+            cx.observe_window_activation(window, |view, window, cx| {
+                if !window.is_window_active() {
+                    view.release_all_computer();
+                    view.pending_pointer = None;
+                    cx.notify();
+                }
+            })
+            .detach();
             view
         })
     })?;
@@ -303,7 +315,8 @@ enum Shown {
 }
 
 pub struct PhoneScreen {
-    /// De quién es la pantalla; un computador solo se mira, nunca se toca.
+    /// De quién es la pantalla: el celular, o un computador que se mira (y
+    /// se puede controlar si él lo permite).
     origin: Origin,
     /// Las pantallas que ofreció el otro computador (solo `Origin::Computer`):
     /// copia de lo que llega por `on_ready`, para el selector de la barra.
@@ -321,6 +334,23 @@ pub struct PhoneScreen {
     scroll: (f32, f32),
     scroll_at: Instant,
     allowed: bool,
+    /// Con un computador: el botón «Controlar» está prendido y desde acá se
+    /// manda entrada (si el estado lo permite).
+    control_on: bool,
+    /// Lo que el crate avisó para este computador (`screen_control_state`,
+    /// por el sondeo): encendido, en pausa o apagado.
+    control_state: ControlState,
+    /// Los botones del mouse apretados hacia el computador (a soltar al apagar).
+    held_buttons: Vec<KvmButton>,
+    /// Las teclas HID apretadas hacia el computador, modificadores incluidos.
+    held_keys: Vec<u16>,
+    /// Los modificadores GPUI vigentes, tal como se mandaron (para notar
+    /// cuáles se apretaron o soltaron).
+    mods_now: gpui::Modifiers,
+    /// La última posición del puntero que espera turno (se mandan ~60/s).
+    pending_pointer: Option<(f32, f32)>,
+    /// Cuándo se mandó el último `PointerAt` (el tope de ritmo).
+    pointer_sent_at: Option<Instant>,
     /// Se pidió el control al celular y desde cuándo: la barra dice que se espera su respuesta.
     control_asked: Option<Instant>,
     /// El pedido no salió (el celular se desconectó o su app es vieja): se dice en la barra.
@@ -422,7 +452,7 @@ impl PhoneScreen {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 if this.update(cx, |view, cx| {
-                    // Un computador solo se mira: el control es solo del celular.
+                    // El control del celular lo da `phone`; el de un computador, su propio botón.
                     let allowed = matches!(view.origin, Origin::Phone)
                         && crate::phone::phone_screen_control(&view.device_id)
                         && view.status.is_none();
@@ -441,6 +471,37 @@ impl PhoneScreen {
                                 view.status = Some(reason.clone().into());
                                 cx.notify();
                             }
+                        }
+                    }
+                    // Con un computador: lo que el crate avisa de si se puede
+                    // controlar (encendido, en pausa o apagado). Al cambiar se
+                    // repinta; al dejar de estar encendido se suelta todo lo
+                    // apretado, y al volver se repone lo que sigue apretado.
+                    let computer_id = match &view.origin {
+                        Origin::Computer { id, .. } => Some(id.clone()),
+                        Origin::Phone => None,
+                    };
+                    if let Some(id) = computer_id {
+                        let state = crate::computers::screen_control_state(&id);
+                        if state != view.control_state {
+                            view.control_state = state;
+                            if state == ControlState::Off {
+                                view.control_on = false;
+                            }
+                            if state != ControlState::On {
+                                view.release_all_computer();
+                            } else if view.control_on {
+                                for hid in crate::screen_keys::modifier_hids(&view.mods_now) {
+                                    if !view.held_keys.contains(&hid) {
+                                        view.held_keys.push(hid);
+                                        view.send_computer(ScreenInput::Key { hid, down: true });
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }
+                        if view.computer_sending() {
+                            view.flush_pointer(false);
                         }
                     }
                     if allowed != view.allowed {
@@ -466,7 +527,10 @@ impl PhoneScreen {
         }).detach();
         Self { origin, monitors: Vec::new(), monitor_now: 0, device_id, focus: cx.focus_handle(), video_rect: None, pressed: false, pointer: None,
             pending_move: false, text: String::new(), text_at: Instant::now(), scroll: (0., 0.),
-            scroll_at: Instant::now(), allowed: false, control_asked: None, control_failed: false, image: None, retired: Vec::new(), control, status: None, shape: None, reshape: false, ended: false }
+            scroll_at: Instant::now(), allowed: false, control_on: false, control_state: ControlState::Off,
+            held_buttons: Vec::new(), held_keys: Vec::new(), mods_now: gpui::Modifiers::default(),
+            pending_pointer: None, pointer_sent_at: None,
+            control_asked: None, control_failed: false, image: None, retired: Vec::new(), control, status: None, shape: None, reshape: false, ended: false }
     }
 
     fn send(&self, event: InputEvent) {
@@ -474,14 +538,113 @@ impl PhoneScreen {
         if self.allowed && matches!(self.origin, Origin::Phone) { crate::phone::phone_input(&self.device_id, event); }
     }
 
+    /// Si desde acá puede salir entrada ahora: el celular cuando lo permite,
+    /// o el computador cuando «Controlar» está prendido y el crate dice que
+    /// está encendido (en pausa no sale nada).
+    fn input_active(&self) -> bool {
+        match &self.origin {
+            Origin::Phone => self.allowed,
+            Origin::Computer { .. } => self.computer_sending(),
+        }
+    }
+
+    fn computer_sending(&self) -> bool {
+        matches!(self.origin, Origin::Computer { .. }) && self.control_on && self.control_state == ControlState::On
+    }
+
+    /// Manda una entrada a la pantalla del computador que se está mirando.
+    fn send_computer(&self, input: ScreenInput) {
+        if let Origin::Computer { id, .. } = &self.origin {
+            crate::computers::screen_input(id, input);
+        }
+    }
+
+    /// Deja la posición del puntero esperando turno y la manda al tiro si ya
+    /// pasó el ritmo (~60 `PointerAt` por segundo, como mucho).
+    fn queue_pointer(&mut self, x: f32, y: f32) {
+        self.pending_pointer = Some((x, y));
+        self.flush_pointer(false);
+    }
+
+    fn flush_pointer(&mut self, force: bool) {
+        let Some((x, y)) = self.pending_pointer else { return };
+        if !force && self.pointer_sent_at.is_some_and(|at| at.elapsed() < Duration::from_millis(16)) { return; }
+        self.pending_pointer = None;
+        self.pointer_sent_at = Some(Instant::now());
+        self.send_computer(ScreenInput::PointerAt { x: f64::from(x), y: f64::from(y) });
+    }
+
+    /// Baja un botón del mouse hacia el computador, con el puntero ya puesto.
+    fn computer_button_down(&mut self, button: KvmButton, x: f32, y: f32) {
+        self.pointer = Some((x, y));
+        self.pending_pointer = Some((x, y));
+        self.flush_pointer(true);
+        if !self.held_buttons.contains(&button) {
+            self.held_buttons.push(button);
+        }
+        self.send_computer(ScreenInput::Button { button, down: true });
+    }
+
+    /// Suelta un botón del mouse hacia el computador, si estaba apretado.
+    fn computer_button_up(&mut self, button: KvmButton) {
+        if let Some(pos) = self.held_buttons.iter().position(|held| *held == button) {
+            self.held_buttons.remove(pos);
+            self.send_computer(ScreenInput::Button { button, down: false });
+        }
+    }
+
+    /// Suelta todo lo apretado hacia el computador (botones, teclas y
+    /// modificadores): al apagar «Controlar», al perder el foco, al entrar
+    /// en pausa o al cerrar la ventana.
+    fn release_all_computer(&mut self) {
+        for button in std::mem::take(&mut self.held_buttons) {
+            self.send_computer(ScreenInput::Button { button, down: false });
+        }
+        for hid in std::mem::take(&mut self.held_keys) {
+            self.send_computer(ScreenInput::Key { hid, down: false });
+        }
+        self.mods_now = gpui::Modifiers::default();
+        self.pending_pointer = None;
+    }
+
+    /// La bajada de una tecla hacia el computador, por su HID (la repetida
+    /// mientras se mantiene no se repite).
+    fn computer_key_down(&mut self, hid: u16) {
+        if !self.held_keys.contains(&hid) {
+            self.held_keys.push(hid);
+            self.send_computer(ScreenInput::Key { hid, down: true });
+        }
+    }
+
+    fn computer_key_up(&mut self, hid: u16) {
+        if let Some(pos) = self.held_keys.iter().position(|held| *held == hid) {
+            self.held_keys.remove(pos);
+            self.send_computer(ScreenInput::Key { hid, down: false });
+        }
+    }
+
     fn position(&self, point: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
         let rect = self.video_rect?;
-        if !self.allowed || !rect.contains(&point) { return None; }
+        if !self.input_active() || !rect.contains(&point) { return None; }
         Some((f32::from(point.x - rect.origin.x) / f32::from(rect.size.width),
             f32::from(point.y - rect.origin.y) / f32::from(rect.size.height)))
     }
 
     fn release(&mut self, event: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // El botón izquierdo hacia un computador: puntero en el último punto
+        // válido y subida.
+        if matches!(self.origin, Origin::Computer { .. }) {
+            if self.held_buttons.contains(&KvmButton::Left) {
+                if let Some((x, y)) = self.position(event.position).or(self.pointer) {
+                    self.pointer = Some((x, y));
+                    self.pending_pointer = Some((x, y));
+                    self.flush_pointer(true);
+                }
+                self.computer_button_up(KvmButton::Left);
+                cx.notify();
+            }
+            return;
+        }
         if !std::mem::take(&mut self.pressed) { return; }
         // Fuera del cuadro se suelta en el último punto válido.
         if let Some((x, y)) = self.position(event.position).or(self.pointer) {
@@ -490,6 +653,45 @@ impl PhoneScreen {
         self.pending_move = false;
         self.send(InputEvent::Button { button: PhoneButton::Left, down: false });
         cx.notify();
+    }
+
+    /// Suelta el botón derecho o el del medio hacia el computador.
+    fn release_button(&mut self, event: &gpui::MouseUpEvent, button: KvmButton, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.origin, Origin::Computer { .. }) || !self.held_buttons.contains(&button) { return; }
+        if let Some((x, y)) = self.position(event.position).or(self.pointer) {
+            self.pointer = Some((x, y));
+            self.pending_pointer = Some((x, y));
+            self.flush_pointer(true);
+        }
+        self.computer_button_up(button);
+        cx.notify();
+    }
+
+    /// La subida de una tecla: hacia el computador va como HID soltado.
+    fn key_up(&mut self, event: &gpui::KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.origin, Origin::Computer { .. }) || !self.control_on { return; }
+        cx.stop_propagation();
+        if !self.computer_sending() { return; }
+        if let Some(hid) = crate::screen_keys::hid_for_key(&event.keystroke.key) {
+            self.computer_key_up(hid);
+        }
+    }
+
+    /// Los modificadores: se manda la bajada o subida de los que cambiaron
+    /// (los izquierdos). El estado vigente se guarda siempre, también en
+    /// pausa, para reponerlos al volver el control.
+    fn on_modifiers_changed(&mut self, event: &gpui::ModifiersChangedEvent, _: &mut Window, _: &mut Context<Self>) {
+        if matches!(self.origin, Origin::Computer { .. }) && self.control_on && self.computer_sending() {
+            let now_hids = crate::screen_keys::modifier_hids(&event.modifiers);
+            let old_hids = crate::screen_keys::modifier_hids(&self.mods_now);
+            for hid in old_hids.iter().filter(|hid| !now_hids.contains(hid)) {
+                self.computer_key_up(*hid);
+            }
+            for hid in now_hids.iter().filter(|hid| !old_hids.contains(hid)) {
+                self.computer_key_down(*hid);
+            }
+        }
+        self.mods_now = event.modifiers;
     }
 
     fn flush_text(&mut self) {
@@ -506,6 +708,18 @@ impl PhoneScreen {
     }
 
     fn key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Hacia un computador: la tecla va como HID (bajada ahora, subida en
+        // `key_up`); los modificadores van por `on_modifiers_changed`. En
+        // pausa no sale nada, pero la ventana se queda con la tecla.
+        if matches!(self.origin, Origin::Computer { .. }) {
+            if !self.control_on { return; }
+            cx.stop_propagation();
+            if !self.computer_sending() { return; }
+            if let Some(hid) = crate::screen_keys::hid_for_key(&event.keystroke.key) {
+                self.computer_key_down(hid);
+            }
+            return;
+        }
         if !self.allowed { return; }
         let stroke = &event.keystroke;
         if (stroke.modifiers.platform || stroke.modifiers.control) && stroke.key != "v" { return; }
@@ -562,6 +776,8 @@ impl PhoneScreen {
 impl Drop for PhoneScreen {
     fn drop(&mut self) {
         if self.pressed { self.send(InputEvent::Button { button: PhoneButton::Left, down: false }); }
+        // Lo apretado hacia el computador también se suelta al cerrar.
+        self.release_all_computer();
         // Cerrar la ventana: el de allá deja de mandar (el celular, o el
         // computador en el puente de `computers::watch_screen`).
         let _ = self.control.send(VideoControl::Stop);
@@ -712,8 +928,8 @@ impl Render for PhoneScreen {
         self.video_rect = self.shape.and_then(|(w, h)| video_rect(viewport, w, h));
         let mut bar = div().flex_none().h(px(TOP_H)).flex().items_center().text_size(px(11.))
             .text_color(gpui::white()).child(div().flex_1().child(chrome::drag(TOP_H)));
-        // Un computador: solo mirar. Si ofreció más de una pantalla, un
-        // botón por cada una (la marcada es la que se está viendo).
+        // Un computador: mirar, con un botón por pantalla si ofreció varias
+        // (la marcada es la que se está viendo) y el de «Controlar».
         if matches!(self.origin, Origin::Computer { .. }) {
             if self.monitors.len() > 1 {
                 for (pos, info) in self.monitors.iter().enumerate() {
@@ -725,6 +941,27 @@ impl Render for PhoneScreen {
                     })));
                 }
             }
+            // «Controlar»: prendido solo si el otro lo permite ahora (o está
+            // en pausa, mientras su dueño usa su equipo). Apagado, su texto
+            // dice que el otro no lo permite y no hace nada.
+            if self.control_state == ControlState::Paused {
+                if let Origin::Computer { name, .. } = &self.origin {
+                    bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(tf("pill.screen.controlPaused", &[("name", name)])));
+                }
+            }
+            let (control_label, control_strong) = if self.control_state == ControlState::Off {
+                (t("pill.screen.controlOff"), false)
+            } else {
+                (t("pill.screen.control"), self.control_on)
+            };
+            bar = bar.child(bar_button(("computer-control", 0), control_label, control_strong, cx.listener(|view, _, _, cx| {
+                if view.control_state == ControlState::Off { return; }
+                view.control_on = !view.control_on;
+                if !view.control_on {
+                    view.release_all_computer();
+                }
+                cx.notify();
+            })));
         } else if self.allowed {
             for (id, label, key) in [("back", "pill.phoneScreen.back", PcKey::Escape), ("home", "pill.phoneScreen.home", PcKey::Home), ("recents", "pill.phoneScreen.recents", PcKey::Recents)] {
                 bar = bar.child(bar_button((id, 0), t(label), false, cx.listener(move |view, _, _, _| { view.flush_text(); view.send(InputEvent::Key { key }); })));
@@ -758,8 +995,14 @@ impl Render for PhoneScreen {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::release))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up(gpui::MouseButton::Right, cx.listener(|view, event, window, cx| view.release_button(event, KvmButton::Right, window, cx)))
+            .on_mouse_up_out(gpui::MouseButton::Right, cx.listener(|view, event, window, cx| view.release_button(event, KvmButton::Right, window, cx)))
+            .on_mouse_up(gpui::MouseButton::Middle, cx.listener(|view, event, window, cx| view.release_button(event, KvmButton::Middle, window, cx)))
+            .on_mouse_up_out(gpui::MouseButton::Middle, cx.listener(|view, event, window, cx| view.release_button(event, KvmButton::Middle, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -771,9 +1014,19 @@ impl Render for PhoneScreen {
                     .flex_1()
                     .min_h(px(0.))
                     .relative()
+                    // Con el control encendido, la mira de control; en pausa
+                    // (o sin controlar), el cursor normal del sistema.
+                    .cursor(if self.computer_sending() { gpui::CursorStyle::Crosshair } else { gpui::CursorStyle::Arrow })
                     .children(shown)
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                         window.focus(&view.focus, cx);
+                        if matches!(view.origin, Origin::Computer { .. }) {
+                            if let Some((x, y)) = view.position(event.position) {
+                                view.computer_button_down(KvmButton::Left, x, y);
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if let Some((x, y)) = view.position(event.position) {
                             view.pointer = Some((x, y)); view.pressed = true;
                             view.send(InputEvent::PointerTo { x, y });
@@ -782,19 +1035,41 @@ impl Render for PhoneScreen {
                         }
                     }))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(|view, event: &gpui::MouseDownEvent, _, _| {
-                        if view.position(event.position).is_some() { view.send(InputEvent::Key { key: PcKey::Escape }); }
+                        if matches!(view.origin, Origin::Computer { .. }) {
+                            if let Some((x, y)) = view.position(event.position) { view.computer_button_down(KvmButton::Right, x, y); }
+                        } else if view.position(event.position).is_some() { view.send(InputEvent::Key { key: PcKey::Escape }); }
                     }))
                     .on_mouse_down(gpui::MouseButton::Middle, cx.listener(|view, event: &gpui::MouseDownEvent, _, _| {
-                        if view.position(event.position).is_some() { view.send(InputEvent::Key { key: PcKey::Home }); }
+                        if matches!(view.origin, Origin::Computer { .. }) {
+                            if let Some((x, y)) = view.position(event.position) { view.computer_button_down(KvmButton::Middle, x, y); }
+                        } else if view.position(event.position).is_some() { view.send(InputEvent::Key { key: PcKey::Home }); }
                     }))
                     .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
-                        if view.pressed {
+                        // Hacia un computador el puntero se mueve solo, sin
+                        // botón apretado (con ritmo, ver `queue_pointer`).
+                        if matches!(view.origin, Origin::Computer { .. }) {
+                            if let Some((x, y)) = view.position(event.position) {
+                                view.pointer = Some((x, y));
+                                view.queue_pointer(x, y);
+                            }
+                        } else if view.pressed {
                             if let Some(point) = view.position(event.position) {
                                 view.pointer = Some(point); view.pending_move = true; cx.notify();
                             }
                         }
                     }))
                     .on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, _| {
+                        // Hacia un computador: puntero puesto y rueda al tiro,
+                        // con el mismo signo que la del celular.
+                        if matches!(view.origin, Origin::Computer { .. }) {
+                            if let Some((x, y)) = view.position(event.position) {
+                                view.pointer = Some((x, y));
+                                view.queue_pointer(x, y);
+                                let delta = event.delta.pixel_delta(px(20.));
+                                view.send_computer(ScreenInput::Wheel { dx: -f32::from(delta.x), dy: -f32::from(delta.y) });
+                            }
+                            return;
+                        }
                         if let Some((x, y)) = view.position(event.position) {
                             view.send(InputEvent::PointerTo { x, y });
                             if view.scroll == (0., 0.) { view.scroll_at = Instant::now(); }
@@ -802,7 +1077,7 @@ impl Render for PhoneScreen {
                             view.scroll.0 -= f32::from(delta.x); view.scroll.1 -= f32::from(delta.y);
                         }
                     }))
-                    .when(self.pressed, |el| {
+                    .when(self.pressed || !self.held_buttons.is_empty(), |el| {
                         if let (Some((x, y)), Some(rect)) = (self.pointer, self.video_rect) {
                             el.child(div().absolute().left(rect.origin.x + rect.size.width * x - px(5.))
                                 .top(rect.origin.y - px(TOP_H) + rect.size.height * y - px(5.))
@@ -883,50 +1158,68 @@ fn pick_screen(monitors: &[atic_capture::MonitorInfo], index: Option<u32>) -> Op
         .map(|(i, m)| (i, m.clone()))
 }
 
-/// Mientras el celular mira una pantalla, sus toques caen sobre ella (`control::set_pointer_screen`);
-/// al soltarse vuelven a la principal. Solo se arma para el celular: otro computador no toca.
-struct PointerAim;
+/// Hacia dónde apuntan las entradas de quien mira mientras se comparte:
+/// los toques del celular caen sobre la pantalla compartida, y al computador
+/// se le dice qué pedazo de pantalla se le comparte (para que su entrada caiga ahí).
+#[derive(Clone)]
+enum Aim {
+    Phone,
+    Computer(String),
+}
+
+/// Mientras dura la vista, mantiene la puntería puesta: con el celular, sus
+/// toques caen sobre la pantalla compartida (`control::set_pointer_screen`);
+/// con otro computador, su área compartida (`computers::set_screen_area`).
+/// Al soltarse se limpia, como estaba.
+struct PointerAim(Aim);
 
 impl PointerAim {
-    fn on(monitor: &atic_capture::MonitorInfo) -> Self {
-        Self::aim(monitor);
-        Self
+    fn on(aim: &Aim, monitor: &atic_capture::MonitorInfo) -> Self {
+        Self::aim(aim, monitor);
+        Self(aim.clone())
     }
 
-    fn aim(monitor: &atic_capture::MonitorInfo) {
+    fn aim(aim: &Aim, monitor: &atic_capture::MonitorInfo) {
         let b = &monitor.bounds;
-        crate::platform::control::set_pointer_screen(Some((b.x, b.y, b.width, b.height)));
+        match aim {
+            Aim::Phone => crate::platform::control::set_pointer_screen(Some((b.x, b.y, b.width, b.height))),
+            Aim::Computer(id) => crate::computers::set_screen_area(id, Some((b.x, b.y, b.width, b.height))),
+        }
     }
 }
 
 impl Drop for PointerAim {
     fn drop(&mut self) {
-        crate::platform::control::set_pointer_screen(None);
+        match &self.0 {
+            Aim::Phone => crate::platform::control::set_pointer_screen(None),
+            Aim::Computer(id) => crate::computers::set_screen_area(id, None),
+        }
     }
 }
 
 /// Quien comparte la pantalla del PC con el celular
 /// (`Desktop::on_screen_request`): sus toques caen sobre la pantalla compartida.
 pub fn share(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::video::ScreenSource, String> {
-    share_screen(request, true)
+    share_screen(request, Aim::Phone)
 }
 
-/// Quien comparte la pantalla del PC con otro computador: solo mirar, sin
-/// toques de este lado (el otro no puede usar este mouse ni este teclado).
+/// Quien comparte la pantalla del PC con otro computador: `device_id` es el
+/// equipo que mira, y su entrada (si tiene permiso) cae sobre el monitor compartido.
 pub fn share_with_computer(request: atic_sync::video::ScreenRequest) -> Result<atic_sync::video::ScreenSource, String> {
-    share_screen(request, false)
+    let device_id = request.device_id.clone();
+    share_screen(request, Aim::Computer(device_id))
 }
 
 /// La pantalla que pide quien mira (la principal si no pide ninguna), y puede
 /// cambiar a otra mientras mira. Primero por el camino del sistema (captura y
 /// codificador de hardware, `atic_capture::stream`); si no se puede,
-/// capturada y codificada por software en su propio hilo. Con `aim`, los
-/// toques de quien mira caen sobre la pantalla compartida (el celular).
-fn share_screen(request: atic_sync::video::ScreenRequest, aim: bool) -> Result<atic_sync::video::ScreenSource, String> {
+/// capturada y codificada por software en su propio hilo. Con `aim`, la
+/// entrada de quien mira cae sobre la pantalla compartida.
+fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<atic_sync::video::ScreenSource, String> {
     let monitors = atic_capture::monitors::enumerate();
     let (index, monitor) = pick_screen(&monitors, request.monitor).ok_or("No se encontró la pantalla del PC.")?;
     let offered = (screen_list(&monitors), index as u32);
-    match share_live(&monitor, &request, offered.clone(), aim) {
+    match share_live(&monitor, &request, offered.clone(), aim.clone()) {
         Ok(source) => return Ok(source),
         Err(error) => tracing::info!(%error, "pantalla del PC por software"),
     }
@@ -941,7 +1234,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: bool) -> Result<a
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
-            let _aim = aim.then(|| PointerAim::on(&monitor));
+            let _aim = PointerAim::on(&aim, &monitor);
             let mut encoder = atic_capture::h264::ScreenEncoder::new(request.max_width, SHARE_BITRATE, SHARE_FPS);
             let started = std::time::Instant::now();
             let period = Duration::from_secs_f32(1. / SHARE_FPS);
@@ -955,9 +1248,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: bool) -> Result<a
                         Ok(VideoControl::SetMonitor { index }) => {
                             if let Some((_, next)) = pick_screen(&atic_capture::monitors::enumerate(), Some(index)) {
                                 tracing::info!(pantalla = index, "se cambió de pantalla del PC");
-                                if aim {
-                                    PointerAim::aim(&next);
-                                }
+                                PointerAim::aim(&aim, &next);
                                 monitor = next;
                                 source = FrameSource::new(&monitor);
                                 // Si cambian las medidas, el codificador manda el FORMAT solo.
@@ -1072,13 +1363,13 @@ impl FrameSource {
 }
 
 /// La pantalla del PC por el camino del sistema. Lo que pide quien mira lo atiende un
-/// hilo que guarda el stream: soltarlo (al parar) detiene la captura. Con `aim`, los
-/// toques de quien mira caen sobre la pantalla compartida.
+/// hilo que guarda el stream: soltarlo (al parar) detiene la captura. Con `aim`, la
+/// entrada de quien mira cae sobre la pantalla compartida.
 fn share_live(
     monitor: &atic_capture::MonitorInfo,
     request: &atic_sync::video::ScreenRequest,
     offered: (Vec<atic_sync::video::ScreenInfo>, u32),
-    aim: bool,
+    aim: Aim,
 ) -> Result<atic_sync::video::ScreenSource, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -1121,7 +1412,7 @@ fn share_live(
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
-            let _aim = aim.then(|| PointerAim::on(&aimed));
+            let _aim = PointerAim::on(&aim, &aimed);
             // Los cuadros salen solos (desde el sistema); aquí solo se atienden los pedidos.
             let _frames = frames_tx;
             // Un solo pedido por cada cuadro perdido.
@@ -1141,9 +1432,7 @@ fn share_live(
                         match start(&next) {
                             Ok(new) => {
                                 tracing::info!(pantalla = index, medidas = ?new.size(), "se cambió de pantalla del PC");
-                                if aim {
-                                    PointerAim::aim(&next);
-                                }
+                                PointerAim::aim(&aim, &next);
                                 stream = new;
                             }
                             Err(error) => tracing::warn!(%error, pantalla = index, "no se pudo cambiar de pantalla"),

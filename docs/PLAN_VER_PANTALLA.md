@@ -89,19 +89,39 @@ Claves `pill.screen.*` en `assets/i18n/pill.{es,en}.json`.
 
 ## Fase 2: controlar
 
-- Permiso aparte por equipo (`screen_control`: no / preguntar / siempre), que
-  nunca se hereda del de ver.
-- Entrada por la sesión de kvm que ya existe, no por el video: mensaje nuevo
-  `Msg::PointerAt { x, y }` (posición absoluta normalizada 0–1 sobre la
-  pantalla compartida), clic, rueda y teclas con los mensajes y códigos HID que
-  kvm ya usa; anunciado con una capacidad `screen_control` en el `Hello`
-  (`read_msg` ya salta lo desconocido).
-- Quien comparte inyecta solo mientras hay una vista aceptada con control y
-  sobre el monitor compartido (lo que hoy hace `PointerAim` para el celular).
-- La ventana del visor manda puntero y teclado como hoy lo hace con el celular
-  (`PhoneScreen`, `allowed`), con «Pedir control» y su espera.
-- Aviso más fuerte en quien comparte cuando lo controlan, y un atajo para
-  cortar.
+Hecho en la pill (el resto lo decide el crate `atic-kvm`):
+
+- Permiso aparte por equipo (`screen_control` en `kvm/share.json`, apagado por
+  defecto y nunca heredado del de ver), con su switch «Puede controlar mi
+  pantalla» en Ajustes → Computadores. Pasar el acceso a ver a «No» lo apaga
+  también. Al arrancar, el servicio recibe el permiso guardado de cada equipo.
+- Entrada por la sesión de kvm, no por el video: la pill manda
+  `ScreenInput` (puntero normalizado 0–1, botones, rueda y teclas HID) y el
+  crate decide solo cuándo hay control (vista activa, permiso, capacidad y
+  área) y la pausa: mientras el dueño usa su equipo físico, el estado es
+  `Paused`, se descarta la entrada del visitante y a los 1,5 s vuelve a `On`.
+- Quien comparte le dice al crate qué monitor comparte con cada equipo
+  (`set_screen_area`, en el espacio del cursor del sistema) al empezar y en
+  cada cambio de pantalla, y `None` al terminar: es el mismo guardián de
+  `PointerAim` del celular, ahora `Aim::{Phone, Computer}` en los dos caminos
+  (software y hardware).
+- La ventana del visor lleva el botón «Controlar» (apagado si el otro no lo
+  permite; en pausa muestra «<equipo> está usando su equipo» y el cursor
+  vuelve a ser el normal). Al apagarlo, al perder el foco o al cerrarla se
+  suelta todo lo apretado (botones, teclas y modificadores); los movimientos
+  van a ~60/s como mucho. Al volver de la pausa sigue solo.
+- Quien comparte se entera: el tab dice «<equipo> controla tu pantalla» en
+  rojo (antes que el aviso de que lo miran) y la franja de «te están mirando»
+  pasa a «controla tu pantalla» (o «en pausa mientras usas tu equipo»), con el
+  mismo «Dejar de compartir». El pedido de pantalla dice «ver y controlar» si
+  ese equipo tiene el permiso.
+
+Límites del teclado (`apps/atic/src/screen_keys.rs`): se manda la posición
+física de la tecla según la distribución US, así que con distribuciones
+distintas en cada equipo un signo puede salir otro; las letras con tilde y la
+«ñ» no tienen HID y se pierden; los atajos que captura el sistema del que
+mira (⌘Tab, ⌘Espacio, la tecla Windows, Ctrl+Alt+Supr) nunca llegan a la
+ventana. Solo van los modificadores izquierdos.
 
 ## Fase 3: extras
 

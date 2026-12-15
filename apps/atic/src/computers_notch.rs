@@ -124,7 +124,7 @@ impl ComputersNotch {
     pub fn height(&self) -> f32 {
         let s = &self.status;
         let mut h = HEADER_H;
-        if !s.watched_by.is_empty() {
+        if !s.watched_by.is_empty() || s.controlled_by.is_some() {
             h += WATCHING_H;
         }
         h += s.screen_asks.len() as f32 * SCREEN_ASK_H;
@@ -193,8 +193,12 @@ impl ComputersNotch {
 
     /// La franja de que otro equipo está viendo esta pantalla, arriba de todo,
     /// con el botón para dejar de compartir.
-    fn screen_watching(&self, names: &[String], c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = watching_text(names);
+    fn screen_watching(&self, names: &[String], controlled_by: Option<&(String, bool)>, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = match controlled_by {
+            Some((name, true)) => tf("pill.screen.watchingControlPaused", &[("name", name)]),
+            Some((name, false)) => tf("pill.screen.watchingControl", &[("name", name)]),
+            None => watching_text(names),
+        };
         // El contenedor de error y su texto, el par de M3 que se lee en claro y
         // en oscuro; sin M3, el peligro sobre el fondo apagado de la tinta.
         let (bg, fg) = match crate::pill_look::content_scheme() {
@@ -238,8 +242,9 @@ impl ComputersNotch {
             ))
     }
 
-    /// Un pedido de pantalla: quién, el aviso de que es solo mirar y las tres
-    /// respuestas. «Aceptar» va llena, como la acción principal.
+    /// Un pedido de pantalla: quién, el aviso de que es mirar (o ver y
+    /// controlar si tiene el permiso) y las tres respuestas. «Aceptar» va
+    /// llena, como la acción principal.
     fn screen_ask(&self, ask: &ScreenAsk, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
         let ask_id = ask.ask;
         div()
@@ -255,8 +260,12 @@ impl ComputersNotch {
             .gap(px(6.))
             .rounded(px(14.))
             .bg(c.text.opacity(0.08))
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tf("pill.screen.askTitle", &[("name", &ask.name)])))
-            .child(div().text_size(px(11.)).text_color(c.muted).child(t("pill.screen.askHint")))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(if ask.control {
+                tf("pill.screen.askTitleControl", &[("name", &ask.name)])
+            } else {
+                tf("pill.screen.askTitle", &[("name", &ask.name)])
+            }))
+            .child(div().text_size(px(11.)).text_color(c.muted).child(if ask.control { t("pill.screen.askHintControl") } else { t("pill.screen.askHint") }))
             .child(
                 div()
                     .flex()
@@ -896,8 +905,8 @@ impl Render for ComputersNotch {
         .into_any_element();
         let mut body = div().flex().flex_col().pb(px(6.)).child(header(t("pill.kvm.pairedList"), Some(settings), c));
 
-        if !status.watched_by.is_empty() {
-            body = body.child(self.screen_watching(&status.watched_by, c, cx));
+        if !status.watched_by.is_empty() || status.controlled_by.is_some() {
+            body = body.child(self.screen_watching(&status.watched_by, status.controlled_by.as_ref(), c, cx));
         }
         for ask in &status.screen_asks {
             body = body.child(self.screen_ask(ask, c, cx));
