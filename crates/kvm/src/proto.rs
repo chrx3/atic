@@ -139,6 +139,27 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<Blocked>,
     },
+    /// Quien mira y controla: el puntero en fracción 0..1 del monitor compartido (x a la derecha, y hacia abajo).
+    PointerAt { x: f64, y: f64 },
+    /// Quien comparte le dice a quien mira si puede controlar ahora.
+    Control { state: ControlState },
+}
+
+/// Si quien mira una pantalla ajena puede controlarla ahora.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlState {
+    /// No puede: no hay vista, no se le dio permiso, no hay monitor compartido
+    /// o el otro equipo no entiende el control.
+    Off,
+    /// Puede: está mirando, tiene permiso y hay monitor compartido.
+    On,
+    /// Puede en general, pero en pausa porque alguien está usando el equipo
+    /// que comparte hace menos de 1,5 s: vuelve solo a `On`.
+    Paused,
+    /// De una versión más nueva: no se entiende; se trata como `Off`.
+    #[serde(other)]
+    Other,
 }
 
 /// Por qué el equipo controlado devuelve el cursor ([`Msg::Yield`]).
@@ -181,9 +202,11 @@ pub const CAP_BLOCKED: &str = "blocked";
 pub const CAP_YIELD: &str = "yield";
 /// Sirve su pantalla por `atic/video/2` a los equipos vinculados.
 pub const CAP_SCREEN: &str = "screen";
+/// Quien mira la pantalla de otro puede controlarla ([`Msg::PointerAt`] y [`Msg::Control`]).
+pub const CAP_SCREEN_CONTROL: &str = "screen_control";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -310,6 +333,10 @@ mod tests {
             Msg::Pong,
             Msg::Held,
             Msg::Yield { reason: YieldReason::LocalUse },
+            Msg::PointerAt { x: 0.25, y: 0.75 },
+            Msg::Control { state: ControlState::On },
+            Msg::Control { state: ControlState::Paused },
+            Msg::Control { state: ControlState::Off },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -461,6 +488,42 @@ mod tests {
         assert_eq!(m, Msg::Yield { reason: YieldReason::Other });
         let m: Msg = serde_json::from_str(r#"{"t":"yield","reason":"local_use"}"#).unwrap();
         assert_eq!(m, Msg::Yield { reason: YieldReason::LocalUse });
+    }
+
+    /// El control de pantalla ajena va y vuelve por serde, con el nombre que
+    /// espera la versión anterior (que no lo conoce y lo salta como mensaje
+    /// desconocido).
+    #[test]
+    fn el_control_de_pantalla_va_y_vuelve_por_serde() {
+        assert!(caps().iter().any(|c| c == CAP_SCREEN_CONTROL));
+        let pointer = Msg::PointerAt { x: 0.25, y: 0.75 };
+        assert_eq!(serde_json::to_string(&pointer).unwrap(), r#"{"t":"pointer_at","x":0.25,"y":0.75}"#);
+        let m: Msg = serde_json::from_str(r#"{"t":"pointer_at","x":0.25,"y":0.75}"#).unwrap();
+        assert_eq!(m, pointer);
+        for state in [ControlState::Off, ControlState::On, ControlState::Paused] {
+            let msg = Msg::Control { state };
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), msg);
+        }
+        assert_eq!(serde_json::to_string(&Msg::Control { state: ControlState::On }).unwrap(), r#"{"t":"control","state":"on"}"#);
+    }
+
+    #[test]
+    fn un_estado_de_control_desconocido_es_other() {
+        let m: Msg = serde_json::from_str(r#"{"t":"control","state":"del_futuro"}"#).unwrap();
+        assert_eq!(m, Msg::Control { state: ControlState::Other });
+        let m: Msg = serde_json::from_str(r#"{"t":"control","state":"paused"}"#).unwrap();
+        assert_eq!(m, Msg::Control { state: ControlState::Paused });
+    }
+
+    /// Un saludo viejo, sin la capacidad de controlar pantallas, se sigue
+    /// leyendo con `caps` vacío (y por lo tanto sin `screen_control`).
+    #[test]
+    fn el_saludo_viejo_sin_control_de_pantalla_se_lee_igual() {
+        let old: Msg = serde_json::from_str(r#"{"t":"hello","name":"PC","os":"windows","screens":[]}"#).unwrap();
+        let Msg::Hello { caps, .. } = old else { unreachable!() };
+        assert!(caps.is_empty());
+        assert!(!caps.iter().any(|c| c == CAP_SCREEN_CONTROL));
     }
 
     #[test]
