@@ -72,6 +72,36 @@ pub trait VideoListener: Send + Sync {
     fn on_stop(&self, reason: Option<String>);
 }
 
+/// Lo que pide el PC mientras el celular le manda la cámara.
+#[uniffi::export(with_foreign)]
+pub trait CameraListener: Send + Sync {
+    /// Mandar un keyframe ya (`MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME`).
+    fn on_request_keyframe(&self);
+    /// Bitrate nuevo (`MediaCodec.PARAMETER_KEY_VIDEO_BITRATE`).
+    fn on_set_bitrate(&self, bps: u32);
+    /// Pasar al lente frontal (`true`) o al trasero.
+    fn on_set_lens(&self, front: bool);
+    /// Prender (`true`) o apagar la linterna.
+    fn on_set_torch(&self, on: bool);
+    /// Zoom pedido (1.0 = sin zoom): recortarlo al rango de la cámara y contarlo
+    /// de vuelta con `send_camera_state`.
+    fn on_set_zoom(&self, ratio: f32);
+    /// Alto en píxeles y cuadros por segundo pedidos: elegir la resolución
+    /// ofrecida más parecida y contarla de vuelta con `send_camera_state`.
+    fn on_set_size(&self, height: u32, fps: u32);
+    /// Terminó: el PC paró, rechazó o se cortó. `reason` si fue un error o un rechazo.
+    fn on_stop(&self, reason: Option<String>);
+}
+
+/// Lo que pide el PC mientras el celular le manda el audio del micrófono.
+#[uniffi::export(with_foreign)]
+pub trait AudioListener: Send + Sync {
+    /// Parar de mandar audio y cerrar (el PC apagó la opción o cerró).
+    fn on_stop(&self);
+    /// Silenciar (`true`) o reactivar el micrófono.
+    fn on_mute(&self, on: bool);
+}
+
 /// Una de las pantallas del PC.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ScreenMonitor {
@@ -134,6 +164,26 @@ impl AticVideo {
     /// si se descartó (va atrasado: esperar el keyframe que se pidió) o terminó.
     pub fn send(&self, flags: u8, pts_us: u64, data: Vec<u8>) -> bool {
         self.sender.send(flags, pts_us, data)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+}
+
+/// El audio del micrófono que se está mandando al PC. Soltarlo lo corta.
+#[derive(uniffi::Object)]
+pub struct AticAudio {
+    sender: atic_sync::audio::AudioSender,
+}
+
+#[uniffi::export]
+impl AticAudio {
+    /// Un paquete Opus (20 ms a 48 kHz mono). `pts_us` usa el mismo reloj
+    /// monotónico que los cuadros de la cámara, para sincronizarlos. `false` si
+    /// pasa el tope o terminó. Si va atrasado, descarta el más viejo: nunca acumula.
+    pub fn send(&self, pts_us: u64, data: Vec<u8>) -> bool {
+        self.sender.send(pts_us, data)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -229,6 +279,10 @@ pub trait PhoneListener: Send + Sync {
     /// Ese PC pide ver la pantalla del celular. Con `open` (la clave de un aviso que se le
     /// mandó), abrir además la app de ese aviso cuando el usuario acepte compartir.
     fn on_share_screen(&self, desktop_id: String, open: Option<String>);
+    /// Ese PC pide la cámara y/o el micrófono. `open` en `false`: parar lo que
+    /// esté sonando. Solo llega lo prendido con `set_camera_enabled`/`set_mic_enabled`;
+    /// el usuario acepta en cada sesión antes de prender nada.
+    fn on_share_camera(&self, desktop_id: String, open: bool, camera: bool, mic: bool);
     /// Ese PC pide controlar el celular: preguntarle al usuario si lo deja.
     fn on_control_requested(&self, desktop_id: String);
     /// Lo nuevo que escribió el agente que se mira, por partes (lo del usuario,
@@ -298,6 +352,20 @@ pub fn feature_touch() -> String {
 #[uniffi::export]
 pub fn feature_screen_cursor() -> String {
     atic_sync::feature::SCREEN_CURSOR.to_string()
+}
+
+/// La función con que este celular ofrece su cámara (solo prendida con
+/// `set_camera_enabled`; un PC que no la anuncia no la puede pedir).
+#[uniffi::export]
+pub fn feature_camera() -> String {
+    atic_sync::feature::CAMERA.to_string()
+}
+
+/// La función con que este celular ofrece su micrófono (solo prendido con
+/// `set_mic_enabled`).
+#[uniffi::export]
+pub fn feature_mic() -> String {
+    atic_sync::feature::MIC.to_string()
 }
 
 /// El id de un PC guardado (lo que llegó en `on_paired`).
@@ -440,6 +508,24 @@ impl AticPhone {
     /// les anuncia apagado y lo que manden se descarta. `None`: para ninguno.
     pub fn set_screen_control_for(&self, desktop_id: Option<String>) {
         self.phone.set_screen_control_for(desktop_id.as_deref());
+    }
+
+    /// Ofrecer la cámara a los PCs que la piden. Apagada por defecto: no se anuncia
+    /// y ningún pedido llega. Se reanuncia en vivo a los PCs conectados.
+    pub fn set_camera_enabled(&self, enabled: bool) {
+        self.phone.set_camera_enabled(enabled);
+    }
+
+    /// Ofrecer el micrófono a los PCs que lo piden. Apagado por defecto, como la cámara.
+    pub fn set_mic_enabled(&self, enabled: bool) {
+        self.phone.set_mic_enabled(enabled);
+    }
+
+    /// Cómo van la cámara y el micrófono, para ese PC: estado, lentes, linterna,
+    /// zoom, resoluciones y silencio. `false` si ese PC no anunció "camera" ni
+    /// "mic" (un PC viejo no conoce el mensaje) o el estado no vale.
+    pub fn send_camera_state(&self, desktop_id: String, state: atic_sync::CameraStateInfo) -> bool {
+        self.phone.send_camera_state(&desktop_id, state)
     }
 
     /// La respuesta a `on_file_offered`: aceptar el archivo (empieza a llegar) o no (no
@@ -603,11 +689,62 @@ impl AticPhone {
             move |c| match c {
                 VideoControl::RequestKeyframe => control.on_request_keyframe(),
                 VideoControl::SetBitrate { bps } => control.on_set_bitrate(bps),
+                VideoControl::SetMonitor { .. }
+                | VideoControl::SetLens { .. }
+                | VideoControl::SetTorch { .. }
+                | VideoControl::SetZoom { .. }
+                | VideoControl::SetSize { .. }
+                | VideoControl::Stop => {}
+            },
+            move |reason| listener.on_stop(reason),
+        )?;
+        Some(Arc::new(AticVideo { sender }))
+    }
+
+    /// Empieza a mandar la cámara a ese PC (lo que entrega MediaCodec en H.264, por
+    /// [`AticVideo::send`]). `None` si ese PC no está conectado o no anunció
+    /// "camera" (la opción apagada en el PC). Los controles de cámara (lente,
+    /// linterna, zoom, tamaño) y el final llegan a `listener`. Para parar, soltar
+    /// el `AticVideo`.
+    pub fn start_camera(&self, desktop_id: String, width: u32, height: u32, rotation: u32, listener: Arc<dyn CameraListener>) -> Option<Arc<AticVideo>> {
+        use atic_sync::video::{VideoControl, VideoDirection, VideoHello, VideoSource};
+        let _guard = self.runtime.enter();
+        let hello = VideoHello { source: VideoSource::Camera, direction: VideoDirection::Send, codec: "h264".into(), width, height, rotation, monitor: None };
+        let control = listener.clone();
+        let sender = self.phone.start_video(
+            &desktop_id,
+            hello,
+            SCREEN_BITRATE,
+            move |c| match c {
+                VideoControl::RequestKeyframe => control.on_request_keyframe(),
+                VideoControl::SetBitrate { bps } => control.on_set_bitrate(bps),
+                VideoControl::SetLens { front } => control.on_set_lens(front),
+                VideoControl::SetTorch { on } => control.on_set_torch(on),
+                VideoControl::SetZoom { ratio } => control.on_set_zoom(ratio),
+                VideoControl::SetSize { height, fps } => control.on_set_size(height, fps),
                 VideoControl::SetMonitor { .. } | VideoControl::Stop => {}
             },
             move |reason| listener.on_stop(reason),
         )?;
         Some(Arc::new(AticVideo { sender }))
+    }
+
+    /// Empieza a mandar el micrófono a ese PC (paquetes Opus por [`AticAudio::send`]).
+    /// `None` si ese PC no está conectado o no anunció "mic". Lo que pide el PC
+    /// (parar, silenciar) llega a `listener`. Para parar, soltar el `AticAudio`.
+    pub fn start_audio(&self, desktop_id: String, listener: Arc<dyn AudioListener>) -> Option<Arc<AticAudio>> {
+        use atic_sync::audio::AudioControl;
+        let _guard = self.runtime.enter();
+        let ctl = listener.clone();
+        let sender = self.phone.start_audio(
+            &desktop_id,
+            move |c| match c {
+                AudioControl::Stop => ctl.on_stop(),
+                AudioControl::Mute { on } => ctl.on_mute(on),
+            },
+            move |_reason| listener.on_stop(),
+        )?;
+        Some(Arc::new(AticAudio { sender }))
     }
 
     /// Mira la pantalla de ese PC (`monitor`: cuál de las suyas; `None`, la principal), a
@@ -782,6 +919,7 @@ impl AticPhone {
                     PhoneEvent::TakePhoto => listener.on_take_photo(d),
                     PhoneEvent::ControlRequested => listener.on_control_requested(d),
                     PhoneEvent::ShareScreen { open } => listener.on_share_screen(d, open),
+                    PhoneEvent::ShareCamera { open, camera, mic } => listener.on_share_camera(d, open, camera, mic),
                     PhoneEvent::AccessAnswer { features, granted } => listener.on_access_answer(d, features, granted),
                     PhoneEvent::ScreenInput(event) => listener.on_screen_input(d, event),
                     PhoneEvent::ScreenCursor { x, y, visible } => listener.on_screen_cursor(d, x, y, visible),
