@@ -15,7 +15,7 @@
 //!
 //! Lo que pasa se avisa por [`Event`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -262,6 +262,9 @@ struct Shared {
     /// Si el gancho quedó vigilando el uso local por el último aviso que se
     /// le dio (para no prenderlo y apagarlo en cada recalculo).
     watch_local_on: AtomicBool,
+    /// Equipos en pausa con la reanudación ya agendada: el uso local llega
+    /// muchas veces por segundo y basta una espera por equipo.
+    control_resume: Mutex<HashSet<EndpointId>>,
 }
 
 /// La sesión por la que se le mandan cosas a un equipo.
@@ -341,6 +344,7 @@ impl Service {
             control_received: Mutex::new(HashMap::new()),
             screen_control_watch: watch::channel(0).0,
             watch_local_on: AtomicBool::new(false),
+            control_resume: Mutex::new(HashSet::new()),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -945,11 +949,15 @@ fn refresh_control(shared: &Arc<Shared>, peer: EndpointId) {
             // A los 1,5 s del último uso local se recalca: si todo sigue,
             // vuelve a `On` solo. Fuera de un runtime no se puede armar.
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shared = shared.clone();
-                handle.spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    refresh_control(&shared, peer);
-                });
+                if lock(&shared.control_resume).insert(peer) {
+                    let shared = shared.clone();
+                    handle.spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        // Si siguió el uso local, el recalculo agenda otra espera.
+                        lock(&shared.control_resume).remove(&peer);
+                        refresh_control(&shared, peer);
+                    });
+                }
             }
         }
     }
