@@ -6,8 +6,8 @@
 //! El canal (`phone.rs`) deja cada video que llega en `INCOMING`; la pill lo
 //! abre en su próximo cuadro (`take_incoming`, con la ventana a mano). La
 //! ventana decodifica en su propio hilo con el mismo decodificador de la
-//! pantalla del celular (`phone_screen::decode_loop`, por software: así el
-//! espejo local se puede aplicar al cuadro) y pinta solo el último cuadro.
+//! pantalla del celular (`phone_screen::decode_loop`, por software: así el giro y el
+//! espejo se aplican al cuadro, ver [`Pose`]) y pinta solo el último cuadro.
 //!
 //! Si llega micrófono sin cámara, no se abre ventana: el estado queda en el
 //! tab de la pill (`tab_status`, vía `computers::tab_status`) y se detiene
@@ -18,12 +18,13 @@
 //! y un `CameraStateInfo` de ejemplo, como si llegara del celular.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use atic_capture::h264::Frame;
 use atic_sync::audio::{AudioControl, AudioLink};
-use atic_sync::video::{flags, VideoControl, VideoFrame, VideoHello, VideoLink};
+use atic_sync::video::{flags, VideoControl, VideoFormat, VideoFrame, VideoHello, VideoLink};
 use atic_sync::{CameraResolution, CameraStateInfo, CameraStatus, Lens};
 use futures::StreamExt;
 use gpui::{div, img, prelude::*, px, size, App, Context, ObjectFit, RenderImage, SharedString, Window, WindowHandle};
@@ -454,27 +455,62 @@ impl ZoomGate {
     }
 }
 
-/// Espeja un cuadro RGBA en horizontal (para el espejo local).
-fn flip_rgba(buffer: &mut image::RgbaImage, width: u32) {
-    let w = width as usize;
-    if w == 0 {
-        return;
+/// Cómo hay que poner cada cuadro para verlo derecho. El celular manda la imagen como sale
+/// del sensor y dice cuánto girarla (`VideoHello::rotation` y los cuadros `FORMAT`, al girar
+/// el celular); el espejo es de quien mira. Lo aplica el hilo que decodifica.
+pub(crate) struct Pose {
+    /// Grados en el sentido del reloj: 0, 90, 180 o 270.
+    rotation: AtomicU32,
+    mirror: AtomicBool,
+}
+
+impl Pose {
+    fn new(rotation: u32) -> Self {
+        Self { rotation: AtomicU32::new(rotation), mirror: AtomicBool::new(false) }
     }
-    for row in buffer.chunks_exact_mut(w * 4) {
-        for i in 0..w / 2 {
-            let a = i * 4;
-            let b = (w - 1 - i) * 4;
-            let mut tmp = [0u8; 4];
-            tmp.copy_from_slice(&row[a..a + 4]);
-            row.copy_within(b..b + 4, a);
-            row[b..b + 4].copy_from_slice(&tmp);
+
+    /// Un cuadro `FORMAT`: el JSON del tamaño y el giro nuevos.
+    pub(crate) fn note_format(&self, data: &[u8]) {
+        if let Ok(format) = serde_json::from_slice::<VideoFormat>(data) {
+            self.rotation.store(format.rotation, Ordering::Relaxed);
         }
     }
+
+    pub(crate) fn apply(&self, frame: Frame) -> Frame {
+        enderezar(frame, self.rotation.load(Ordering::Relaxed), self.mirror.load(Ordering::Relaxed))
+    }
+}
+
+/// Gira `rotation` grados en el sentido del reloj y, ya derecho, espeja en horizontal. Un
+/// giro que no es de 90 en 90 se ignora.
+fn enderezar(frame: Frame, rotation: u32, mirror: bool) -> Frame {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let quarter = if rotation % 90 == 0 { (rotation / 90) % 4 } else { 0 };
+    if (quarter == 0 && !mirror) || w == 0 || h == 0 || frame.bgra.len() != w * h * 4 {
+        return frame;
+    }
+    let (out_w, out_h) = if quarter % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; frame.bgra.len()];
+    for (y, row) in out.chunks_exact_mut(out_w * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let x = if mirror { out_w - 1 - x } else { x };
+            let (sx, sy) = match quarter {
+                0 => (x, y),
+                1 => (y, out_w - 1 - x),
+                2 => (out_w - 1 - x, out_h - 1 - y),
+                _ => (out_h - 1 - y, x),
+            };
+            let at = (sy * w + sx) * 4;
+            pixel.copy_from_slice(&frame.bgra[at..at + 4]);
+        }
+    }
+    Frame { width: out_w as u32, height: out_h as u32, bgra: out }
 }
 
 /// La ventana de la cámara del celular.
 pub struct PhoneCamera {
     session: u64,
+    pose: Arc<Pose>,
     device_id: String,
     name: String,
     control: tokio::sync::mpsc::UnboundedSender<VideoControl>,
@@ -503,7 +539,8 @@ pub struct PhoneCamera {
 impl PhoneCamera {
     fn new(session: u64, link: VideoLink, cx: &mut Context<Self>) -> Self {
         let VideoLink { device_id, hello, frames, control } = link;
-        let _ = hello;
+        let pose = Arc::new(Pose::new(hello.rotation));
+        let thread_pose = pose.clone();
         let name = with_live(&device_id, None, |e| e.name.clone());
         let initial_state = (device_id == "prueba").then(|| {
             let state = example_state();
@@ -516,8 +553,7 @@ impl PhoneCamera {
         let thread_control = control.clone();
         std::thread::Builder::new()
             .name("atic-camara-celular".into())
-            // Por software: el espejo se aplica al cuadro al mostrarlo.
-            .spawn(move || crate::phone_screen::decode_loop(frames, thread_latest, thread_control, wake, false))
+            .spawn(move || crate::phone_screen::decode_loop(frames, thread_latest, thread_control, wake, Some(thread_pose)))
             .ok();
         let wake_device = device_id.clone();
         cx.spawn(async move |this, cx| {
@@ -586,6 +622,7 @@ impl PhoneCamera {
         .detach();
         Self {
             session,
+            pose,
             device_id,
             name,
             control,
@@ -635,6 +672,8 @@ impl PhoneCamera {
 
     fn show(&mut self, frame: Decoded) {
         self.saw_live = true;
+        // La frontal nace espejada y su lente se sabe con el estado: vale desde el próximo cuadro.
+        self.pose.mirror.store(self.espejo(), Ordering::Relaxed);
         let shape = match &frame {
             Decoded::Image(frame) => (frame.width, frame.height),
             #[cfg(target_os = "macos")]
@@ -646,10 +685,7 @@ impl PhoneCamera {
         self.shape = Some(shape);
         let shown = match frame {
             Decoded::Image(frame) => {
-                let Some(mut buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else { return };
-                if self.espejo() {
-                    flip_rgba(&mut buffer, frame.width);
-                }
+                let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else { return };
                 Shown::Image(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
             }
             #[cfg(target_os = "macos")]
@@ -988,12 +1024,38 @@ mod tests {
         assert_eq!(gate.offer(3.0, t0 + Duration::from_millis(250)), Some(3.0));
     }
 
+    /// Un cuadro de un byte por píxel (repetido en sus cuatro canales), para ver el orden.
+    fn cuadro(width: u32, height: u32, pixels: &[u8]) -> Frame {
+        Frame { width, height, bgra: pixels.iter().flat_map(|p| [*p; 4]).collect() }
+    }
+
+    fn visto(frame: &Frame) -> (u32, u32, Vec<u8>) {
+        (frame.width, frame.height, frame.bgra.chunks_exact(4).map(|p| p[0]).collect())
+    }
+
     #[test]
-    fn el_espejo_da_vuelta_el_cuadro_en_horizontal() {
-        // 3 píxeles: [1,2,3] con un byte por canal para ver el orden.
-        let mut buffer = image::RgbaImage::from_raw(3, 1, vec![1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255]).unwrap();
-        flip_rgba(&mut buffer, 3);
-        let row: Vec<u8> = buffer.pixels().map(|p| p[0]).collect();
-        assert_eq!(row, vec![3, 2, 1]);
+    fn el_cuadro_se_endereza_en_el_sentido_del_reloj() {
+        // 1 2 3
+        // 4 5 6
+        let f = || cuadro(3, 2, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(visto(&enderezar(f(), 0, false)), (3, 2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(visto(&enderezar(f(), 90, false)), (2, 3, vec![4, 1, 5, 2, 6, 3]));
+        assert_eq!(visto(&enderezar(f(), 180, false)), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+        assert_eq!(visto(&enderezar(f(), 270, false)), (2, 3, vec![3, 6, 2, 5, 1, 4]));
+        // El espejo va sobre lo ya derecho.
+        assert_eq!(visto(&enderezar(f(), 0, true)), (3, 2, vec![3, 2, 1, 6, 5, 4]));
+        assert_eq!(visto(&enderezar(f(), 90, true)), (2, 3, vec![1, 4, 2, 5, 3, 6]));
+        // Un giro raro o un cuadro que no calza quedan como llegaron.
+        assert_eq!(visto(&enderezar(f(), 45, false)).2, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(enderezar(Frame { width: 9, height: 9, bgra: vec![0; 4] }, 90, true).bgra.len(), 4);
+    }
+
+    #[test]
+    fn el_giro_cambia_con_el_cuadro_de_formato() {
+        let pose = Pose::new(90);
+        pose.note_format(br#"{"width":1280,"height":720,"rotation":180}"#);
+        assert_eq!(visto(&pose.apply(cuadro(2, 1, &[1, 2]))).2, vec![2, 1]);
+        pose.note_format(b"no es json");
+        assert_eq!(pose.rotation.load(Ordering::Relaxed), 180);
     }
 }

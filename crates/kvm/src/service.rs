@@ -251,6 +251,8 @@ pub const SCREEN_ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cada cuánto se reintenta la conexión con el equipo con que se comparte.
 const RETRY: Duration = Duration::from_secs(3);
+/// Cuántas respuestas del receptor de un envío esperan su turno, como mucho.
+const XFER_REPLIES: usize = 16;
 /// Con el cursor en el otro, cada cuánto se le pregunta si sigue ahí, y
 /// cuánto sin oír nada antes de devolverle el mouse y el teclado a este.
 const PING_EVERY: Duration = Duration::from_secs(1);
@@ -2870,10 +2872,10 @@ enum SendAttempt {
 /// Cancelado en pausa, el otro no tiene cómo saberlo: guardaría lo parcial hasta que
 /// venza. Si el vínculo vuelve antes de eso, se abre el mismo envío y se corta con
 /// [`XFER_CANCELLED`], para que lo borre al tiro. Si no vuelve, lo borra su plazo.
-async fn tell_paused_cancel(shared: &Shared, job: &OutJob, failed_link: Option<u64>) {
+async fn tell_paused_cancel(shared: &Shared, job: &OutJob) {
     let deadline = Instant::now() + XFER_KEEP_INCOMING;
     while Instant::now() < deadline && shared.node.peer(&job.peer).is_some() {
-        let link = lock(&shared.links).get(&job.peer).filter(|l| l.xfer2 && failed_link != Some(l.id)).map(|l| l.conn.clone());
+        let link = lock(&shared.links).get(&job.peer).filter(|l| l.xfer2 && l.conn.close_reason().is_none()).map(|l| l.conn.clone());
         let Some(conn) = link else {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
@@ -3063,7 +3065,7 @@ async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
                     }
                     if job.cancel.is_cancelled() {
                         end_xfer(&shared, job.local, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
-                        tell_paused_cancel(&shared, &job, failed_link).await;
+                        tell_paused_cancel(&shared, &job).await;
                         return;
                     }
                     if pause.vencio(Instant::now(), XFER_RESUME_WAIT) {
@@ -3199,7 +3201,7 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
     let peer_fail = CancelSignal::new();
     let peer_fail_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (first_tx, first_rx) = oneshot::channel::<XferMsg>();
-    let (rest_tx, mut rest_rx) = mpsc::unbounded_channel::<XferMsg>();
+    let (rest_tx, mut rest_rx) = mpsc::channel::<XferMsg>(XFER_REPLIES);
     {
         let peer_cancel = peer_cancel.clone();
         let peer_fail = peer_fail.clone();
@@ -3219,7 +3221,7 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
                             if let Some(tx) = first.take() {
                                 let _ = tx.send(msg);
                             } else {
-                                let _ = rest_tx.send(msg);
+                                let _ = rest_tx.send(msg).await;
                             }
                         }
                         XferMsg::Failed { reason } => {
@@ -3228,11 +3230,16 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
                             if let Some(tx) = first.take() {
                                 let _ = tx.send(msg.clone());
                             } else {
-                                let _ = rest_tx.send(msg.clone());
+                                let _ = rest_tx.send(msg.clone()).await;
                             }
                         }
+                        // El avance solo dice que sigue vivo: si nadie alcanza a
+                        // leerlo, sobra (el otro no puede llenar la memoria).
+                        XferMsg::Progress { .. } => {
+                            let _ = rest_tx.try_send(msg);
+                        }
                         _ => {
-                            let _ = rest_tx.send(msg);
+                            let _ = rest_tx.send(msg).await;
                         }
                     },
                     _ => break,
@@ -3857,7 +3864,11 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
         }
     };
     let cancel = CancelSignal::new();
-    lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer });
+    let before = lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer });
+    // Cancelado justo mientras se retomaba: la señal quedó en la de antes.
+    if before.is_some_and(|h| h.cancel.is_cancelled()) {
+        cancel.cancel();
+    }
     let _ = shared.events.send(Event::FilesIncoming { xfer: local, id: peer, name: name.clone(), count, bytes: total, purpose: offer.purpose });
     // Primero el `Resume`: desde qué byte global seguimos (0 si es nuevo).
     let mut outcome = RecvOutcome::Done;
@@ -4072,8 +4083,16 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
             end_xfer(&shared, local, Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
         }
         RecvOutcome::Disconnected => {
-            files::quarantine(&roots).await;
-            if xfer2 && offer.id != 0 {
+            let current = key.is_some_and(|k| lock(&shared.incoming_active).get(&k).is_some_and(|s| Arc::ptr_eq(&s.flag, &interrupt.flag)));
+            if key.is_some() && !current {
+                // Otro intento ya siguió sin esperar a este: lo de aquí sobra, y
+                // guardarlo pisaría lo suyo.
+                remove_roots(&roots).await;
+                end_xfer(&shared, local, Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
+            } else if xfer2 && offer.id != 0 {
+                // Primero se guarda y recién después va la cuarentena: con miles de
+                // archivos tarda, y un reintento partiría de cero sin encontrarlo.
+                let saved = roots.clone();
                 // A recordar hasta `XFER_KEEP_INCOMING`: si el emisor reintenta
                 // este mismo envío, sigue desde `global` (ya con flush, arriba).
                 // Se avisa la pausa y el envío sigue cancelable por su id local;
@@ -4083,7 +4102,10 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                     PartialIncoming { entries: offer.entries, purpose: offer.purpose, base, renames, roots, have: global, local_xfer: local, expires: Instant::now() + XFER_KEEP_INCOMING },
                 );
                 let _ = shared.events.send(Event::FilesPaused { xfer: local, outgoing: false });
+                deregister_active(&shared, key.as_ref(), &interrupt);
+                files::quarantine(&saved).await;
             } else {
+                files::quarantine(&roots).await;
                 end_xfer(&shared, local, Event::FilesFailed { xfer: Some(local), reason: "el envío se cortó".into() });
             }
         }

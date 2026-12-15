@@ -377,7 +377,7 @@ impl PhoneScreen {
         let thread_control = control.clone();
         std::thread::Builder::new()
             .name("atic-pantalla-celular".into())
-            .spawn(move || decode_loop(frames, thread_latest, thread_control, wake, true))
+            .spawn(move || decode_loop(frames, thread_latest, thread_control, wake, None))
             .ok();
         cx.spawn(async move |this, cx| {
             while let Some(event) = woken.next().await {
@@ -794,15 +794,18 @@ const HARDWARE_FAILURES: u32 = 3;
 /// En macOS decodifica VideoToolbox; si falla varias veces seguidas, sigue OpenH264 por
 /// el resto de la sesión, con los SPS/PPS que ya llegaron (el celular los manda una
 /// sola vez, al empezar).
+///
+/// La cámara del celular va con su `camera`: decodifica OpenH264, para girar y espejar
+/// cada cuadro aquí, fuera del hilo de la ventana (a `gpui::surface` no se le puede pedir).
 pub(crate) fn decode_loop(
     mut frames: tokio::sync::mpsc::Receiver<VideoFrame>,
     latest: Latest,
     control: tokio::sync::mpsc::UnboundedSender<VideoControl>,
     wake: futures::channel::mpsc::UnboundedSender<Result<(), String>>,
-    hardware: bool,
+    camera: Option<Arc<crate::phone_camera::Pose>>,
 ) {
-    #[cfg(not(target_os = "macos"))]
-    let _ = hardware;
+    #[cfg(target_os = "macos")]
+    let hardware = camera.is_none();
     let publish = |decoded: Decoded| {
         *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded);
         wake.unbounded_send(Ok(())).is_ok()
@@ -829,6 +832,9 @@ pub(crate) fn decode_loop(
     let mut config: Vec<u8> = Vec::new();
     while let Some(frame) = frames.blocking_recv() {
         if frame.flags & flags::FORMAT != 0 {
+            if let Some(pose) = &camera {
+                pose.note_format(&frame.data);
+            }
             continue;
         }
         if frame.flags & flags::CONFIG != 0 {
@@ -868,6 +874,10 @@ pub(crate) fn decode_loop(
         let Some(decoder) = decoder.as_mut() else { continue };
         match decoder.decode(&frame.data) {
             Ok(Some(decoded)) => {
+                let decoded = match &camera {
+                    Some(pose) => pose.apply(decoded),
+                    None => decoded,
+                };
                 if !publish(Decoded::Image(decoded)) {
                     break;
                 }

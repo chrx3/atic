@@ -84,12 +84,9 @@ impl EdgeDropView {
     }
 
     /// Llegó otra señal de que sigue armado: plazo nuevo, sin cierre.
-    fn arm(&mut self, now: Instant) -> bool {
+    fn arm(&mut self, now: Instant) {
         self.deadline = now + STALE;
-        if self.close_at.take().is_some() {
-            return true;
-        }
-        false
+        self.close_at = None;
     }
 
     /// Se desarmó (también pasa al soltar): se cierra tras la gracia.
@@ -136,6 +133,12 @@ fn shields(cx: &mut App) -> Vec<WindowHandle<EdgeDropView>> {
     cx.windows().into_iter().filter_map(|w| w.downcast::<EdgeDropView>()).collect()
 }
 
+/// El arrastre armado, si de verdad hay un botón abajo: sin él nadie arrastra
+/// nada, y un «se desarmó» perdido dejaría la franja tapando ese borde.
+fn arrastre() -> Option<computers::DragHint> {
+    computers::drag_hint_now().filter(|_| crate::win::left_button_down())
+}
+
 /// La última resolución completa (lado y pantalla) de `sync`.
 static LAST_FULL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -143,7 +146,7 @@ static LAST_FULL: Mutex<Option<Instant>> = Mutex::new(None);
 /// sondeo solo si hay arrastre (`computers::drag_hint_now`); entre
 /// resoluciones completas refresca el plazo sin leer todo el estado.
 pub fn sync(cx: &mut App) {
-    let Some(hint) = computers::drag_hint_now() else {
+    let Some(hint) = arrastre() else {
         return;
     };
     let now = Instant::now();
@@ -155,10 +158,7 @@ pub fn sync(cx: &mut App) {
             .unwrap_or_else(|e| e.into_inner())
             .is_none_or(|at| now.duration_since(at) >= FULL_SYNC_EVERY);
         if same_peer && !due {
-            let _ = handle.update(cx, |view, _, cx| {
-                view.arm(now);
-                cx.notify();
-            });
+            let _ = handle.update(cx, |view, _, _| view.arm(now));
             return;
         }
     }
@@ -170,7 +170,7 @@ pub fn sync(cx: &mut App) {
         }
         return;
     }
-    let Some((_peer, side, screen)) = desired(&status, &hint) else {
+    let Some((side, screen)) = desired(&status, &hint) else {
         return;
     };
     // Si la ventana abierta ya es la que toca, sigue abierta (y armada).
@@ -181,10 +181,7 @@ pub fn sync(cx: &mut App) {
             .unwrap_or(false);
         if matches && !keep {
             keep = true;
-            let _ = handle.update(cx, |view, _, cx| {
-                view.arm(now);
-                cx.notify();
-            });
+            let _ = handle.update(cx, |view, _, _| view.arm(now));
         } else {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -202,7 +199,7 @@ pub fn sync(cx: &mut App) {
 /// pill la llama junto a los demás cierres de ventanas de efecto.
 pub fn tick(cx: &mut App) {
     let now = Instant::now();
-    let armed = computers::drag_hint_now().is_some();
+    let armed = arrastre().is_some();
     let serving = computers::serving();
     for handle in shields(cx) {
         let _ = handle.update(cx, |view, window, _| {
@@ -226,7 +223,7 @@ pub fn tick(cx: &mut App) {
 /// equipo destino en el documento de equipos (con el guardado de respaldo,
 /// como ya viene en `PeerRow.side`) y la pantalla, la del puntero ahora. Sin
 /// lado elegido, el borde de esa pantalla más cercano al puntero.
-fn desired(status: &computers::Status, hint: &computers::DragHint) -> Option<(String, Side, Area)> {
+fn desired(status: &computers::Status, hint: &computers::DragHint) -> Option<(Side, Area)> {
     let screens = crate::cross_overlay::screens();
     let cursor = crate::platform::control::cursor_position().map(|(x, y)| (x as f32, y as f32));
     let screen = pantalla_en(&screens, cursor)?;
@@ -237,7 +234,7 @@ fn desired(status: &computers::Status, hint: &computers::DragHint) -> Option<(St
         .and_then(|peer| peer.side)
         .or_else(|| cursor.map(|at| lado_cercano(screen, at)))
         .unwrap_or(Side::Right);
-    Some((hint.id.clone(), side, screen))
+    Some((side, screen))
 }
 
 /// La pantalla del puntero (con 2 px de margen, que está en su borde); sin

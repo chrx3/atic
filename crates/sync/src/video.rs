@@ -744,6 +744,9 @@ pub(crate) struct DesktopVideo {
     /// el equipo): `device_id` → (token de la sesión, canal de control). Al
     /// mandar `Stop` por el canal, el bucle de [`serve_desktop`] termina.
     pub camera_cut: CameraCutMap,
+    /// Si la cámara sigue prendida y el equipo es de confianza: se mira de nuevo ya
+    /// anotada en `camera_cut`, por si se apagó mientras saludaba.
+    pub camera_on: Arc<dyn Fn() -> bool + Send + Sync>,
     /// El token de esta conexión si es cámara (manda el anterior si se reemplaza).
     pub camera_token: u64,
     pub share: std::result::Result<Arc<ScreenHandler>, String>,
@@ -755,8 +758,12 @@ pub(crate) struct DesktopVideo {
 /// Atiende una conexión `atic/video/1` en el PC.
 pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Result<()> {
     let device_id = conn.remote_id().to_string();
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let hello: VideoHello = read_frame_max(&mut recv, MAX_VIDEO_MESSAGE).await?.context("cerró sin saludar")?;
+    // Con plazo: quien se conecta y calla no puede quedarse con un cupo para siempre.
+    let (mut send, mut recv) = tokio::time::timeout(SCREEN_HELLO_WAIT, conn.accept_bi()).await.context("no saludó a tiempo")??;
+    let hello: VideoHello = tokio::time::timeout(SCREEN_HELLO_WAIT, read_frame_max(&mut recv, MAX_VIDEO_MESSAGE))
+        .await
+        .context("no saludó a tiempo")??
+        .context("cerró sin saludar")?;
     let refuse = |reason: String| VideoReply::refused(reason);
     if hello.codec != "h264" {
         write_frame(&mut send, &refuse(format!("Formato de video no soportado: {}", hello.codec))).await?;
@@ -785,6 +792,12 @@ pub(crate) async fn serve_desktop(conn: Connection, video: DesktopVideo) -> Resu
     let (frames_tx, frames) = mpsc::channel(QUEUE);
     let (control, mut control_rx) = mpsc::unbounded_channel();
     let _entry = es_camara.then(|| CameraEntry::enter(video.camera_cut, device_id.clone(), video.camera_token, &control));
+    if es_camara && !(video.camera_on)() {
+        write_frame(&mut send, &refuse("La cámara del celular está apagada en Ajustes de Atic.".into())).await?;
+        send.finish()?;
+        send.stopped().await.ok();
+        return Ok(());
+    }
     if let Err(reason) = handler(VideoLink { device_id: device_id.clone(), hello: hello.clone(), frames, control: control.clone() }) {
         write_frame(&mut send, &refuse(reason)).await?;
         send.finish()?;

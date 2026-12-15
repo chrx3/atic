@@ -408,6 +408,11 @@ impl Phone {
             }
         }
         self.apply_switches(switches);
+        // Recién anunciada, el PC todavía no sabe el tamaño de esta pantalla.
+        let display = *self.display.lock_or_recover();
+        if let (true, Some((width, height))) = (enabled, display) {
+            self.broadcast_if(feature::CURSOR_IN, ToDesktop::PhoneDisplay { width, height });
+        }
     }
 
     /// Si el cursor del PC puede entrar ahora.
@@ -1413,6 +1418,13 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::Features { features }) => {
                     if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN) {
                         write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.switches()) }).await?;
+                    }
+                    // El PC la acaba de prender: le falta el tamaño de esta pantalla.
+                    if ctx.switches().cursor_in && features.iter().any(|f| f == feature::CURSOR_IN) && !ctx.desktop_knows_cursor() {
+                        let display = *ctx.display.lock_or_recover();
+                        if let Some((width, height)) = display {
+                            write_frame(&mut send, &ToDesktop::PhoneDisplay { width, height }).await?;
+                        }
                     }
                     // Si este PC dejó de anunciar el cursor con el suyo adentro,
                     // el cursor sale: ya no hay lado que lo reciba.

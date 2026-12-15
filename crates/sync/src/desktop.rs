@@ -578,7 +578,10 @@ impl Desktop {
             .lock_or_recover()
             .get(&to)
             .is_some_and(|fs| fs.iter().any(|f| f == feature::CAMERA || f == feature::MIC));
-        knows && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: false, camera: false, mic: false })).is_ok()
+        // Si algo está llegando, el celular conoce el mensaje aunque recién haya
+        // apagado su interruptor y ya no lo anuncie.
+        let live = self.shared.cameras.lock_or_recover().contains_key(device_id) || self.shared.audios.lock_or_recover().contains_key(&to);
+        (knows || live) && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: false, camera: false, mic: false })).is_ok()
     }
 
     /// Le pide al celular que deje controlarlo ([`feature::CONTROL_REQUEST`]). Decide el
@@ -972,6 +975,10 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                     camera: allowed(feature::CAMERA, "La cámara del celular está apagada en Ajustes de Atic.")
                         .and_then(|()| camera.ok_or_else(not_ready)),
                     camera_cut: shared.cameras.clone(),
+                    camera_on: {
+                        let shared = shared.clone();
+                        Arc::new(move || shared.is_trusted(&device) && shared.enabled(feature::CAMERA))
+                    },
                     camera_token: shared.tokens.fetch_add(1, Ordering::Relaxed),
                     share: allowed(feature::SCREEN_OUT, "Compartir la pantalla del PC está apagado en Ajustes de Atic.").and_then(|()| share.ok_or_else(not_ready)),
                     draw_cursor,
