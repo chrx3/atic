@@ -219,11 +219,14 @@ pub const CAP_SCREEN: &str = "screen";
 pub const CAP_SCREEN_CONTROL: &str = "screen_control";
 /// Entiende Msg::Approach.
 pub const CAP_APPROACH: &str = "approach";
+/// Manda y entiende el protocolo de archivos `xfer2`: corriente bidi con
+/// `Resume`/`Progress`/`Ack`/`Cancel`, progreso, cancelación y reanudación.
+pub const CAP_XFER2: &str = "xfer2";
 /// Entiende [`Msg::Layout3`], [`Msg::Exit`] y `layout3` del saludo.
 pub const CAP_LAYOUT3: &str = "layout3";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -607,6 +610,12 @@ mod tests {
         }
         assert!(serde_json::from_str::<BeforeMsgs>(&serde_json::to_string(&exit).unwrap()).is_err());
         assert!(serde_json::from_str::<BeforeMsgs>(&serde_json::to_string(&layout3).unwrap()).is_err());
+    }
+
+    /// El protocolo de archivos `xfer2` va anunciado en el saludo.
+    #[test]
+    fn el_saludo_anuncia_xfer2() {
+        assert!(caps().iter().any(|c| c == CAP_XFER2));
     }
 
     #[test]

@@ -39,7 +39,41 @@ pub struct Entry {
 pub struct Offer {
     pub purpose: Purpose,
     pub entries: Vec<Entry>,
+    /// El identificador del envío en el protocolo `xfer2` (aleatorio, distinto
+    /// de cero): con él el receptor reconoce un envío a medias del mismo
+    /// equipo y contesta con el avance que ya tiene. Un `Offer` de una versión
+    /// anterior llega sin este campo, con `id` 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u64,
 }
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Lo que el receptor contesta por la otra mitad de la corriente bidi de un
+/// envío `xfer2` ([`CAP_XFER2`](crate::proto::CAP_XFER2)).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum XferMsg {
+    /// Lo primero: desde qué byte global (sobre la concatenación de los
+    /// archivos, en orden) hay que seguir mandando; 0 si es un envío nuevo.
+    Resume { offset: u64 },
+    /// El avance del receptor, cada ~250 ms.
+    Progress { have: u64 },
+    /// Todo recibido y guardado (con flush): el emisor recién ahí da el envío
+    /// por terminado.
+    Ack { have: u64 },
+    /// El receptor cancela el envío (y cierra su lectura con [`XFER_CANCELLED`]).
+    Cancel,
+    /// De una versión más nueva: no se entiende y se ignora.
+    #[serde(other)]
+    Other,
+}
+
+/// El código con que se resetea/cierra una corriente de envío cancelada: así
+/// el otro lado distingue «cancelado» de «se cortó».
+pub const XFER_CANCELLED: u32 = 20;
 
 impl Offer {
     pub fn total(&self) -> u64 {
@@ -47,10 +81,33 @@ impl Offer {
     }
 }
 
+/// Los tramos que faltan mandar desde el byte global `offset` (sobre la
+/// concatenación de los archivos, en el orden de la lista): por cada archivo
+/// que sigue, su índice en `entries`, desde qué byte de ese archivo y cuántos
+/// bytes. Es lo que el emisor manda tras un `Resume` de `xfer2` (y lo que el
+/// receptor espera recibir, en el mismo orden).
+pub fn tramos_desde(entries: &[Entry], offset: u64) -> Vec<(usize, u64, u64)> {
+    let mut tramos = Vec::new();
+    let mut global: u64 = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.dir || entry.size == 0 {
+            continue;
+        }
+        let start = global;
+        global += entry.size;
+        if global <= offset {
+            continue;
+        }
+        let from = offset.saturating_sub(start).min(entry.size);
+        tramos.push((i, from, entry.size - from));
+    }
+    tramos
+}
+
 /// Lo más que se manda de una vez.
 pub const MAX_TOTAL: u64 = 20 * 1024 * 1024 * 1024;
-const MAX_ENTRIES: usize = 20_000;
-const CHUNK: usize = 256 * 1024;
+pub(crate) const MAX_ENTRIES: usize = 20_000;
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 /// La lista de lo que se manda: cada raíz con su nombre y, si es carpeta, todo lo de dentro.
 pub fn collect(roots: &[PathBuf], purpose: Purpose) -> Result<(Offer, Vec<PathBuf>)> {
@@ -60,7 +117,7 @@ pub fn collect(roots: &[PathBuf], purpose: Purpose) -> Result<(Offer, Vec<PathBu
         let name = root.file_name().and_then(|n| n.to_str()).context("un archivo sin nombre")?.to_string();
         walk(root, &name, &mut entries, &mut sources)?;
     }
-    let offer = Offer { purpose, entries };
+    let offer = Offer { purpose, entries, id: 0 };
     if offer.entries.len() > MAX_ENTRIES {
         bail!("son más de {MAX_ENTRIES} archivos");
     }
@@ -192,7 +249,7 @@ async fn write_received(stream: &mut RecvStream, offer: Offer, dest: impl FnOnce
 /// Lo que llega del otro equipo viene de afuera: Windows (SmartScreen) avisa
 /// antes de abrirlo, como con lo que baja el navegador. Va apenas se crea el
 /// archivo, para que también quede marcado uno que llegó a medias.
-fn mark_downloaded(file: &Path) {
+pub(crate) fn mark_downloaded(file: &Path) {
     #[cfg(windows)]
     {
         let mut zone = file.as_os_str().to_owned();
@@ -205,7 +262,7 @@ fn mark_downloaded(file: &Path) {
 
 /// Lo mismo en macOS (Gatekeeper): la cuarentena de todo lo recibido, de una
 /// vez por cada raíz (un `xattr` por archivo sería muy lento con miles).
-async fn quarantine(roots: &[PathBuf]) {
+pub(crate) async fn quarantine(roots: &[PathBuf]) {
     #[cfg(target_os = "macos")]
     {
         if roots.is_empty() {
@@ -228,7 +285,7 @@ async fn quarantine(roots: &[PathBuf]) {
 }
 
 /// Las partes de una ruta relativa, si todas son nombres normales y válidos aquí.
-fn safe_parts(path: &str) -> Option<Vec<String>> {
+pub(crate) fn safe_parts(path: &str) -> Option<Vec<String>> {
     let parts: Vec<String> = path.split('/').map(str::to_string).collect();
     let ok = !parts.is_empty()
         && parts.iter().all(|p| {
@@ -243,7 +300,7 @@ fn safe_parts(path: &str) -> Option<Vec<String>> {
 }
 
 /// `name`, o `name (2)`, `name (3)`… el primero que no existe en `dir`.
-fn free_name(dir: &Path, name: &str) -> String {
+pub(crate) fn free_name(dir: &Path, name: &str) -> String {
     if !dir.join(name).exists() {
         return name.to_string();
     }
@@ -294,6 +351,56 @@ mod tests {
         std::fs::create_dir_all(dir.join("Carpeta")).unwrap();
         assert_eq!(free_name(&dir, "Carpeta"), "Carpeta (2)");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Un `Offer` de antes de `xfer2` llega sin `id` (0) y uno con `id` lo
+    /// conserva; sin `id` no se escribe el campo, para que un viejo ni lo vea.
+    #[test]
+    fn el_offer_viejo_se_lee_sin_id_y_el_nuevo_lo_conserva() {
+        let old: Offer = serde_json::from_str(r#"{"purpose":"drop","entries":[{"path":"a.txt","dir":false,"size":3}]}"#).unwrap();
+        assert_eq!(old.id, 0);
+        assert_eq!(old.total(), 3);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"id\""));
+
+        let new = Offer { purpose: Purpose::Drop, entries: old.entries.clone(), id: 42 };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains("\"id\":42"), "{json}");
+        assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), new);
+    }
+
+    /// Los mensajes de `xfer2` van y vuelven por serde, y uno de una versión
+    /// más nueva se lee como `Other` (se ignora, no corta nada).
+    #[test]
+    fn los_mensajes_xfer_van_y_vuelven_y_el_desconocido_es_other() {
+        for (msg, json) in [
+            (XferMsg::Resume { offset: 7 }, r#"{"t":"resume","offset":7}"#),
+            (XferMsg::Progress { have: 9 }, r#"{"t":"progress","have":9}"#),
+            (XferMsg::Ack { have: 11 }, r#"{"t":"ack","have":11}"#),
+            (XferMsg::Cancel, r#"{"t":"cancel"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<XferMsg>(json).unwrap(), msg);
+        }
+        assert_eq!(serde_json::from_str::<XferMsg>(r#"{"t":"del_futuro","x":1}"#).unwrap(), XferMsg::Other);
+    }
+
+    /// Desde un offset a mitad de un envío, los tramos que faltan son los
+    /// archivos que siguen, con el primero recortado justo en el offset.
+    #[test]
+    fn los_tramos_desde_un_offset_reanudan_donde_quedo() {
+        let entry = |path: &str, size: u64| Entry { path: path.into(), dir: false, size };
+        let entries = vec![
+            Entry { path: "carpeta".into(), dir: true, size: 0 },
+            entry("carpeta/a", 100),
+            entry("carpeta/b", 50),
+            entry("carpeta/c", 0),
+            entry("carpeta/d", 10),
+        ];
+        assert_eq!(tramos_desde(&entries, 0), [(1, 0, 100), (2, 0, 50), (4, 0, 10)]);
+        assert_eq!(tramos_desde(&entries, 100), [(2, 0, 50), (4, 0, 10)]);
+        assert_eq!(tramos_desde(&entries, 130), [(2, 30, 20), (4, 0, 10)]);
+        assert!(tramos_desde(&entries, 160).is_empty());
+        assert!(tramos_desde(&entries, 999).is_empty());
     }
 
     #[test]
