@@ -34,12 +34,12 @@ use tokio::task::JoinHandle;
 
 use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
-use crate::layout::Side;
+use crate::layout::{Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Incoming, Msg, Os, YieldReason, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_YIELD};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_YIELD};
 use crate::source::Grab;
 use crate::sys;
-use crate::target::Target;
+use crate::target::{Target, LOCAL_USE_BUSY};
 
 /// Con qué equipo se comparte este mouse y teclado, y de qué lado de este está.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +161,19 @@ pub enum Event {
     ScreenAskGone { ask: u64 },
     /// `id` empezó (`on: true`) o dejó de ver esta pantalla. `ask` es el mismo del pedido.
     ScreenWatched { ask: u64, id: EndpointId, name: String, on: bool },
+    /// Lado que mira: lo que `id` dice de si puedo controlar su pantalla.
+    ScreenControl { id: EndpointId, state: ControlState },
+    /// Lado que comparte: cambió lo que `id` puede hacer con esta pantalla (On: la controla; Paused: en pausa por uso local; Off: ya no).
+    ScreenControlledBy { id: EndpointId, name: String, state: ControlState },
+}
+
+/// Entrada de quien mira y controla la pantalla de otro.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScreenInput {
+    PointerAt { x: f64, y: f64 },
+    Button { button: Button, down: bool },
+    Wheel { dx: f32, dy: f32 },
+    Key { hid: u16, down: bool },
 }
 
 /// Lo que se copia y pasa de esto no se manda solo (se puede arrastrar al borde).
@@ -232,6 +245,23 @@ struct Shared {
     screen_asks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// Quién está mirando esta pantalla ahora, por el número del pedido.
     watching: Mutex<HashMap<u64, (EndpointId, Connection)>>,
+    /// Si quien mira la pantalla de cada equipo la puede controlar (el
+    /// permiso lo pone la app, por equipo; nunca se hereda del de ver).
+    screen_control_allowed: Mutex<HashMap<EndpointId, bool>>,
+    /// El monitor que se le comparte a cada equipo que mira esta pantalla.
+    screen_areas: Mutex<HashMap<EndpointId, Rect>>,
+    /// El último estado de control que se le mandó a cada equipo que mira
+    /// esta pantalla (lado que comparte).
+    control_sent: Mutex<HashMap<EndpointId, ControlState>>,
+    /// El último estado de control que dijo cada equipo cuya pantalla se
+    /// mira (lado que mira): al caerse el vínculo hay que avisar `Off`.
+    control_received: Mutex<HashMap<EndpointId, ControlState>>,
+    /// Aviso a las sesiones de que cambió el estado de control de pantalla
+    /// de algún equipo: cada sesión pone o quita el área en su `Target`.
+    screen_control_watch: watch::Sender<u64>,
+    /// Si el gancho quedó vigilando el uso local por el último aviso que se
+    /// le dio (para no prenderlo y apagarlo en cada recalculo).
+    watch_local_on: AtomicBool,
 }
 
 /// La sesión por la que se le mandan cosas a un equipo.
@@ -249,6 +279,8 @@ struct Link {
     clip_stream: bool,
     /// El otro sirve su pantalla por `atic/video/2`.
     screen: bool,
+    /// El otro mira y controla pantallas ajenas ([`Msg::PointerAt`], [`Msg::Control`]).
+    screen_control: bool,
 }
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
@@ -303,6 +335,12 @@ impl Service {
             screen_handler: Mutex::new(None),
             screen_asks: Mutex::new(HashMap::new()),
             watching: Mutex::new(HashMap::new()),
+            screen_control_allowed: Mutex::new(HashMap::new()),
+            screen_areas: Mutex::new(HashMap::new()),
+            control_sent: Mutex::new(HashMap::new()),
+            control_received: Mutex::new(HashMap::new()),
+            screen_control_watch: watch::channel(0).0,
+            watch_local_on: AtomicBool::new(false),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -432,6 +470,16 @@ impl Service {
             self.share(None)?;
         }
         self.stop_screen(Some(*id));
+        // El control de su pantalla termina en `Off` (lo mandó `stop_screen`
+        // por el cambio de vista) y el de la suya para este equipo también:
+        // sin esto, lo anotado quedaría para un equipo que ya no existe.
+        let received = lock(&self.shared.control_received).remove(id).unwrap_or(ControlState::Off);
+        if matches!(received, ControlState::On | ControlState::Paused) {
+            let _ = self.shared.events.send(Event::ScreenControl { id: *id, state: ControlState::Off });
+        }
+        lock(&self.shared.screen_control_allowed).remove(id);
+        lock(&self.shared.screen_areas).remove(id);
+        lock(&self.shared.control_sent).remove(id);
         self.shared.node.forget(id)?;
         lock(&self.shared.layouts).remove(id);
         lock(&self.shared.claims).remove(id);
@@ -591,6 +639,53 @@ impl Service {
         lock(&self.shared.links).get(peer).is_some_and(|l| l.screen)
     }
 
+    /// Permiso para que `peer` controle esta pantalla si está mirándola (lo
+    /// pone la app desde sus preferencias, al abrir y al cambiar). Sin
+    /// permiso, aunque mire, no se le inyecta nada.
+    pub fn set_screen_control(&self, peer: EndpointId, allowed: bool) {
+        lock(&self.shared.screen_control_allowed).insert(peer, allowed);
+        refresh_control(&self.shared, peer);
+    }
+
+    /// El monitor que se le comparte a `peer` cuando mira esta pantalla
+    /// (`None` al terminar): con él se traduce su puntero a este equipo.
+    pub fn set_screen_area(&self, peer: EndpointId, area: Option<Rect>) {
+        match area {
+            Some(area) => {
+                lock(&self.shared.screen_areas).insert(peer, area);
+            }
+            None => {
+                lock(&self.shared.screen_areas).remove(&peer);
+            }
+        }
+        refresh_control(&self.shared, peer);
+    }
+
+    /// Si el vínculo actual con `peer` anunció [`CAP_SCREEN_CONTROL`]: se le
+    /// puede mandar entradas de control y él le dice a este si puede
+    /// controlar la suya.
+    pub fn screen_control_capable(&self, peer: &EndpointId) -> bool {
+        lock(&self.shared.links).get(peer).is_some_and(|l| l.screen_control)
+    }
+
+    /// Lado que mira: manda una entrada de control a `peer` por su vínculo.
+    /// `false` si no hay vínculo con él o el otro no anunció la capacidad
+    /// (a un equipo viejo no se le manda nada nuevo). No toca el cursor
+    /// local ni el mouse compartido.
+    pub fn screen_input(&self, peer: &EndpointId, input: ScreenInput) -> bool {
+        let links = lock(&self.shared.links);
+        let Some(link) = links.get(peer).filter(|l| l.screen_control) else {
+            return false;
+        };
+        let msg = match input {
+            ScreenInput::PointerAt { x, y } => Msg::PointerAt { x, y },
+            ScreenInput::Button { button, down } => Msg::Button { button, down },
+            ScreenInput::Wheel { dx, dy } => Msg::Wheel { dx, dy },
+            ScreenInput::Key { hid, down } => Msg::Key { hid, down },
+        };
+        link.tx.send(msg).is_ok()
+    }
+
     /// Contesta un pedido de ver esta pantalla ([`Event::ScreenAsked`]): `true`
     /// lo acepta y `false` lo rechaza. Si el pedido ya no está pendiente (venció
     /// o el otro se fue), no hace nada.
@@ -604,9 +699,11 @@ impl Service {
     /// todos con `None`. Llega [`Event::ScreenWatched`] con `on: false`.
     pub fn stop_screen(&self, peer: Option<EndpointId>) {
         let mut closing = Vec::new();
+        let mut affected = Vec::new();
         lock(&self.shared.watching).retain(|_, (id, conn)| {
             if peer.is_none_or(|p| p == *id) {
                 closing.push(conn.clone());
+                affected.push(*id);
                 false
             } else {
                 true
@@ -614,6 +711,10 @@ impl Service {
         });
         for conn in closing {
             conn.close(CLOSE_SCREEN_STOP.into(), b"dejo de compartir");
+        }
+        // Sin vista, el control termina en `Off` en cuanto se corta.
+        for peer in affected {
+            refresh_control(&self.shared, peer);
         }
     }
 
@@ -764,6 +865,93 @@ fn watch_local(shared: &Arc<Shared>, on: bool) {
         }
     } else if let Some(grab) = shared.grab.get() {
         grab.set_watch_local(false);
+    }
+}
+
+/// Lo que `peer` puede hacer con esta pantalla ahora: `On` si está mirando,
+/// tiene permiso, se le comparte un monitor y su vínculo anunció la
+/// capacidad; `Paused` si se cumple todo eso pero hubo uso local físico
+/// hace menos de [`LOCAL_USE_BUSY`]; si no, `Off`.
+fn control_state(watching: bool, allowed: bool, area: bool, capable: bool, last_local_use: Option<Instant>, now: Instant) -> ControlState {
+    if !(watching && allowed && area && capable) {
+        return ControlState::Off;
+    }
+    let busy = last_local_use.is_some_and(|at| now.checked_duration_since(at).is_none_or(|d| d < LOCAL_USE_BUSY));
+    if busy {
+        ControlState::Paused
+    } else {
+        ControlState::On
+    }
+}
+
+/// El monitor que la sesión con `peer` debe tener puesto en su `Target`:
+/// el compartido solo mientras su control está en `On`.
+fn screen_area_for(shared: &Shared, peer: EndpointId) -> Option<Rect> {
+    let on = lock(&shared.control_sent).get(&peer).copied().unwrap_or(ControlState::Off) == ControlState::On;
+    if on {
+        lock(&shared.screen_areas).get(&peer).copied()
+    } else {
+        None
+    }
+}
+
+/// El gancho vigila el uso local mientras el mouse compartido está aquí o
+/// algún equipo controla esta pantalla (`On` o `Paused`): al volver todo a
+/// `Off` y sin cursor ajeno, se apaga como antes.
+fn update_watch_local(shared: &Arc<Shared>) {
+    let screen = lock(&shared.control_sent).values().any(|s| matches!(s, ControlState::On | ControlState::Paused));
+    let on = screen || shared.controlled_by_peer.load(Ordering::Relaxed);
+    let was = shared.watch_local_on.swap(on, Ordering::Relaxed);
+    if on != was {
+        watch_local(shared, on);
+    }
+}
+
+/// Recalcula lo que `peer` puede hacer con esta pantalla y, si cambió,
+/// se lo manda y se avisa con [`Event::ScreenControlledBy`]. Se llama al
+/// empezar y terminar una vista, al cambiar el permiso o el área, al
+/// conectarse o caerse el vínculo, al detectar uso local y, en pausa,
+/// otra vez a los 1,5 s para reanudar solo.
+fn refresh_control(shared: &Arc<Shared>, peer: EndpointId) {
+    let now = Instant::now();
+    let watching = lock(&shared.watching).values().any(|(id, _)| *id == peer);
+    let allowed = lock(&shared.screen_control_allowed).get(&peer).copied().unwrap_or(false);
+    let area = lock(&shared.screen_areas).get(&peer).copied();
+    let capable = lock(&shared.links).get(&peer).is_some_and(|l| l.screen_control);
+    let last_local_use = *lock(&shared.last_local_use);
+    let desired = control_state(watching, allowed, area.is_some(), capable, last_local_use, now);
+    let previous = lock(&shared.control_sent).get(&peer).copied().unwrap_or(ControlState::Off);
+    let changed = desired != previous;
+    if changed {
+        lock(&shared.control_sent).insert(peer, desired);
+    }
+    update_watch_local(shared);
+    if changed {
+        // A un equipo sin la capacidad no se le manda nada nuevo; el estado
+        // local igual queda en `Off` (sin vínculo capaz nunca pasa de ahí).
+        if capable {
+            if let Some(link) = lock(&shared.links).get(&peer) {
+                let _ = link.tx.send(Msg::Control { state: desired });
+            }
+        }
+        let name = shared.node.peer(&peer).map(|p| clean_name(&p.name)).unwrap_or_default();
+        let _ = shared.events.send(Event::ScreenControlledBy { id: peer, name, state: desired });
+        // Las sesiones ponen o quitan el área en su `Target` al ver esto.
+        shared.screen_control_watch.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    if desired == ControlState::Paused {
+        if let Some(last) = last_local_use {
+            let wait = (last + LOCAL_USE_BUSY).checked_duration_since(now).unwrap_or_default();
+            // A los 1,5 s del último uso local se recalca: si todo sigue,
+            // vuelve a `On` solo. Fuera de un runtime no se puede armar.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = shared.clone();
+                handle.spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    refresh_control(&shared, peer);
+                });
+            }
+        }
     }
 }
 
@@ -999,6 +1187,9 @@ async fn serve_screen_conn(shared: Arc<Shared>, conn: Connection) {
                     in_started.store(true, Ordering::Relaxed);
                     tracing::info!("{in_name} empezó a ver esta pantalla");
                     let _ = in_events.send(Event::ScreenWatched { ask, id, name: in_name.clone(), on: true });
+                    // Con vista activa, el control puede pasar a `On` (si el
+                    // permiso y el área ya estaban puestos).
+                    refresh_control(&in_shared, id);
                     Ok(source)
                 }))
             }
@@ -1015,6 +1206,8 @@ async fn serve_screen_conn(shared: Arc<Shared>, conn: Connection) {
         lock(&shared.watching).remove(&ask);
         tracing::info!("{name} dejó de ver esta pantalla");
         let _ = shared.events.send(Event::ScreenWatched { ask, id, name, on: false });
+        // Sin vista, su control termina en `Off`.
+        refresh_control(&shared, id);
     }
 }
 
@@ -1030,11 +1223,12 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let held = caps.iter().any(|c| c == CAP_HELD);
     let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
     let screen = caps.iter().any(|c| c == CAP_SCREEN);
+    let screen_control = caps.iter().any(|c| c == CAP_SCREEN_CONTROL);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen, screen_control };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -1060,6 +1254,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             update_connected(&shared);
         }
     }
+    // Con el vínculo arriba, el control de pantalla de `peer` se recalca
+    // (quizá el permiso y el área ya estaban puestos).
+    refresh_control(&shared, peer);
     // De qué lado dice estar. Una versión anterior solo lo dice si comparte.
     let claim = if layout2 { place.map(|side| Placement { side, rev: layout_rev }) } else { layout.map(|side| Placement { side, rev: 0 }) };
     if let Some(theirs) = claim {
@@ -1105,14 +1302,17 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let receiver = tokio::spawn(receive_streams(shared.clone(), peer, name.clone(), conn.clone()));
     let mut target = Target::new(os);
     target.set_yield_capable(yield_cap);
+    target.set_screen_area(screen_area_for(&shared, peer));
     // El mouse del otro está en este equipo.
     let mut controlled = false;
     // Por qué lado de este entró (para dibujar su salida).
     let mut entry_side: Option<Side> = None;
     let mut local_use = shared.local_use.subscribe();
+    let mut control_changed = shared.screen_control_watch.subscribe();
     enum Step {
         Incoming(Incoming),
         LocalUse,
+        ControlChanged,
         End,
     }
     loop {
@@ -1130,7 +1330,14 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 }
             },
             Ok(()) = local_use.changed() => Step::LocalUse,
+            Ok(()) = control_changed.changed() => Step::ControlChanged,
         };
+        if matches!(step, Step::ControlChanged) {
+            // Cambió lo que `peer` puede hacer con esta pantalla: el área de
+            // su `Target` sigue al estado (al quitarla se suelta lo apretado).
+            target.set_screen_area(screen_area_for(&shared, peer));
+            continue;
+        }
         if matches!(step, Step::LocalUse) {
             if controlled {
                 // La entrada física del dueño de este equipo gana: primero
@@ -1151,12 +1358,16 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 controlled = false;
                 entry_side = None;
                 shared.controlled_by_peer.store(false, Ordering::Relaxed);
-                watch_local(&shared, false);
+                update_watch_local(&shared);
                 update_connected(&shared);
                 let _ = shared.events.send(Event::Controlled { id: peer, name: name.clone(), on: false });
                 let _ = shared.events.send(Event::Reclaimed { id: peer, name: name.clone() });
                 tracing::info!(peer = %name, "kvm: uso local en este equipo, el mouse del otro se fue");
             }
+            // Uso local hace menos de 1,5 s: si `peer` controlaba esta
+            // pantalla, pasa a `Paused` (y vuelve solo a `On`).
+            refresh_control(&shared, peer);
+            target.set_screen_area(screen_area_for(&shared, peer));
             continue;
         }
         let Step::Incoming(incoming) = step else { break };
@@ -1165,6 +1376,11 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         let Incoming::Msg(msg) = incoming else { continue };
         match msg {
             Msg::Layout { side, rev } => heard_layout(&shared, peer, Placement { side, rev }, true),
+            Msg::Control { state } => {
+                // Lado que mira: el otro dice si puedo controlar su pantalla.
+                lock(&shared.control_received).insert(peer, state);
+                let _ = shared.events.send(Event::ScreenControl { id: peer, state });
+            }
             Msg::Ping => {
                 let _ = tx.send(Msg::Pong);
                 // Además de estar vivo, que el otro sepa que de verdad lo controlan desde allá.
@@ -1261,6 +1477,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 if entering {
                     target.set_last_local_use(*lock(&shared.last_local_use));
                 }
+                // El área de control de pantalla al día con el estado de
+                // `peer` antes de inyectar nada de él: con el control en
+                // `On` pasan puntero, botones, rueda y teclas; si no, nada.
+                target.set_screen_area(screen_area_for(&shared, peer));
                 let reply = target.handle(msg);
                 // `Busy` (ocupado) tampoco entra; sin poder inyectar, `Target`
                 // no acepta el cursor y lo devuelve: no se cuenta como controlado.
@@ -1286,8 +1506,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     tracing::info!(peer = %name, controlled, "kvm: el mouse del otro {}", if controlled { "entra a este equipo" } else { "se va de este equipo" });
                     shared.controlled_by_peer.store(controlled, Ordering::Relaxed);
                     // Mientras lo controla el otro, el gancho vigila si el
-                    // dueño usa su equipo (y cede al tiro si pasa).
-                    watch_local(&shared, controlled);
+                    // dueño usa su equipo (y cede al tiro si pasa); también
+                    // si alguien controla esta pantalla.
+                    update_watch_local(&shared);
                     // Lo que se usó antes de que entrara no cuenta.
                     local_use.borrow_and_update();
                     update_connected(&shared);
@@ -1330,7 +1551,8 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     if let Some(reason) = target.take_blocked() {
         let _ = shared.events.send(Event::Blocked { id: peer, name: name.clone(), reason, here: true });
     }
-    watch_local(&shared, false);
+    // El gancho deja de vigilar por esta sesión si nada más lo necesita
+    // (el mouse compartido o un control de pantalla): se mira al final.
     {
         let mut blocked = lock(&shared.peer_blocked);
         if blocked.as_ref().is_some_and(|(p, _)| *p == peer) {
@@ -1356,10 +1578,20 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         }
         mine
     };
+    update_watch_local(&shared);
     if removed {
         update_connected(&shared);
+        // Lado que mira: si el otro decía que se podía controlar su
+        // pantalla, al caerse el vínculo ya no se puede.
+        let received = lock(&shared.control_received).get(&peer).copied().unwrap_or(ControlState::Off);
+        if matches!(received, ControlState::On | ControlState::Paused) {
+            lock(&shared.control_received).insert(peer, ControlState::Off);
+            let _ = shared.events.send(Event::ScreenControl { id: peer, state: ControlState::Off });
+        }
         let _ = shared.events.send(Event::Disconnected { id: peer, name });
     }
+    // Lado que comparte: sin vínculo capaz, su control termina en `Off`.
+    refresh_control(&shared, peer);
 }
 
 /// Por qué el cursor que está en el otro equipo ya no tiene a quién obedecer, si es el caso.
@@ -1882,6 +2114,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Quien mira puede controlar si el que comparte le da permiso y un
+    /// monitor: al aceptar la vista y poner ambos, el que mira recibe
+    /// `ScreenControl{On}` (y el que comparte, `ScreenControlledBy{On}`);
+    /// al quitar el permiso, `Off` otra vez. Sin vínculo capaz no hay envío.
+    #[tokio::test]
+    async fn quien_mira_puede_controlar_si_el_otro_le_da_permiso_y_area() {
+        use crate::layout::Rect;
+        use atic_sync::video::{ScreenInfo, ScreenRequest, ScreenSource, VideoControl, VideoFrame};
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-pantalla-control-{}", std::process::id()));
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        let (_frames_tx, frames_rx) = mpsc::channel(4);
+        let frames = Mutex::new(Some(frames_rx));
+        mac.set_screen_handler(Some(Arc::new(move |_request: ScreenRequest| -> std::result::Result<ScreenSource, String> {
+            let (control, mut control_rx) = mpsc::unbounded_channel::<VideoControl>();
+            tokio::spawn(async move {
+                while control_rx.recv().await.is_some() {}
+            });
+            Ok(ScreenSource {
+                frames: frames.lock().unwrap().take().expect("un solo pedido"),
+                control,
+                max_bitrate: 4_000_000,
+                monitors: vec![ScreenInfo { index: 0, width: 1920, height: 1080, primary: true }],
+                monitor: 0,
+            })
+        })));
+        pc.connect(mac.id()).await.unwrap();
+        assert!(pc.screen_control_capable(&mac.id()));
+        // Un equipo sin vínculo no tiene la capacidad ni recibe entradas.
+        let unknown = EndpointId::from_bytes(&{
+            let mut bytes = [0x66u8; 32];
+            bytes[0] = 0x58;
+            bytes
+        })
+        .unwrap();
+        assert!(!pc.screen_control_capable(&unknown));
+        assert!(!pc.screen_input(&unknown, ScreenInput::PointerAt { x: 0.5, y: 0.5 }));
+
+        let view = pc
+            .watch_screen(
+                mac.id(),
+                1280,
+                None,
+                Box::new(|_, _| {}),
+                Box::new(|_frame: VideoFrame| {}),
+                Box::new(|_| {}),
+            )
+            .expect("el otro está vinculado");
+        let Event::ScreenAsked { ask, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenAsked { .. })).await else { unreachable!() };
+        mac.answer_screen(ask, true);
+        next(&mut mac_rx, |e| matches!(e, Event::ScreenWatched { on: true, .. })).await;
+
+        // Vista activa, pero sin permiso ni área todavía: no controla (sin
+        // evento, porque nunca pasó de `Off`). Al dar ambos, el Mac avisa
+        // `ScreenControlledBy{On}` y el PC, que mira, `ScreenControl{On}`.
+        mac.set_screen_control(pc.id(), true);
+        mac.set_screen_area(pc.id(), Some(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }));
+        let Event::ScreenControlledBy { id, state, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenControlledBy { state: ControlState::On, .. })).await else { unreachable!() };
+        assert_eq!((id, state), (pc.id(), ControlState::On));
+        let Event::ScreenControl { id, state } = next(&mut pc_rx, |e| matches!(e, Event::ScreenControl { state: ControlState::On, .. })).await else { unreachable!() };
+        assert_eq!((id, state), (mac.id(), ControlState::On));
+
+        // Con el control en `On`, la entrada de quien mira sí va por el vínculo.
+        assert!(pc.screen_input(&mac.id(), ScreenInput::PointerAt { x: 0.5, y: 0.5 }));
+        assert!(pc.screen_input(&mac.id(), ScreenInput::Button { button: crate::proto::Button::Left, down: true }));
+        assert!(pc.screen_input(&mac.id(), ScreenInput::Button { button: crate::proto::Button::Left, down: false }));
+
+        // Al quitar el permiso vuelve a `Off` en los dos lados.
+        mac.set_screen_control(pc.id(), false);
+        let Event::ScreenControlledBy { id, state, .. } = next(&mut mac_rx, |e| matches!(e, Event::ScreenControlledBy { state: ControlState::Off, .. })).await else { unreachable!() };
+        assert_eq!((id, state), (pc.id(), ControlState::Off));
+        let Event::ScreenControl { id, state } = next(&mut pc_rx, |e| matches!(e, Event::ScreenControl { state: ControlState::Off, .. })).await else { unreachable!() };
+        assert_eq!((id, state), (mac.id(), ControlState::Off));
+
+        drop(view);
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     fn cross_at(link: u64, since: Instant, held: Option<Instant>) -> Cross {
         Cross { link, since, held, side: Side::Right }
     }
@@ -2127,6 +2439,30 @@ mod tests {
         assert!(!clip_goes_by_stream(&Msg::ClipImage { png: "x".into() }, false));
         assert!(!clip_goes_by_stream(&Msg::ClipText { text: "x".into() }, true));
         assert!(!clip_goes_by_stream(&Msg::Move { dx: 1, dy: 0 }, true));
+    }
+
+    /// El estado de control: `On` solo con vista, permiso, área y capacidad;
+    /// `Paused` con uso local hace menos de 1,5 s (y reanuda pasado eso);
+    /// cualquier cosa que falte es `Off`, incluso con uso local reciente.
+    #[test]
+    fn el_estado_de_control_segun_vista_permiso_area_capacidad_y_uso_local() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Todo sí, sin uso local: controla.
+        assert_eq!(control_state(true, true, true, true, None, t0), ControlState::On);
+        // Uso local recién: en pausa, no apagado.
+        assert_eq!(control_state(true, true, true, true, Some(t0), at(500)), ControlState::Paused);
+        assert_eq!(control_state(true, true, true, true, Some(t0), at(1499)), ControlState::Paused);
+        // Pasados los 1,5 s reanuda solo.
+        assert_eq!(control_state(true, true, true, true, Some(t0), at(1500)), ControlState::On);
+        assert_eq!(control_state(true, true, true, true, Some(t0), at(5000)), ControlState::On);
+        // Falta algo: apagado, aunque haya uso local reciente.
+        assert_eq!(control_state(false, true, true, true, None, t0), ControlState::Off, "sin vista");
+        assert_eq!(control_state(true, false, true, true, None, t0), ControlState::Off, "sin permiso");
+        assert_eq!(control_state(true, true, false, true, None, t0), ControlState::Off, "sin área");
+        assert_eq!(control_state(true, true, true, false, None, t0), ControlState::Off, "sin capacidad");
+        assert_eq!(control_state(false, true, true, true, Some(t0), t0), ControlState::Off, "sin vista manda Off, no Paused");
+        assert_eq!(control_state(true, false, true, true, Some(t0), t0), ControlState::Off);
     }
 
     #[test]

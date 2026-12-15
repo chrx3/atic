@@ -75,6 +75,7 @@ mod live_loupe;
 mod peeks;
 mod phone;
 mod phone_screen;
+mod screen_keys;
 mod pomodoro;
 mod home_panel;
 mod pomodoro_panel;
