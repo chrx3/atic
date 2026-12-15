@@ -27,6 +27,7 @@ mod hover_guard;
 #[path = "../win32/hotkeys.rs"]
 pub mod hotkeys;
 pub mod keys;
+pub mod keytext;
 pub mod main_thread;
 mod menu_bar;
 mod notify;
