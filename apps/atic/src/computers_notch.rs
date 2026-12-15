@@ -22,7 +22,10 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Window,
 };
 
-use crate::computers::{self, Activity, ActivityKind, Notice, PeerRow, Route, ScreenAsk, Status};
+use crate::computers::{
+    self, Activity, ActivityKind, ClipEntryRow, ClipViewKind, Notice, PeerRow, Route, ScreenAsk, Status, Transfer,
+    TransferState,
+};
 use crate::computers_settings::{side_edge, side_label};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
@@ -48,6 +51,12 @@ const MAP_W: f32 = 124.0;
 const MAP_H: f32 = 74.0;
 /// Una fila de «Actividad reciente»: ícono, texto y el «hace …» a la derecha.
 const ACTIVITY_H: f32 = 32.0;
+/// La tarjeta de un envío de archivos en curso (o recién terminado/cortado),
+/// arriba de la actividad: título, barra y velocidad/tiempo restante.
+const TRANSFER_H: f32 = 82.0;
+/// Una fila del historial del portapapeles: ícono, muestra y origen en dos
+/// renglones, con el «llegó» a la derecha.
+const CLIP_ROW_H: f32 = 40.0;
 /// El pie de la sección: «Vincular otro equipo» y «Ajustes».
 const PANEL_FOOTER_H: f32 = 34.0;
 const CODE_H: f32 = 112.0;
@@ -167,9 +176,19 @@ impl ComputersNotch {
         if s.running && s.pairing.is_some() {
             h += NOTE_H;
         }
+        // Un arrastre en el borde: el aviso de «suelta para mandar» en una fila.
+        if s.drag_hint.is_some() {
+            h += NOTE_H;
+        }
+        // Las tarjetas de envíos en curso o recién terminados, sobre la actividad.
+        h += s.transfers.len() as f32 * TRANSFER_H;
         // Actividad reciente: su título y hasta cinco filas.
         if !s.activity.is_empty() {
             h += HEADER_H + s.activity.len().min(5) as f32 * ACTIVITY_H;
+        }
+        // El historial del portapapeles: su título y hasta cinco filas.
+        if !s.clip_history.is_empty() {
+            h += HEADER_H + s.clip_history.len().min(5) as f32 * CLIP_ROW_H;
         }
         h += PANEL_FOOTER_H;
         // Archivos recibidos: el título, el aviso de lo nuevo y las últimas filas.
@@ -887,6 +906,214 @@ impl ComputersNotch {
             .child(div().flex_none().text_size(px(10.5)).text_color(c.faint).child(computers::ago_text(act.at)))
     }
 
+    /// La tarjeta de un envío de archivos: ícono según la dirección, título
+    /// («Enviando 3 archivos a X»), la barra de progreso, la velocidad con lo
+    /// que falta («12,3 MB/s · quedan 2 min») y «Cancelar» mientras va. Al
+    /// reconectar, la barra queda quieta; terminado bien, «Listo»; cortado o
+    /// fallido, el motivo en tono de alerta.
+    fn transfer_card(&self, tr: &Transfer, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let m3 = crate::pill_look::content_scheme();
+        let bad = matches!(tr.state, TransferState::Cancelled | TransferState::Failed);
+        let (track_bg, fill_bg) = (
+            m3.map_or(c.text.opacity(0.14), |s| s.secondary_container),
+            if bad {
+                m3.map_or(c.danger, |s| s.error)
+            } else {
+                m3.map_or(c.text, |s| s.primary)
+            },
+        );
+        let title = match (tr.outgoing, tr.count <= 1) {
+            (true, true) => tf("pill.devices.panel.xferSendingOne", &[("name", &tr.name)]),
+            (true, false) => tf("pill.devices.panel.xferSending", &[("name", &tr.name), ("count", &tr.count)]),
+            (false, true) => tf("pill.devices.panel.xferReceivingOne", &[("name", &tr.name)]),
+            (false, false) => tf("pill.devices.panel.xferReceiving", &[("name", &tr.name), ("count", &tr.count)]),
+        };
+        let subtitle: String = match tr.state {
+            TransferState::Running => {
+                if tr.bps == 0 {
+                    t("pill.devices.panel.xferCalculating").to_string()
+                } else {
+                    match computers::eta_text(tr) {
+                        Some(eta) => format!("{} · {}", computers::speed_text(tr.bps), eta),
+                        None => computers::speed_text(tr.bps),
+                    }
+                }
+            }
+            TransferState::Reconnecting => t("pill.devices.panel.xferReconnecting").to_string(),
+            TransferState::Done => t("pill.devices.panel.xferDone").to_string(),
+            TransferState::Cancelled => tr.reason.clone().unwrap_or_else(|| t("pill.devices.panel.xferCancelled").to_string()),
+            TransferState::Failed => tr.reason.clone().unwrap_or_else(|| t("pill.devices.panel.xferFailed").to_string()),
+        };
+        // La barra anima al nuevo valor en ~250 ms, solo al llegar un progreso
+        // (`progress_seq` cambia la llave); quieta, no pide cuadros.
+        let frac = tr.fraction().clamp(0.0, 1.0);
+        let from = tr.from_fraction.clamp(0.0, 1.0).min(frac);
+        let fill = div().h_full().w(gpui::relative(frac)).rounded(px(3.)).bg(fill_bg);
+        let fill: gpui::AnyElement = if crate::anim::reduced_motion() || from >= frac {
+            fill.into_any_element()
+        } else {
+            fill.with_animation(
+                SharedString::from(format!("kvm-notch-xfer-bar-{}-{}", tr.xfer, tr.progress_seq)),
+                Animation::new(Duration::from_millis(250)).with_easing(gpui::ease_out_quint()),
+                move |el, tt| el.w(gpui::relative(from + (frac - from) * tt)),
+            )
+            .into_any_element()
+        };
+        let xfer = tr.xfer;
+        let cancel = chip(
+            SharedString::from(format!("kvm-notch-xfer-cancel-{xfer}")),
+            None,
+            t("pill.kvm.cancel"),
+            false,
+            false,
+            c,
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                computers::cancel_transfer(xfer);
+                view.refresh(cx);
+            }),
+        );
+        div()
+            .h(px(TRANSFER_H - 6.))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .mt(px(3.))
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(5.))
+            .rounded(px(16.))
+            .bg(m3.map_or(c.text.opacity(0.08), |s| s.surface_container_high))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(c.text.opacity(0.08))
+                            .child(
+                                svg()
+                                    .path(crate::icons::themed(if tr.outgoing { "icons/arrow-up.svg" } else { "icons/download.svg" }))
+                                    .size(px(12.))
+                                    .flex_none()
+                                    .text_color(c.text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("kvm-notch-xfer-title-{}", tr.xfer)))
+                            .tooltip(crate::hover::tip_text(title.clone().into()))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text)
+                            .child(title),
+                    )
+                    .when(matches!(tr.state, TransferState::Running | TransferState::Reconnecting), |el| el.child(cancel)),
+            )
+            .child(div().h(px(6.)).flex_none().w_full().rounded(px(3.)).bg(track_bg).overflow_hidden().child(fill))
+            .child(
+                div()
+                    .id(SharedString::from(format!("kvm-notch-xfer-sub-{}", tr.xfer)))
+                    .tooltip(crate::hover::tip_text(subtitle.clone().into()))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(if bad { fill_bg } else { c.muted })
+                    .child(subtitle),
+            )
+    }
+
+    /// Una fila del historial del portapapeles: ícono por tipo, la muestra en
+    /// una línea y, abajo, de dónde vino y cuándo; si llegó a otro equipo, un
+    /// check a la derecha. Tocar una recopiable la vuelve a copiar.
+    fn clip_row(&self, index: usize, entry: &ClipEntryRow, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, fallback) = match entry.kind {
+            ClipViewKind::Text => ("icons/type.svg", "pill.devices.panel.clipPreviewText"),
+            ClipViewKind::Image => ("icons/image.svg", "pill.devices.panel.clipPreviewImage"),
+            ClipViewKind::Files => ("icons/file.svg", "pill.devices.panel.clipPreviewFiles"),
+            ClipViewKind::Other => ("icons/clipboard.svg", "pill.devices.panel.clipPreviewOther"),
+        };
+        let preview = if entry.preview.is_empty() {
+            t(fallback).to_string()
+        } else {
+            entry.preview.clone()
+        };
+        let origin = match &entry.from_name {
+            Some(name) => tf("pill.devices.panel.clipFrom", &[("name", name)]),
+            None => t("pill.devices.panel.clipHere").to_string(),
+        };
+        let subtitle = format!("{origin} · {}", computers::ago_text(entry.at));
+        let seq = entry.seq;
+        let row = div()
+            .id(SharedString::from(format!("kvm-notch-clip-{index}")))
+            .h(px(CLIP_ROW_H))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(12.))
+            .bg(c.text.opacity(0.05))
+            .when(entry.can_recopy, |el| {
+                el.cursor_pointer().on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    computers::recopy_clip(seq);
+                    view.refresh(cx);
+                }))
+            })
+            .child(
+                div()
+                    .size(px(26.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .bg(c.text.opacity(0.08))
+                    .child(svg().path(crate::icons::themed(icon)).size(px(13.)).flex_none().text_color(c.text)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("kvm-notch-clip-preview-{index}")))
+                            .tooltip(crate::hover::tip_text(preview.clone().into()))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text)
+                            .child(preview),
+                    )
+                    .child(div().truncate().text_size(px(10.5)).text_color(c.muted).child(subtitle)),
+            );
+        if entry.delivered {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("kvm-notch-clip-delivered-{index}")))
+                    .tooltip(crate::hover::tip_text(t("pill.devices.panel.clipDelivered").into()))
+                    .flex_none()
+                    .child(svg().path(crate::icons::themed("icons/circle-check.svg")).size(px(14.)).flex_none().text_color(c.ok)),
+            )
+        } else {
+            row
+        }
+    }
+
     /// «Archivos recibidos»: el aviso de lo nuevo, el título y las últimas filas.
     fn received_section(&self, mut body: gpui::Div, status: &Status, c: Ink, cx: &mut Context<Self>) -> gpui::Div {
         if status.received_fresh {
@@ -1350,11 +1577,31 @@ impl Render for ComputersNotch {
             let text = if *asking { tf("pill.kvm.typeCode", &[("name", name)]) } else { tf("pill.kvm.waiting", &[("name", name)]) };
             body = body.child(Self::note(text, c.muted, None));
         }
+        // Un arrastre de archivos está en el borde: «suelta para mandar».
+        if let Some(drag) = &status.drag_hint {
+            let text = if drag.count <= 1 {
+                tf("pill.devices.panel.xferDragOne", &[("name", &drag.name)])
+            } else {
+                tf("pill.devices.panel.xferDrag", &[("name", &drag.name), ("count", &drag.count)])
+            };
+            body = body.child(Self::note(text, c.text, None));
+        }
+        // Los envíos en curso o recién terminados, sobre la actividad.
+        for transfer in &status.transfers {
+            body = body.child(self.transfer_card(transfer, c, cx));
+        }
         // Actividad reciente, en el espacio que antes quedaba vacío.
         if !status.activity.is_empty() {
             body = body.child(header(t("pill.devices.panel.activityTitle"), None, c));
             for (index, act) in status.activity.iter().take(5).enumerate() {
                 body = body.child(self.activity_row(index, act, c));
+            }
+        }
+        // El historial del portapapeles compartido, bajo la actividad.
+        if !status.clip_history.is_empty() {
+            body = body.child(header(t("pill.devices.panel.clipTitle"), None, c));
+            for (index, entry) in status.clip_history.iter().take(5).enumerate() {
+                body = body.child(self.clip_row(index, entry, c, cx));
             }
         }
         // El pie de la sección: vincular otro equipo y Ajustes.
