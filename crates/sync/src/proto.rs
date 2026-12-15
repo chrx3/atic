@@ -654,8 +654,63 @@ impl InputEvent {
 
 /// Un valor de 0 a 1 sobre el cuadro compartido, con un margen chico por el
 /// redondeo al tocar el borde. NaN e infinito no caen en el rango.
-fn en_el_cuadro(v: f32) -> bool {
+pub(crate) fn en_el_cuadro(v: f32) -> bool {
     (-0.001..=1.001).contains(&v)
+}
+
+/// Recorta al cuadro una coordenada que ya pasó [`en_el_cuadro`]: el margen
+/// chico por el redondeo no llega a quien dibuja ni a quien toca.
+pub(crate) fn en_el_cuadro_recortado(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+/// El cursor del PC entra o sale de la pantalla del celular ([`ToPhone::CursorIn`],
+/// [`feature::CURSOR_IN`]). No es [`ToPhone::Cursor`]: ese es el puntero dibujado
+/// sobre el video compartido ([`feature::SCREEN_CURSOR`]) y su JSON ya existe.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CursorAction {
+    /// El cursor del PC aparece sobre la pantalla del celular, ya girada:
+    /// `x`, `y` de 0 a 1 sobre el cuadro entero.
+    Enter { x: f32, y: f32 },
+    /// El cursor del PC sale de la pantalla del celular.
+    Leave,
+}
+
+impl CursorAction {
+    /// Coordenadas finitas y dentro del cuadro (con el margen de
+    /// [`en_el_cuadro`]). `Leave` siempre vale.
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Enter { x, y } => en_el_cuadro(*x) && en_el_cuadro(*y),
+            Self::Leave => true,
+        }
+    }
+}
+
+/// Por qué el cursor del PC dejó el celular ([`ToDesktop::CursorLeft`]). Un
+/// valor que este lado no conoce se lee como [`CursorLeft::Other`]: el que
+/// avisa es nuevo y el que escucha no se entera de que hubo un motivo mejor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum CursorLeft {
+    /// El usuario tocó el celular: tomó el control con el dedo.
+    Local,
+    /// La pantalla del celular se bloqueó.
+    Locked,
+    /// No hay permiso de accesibilidad, o la opción se apagó.
+    Denied,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Lados sanos de una pantalla de celular ([`ToDesktop::PhoneDisplay`], en
+/// píxeles tal como está girada ahora): ni un punto ni una pared entera.
+pub(crate) fn display_size_ok(width: u32, height: u32) -> bool {
+    (64..=16384).contains(&width) && (64..=16384).contains(&height)
 }
 
 /// Cuántos modificadores trae un [`InputEvent::Combo`], como mucho: con los cinco
@@ -760,9 +815,14 @@ pub mod feature {
     /// (`atic/audio/1`, ver [`crate::audio`]). Como [`CAMERA`]: apagada por defecto
     /// en los dos lados y no va en [`all`].
     pub const MIC: &str = "mic";
+    /// El cursor del PC cruza al celular y maneja el suyo, sin compartir pantalla
+    /// ([`super::ToPhone::CursorIn`], [`super::ToDesktop::PhoneDisplay`],
+    /// [`super::ToDesktop::CursorLeft`]). Como [`CAMERA`] y [`MIC`]: apagada por
+    /// defecto en los dos lados y no va en [`all`]: se anuncia solo prendida.
+    pub const CURSOR_IN: &str = "cursor_in";
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
-    /// CAMERA y MIC no van: salen solo prendidas a propósito en cada lado.
+    /// CAMERA, MIC y CURSOR_IN no van: salen solo prendidas a propósito en cada lado.
     pub fn all() -> Vec<String> {
         [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
     }
@@ -1183,6 +1243,15 @@ pub enum ToDesktop {
     /// ofrecen y cómo van de zoom, linterna y silencio ([`feature::CAMERA`] o
     /// [`feature::MIC`]). Reemplaza al mensaje anterior.
     CameraState { state: CameraStateInfo },
+    /// Tamaño en píxeles de la pantalla del celular tal como está girada ahora,
+    /// para que el PC sepa dónde cruza su cursor ([`feature::CURSOR_IN`]). Se
+    /// manda al conectarse y al girar; fuera de 64..=16384 se descarta.
+    #[serde(rename_all = "camelCase")]
+    PhoneDisplay { width: u32, height: u32 },
+    /// El cursor del PC dejó el celular y por qué ([`feature::CURSOR_IN`]): el
+    /// usuario tocó el celular, se bloqueó, se apagó la opción… Un `reason`
+    /// desconocido se lee como [`CursorLeft::Other`].
+    CursorLeft { reason: CursorLeft },
 }
 
 /// Del escritorio al celular.
@@ -1194,6 +1263,10 @@ pub enum ToPhone {
     /// Dónde está el puntero del PC sobre el cuadro que se le muestra al celular (0..1; fuera del cuadro: visible = false).
     /// A ~60 Hz como mucho, solo a quien anunció [`feature::SCREEN_CURSOR`] y mientras mira la pantalla.
     Cursor { x: f32, y: f32, visible: bool },
+    /// El cursor del PC entra o sale de la pantalla del celular, sin compartirla
+    /// ([`feature::CURSOR_IN`]). Distinto de [`ToPhone::Cursor`], que dibuja el
+    /// puntero sobre el video ya compartido: este no lleva video detrás.
+    CursorIn { action: CursorAction },
     #[serde(rename_all = "camelCase")]
     Welcome {
         desktop_name: String,
@@ -1932,6 +2005,63 @@ mod tests {
 
         // Van apagadas por defecto: no salen en `all` y el celular las anuncia solo prendidas.
         assert!(!feature::all().iter().any(|f| f == feature::CAMERA || f == feature::MIC));
+    }
+
+    #[tokio::test]
+    async fn el_cursor_que_cruza_va_y_vuelve_con_su_json() {
+        // El JSON que ve el otro lado: entrar, salir, el tamaño girado y el porqué.
+        let enter = ToPhone::CursorIn { action: CursorAction::Enter { x: 0.25, y: 0.75 } };
+        assert_eq!(serde_json::to_string(&enter).unwrap(), r#"{"type":"cursorIn","action":{"kind":"enter","x":0.25,"y":0.75}}"#);
+        let leave = ToPhone::CursorIn { action: CursorAction::Leave };
+        assert_eq!(serde_json::to_string(&leave).unwrap(), r#"{"type":"cursorIn","action":{"kind":"leave"}}"#);
+        for msg in [enter, leave] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        // El puntero sobre el video compartido sigue siendo el mensaje de antes.
+        let cursor: ToPhone = serde_json::from_str(r#"{"type":"cursor","x":0.5,"y":0.25,"visible":true}"#).unwrap();
+        assert_eq!(cursor, ToPhone::Cursor { x: 0.5, y: 0.25, visible: true });
+
+        let display = ToDesktop::PhoneDisplay { width: 1080, height: 2400 };
+        assert_eq!(serde_json::to_string(&display).unwrap(), r#"{"type":"phoneDisplay","width":1080,"height":2400}"#);
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &display).await.unwrap();
+        assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(display));
+
+        for (reason, json) in [
+            (CursorLeft::Local, r#"{"type":"cursorLeft","reason":"local"}"#),
+            (CursorLeft::Locked, r#"{"type":"cursorLeft","reason":"locked"}"#),
+            (CursorLeft::Denied, r#"{"type":"cursorLeft","reason":"denied"}"#),
+            (CursorLeft::Other, r#"{"type":"cursorLeft","reason":"other"}"#),
+        ] {
+            let msg = ToDesktop::CursorLeft { reason };
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            let back: ToDesktop = serde_json::from_str(json).unwrap();
+            assert_eq!(back, msg);
+        }
+        // Un motivo nuevo se lee como `Other`, sin cortar la sesión.
+        let future: ToDesktop = serde_json::from_str(r#"{"type":"cursorLeft","reason":"algoNuevo"}"#).unwrap();
+        assert_eq!(future, ToDesktop::CursorLeft { reason: CursorLeft::Other });
+
+        // Entrar vale en el cuadro (con su margen) y no fuera ni sin número.
+        assert!(CursorAction::Enter { x: 0.0, y: 1.0 }.valid());
+        assert!(CursorAction::Enter { x: -0.001, y: 1.001 }.valid());
+        assert!(!CursorAction::Enter { x: -0.002, y: 0.5 }.valid());
+        assert!(!CursorAction::Enter { x: f32::NAN, y: 0.5 }.valid());
+        assert!(!CursorAction::Enter { x: 0.5, y: f32::INFINITY }.valid());
+        assert!(CursorAction::Leave.valid());
+        assert_eq!(en_el_cuadro_recortado(-0.001), 0.0);
+        assert_eq!(en_el_cuadro_recortado(1.001), 1.0);
+        // Tamaños sanos: los bordes valen, lo demás no.
+        assert!(display_size_ok(64, 16384));
+        assert!(!display_size_ok(63, 1080));
+        assert!(!display_size_ok(1080, 16385));
+        assert!(!display_size_ok(0, 0));
+
+        // Apagada por defecto: no sale en `all`, como cámara y micrófono.
+        assert_eq!(feature::CURSOR_IN, "cursor_in");
+        assert!(!feature::all().iter().any(|f| f == feature::CURSOR_IN));
     }
 
     #[test]

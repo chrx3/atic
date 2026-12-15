@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atic_sync::{
     peer::{check_buzz, check_text, BuzzStep, PairedPeer, PeerEvent, Peers},
     phone::{LinkStatus, PairedDesktop, Phone, PhoneConfig, PhoneEvent, Target},
-    AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
+    AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
     PcCommand, PcState, PhoneNotice, ProjectInfo, PromptImage,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -235,6 +235,15 @@ pub enum CodeEvent {
 pub trait PhoneListener: Send + Sync {
     /// Entrada sobre la pantalla compartida.
     fn on_screen_input(&self, desktop_id: String, event: InputEvent);
+    /// El cursor de ese PC entró en este celular (0..1 sobre la pantalla ya girada):
+    /// dibujar el puntero y manejar el real de ahora en más.
+    fn on_cursor_enter(&self, desktop_id: String, x: f32, y: f32);
+    /// El cursor de ese PC salió (o la sesión se cortó estando adentro): soltar
+    /// lo que esté apretado.
+    fn on_cursor_leave(&self, desktop_id: String);
+    /// Entrada del PC con su cursor adentro, sin compartir pantalla. Distinto de
+    /// `on_screen_input` para no mezclar los dos punteros.
+    fn on_cursor_input(&self, desktop_id: String, event: InputEvent);
     /// El puntero del PC sobre el cuadro que se mira (0..1), para dibujarlo encima
     /// del video. Solo llega si este celular anunció "screen_cursor".
     fn on_screen_cursor(&self, desktop_id: String, x: f32, y: f32, visible: bool);
@@ -366,6 +375,13 @@ pub fn feature_camera() -> String {
 #[uniffi::export]
 pub fn feature_mic() -> String {
     atic_sync::feature::MIC.to_string()
+}
+
+/// La función con que este celular deja entrar el cursor del PC (solo prendida
+/// con `set_cursor_in_enabled`; un PC que no la anuncia no lo manda).
+#[uniffi::export]
+pub fn feature_cursor_in() -> String {
+    atic_sync::feature::CURSOR_IN.to_string()
 }
 
 /// El id de un PC guardado (lo que llegó en `on_paired`).
@@ -519,6 +535,30 @@ impl AticPhone {
     /// Ofrecer el micrófono a los PCs que lo piden. Apagado por defecto, como la cámara.
     pub fn set_mic_enabled(&self, enabled: bool) {
         self.phone.set_mic_enabled(enabled);
+    }
+
+    /// Dejar entrar el cursor del PC a la pantalla de este celular, sin compartirla.
+    /// Apagado por defecto: no se anuncia y ningún cursor entra. Se reanuncia en
+    /// vivo. Apagarla con un cursor adentro lo saca (`on_cursor_leave` acá y
+    /// `CursorLeft::Denied` en el PC).
+    pub fn set_cursor_in_enabled(&self, enabled: bool) {
+        self.phone.set_cursor_in_enabled(enabled);
+    }
+
+    /// Tamaño en píxeles de la pantalla tal como está girada ahora, para que el
+    /// PC sepa dónde cruza su cursor. Va a los PCs que anuncian "cursor_in" y
+    /// queda recordado para el próximo que conecte. `false` si no vale el tamaño
+    /// (fuera de 64..=16384).
+    pub fn send_display(&self, width: u32, height: u32) -> bool {
+        self.phone.send_display(width, height)
+    }
+
+    /// Avisarle a ese PC que su cursor salió de este celular (`reason`: el usuario
+    /// tocó el celular, se bloqueó, no hay permiso…). Si era el que estaba
+    /// adentro, también llega `on_cursor_leave`. `false` si la opción está
+    /// apagada o ese PC no anunció "cursor_in".
+    pub fn cursor_left(&self, desktop_id: String, reason: CursorLeft) -> bool {
+        self.phone.cursor_left(&desktop_id, reason)
     }
 
     /// Cómo van la cámara y el micrófono, para ese PC: estado, lentes, linterna,
@@ -922,6 +962,9 @@ impl AticPhone {
                     PhoneEvent::ShareCamera { open, camera, mic } => listener.on_share_camera(d, open, camera, mic),
                     PhoneEvent::AccessAnswer { features, granted } => listener.on_access_answer(d, features, granted),
                     PhoneEvent::ScreenInput(event) => listener.on_screen_input(d, event),
+                    PhoneEvent::CursorEnter { x, y } => listener.on_cursor_enter(d, x, y),
+                    PhoneEvent::CursorLeave => listener.on_cursor_leave(d),
+                    PhoneEvent::CursorInput(event) => listener.on_cursor_input(d, event),
                     PhoneEvent::ScreenCursor { x, y, visible } => listener.on_screen_cursor(d, x, y, visible),
                     PhoneEvent::AgentEntries { agent_id, entries, reset } => listener.on_agent_entries(d, agent_id, entries, reset),
                     PhoneEvent::AgentOutput { agent_id, lines, reset } => {

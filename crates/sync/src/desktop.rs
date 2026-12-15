@@ -115,6 +115,14 @@ pub enum DesktopEvent {
     /// qué ofrecen y cómo están de zoom, linterna y silencio. Solo llega con
     /// [`feature::CAMERA`] o [`feature::MIC`] prendida y con el mensaje válido.
     CameraState { device_id: String, state: crate::proto::CameraStateInfo },
+    /// Tamaño en píxeles de la pantalla del celular tal como está girada ahora
+    /// ([`ToDesktop::PhoneDisplay`]), para ubicar su cursor. Solo llega con
+    /// [`feature::CURSOR_IN`] en los dos lados y el tamaño dentro de rango.
+    PhoneDisplay { device_id: String, width: u32, height: u32 },
+    /// El cursor de este PC dejó el celular y por qué
+    /// ([`ToDesktop::CursorLeft`]): el usuario tocó el celular, se bloqueó, se
+    /// apagó la opción… El cursor ya no está adentro en ese celular.
+    CursorLeft { device_id: String, reason: crate::CursorLeft },
 }
 
 /// Lo nuevo que manda el celular, cada cosa detrás de su [`feature`].
@@ -438,6 +446,35 @@ impl Desktop {
     /// Entrada al celular; nunca se manda a pares antiguos.
     pub fn phone_input(&self, device_id: &str, event: InputEvent) -> bool {
         event.valid() && self.send_if(device_id, feature::SCREEN_CONTROL, ToPhone::Input { event })
+    }
+
+    /// El cursor de este PC cruza a la pantalla de ese celular ([`feature::CURSOR_IN`]
+    /// en los dos lados), en `x`, `y` de 0 a 1 sobre la pantalla ya girada (el
+    /// margen chico de redondeo se recorta). `false` si no vale la coordenada o
+    /// alguno de los dos no tiene la función: un celular viejo no conoce el
+    /// mensaje y cortaría la sesión al recibirlo.
+    pub fn cursor_enter(&self, device_id: &str, x: f32, y: f32) -> bool {
+        if !crate::proto::en_el_cuadro(x) || !crate::proto::en_el_cuadro(y) {
+            return false;
+        }
+        let action = crate::proto::CursorAction::Enter {
+            x: crate::proto::en_el_cuadro_recortado(x),
+            y: crate::proto::en_el_cuadro_recortado(y),
+        };
+        self.send_if(device_id, feature::CURSOR_IN, ToPhone::CursorIn { action })
+    }
+
+    /// El cursor de este PC sale de la pantalla de ese celular. `false` si
+    /// alguno de los dos no tiene [`feature::CURSOR_IN`].
+    pub fn cursor_leave(&self, device_id: &str) -> bool {
+        self.send_if(device_id, feature::CURSOR_IN, ToPhone::CursorIn { action: crate::proto::CursorAction::Leave })
+    }
+
+    /// Entrada del cursor ya cruzado en ese celular: vale con [`feature::CURSOR_IN`]
+    /// en los dos lados y el evento válido, sin compartir pantalla ni pedir
+    /// [`feature::SCREEN_CONTROL`].
+    pub fn cursor_input(&self, device_id: &str, event: InputEvent) -> bool {
+        event.valid() && self.send_if(device_id, feature::CURSOR_IN, ToPhone::Input { event })
     }
 
     /// El puntero del PC sobre el cuadro que ese celular mira (0..1; fuera del
@@ -1220,7 +1257,15 @@ async fn session(
             }
             notice = notices.recv() => match notice {
                 Ok((to, msg)) if to.is_none_or(|t| t == device) => {
-                    if !matches!(&msg, ToPhone::Input { .. }) || shared.both(&device, feature::SCREEN_CONTROL) {
+                    // La entrada compartida sale solo con `screen_control` en los
+                    // dos lados; la del cursor cruzado, solo con `cursor_in` en
+                    // los dos. Ninguna debilita a la otra.
+                    let allowed = match &msg {
+                        ToPhone::Input { .. } => shared.both(&device, feature::SCREEN_CONTROL) || shared.both(&device, feature::CURSOR_IN),
+                        ToPhone::CursorIn { .. } => shared.both(&device, feature::CURSOR_IN),
+                        _ => true,
+                    };
+                    if allowed {
                         write_frame(send, &msg).await?;
                     }
                 },
@@ -1291,7 +1336,7 @@ async fn session(
                 // Un equipo revocado con la sesión abierta ya no decide ni copia nada.
                 Some(_) if !shared.is_trusted(&device) => {}
                 Some(ToDesktop::Features { features })
-                    if shared.enabled(feature::SCREEN_CONTROL) || shared.enabled(feature::CAMERA) || shared.enabled(feature::MIC) =>
+                    if shared.enabled(feature::SCREEN_CONTROL) || shared.enabled(feature::CAMERA) || shared.enabled(feature::MIC) || shared.enabled(feature::CURSOR_IN) =>
                 {
                     shared.phone_features.lock_or_recover().insert(device, features);
                 }
@@ -1299,6 +1344,16 @@ async fn session(
                     if state.valid() {
                         shared.emit(DesktopEvent::CameraState { device_id: device.to_string(), state });
                     }
+                }
+                // El tamaño girado y el porqué de la salida del cursor: solo con
+                // `cursor_in` en los dos lados y el tamaño dentro de rango.
+                Some(ToDesktop::PhoneDisplay { width, height }) if shared.both(&device, feature::CURSOR_IN) => {
+                    if crate::proto::display_size_ok(width, height) {
+                        shared.emit(DesktopEvent::PhoneDisplay { device_id: device.to_string(), width, height });
+                    }
+                }
+                Some(ToDesktop::CursorLeft { reason }) if shared.both(&device, feature::CURSOR_IN) => {
+                    shared.emit(DesktopEvent::CursorLeft { device_id: device.to_string(), reason });
                 }
                 Some(ToDesktop::Decide { agent_id, permission_id, decision }) => {
                     shared.emit(DesktopEvent::Decide {
