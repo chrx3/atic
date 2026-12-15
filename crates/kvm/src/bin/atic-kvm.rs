@@ -165,6 +165,7 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
                 let que = match kind {
                     ClipKind::Text => "texto",
                     ClipKind::Image => "imagen",
+                    ClipKind::Files => "archivos",
                 };
                 println!("Lo copiado ({} de {}) pasa del tope: no se comparte", que, size(bytes as u64));
             }
@@ -177,7 +178,11 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
                 }
             }
             Event::FilesSent { name, count, .. } => println!("→ {count} archivo(s) llegaron a «{name}»"),
-            Event::FilesFailed { reason } => println!("No se pudieron pasar los archivos: {reason}"),
+            Event::FilesFailed { reason, .. } => println!("No se pudieron pasar los archivos: {reason}"),
+            Event::FilesIncoming { name, count, bytes, .. } => println!("← llegan {count} archivo(s) ({}) de «{name}»", size(bytes)),
+            Event::FilesProgress { .. } => {}
+            Event::FilesCancelled { by_peer, .. } => println!("envío de archivos cancelado {}", if by_peer { "en el otro equipo" } else { "aquí" }),
+            Event::FilesPaused { .. } => println!("envío pausado: se reanudará cuando vuelva la conexión"),
             Event::Error(e) => println!("{e}"),
             Event::ScreenAsked { name, .. } => println!("«{name}» pide ver esta pantalla (este ejecutable de prueba no la comparte)"),
             Event::ScreenAskGone { .. } => {}
@@ -206,7 +211,7 @@ async fn run_send(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Event>,
                 println!("Listo: quedaron en las Descargas de «{name}».");
                 break;
             }
-            Event::FilesFailed { reason } => bail!("{reason}"),
+            Event::FilesFailed { reason, .. } => bail!("{reason}"),
             _ => {}
         }
     }

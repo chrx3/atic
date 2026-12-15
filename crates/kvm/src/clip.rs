@@ -40,6 +40,8 @@ pub enum Copied {
 pub enum ClipKind {
     Text,
     Image,
+    /// Los archivos copiados pesan más del tope y no se mandan solos.
+    Files,
 }
 
 /// Lo que se encontró al mirar el portapapeles.
