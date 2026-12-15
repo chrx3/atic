@@ -2281,6 +2281,9 @@ fn handle_virtual_msg(shared: &Shared, entry: &Arc<VirtualEntry>, peer: Endpoint
     let size = entry.device.size;
     let normalized = |pos: (f64, f64)| (pos.0 / size.0, pos.1 / size.1);
     match msg {
+        // El cursor ya volvió antes de que esto se leyera (se cortó todo): no hay
+        // quien mande después la salida.
+        Msg::Enter { .. } if shared.grab.get().is_some_and(|g| !g.is_remote()) => {}
         Msg::Enter { side, along } => {
             let (exit_side, exit_along) = shared.grab.get().map(|g| (g.exit_side(), g.exit_along())).unwrap_or_else(|| (side.opposite(), *along));
             let me = shared.node.id().to_string();
@@ -2394,6 +2397,9 @@ fn handle_virtual_msg(shared: &Shared, entry: &Arc<VirtualEntry>, peer: Endpoint
                 }
             }
         }
+        // Ya volvió (por el borde o porque lo soltaron) y esto venía encolado: allá
+        // quedaría algo apretado sin nadie que lo suelte.
+        Msg::Button { .. } | Msg::Wheel { .. } | Msg::Key { .. } if !lock(&entry.runtime).entered => {}
         Msg::Button { button, down } => {
             // Antes de otro evento, la posición pendiente: nunca se reordena.
             flush_virtual_pending(shared, peer);
