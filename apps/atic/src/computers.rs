@@ -107,6 +107,14 @@ struct Prefs {
     /// Los `share.json` de antes no lo traen: se lee vacío y el servicio lo
     /// deriva de los lados guardados al arrancar.
     layout3: Layout3,
+    /// Dónde va cada celular en el lienzo, por su id: SOLO local (jamás en
+    /// el documento compartido `layout3`, que es de los equipos kvm). Los
+    /// `share.json` de antes no lo traen: se lee vacío.
+    phone_rects: BTreeMap<String, DeviceRect>,
+    /// El id de este equipo la última vez que el servicio arrancó: sirve
+    /// para dibujar el lienzo con este equipo presente aunque ahora el
+    /// servicio esté apagado.
+    own_id: Option<String>,
 }
 
 impl Default for Prefs {
@@ -121,6 +129,8 @@ impl Default for Prefs {
             screen_control: BTreeSet::new(),
             last_seen: BTreeMap::new(),
             layout3: Layout3::default(),
+            phone_rects: BTreeMap::new(),
+            own_id: None,
         }
     }
 }
@@ -149,6 +159,10 @@ struct PrefsSaved {
     last_seen: BTreeMap<String, u64>,
     #[serde(default)]
     layout3: Layout3,
+    #[serde(default)]
+    phone_rects: BTreeMap<String, DeviceRect>,
+    #[serde(default)]
+    own_id: Option<String>,
 }
 
 impl Default for PrefsSaved {
@@ -164,6 +178,8 @@ impl Default for PrefsSaved {
             screen_control: BTreeSet::new(),
             last_seen: BTreeMap::new(),
             layout3: Layout3::default(),
+            phone_rects: BTreeMap::new(),
+            own_id: None,
         }
     }
 }
@@ -181,6 +197,8 @@ impl From<Prefs> for PrefsSaved {
             screen_control: prefs.screen_control,
             last_seen: prefs.last_seen,
             layout3: prefs.layout3,
+            phone_rects: prefs.phone_rects,
+            own_id: prefs.own_id,
         }
     }
 }
@@ -202,6 +220,8 @@ impl From<PrefsSaved> for Prefs {
             screen_control: saved.screen_control,
             last_seen: saved.last_seen,
             layout3: saved.layout3,
+            phone_rects: saved.phone_rects,
+            own_id: saved.own_id,
         }
     }
 }
@@ -1287,9 +1307,36 @@ pub fn start() {
         // La de desarrollo no se prende sola: la instalada usa la misma identidad.
         None => !crate::dev::on() && has_peers(),
     };
+    // Con solo un celular y «Pasar el mouse al celular» prendido el servicio
+    // también arranca (sin esto, a nadie sin equipos kvm se le prendía
+    // nada). En pausa no: pausar corta todo, también el cruce al celular.
+    let wanted = wanted || (!prefs.paused() && crate::phone::cursor_wanted());
     if wanted {
         launch();
     }
+}
+
+/// Prende el servicio para el puente del celular (`phone_cursor.rs`), si
+/// no está arriba ni arrancando y esta sección no está en pausa. Sin la
+/// opción del celular nadie llama a esto: para quien no la prende, nada
+/// cambia.
+pub(crate) fn ensure_started_for_phone() {
+    if load_prefs().paused() {
+        return;
+    }
+    launch();
+}
+
+/// Copia del servicio, sin retener `RUNNING` (para el puente del celular:
+/// los dos `RUNNING` jamás se tienen tomados a la vez).
+pub(crate) fn service_handle() -> Option<Arc<Service>> {
+    RUNNING.lock_or_recover().as_ref().map(|running| running.service.clone())
+}
+
+/// El celular devolvió el cursor: trae el cursor de vuelta por kvm si
+/// estaba en ese virtual.
+pub(crate) fn virtual_left(id: EndpointId, reason: ReturnReason) {
+    with_service(|service| service.virtual_left(id, reason));
 }
 
 /// Al salir: el cursor vuelve a este equipo y se cortan las sesiones avisando.
@@ -1340,6 +1387,10 @@ fn open() -> Result<(), String> {
     let name = crate::phone::computer_name().unwrap_or_else(|| t("pill.kvm.thisComputer").to_string());
     let (events, rx) = mpsc::unbounded_channel();
     let service = Arc::new(rt.block_on(Service::start_in_keychain(&dir, name, events)).map_err(|e| format!("{e:#}"))?);
+    // El id de este equipo queda guardado: el lienzo lo dibuja aunque el
+    // servicio esté apagado después.
+    let own_id = service.id().to_string();
+    edit_prefs(|prefs| prefs.own_id = Some(own_id));
     let prefs = load_prefs();
     // Se apagó (o se pausó) mientras arrancaba.
     if prefs.paused() {
@@ -1408,6 +1459,8 @@ fn open() -> Result<(), String> {
         }
     }
     *RUNNING.lock_or_recover() = Some(Running { rt, service });
+    // El puente del celular pone sus virtuales en el servicio recién up.
+    crate::phone_cursor::refresh();
     Ok(())
 }
 
@@ -2412,6 +2465,76 @@ pub fn layout3() -> Option<Layout3> {
     with_service(|service| service.layout3())
 }
 
+/// El documento vigente aunque el servicio esté apagado: el guardado en
+/// `share.json` (el lienzo lo dibuja igual, en pausa).
+pub(crate) fn layout3_or_prefs() -> Layout3 {
+    layout3().unwrap_or_else(|| load_prefs().layout3)
+}
+
+/// El id de este equipo: el del servicio si está arriba, o el guardado la
+/// última vez que arrancó.
+pub(crate) fn this_id_text() -> Option<String> {
+    this_id().or_else(|| load_prefs().own_id.clone())
+}
+
+/// Los rectángulos guardados de los celulares en el lienzo (solo locales:
+/// jamás van al documento compartido `layout3`).
+pub(crate) fn phone_rects() -> BTreeMap<String, DeviceRect> {
+    load_prefs().phone_rects
+}
+
+/// Guarda el rectángulo de un celular sin más (lo usa el puente al poner
+/// y al girar; la reconciliación sigue sola en `phone_cursor::refresh`).
+pub(crate) fn store_phone_rect(id: &str, rect: &DeviceRect) {
+    edit_prefs(|prefs| {
+        prefs.phone_rects.insert(id.to_string(), rect.clone());
+    });
+}
+
+/// Guarda el rectángulo de un celular y repone el virtual en kvm con la
+/// posición nueva (lo usa el lienzo al soltar un arrastre).
+pub(crate) fn set_phone_rect(id: &str, rect: DeviceRect) {
+    store_phone_rect(id, &rect);
+    crate::phone_cursor::refresh();
+}
+
+/// Quita el rectángulo guardado de un celular desvinculado.
+pub(crate) fn remove_phone_rect(id: &str) {
+    edit_prefs(|prefs| {
+        prefs.phone_rects.remove(id);
+    });
+}
+
+/// El documento para el lienzo: el vigente más los celulares vinculados
+/// como rectángulos (con la opción prendida), con el id de este equipo y
+/// la lista de celulares (id, nombre, conectado). El documento compartido
+/// queda intacto: esto es una copia local para dibujar y arrastrar; al
+/// guardar la posición de un equipo se vuelve a leer el documento del
+/// servicio (sin celulares) y la del celular va a su campo aparte.
+pub fn canvas_doc() -> (Layout3, String, Vec<(String, String, bool)>) {
+    let mut doc = layout3_or_prefs();
+    let this_id = this_id_text().unwrap_or_else(|| "este-pc".to_string());
+    if !doc.devices.iter().any(|d| d.id == this_id) {
+        let r = atic_kvm::sys::screens().bounds().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        doc.devices.insert(0, DeviceRect { id: this_id.clone(), x: r.x, y: r.y, w: r.w, h: r.h, rot: 0 });
+    }
+    let mut phones: Vec<(String, String, bool)> = Vec::new();
+    let mut rects: Vec<(String, DeviceRect)> = Vec::new();
+    if crate::phone::cursor_enabled() {
+        let stored = phone_rects();
+        let mut placed = doc.devices.clone();
+        for (id, name) in crate::phone::paired_phones() {
+            let size = crate::phone_cursor::known_size(&id).map_or((1080.0, 2400.0), |(w, h)| (f64::from(w), f64::from(h)));
+            let rect = crate::phone_cursor::effective_rect(stored.get(&id), &doc, &this_id, &id, size, &placed);
+            placed.push(rect.clone());
+            phones.push((id.clone(), name, crate::phone_cursor::is_connected(&id)));
+            rects.push((id, rect));
+        }
+    }
+    let doc = crate::phone_cursor::merged_doc(&doc, &this_id, &rects);
+    (doc, this_id, phones)
+}
+
 /// Guarda el documento `layout3` y se lo pasa al servicio, que sube su
 /// revisión y lo manda a los demás equipos que comparten.
 /// Se guarda el documento como quedó en el servicio (con su `rev` ya subido),
@@ -2515,6 +2638,7 @@ pub fn forget(id: &str) {
         prefs.sides.remove(id);
         prefs.shares.retain(|s| s != id);
         prefs.layout3.devices.retain(|d| d.id != id);
+        prefs.phone_rects.remove(id);
     });
 }
 
@@ -2639,6 +2763,27 @@ mod tests {
         prefs.touch_seen("b");
         let at = prefs.last_seen_at("b").expect("recién tocado");
         assert!(SystemTime::now().duration_since(at).unwrap() < Duration::from_secs(2));
+    }
+
+    /// Los rectángulos de los celulares: un `share.json` viejo (sin la
+    /// clave) se lee vacío, y el campo viaja aparte del documento
+    /// compartido (nunca dentro de `layout3`).
+    #[test]
+    fn los_rectangulos_del_celular_viajan_aparte_del_documento() {
+        let old: Prefs = serde_json::from_str(r#"{"enabled":true,"clipboard":false}"#).unwrap();
+        assert!(old.phone_rects.is_empty());
+        assert_eq!(old.own_id, None);
+        let mut prefs = Prefs::default();
+        prefs.layout3.devices.push(DeviceRect { id: "yo".into(), x: 0., y: 0., w: 1920., h: 1080., rot: 0 });
+        prefs
+            .phone_rects
+            .insert("cel".into(), DeviceRect { id: "cel".into(), x: 1920., y: 270., w: 243., h: 540., rot: 0 });
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""phone_rects":{"cel":"#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.phone_rects, prefs.phone_rects);
+        // En el documento compartido el celular no aparece.
+        assert!(!serde_json::to_string(&back.layout3).unwrap().contains("cel"));
     }
 
     /// La actividad guarda solo lo último (5), del más nuevo al más viejo.

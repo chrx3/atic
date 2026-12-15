@@ -77,6 +77,7 @@ mod liquid;
 mod live_loupe;
 mod peeks;
 mod phone;
+mod phone_cursor;
 mod phone_camera;
 mod phone_screen;
 mod screen_keys;
@@ -5546,6 +5547,9 @@ impl Pill {
             cx.defer(|cx| edge_drop::tick(cx));
             // Las teclas del atajo y lo que el sistema no deja, mientras se usa otro equipo.
             cx.defer(|cx| key_hud::tick(cx));
+            // El puente del celular: refresca la distribución del teclado
+            // (hilo principal, en Mac) y reconcilia su rectángulo en kvm.
+            cx.defer(|_| phone_cursor::tick());
             // El vuelo del archivo recibido: cierra lo que ya aterrizó y, con
             // `PILL_FLY_DEMO=1`, repite vuelos de ejemplo con el destino real.
             cx.defer(|cx| file_fly::tick(cx));
