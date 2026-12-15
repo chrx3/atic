@@ -1338,7 +1338,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
     let (control, mut asked) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!(equipo = %request.device_id, ancho = request.max_width, pantalla = index, "compartiendo la pantalla del PC");
     let draw_cursor = request.draw_cursor;
-    let guardia = puntero_aparte.then(|| guardia_puntero(&request.device_id, &monitor));
+    let guardia = puntero_aparte.then(|| guardia_puntero(request.device_id.clone(), &monitor));
     let mut monitor = monitor;
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
@@ -1368,6 +1368,8 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
                                 encoder.request_keyframe();
                             }
                         }
+                        // Son de la cámara del celular: una pantalla no los recibe.
+                        Ok(VideoControl::SetLens { .. } | VideoControl::SetTorch { .. } | VideoControl::SetZoom { .. } | VideoControl::SetSize { .. }) => {}
                         Ok(VideoControl::Stop) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                             tracing::info!("dejaron de mirar la pantalla del PC");
                             return;
@@ -1533,7 +1535,7 @@ fn share_live(
     };
     let mut stream = start(monitor)?;
     tracing::info!(equipo = %request.device_id, medidas = ?stream.size(), "compartiendo la pantalla del PC (hardware)");
-    let guardia = puntero_aparte.then(|| guardia_puntero(&request.device_id, monitor));
+    let guardia = puntero_aparte.then(|| guardia_puntero(request.device_id.clone(), monitor));
     let aimed = monitor.clone();
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
@@ -1570,6 +1572,8 @@ fn share_live(
                             Err(error) => tracing::warn!(%error, pantalla = index, "no se pudo cambiar de pantalla"),
                         }
                     }
+                    // Son de la cámara del celular: una pantalla no los recibe.
+                    Ok(VideoControl::SetLens { .. } | VideoControl::SetTorch { .. } | VideoControl::SetZoom { .. } | VideoControl::SetSize { .. }) => {}
                     Ok(VideoControl::Stop) | Err(TryRecvError::Disconnected) => {
                         tracing::info!("dejaron de mirar la pantalla del PC");
                         return;

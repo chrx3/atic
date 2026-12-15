@@ -398,7 +398,7 @@ pub enum TransferState {
 }
 
 /// Un envío de archivos en curso o recién terminado, como lo muestra el notch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
     /// El id del envío (`atic_kvm::Event`), para cancelarlo.
     pub xfer: u64,
@@ -517,7 +517,7 @@ impl From<PairingState> for PairWindow {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     /// El interruptor de la sección.
     pub enabled: bool,
@@ -1922,6 +1922,8 @@ pub(crate) fn watch_screen(
                     VideoControl::RequestKeyframe => view.request_keyframe(),
                     VideoControl::SetBitrate { bps } => view.set_bitrate(bps),
                     VideoControl::SetMonitor { index } => view.set_monitor(index),
+                    // Son de la cámara del celular: una pantalla no los recibe.
+                    VideoControl::SetLens { .. } | VideoControl::SetTorch { .. } | VideoControl::SetZoom { .. } | VideoControl::SetSize { .. } => {}
                     VideoControl::Stop => break,
                 }
             }
