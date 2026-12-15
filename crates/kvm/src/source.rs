@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use iroh::EndpointId;
+
 use crate::keys;
 use crate::layout::{Rect, Screens, Side};
 use crate::proto::{Button, Msg};
@@ -36,8 +38,27 @@ pub enum Verdict {
     Swallow,
 }
 
-/// Se llama cuando un arrastre llega al borde hacia el otro equipo.
-type DragHook = Box<dyn Fn() + Send + Sync>;
+/// Se llama cuando un arrastre llega al borde hacia el otro equipo, con el
+/// equipo destino de ese borde (`None` en el modo viejo de un solo lado).
+type DragHook = Box<dyn Fn(Option<EndpointId>) + Send + Sync>;
+
+/// Una salida de este equipo hacia otro, ya resuelta desde el documento:
+/// por qué franja de este lado (`lo`..`hi`, fracción de este lado) se cruza
+/// hacia `peer`, mapeada a `to_lo`..`to_hi` del lado `to_side` (en el lienzo)
+/// de ese equipo, cuyo contenido está rotado `to_rot`. Al cruzar se manda el
+/// `Enter` con el lado y la fracción ya reorientados al sistema del destino.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrabExit {
+    pub peer: Option<EndpointId>,
+    pub side: Side,
+    pub lo: f64,
+    pub hi: f64,
+    pub to_lo: f64,
+    pub to_hi: f64,
+    pub to_side: Side,
+    pub gap: f64,
+    pub to_rot: u16,
+}
 
 /// Tras un [`Msg::Yield`](crate::proto::Msg::Yield) el cursor no vuelve a
 /// cruzar por el borde durante esto: quien aplicó el `Yield` está empujando el
@@ -196,14 +217,25 @@ fn nearest_screen(screens: &Screens, x: f64, y: f64) -> Option<&Rect> {
 
 pub struct Grab {
     state: Mutex<State>,
-    tx: UnboundedSender<Msg>,
+    /// Cada mensaje lleva el equipo destino (`None` en el modo viejo): la
+    /// bomba del servicio lo enruta a su vínculo, así `Move`/`Key`/… van
+    /// siempre al equipo donde está el cursor, aunque sea un salto más allá.
+    tx: UnboundedSender<(Option<EndpointId>, Msg)>,
     on_drag_edge: Mutex<Option<DragHook>>,
     on_local_use: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 struct State {
-    /// De qué lado está el otro; `None`: no se comparte (el cursor no cruza).
+    /// De qué lado está el otro, en el modo viejo de un solo lado; `None`:
+    /// no se comparte (el cursor no cruza). Con [`Grab::set_exits`] mandan
+    /// las salidas y este lado solo queda como el lado de vuelta.
     side: Option<Side>,
+    /// Las salidas vigentes (ver [`GrabExit`]); vacías con `exits_set` en
+    /// `true` quiere decir que por ningún borde se cruza.
+    exits: Vec<GrabExit>,
+    exits_set: bool,
+    /// El equipo donde está el cursor mientras está afuera.
+    remote_peer: Option<EndpointId>,
     /// El lado por el que salió el cursor, para volver por el mismo aunque cambie la configuración.
     exit_side: Side,
     screens: Screens,
@@ -235,15 +267,55 @@ struct State {
     /// El otro equipo sabe que estábamos en la zona: al salir se le manda un
     /// solo `near` 0 para apagar su borde.
     approach_lit: bool,
+    /// A qué equipo y con qué lado (ya del destino) se avisó la cercanía que
+    /// está encendida, para apagarla bien al salir de la zona.
+    approach_peer: Option<EndpointId>,
+    approach_side: Side,
+}
+
+impl State {
+    fn exit_count(&self) -> usize {
+        if self.exits_set {
+            self.exits.len()
+        } else if self.side.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn exit_at(&self, i: usize) -> Option<GrabExit> {
+        if self.exits_set {
+            self.exits.get(i).copied()
+        } else if i == 0 {
+            // El modo viejo es una salida de solape completo, sin rotación.
+            self.side.map(|side| GrabExit {
+                peer: None,
+                side,
+                lo: 0.0,
+                hi: 1.0,
+                to_lo: 0.0,
+                to_hi: 1.0,
+                to_side: side.opposite(),
+                gap: 0.0,
+                to_rot: 0,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 impl Grab {
     /// `side`: de qué lado de este equipo está el otro (`None`: todavía no se
     /// comparte). Lo que se manda sale por `tx`.
-    pub fn new(side: Option<Side>, screens: Screens, tx: UnboundedSender<Msg>) -> Self {
+    pub fn new(side: Option<Side>, screens: Screens, tx: UnboundedSender<(Option<EndpointId>, Msg)>) -> Self {
         Self {
             state: Mutex::new(State {
                 side,
+                exits: Vec::new(),
+                exits_set: false,
+                remote_peer: None,
                 exit_side: side.unwrap_or(Side::Right),
                 screens,
                 connected: false,
@@ -261,6 +333,8 @@ impl Grab {
                 approach_at: None,
                 approach_along: 0.5,
                 approach_lit: false,
+                approach_peer: None,
+                approach_side: Side::Left,
             }),
             tx,
             on_drag_edge: Mutex::new(None),
@@ -270,7 +344,7 @@ impl Grab {
 
     /// Qué hacer cuando un arrastre (botón izquierdo apretado) llega al borde
     /// hacia el otro: mandar los archivos que se arrastran, si hay.
-    pub fn on_drag_edge(&self, hook: impl Fn() + Send + Sync + 'static) {
+    pub fn on_drag_edge(&self, hook: impl Fn(Option<EndpointId>) + Send + Sync + 'static) {
         *self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
@@ -333,13 +407,73 @@ impl Grab {
         // Lo que el borde anterior sabía de la cercanía ya no vale para el nuevo.
         s.approach_at = None;
         s.approach_lit = false;
+        s.approach_peer = None;
+    }
+
+    /// Fija las salidas vigentes (ver [`GrabExit`]): desde ahora el cursor
+    /// solo cruza dentro de los solapes de estas, a los equipos dichos, y
+    /// todo lo que se manda lleva su destino. Una lista vacía no cruza por
+    /// ningún lado.
+    pub fn set_exits(&self, exits: Vec<GrabExit>) {
+        let mut s = self.lock();
+        s.exits = exits;
+        s.exits_set = true;
+        s.approach_at = None;
+        s.approach_lit = false;
+        s.approach_peer = None;
+        // El primer lado es el de vuelta si el otro lo devuelve sin decir más.
+        if let Some(first) = s.exits.first() {
+            s.side = Some(first.side);
+        }
+    }
+
+    /// Vuelve al modo viejo de un solo lado ([`Grab::set_side`]).
+    pub fn clear_exits(&self) {
+        let mut s = self.lock();
+        s.exits.clear();
+        s.exits_set = false;
+        s.approach_at = None;
+        s.approach_lit = false;
+        s.approach_peer = None;
+    }
+
+    /// El equipo donde está el cursor ahora (`None` si está en este equipo o
+    /// no se sabe quién es, en el modo viejo).
+    pub fn remote_peer(&self) -> Option<EndpointId> {
+        self.lock().remote_peer
+    }
+
+    /// El lado de este equipo por el que salió el cursor (para dibujar su
+    /// regreso aunque el destino esté rotado y su lado de entrada sea otro).
+    pub fn exit_side(&self) -> Side {
+        self.lock().exit_side
+    }
+
+    /// El controlador pasó el cursor a otro equipo: lo que se siga mandando
+    /// va a ese destino, sin que el cursor vuelva a este equipo.
+    pub fn move_remote_to(&self, peer: Option<EndpointId>) {
+        let mut s = self.lock();
+        if s.remote {
+            s.remote_peer = peer;
+        }
+    }
+
+    /// El otro devolvió el cursor por `side` (lado de este equipo) a `along`
+    /// de su largo: como [`Grab::back`], pero diciendo el lado.
+    pub fn back_at(&self, side: Side, along: f64) {
+        let mut s = self.lock();
+        s.pending_reason = None;
+        s.exit_side = side;
+        let to = if s.remote { come_back(&mut s, along) } else { None };
+        drop(s);
+        release(to);
     }
 
     /// Por dónde puede salir un arrastre hacia el otro: su lado y estas
     /// pantallas, si se comparte y hay sesión (si no, `None`).
     pub fn drop_edge(&self) -> Option<(Side, Screens)> {
         let s = self.lock();
-        let side = s.side.filter(|_| s.connected)?;
+        let side = s.exit_at(0).map(|e| e.side).filter(|_| s.connected)?;
         Some((side, s.screens.clone()))
     }
 
@@ -357,6 +491,7 @@ impl Grab {
         if !connected {
             s.approach_at = None;
             s.approach_lit = false;
+            s.approach_peer = None;
         }
         let to = if !connected && s.remote {
             s.pending_reason = Some(ReturnReason::ConnectionLost);
@@ -399,84 +534,131 @@ impl Grab {
                 }
                 let (dx, dy) = (dx.round() as i32, dy.round() as i32);
                 if dx != 0 || dy != 0 {
-                    let _ = self.tx.send(Msg::Move { dx, dy });
+                    let _ = self.tx.send((s.remote_peer, Msg::Move { dx, dy }));
                 }
                 break 'salida Verdict::Swallow;
             }
             if s.watch_local {
                 local_use = s.local_use.feed(LocalInput::Move { dx, dy }, Instant::now());
             }
-            let Some(side) = s.side else { break 'salida Verdict::Pass };
-            let push = side.outward(dx, dy);
-            let pushing = !(push < 0.0 || (strict && push == 0.0));
+            if s.exit_count() == 0 {
+                break 'salida Verdict::Pass;
+            }
             // Arrastrando con el botón izquierdo contra el borde: el cursor no cruza
             // (un arrastre no se parte entre dos equipos), pero lo que se arrastra puede ir.
             let dragging = s.local_buttons.len() == 1 && s.local_buttons.contains(&Button::Left);
-            // La cercanía al borde de cruce se avisa al otro (a lo más cada
-            // `APPROACH_INTERVAL`; al salir de la zona, un solo `near` 0), para
-            // que allá se encienda su borde antes de que el cursor cruce. Si
+            let now = Instant::now();
+            // Enfriamiento tras un `Yield`: empujar el borde no reentra al tiro.
+            let cooling = s.cooldown_until.is_some_and(|hasta| now < hasta);
+            // La salida que contiene este punto empujando hacia fuera, dentro de
+            // su solape; con varias, la de menor hueco (como `layout::cross`).
+            // Fuera del solape no hay salida: el cursor se queda.
+            let mut crossing: Option<(GrabExit, f64)> = None;
+            let mut drag_exit: Option<GrabExit> = None;
+            for i in 0..s.exit_count() {
+                let Some(exit) = s.exit_at(i) else { continue };
+                let push = exit.side.outward(dx, dy);
+                if push < 0.0 || (strict && push == 0.0) {
+                    continue;
+                }
+                let Some(along) = s.screens.at_edge(exit.side, x, y) else { continue };
+                if along < exit.lo || along > exit.hi {
+                    continue;
+                }
+                if drag_exit.is_none() {
+                    drag_exit = Some(exit);
+                }
+                if !s.local_buttons.is_empty() || cooling {
+                    continue;
+                }
+                if crossing.is_none_or(|(best, _)| exit.gap < best.gap) {
+                    crossing = Some((exit, along));
+                }
+            }
+            // La cercanía al borde de cruce se avisa al equipo de esa salida (a
+            // lo más cada `APPROACH_INTERVAL`; al salir de la zona, un solo
+            // `near` 0), para que allá se encienda su borde antes de cruzar. Si
             // este mismo movimiento cruza, no se avisa: el `Enter` ya apaga el
             // aviso en el equipo que recibe. Sin sesión no se manda nada (y el
             // servicio, además, solo lo pasa a quien anunció la capacidad).
-            let now = Instant::now();
             if s.connected {
-                let crossing = s.local_buttons.is_empty()
-                    && pushing
-                    && s.cooldown_until.is_none_or(|hasta| now >= hasta)
-                    && s.screens.at_edge(side, x, y).is_some();
-                if crossing {
+                if crossing.is_some() {
                     s.approach_at = None;
                     s.approach_lit = false;
+                    s.approach_peer = None;
                 } else {
-                    match approach_near(&s.screens, side, x, y, APPROACH_ZONE) {
-                        Some((along, near)) => {
+                    let mut near_hit: Option<(GrabExit, f64, f32)> = None;
+                    for i in 0..s.exit_count() {
+                        let Some(exit) = s.exit_at(i) else { continue };
+                        let Some((along, near)) = approach_near(&s.screens, exit.side, x, y, APPROACH_ZONE) else { continue };
+                        if along < exit.lo || along > exit.hi {
+                            continue;
+                        }
+                        near_hit = Some((exit, along, near));
+                        break;
+                    }
+                    match near_hit {
+                        Some((exit, along, near)) => {
+                            // La cercanía venía de otro equipo: se apaga su borde antes
+                            // de encender el de este.
+                            if s.approach_lit && s.approach_peer != exit.peer {
+                                let _ = self.tx.send((s.approach_peer, Msg::Approach { side: s.approach_side, along: s.approach_along, near: 0.0 }));
+                                s.approach_lit = false;
+                                s.approach_at = None;
+                                s.approach_peer = None;
+                            }
                             if s.approach_at.is_none_or(|at| now.duration_since(at) >= APPROACH_INTERVAL) {
                                 s.approach_at = Some(now);
                                 s.approach_lit = true;
-                                s.approach_along = along;
-                                let _ = self.tx.send(Msg::Approach { side: side.opposite(), along, near });
+                                s.approach_peer = exit.peer;
+                                let (side_in, along_in) = mapped(&exit, along);
+                                s.approach_along = along_in;
+                                s.approach_side = side_in;
+                                let _ = self.tx.send((exit.peer, Msg::Approach { side: side_in, along: along_in, near }));
                             }
                         }
                         None if s.approach_lit => {
                             s.approach_lit = false;
                             s.approach_at = None;
+                            let peer = s.approach_peer;
+                            let side = s.approach_side;
                             let along = s.approach_along;
-                            let _ = self.tx.send(Msg::Approach { side: side.opposite(), along, near: 0.0 });
+                            let _ = self.tx.send((peer, Msg::Approach { side, along, near: 0.0 }));
                         }
                         None => {}
                     }
                 }
             }
-            if s.connected && dragging && pushing && !s.drag_told && s.screens.at_edge(side, x, y).is_some() {
-                s.drag_told = true;
-                drop(s);
-                if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    hook();
+            if s.connected && dragging && !s.drag_told {
+                if let Some(exit) = drag_exit {
+                    s.drag_told = true;
+                    let peer = exit.peer;
+                    drop(s);
+                    if let Some(hook) = self.on_drag_edge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        hook(peer);
+                    }
+                    break 'salida Verdict::Pass;
                 }
+            }
+            let Some((exit, along)) = crossing else { break 'salida Verdict::Pass };
+            if !s.connected {
                 break 'salida Verdict::Pass;
             }
-            if !s.connected || !s.local_buttons.is_empty() || !pushing {
-                break 'salida Verdict::Pass;
-            }
-            // Enfriamiento tras un `Yield`: empujar el borde no reentra al tiro.
-            if s.cooldown_until.is_some_and(|hasta| Instant::now() < hasta) {
-                break 'salida Verdict::Pass;
-            }
-            let Some(along) = s.screens.at_edge(side, x, y) else {
-                break 'salida Verdict::Pass;
-            };
             // Cruza: el cursor queda aquí, quieto, y aparece en el otro.
             s.remote = true;
+            s.remote_peer = exit.peer;
             s.exit_along = along;
-            s.exit_side = side;
+            s.exit_side = exit.side;
             s.pending_reason = None;
             s.shake.reset();
             s.cooldown_until = None;
             // El Enter apaga el aviso en el otro equipo: aquí no se manda un `near` 0.
             s.approach_at = None;
             s.approach_lit = false;
-            let park = s.screens.inward(side, along, crate::sys::PARK_INSET).unwrap_or((x, y));
-            let _ = self.tx.send(Msg::Enter { side: side.opposite(), along });
+            s.approach_peer = None;
+            let park = s.screens.inward(exit.side, along, crate::sys::PARK_INSET).unwrap_or((x, y));
+            let (side_in, along_in) = mapped(&exit, along);
+            let _ = self.tx.send((exit.peer, Msg::Enter { side: side_in, along: along_in }));
             drop(s);
             // Fuera del candado: mover el cursor puede volver a pasar por el gancho.
             crate::sys::hold_cursor(park.0, park.1);
@@ -498,7 +680,7 @@ impl Grab {
                 if !down && s.local_buttons.remove(&button) {
                     Verdict::Pass
                 } else {
-                    let _ = self.tx.send(Msg::Button { button, down });
+                    let _ = self.tx.send((s.remote_peer, Msg::Button { button, down }));
                     Verdict::Swallow
                 }
             } else {
@@ -526,7 +708,7 @@ impl Grab {
         let mut s = self.lock();
         if s.remote {
             if dx != 0.0 || dy != 0.0 {
-                let _ = self.tx.send(Msg::Wheel { dx, dy });
+                let _ = self.tx.send((s.remote_peer, Msg::Wheel { dx, dy }));
             }
             return Verdict::Swallow;
         }
@@ -559,7 +741,7 @@ impl Grab {
             } else {
                 s.remote_keys.remove(&hid);
             }
-            let _ = self.tx.send(Msg::Key { hid, down });
+            let _ = self.tx.send((s.remote_peer, Msg::Key { hid, down }));
             return Verdict::Swallow;
         }
         // Se apretó en el otro: aquí nunca bajó, así que tampoco sube (y no
@@ -602,19 +784,30 @@ impl Grab {
     /// Avisa al otro que el cursor se fue, anota por qué, y lo deja de vuelta aquí.
     fn leave_with(&self, s: &mut State, reason: ReturnReason) -> Option<(f64, f64)> {
         s.pending_reason = Some(reason);
-        let _ = self.tx.send(Msg::Leave);
+        let _ = self.tx.send((s.remote_peer, Msg::Leave));
         let along = s.exit_along;
         come_back(s, along)
     }
+}
+
+/// La fracción `along` de este lado de la salida, llevada al sistema del
+/// destino: primero al lienzo (mapeo lineal por el solape) y después
+/// reorientada por la rotación de ese equipo.
+fn mapped(exit: &GrabExit, along: f64) -> (Side, f64) {
+    let t = if exit.hi > exit.lo { ((along - exit.lo) / (exit.hi - exit.lo)).clamp(0.0, 1.0) } else { 0.5 };
+    let along_canvas = exit.to_lo + t * (exit.to_hi - exit.to_lo);
+    crate::layout::reorient(exit.to_side, along_canvas, exit.to_rot)
 }
 
 /// El cursor vuelve a este equipo: devuelve dónde dejarlo, unos píxeles hacia
 /// dentro del borde para que no vuelva a cruzar solo.
 fn come_back(s: &mut State, along: f64) -> Option<(f64, f64)> {
     s.remote = false;
+    s.remote_peer = None;
     s.shake.reset();
     s.approach_at = None;
     s.approach_lit = false;
+    s.approach_peer = None;
     tracing::debug!(along, "el cursor vuelve");
     s.screens.inward(s.exit_side, along, 2.0)
 }
@@ -632,14 +825,18 @@ mod tests {
     use crate::layout::Rect;
     use tokio::sync::mpsc;
 
-    fn grab() -> (Grab, mpsc::UnboundedReceiver<Msg>) {
+    fn grab() -> (Grab, mpsc::UnboundedReceiver<(Option<EndpointId>, Msg)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let g = Grab::new(Some(Side::Right), Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]), tx);
         g.set_connected(true);
         (g, rx)
     }
 
-    fn drain(rx: &mut mpsc::UnboundedReceiver<Msg>) -> Vec<Msg> {
+    fn drain(rx: &mut mpsc::UnboundedReceiver<(Option<EndpointId>, Msg)>) -> Vec<Msg> {
+        std::iter::from_fn(|| rx.try_recv().ok()).map(|(_, msg)| msg).collect()
+    }
+
+    fn drain_dest(rx: &mut mpsc::UnboundedReceiver<(Option<EndpointId>, Msg)>) -> Vec<(Option<EndpointId>, Msg)> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
@@ -708,7 +905,7 @@ mod tests {
         let (g, _rx) = grab();
         let told = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = told.clone();
-        g.on_drag_edge(move || {
+        g.on_drag_edge(move |_| {
             counter.fetch_add(1, Ordering::Relaxed);
         });
         g.on_button(Button::Left, true);
@@ -1026,5 +1223,78 @@ mod tests {
         g.set_side(None);
         assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
         assert!(drain(&mut rx).is_empty());
+    }
+
+    fn salida(peer: EndpointId, side: Side, lo: f64, hi: f64, to_lo: f64, to_hi: f64) -> GrabExit {
+        GrabExit { peer: Some(peer), side, lo, hi, to_lo, to_hi, to_side: side.opposite(), gap: 0.0, to_rot: 0 }
+    }
+
+    fn id_falso() -> EndpointId {
+        iroh::SecretKey::generate().public()
+    }
+
+    fn grab_con_salidas(salidas: Vec<GrabExit>) -> (Grab, mpsc::UnboundedReceiver<(Option<EndpointId>, Msg)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let g = Grab::new(None, Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]), tx);
+        g.set_exits(salidas);
+        g.set_connected(true);
+        (g, rx)
+    }
+
+    /// Con dos salidas en lados distintos, cada borde cruza a su equipo, con
+    /// el destino marcado en el canal (para que la bomba lo enrute bien).
+    #[test]
+    fn con_dos_salidas_cruza_a_cada_equipo_por_su_lado() {
+        let b = id_falso();
+        let c = id_falso();
+        let (g, mut rx) = grab_con_salidas(vec![salida(b, Side::Right, 0., 1., 0., 1.), salida(c, Side::Bottom, 0., 1., 0., 1.)]);
+
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert_eq!(g.remote_peer(), Some(b));
+        // Mientras está afuera, lo que se manda va al equipo donde está el cursor.
+        assert_eq!(g.on_move(1919., 540., -3., 2., true), Verdict::Swallow);
+        let msgs = drain_dest(&mut rx);
+        assert_eq!(msgs[0].0, Some(b));
+        assert!(matches!(msgs[0].1, Msg::Enter { side: Side::Left, along } if (along - 0.5).abs() < 0.01), "{msgs:?}");
+        assert_eq!(msgs[1], (Some(b), Msg::Move { dx: -3, dy: 2 }));
+        g.back(0.5);
+        assert_eq!(g.remote_peer(), None);
+
+        assert_eq!(g.on_move(960., 1079., 0., 5., true), Verdict::Swallow);
+        assert_eq!(g.remote_peer(), Some(c));
+        let msgs = drain_dest(&mut rx);
+        assert_eq!(msgs[0].0, Some(c));
+        assert!(matches!(msgs[0].1, Msg::Enter { side: Side::Top, along } if (along - 0.5).abs() < 0.01), "{msgs:?}");
+    }
+
+    /// Fuera del solape no cruza; dentro, `along` se mapea linealmente a la
+    /// franja del destino; y un destino rotado se reorienta.
+    #[test]
+    fn fuera_del_solape_no_cruza_y_dentro_mapea_along() {
+        let b = id_falso();
+        let (g, mut rx) = grab_con_salidas(vec![salida(b, Side::Right, 0.5, 1.0, 0.0, 0.25)]);
+
+        // Arriba: el punto está en el borde pero fuera del solape (0,5..1).
+        assert_eq!(g.on_move(1919., 100., 5., 0., true), Verdict::Pass);
+        assert!(!g.is_remote());
+        assert!(!drain(&mut rx).iter().any(|m| matches!(m, Msg::Enter { .. })));
+
+        // A las tres cuartas partes: entra a la mitad de la franja del destino (0,125).
+        assert_eq!(g.on_move(1919., 809., 5., 0., true), Verdict::Swallow);
+        let msgs = drain_dest(&mut rx);
+        let enters: Vec<_> = msgs.iter().filter(|(_, m)| matches!(m, Msg::Enter { .. })).collect();
+        assert_eq!(enters.len(), 1, "{msgs:?}");
+        assert_eq!(enters[0].0, Some(b));
+        assert!(matches!(enters[0].1, Msg::Enter { side: Side::Left, along } if (along - 0.125).abs() < 0.01), "{msgs:?}");
+        g.back(0.125);
+
+        // Con el destino rotado 90° en sentido horario, su lado izquierdo del
+        // lienzo es su lado inferior nativo, sin invertir la fracción.
+        let mut rotada = salida(b, Side::Right, 0., 1., 0., 1.);
+        rotada.to_rot = 90;
+        let (g, mut rx) = grab_con_salidas(vec![rotada]);
+        assert_eq!(g.on_move(1919., 270., 5., 0., true), Verdict::Swallow);
+        let msgs = drain(&mut rx);
+        assert!(matches!(msgs[0], Msg::Enter { side: Side::Bottom, along } if (along - 0.25).abs() < 0.02), "{msgs:?}");
     }
 }

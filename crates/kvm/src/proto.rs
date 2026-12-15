@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::layout::{Rect, Side};
+use crate::layout::{Layout3, Rect, Side};
 
 /// La sesión de mouse y teclado. Un cambio incompatible cambia la versión.
 pub const ALPN: &[u8] = b"atic/kvm/1";
@@ -90,6 +90,9 @@ pub enum Msg {
         place: Option<Side>,
         #[serde(default, skip_serializing_if = "is_zero")]
         layout_rev: u64,
+        /// El documento de orden completo ([`CAP_LAYOUT3`]), si lo hay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout3: Option<Layout3>,
     },
     /// El cursor entra por `side` de las pantallas de quien recibe, a `along`
     /// (0 a 1) del largo de ese borde.
@@ -127,6 +130,12 @@ pub enum Msg {
     /// desde 1970 de ese cambio. Gana el `rev` mayor y, si empatan, el lado
     /// del equipo con el id mayor; quien pierde adopta el del otro.
     Layout { side: Side, rev: u64 },
+    /// El documento de orden completo (solo a quien anunció [`CAP_LAYOUT3`]).
+    Layout3 { doc: Layout3 },
+    /// El cursor que este equipo recibe empuja hacia fuera por `side` (de ESTE equipo) a `along`:
+    /// quien manda decide a dónde va (vuelve, pasa a otro equipo o se queda). Solo a quien anunció
+    /// [`CAP_LAYOUT3`]; a uno viejo, [`Msg::Back`] como hoy.
+    Exit { side: Side, along: f64 },
     /// Mientras el cursor está en el otro, cada segundo ([`CAP_PING`]): si no
     /// contesta, el mouse y el teclado vuelven a este equipo.
     Ping,
@@ -210,9 +219,11 @@ pub const CAP_SCREEN: &str = "screen";
 pub const CAP_SCREEN_CONTROL: &str = "screen_control";
 /// Entiende Msg::Approach.
 pub const CAP_APPROACH: &str = "approach";
+/// Entiende [`Msg::Layout3`], [`Msg::Exit`] y `layout3` del saludo.
+pub const CAP_LAYOUT3: &str = "layout3";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -324,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn los_mensajes_van_y_vuelven_iguales() {
         let msgs = vec![
-            Msg::Hello { name: "Mac de Chris".into(), os: Os::Macos, screens: vec![Rect { x: 0., y: 0., w: 1512., h: 982. }], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0 },
+            Msg::Hello { name: "Mac de Chris".into(), os: Os::Macos, screens: vec![Rect { x: 0., y: 0., w: 1512., h: 982. }], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0, layout3: None },
             Msg::Enter { side: Side::Left, along: 0.25 },
             Msg::Approach { side: Side::Left, along: 0.25, near: 0.5 },
             Msg::Move { dx: -3, dy: 7 },
@@ -334,8 +345,10 @@ mod tests {
             Msg::Leave,
             Msg::Back { along: 1.0 },
             Msg::ClipText { text: "copiado ñ".into() },
-            Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: Some(Side::Right), layout_rev: 1_763_000_000_000 },
+            Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: Some(Side::Right), layout_rev: 1_763_000_000_000, layout3: None },
             Msg::Layout { side: Side::Top, rev: 7 },
+            Msg::Layout3 { doc: Layout3 { rev: 9, devices: vec![crate::layout::DeviceRect { id: "a".into(), x: 0., y: 0., w: 100., h: 100., rot: 0 }] } },
+            Msg::Exit { side: Side::Right, along: 0.25 },
             Msg::Ping,
             Msg::Pong,
             Msg::Held,
@@ -366,7 +379,7 @@ mod tests {
     /// conoce se ignoran), y uno viejo llega sin capacidades.
     #[test]
     fn el_saludo_nuevo_y_el_viejo_se_entienden() {
-        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: Some(Side::Left), layout_rev: 5 };
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: Some(Side::Left), layout_rev: 5, layout3: None };
         let json = serde_json::to_string(&new).unwrap();
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -376,7 +389,7 @@ mod tests {
         let Before::Hello { name, layout } = serde_json::from_str(&json).unwrap();
         assert_eq!((name.as_str(), layout), ("PC", None));
         let old: Msg = serde_json::from_str(r#"{"t":"hello","name":"PC","os":"windows","screens":[],"layout":"left"}"#).unwrap();
-        assert_eq!(old, Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0 });
+        assert_eq!(old, Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: Some(Side::Left), caps: vec![], place: None, layout_rev: 0, layout3: None });
     }
 
     /// La capacidad de mandar imágenes por su propia corriente va en el saludo
@@ -384,7 +397,7 @@ mod tests {
     #[test]
     fn la_capacidad_de_imagenes_la_ignora_una_version_anterior() {
         assert!(caps().iter().any(|c| c == CAP_CLIP_STREAM));
-        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0, layout3: None };
         let json = serde_json::to_string(&new).unwrap();
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -400,7 +413,7 @@ mod tests {
     #[test]
     fn el_saludo_con_pantalla_lo_entiende_uno_viejo() {
         assert!(caps().iter().any(|c| c == CAP_SCREEN));
-        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0, layout3: None };
         let json = serde_json::to_string(&new).unwrap();
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -453,7 +466,7 @@ mod tests {
     #[test]
     fn el_saludo_con_yield_lo_entiende_uno_viejo() {
         assert!(caps().iter().any(|c| c == CAP_YIELD));
-        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0 };
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0, layout3: None };
         let json = serde_json::to_string(&new).unwrap();
         #[derive(Deserialize)]
         #[serde(tag = "t", rename_all = "snake_case")]
@@ -558,6 +571,42 @@ mod tests {
         write_frame(&mut buf, &serde_json::json!({"t": "approach", "side": "left", "along": 0.25, "near": 0.5, "del_futuro": 1})).await.unwrap();
         let mut r = buf.as_slice();
         assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(msg)));
+    }
+
+    /// `layout3` va en el saludo y una versión anterior lo ignora (es un
+    /// campo que no conoce); uno viejo llega sin él. `Exit` y `Layout3` van
+    /// y vuelven por serde con el JSON esperado.
+    #[tokio::test]
+    async fn el_layout3_y_el_exit_van_y_vuelven_y_uno_viejo_los_salta() {
+        assert!(caps().iter().any(|c| c == CAP_LAYOUT3));
+        let doc = Layout3 { rev: 9, devices: vec![crate::layout::DeviceRect { id: "a".into(), x: 0., y: 0., w: 100., h: 50., rot: 90 }] };
+        let new = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: caps(), place: None, layout_rev: 0, layout3: Some(doc.clone()) };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""layout3":{"rev":9"#), "{json}");
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Hello { name: String },
+        }
+        let Before::Hello { name } = serde_json::from_str(&json).unwrap();
+        assert_eq!(name, "PC");
+        let old: Msg = serde_json::from_str(r#"{"t":"hello","name":"PC","os":"windows","screens":[]}"#).unwrap();
+        assert!(matches!(old, Msg::Hello { layout3: None, .. }));
+
+        let exit = Msg::Exit { side: Side::Right, along: 0.25 };
+        assert_eq!(serde_json::to_string(&exit).unwrap(), r#"{"t":"exit","side":"right","along":0.25}"#);
+        assert_eq!(serde_json::from_str::<Msg>(r#"{"t":"exit","side":"right","along":0.25}"#).unwrap(), exit);
+        let layout3 = Msg::Layout3 { doc };
+        assert_eq!(serde_json::from_str::<Msg>(&serde_json::to_string(&layout3).unwrap()).unwrap(), layout3);
+
+        // «Viejo» mira el JSON con su propio enum, sin `exit` ni `layout3`: no lo entiende.
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum BeforeMsgs {
+            Ping,
+        }
+        assert!(serde_json::from_str::<BeforeMsgs>(&serde_json::to_string(&exit).unwrap()).is_err());
+        assert!(serde_json::from_str::<BeforeMsgs>(&serde_json::to_string(&layout3).unwrap()).is_err());
     }
 
     #[test]

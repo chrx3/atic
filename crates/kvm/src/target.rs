@@ -131,6 +131,13 @@ pub struct Target {
     /// El otro entiende [`Msg::Yield`]: sin esto, al ceder o rechazar se le
     /// manda [`Msg::Back`] como siempre.
     yield_capable: bool,
+    /// El controlador entiende [`Msg::Exit`]: al empujar hacia fuera por
+    /// cualquier borde expuesto se le avisa eso (sin soltar el cursor) y él
+    /// decide; si no, solo por el de entrada va [`Msg::Back`], como hoy.
+    layout3_capable: bool,
+    /// Lado por el que ya se avisó `Exit` en este empujón: no se repite hasta
+    /// volver a moverse hacia dentro.
+    exit_sent: Option<Side>,
     keys: HashSet<u16>,
     buttons: HashSet<Button>,
     /// Ctrl por ⌘ (o Windows) y al revés, entre sistemas distintos.
@@ -139,7 +146,7 @@ pub struct Target {
     can_inject: fn() -> bool,
     /// Un arrastre con el botón izquierdo llegó al borde de vuelta: espera a que el
     /// servicio vea si trae archivos antes de devolver el cursor (`take_edge_drag`).
-    edge_drag: Option<f64>,
+    edge_drag: Option<(Side, f64)>,
     /// Ya se avisó de este arrastre: no se repite mientras sigue empujando el borde.
     drag_told: bool,
     /// El sistema del otro (para mostrar sus teclas con su nombre, `hud`).
@@ -163,6 +170,8 @@ impl Target {
             last_local_use: None,
             screen_area: None,
             yield_capable: false,
+            layout3_capable: false,
+            exit_sent: None,
             keys: HashSet::new(),
             buttons: HashSet::new(),
             swap: mac(peer) != mac(Os::current()),
@@ -229,32 +238,53 @@ impl Target {
                 }
                 self.entered = Some(side);
                 self.entered_along = along;
+                self.exit_sent = None;
                 self.drag_told = false;
                 // Para que un arrastre de archivos aquí pueda salir por este borde hacia el otro.
                 crate::sys::set_target_edge(Some((side, self.screens.clone())));
             }
             Msg::Move { dx, dy } => {
-                let side = self.entered?;
+                let entered_side = self.entered?;
                 self.check_blocked();
                 self.refresh_screens();
                 let (dx, dy) = (dx as f64, dy as f64);
+                // Un `Exit` ya avisado se rearma al volver a moverse hacia dentro.
+                if self.exit_sent.is_some_and(|s| s.outward(dx, dy) <= 0.0) {
+                    self.exit_sent = None;
+                }
                 let (x, y) = crate::sys::cursor();
-                if side.outward(dx, dy) > 0.0 {
-                    if let Some(along) = self.screens.at_edge(side, x, y) {
-                        // Con el botón izquierdo apretado puede ser un arrastre de archivos hacia
-                        // el otro equipo: el cursor espera en el borde mientras el servicio mira
-                        // qué se arrastra, y después se devuelve (con los archivos ya en camino).
-                        if self.buttons.contains(&Button::Left) {
-                            if !self.drag_told {
-                                self.drag_told = true;
-                                self.edge_drag = Some(along);
-                            }
+                // Por el borde de entrada primero: es el de vuelta de siempre.
+                for side in [entered_side, Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                    if !self.layout3_capable && side != entered_side {
+                        continue;
+                    }
+                    if side.outward(dx, dy) <= 0.0 {
+                        continue;
+                    }
+                    let Some(along) = self.screens.at_edge(side, x, y) else { continue };
+                    // Con el botón izquierdo apretado puede ser un arrastre de archivos hacia
+                    // el otro equipo: el cursor espera en el borde mientras el servicio mira
+                    // qué se arrastra, y después se devuelve (con los archivos ya en camino).
+                    if self.buttons.contains(&Button::Left) {
+                        if !self.drag_told {
+                            self.drag_told = true;
+                            self.edge_drag = Some((side, along));
+                        }
+                        return None;
+                    }
+                    if self.layout3_capable {
+                        // Quien manda decide: el cursor no se suelta hasta que llegue un
+                        // `Leave` (o no llega nada y el cursor se queda aquí). Un aviso por
+                        // empujón: mientras se siga empujando este lado, no se repite.
+                        if self.exit_sent == Some(side) {
                             return None;
                         }
-                        self.release_all();
-                        self.entered = None;
-                        return Some(Msg::Back { along });
+                        self.exit_sent = Some(side);
+                        return Some(Msg::Exit { side, along });
                     }
+                    self.release_all();
+                    self.entered = None;
+                    return Some(Msg::Back { along });
                 }
                 let (nx, ny) = self.screens.clamp(x + dx, y + dy);
                 crate::sys::move_to(nx, ny, dx, dy);
@@ -262,7 +292,7 @@ impl Target {
                     // Para investigar el cursor que se traba contra el borde de arriba: dónde estaba,
                     // cuánto se pidió moverlo, adónde se lo mandó y dónde quedó de verdad.
                     let (rx, ry) = crate::sys::cursor();
-                    tracing::info!(x, y, dx, dy, nx, ny, rx, ry, ?side, "kvm trace: movimiento cerca del borde de arriba");
+                    tracing::info!(x, y, dx, dy, nx, ny, rx, ry, ?entered_side, "kvm trace: movimiento cerca del borde de arriba");
                 }
             }
             Msg::PointerAt { x, y } => {
@@ -322,6 +352,8 @@ impl Target {
             | Msg::ClipText { .. }
             | Msg::ClipImage { .. }
             | Msg::Layout { .. }
+            | Msg::Layout3 { .. }
+            | Msg::Exit { .. }
             | Msg::Ping
             | Msg::Pong
             | Msg::Held
@@ -347,6 +379,12 @@ impl Target {
     /// Si un arrastre con el botón apretado llegó al borde de vuelta (y a qué altura):
     /// el servicio mira si trae archivos, los manda y devuelve el cursor. Una sola vez.
     pub fn take_edge_drag(&mut self) -> Option<f64> {
+        self.edge_drag.take().map(|(_, along)| along)
+    }
+
+    /// El arrastre en el borde con su lado y altura (para avisar `Exit` a un
+    /// controlador capaz, o `Back` a uno viejo). Una sola vez.
+    pub fn take_edge_exit(&mut self) -> Option<(Side, f64)> {
         self.edge_drag.take()
     }
 
@@ -382,6 +420,12 @@ impl Target {
         self.yield_capable = capable;
     }
 
+    /// Si el controlador entiende [`Msg::Exit`]: no se suelta el cursor al
+    /// empujar hacia fuera, se le avisa y él decide.
+    pub fn set_layout3_capable(&mut self, capable: bool) {
+        self.layout3_capable = capable;
+    }
+
     /// Alguien está usando este equipo: soltar todo lo inyectado (botones y
     /// teclas, para que nada quede apretado) y dejar de estar controlado.
     /// Devuelve a qué fracción del borde había entrado el cursor (`None` si
@@ -395,6 +439,7 @@ impl Target {
     /// Suelta todo lo que quedó apretado (al devolver el cursor o al cortarse la sesión).
     pub fn release_all(&mut self) {
         self.edge_drag = None;
+        self.exit_sent = None;
         self.drag_told = false;
         crate::sys::set_target_edge(None);
         for hid in std::mem::take(&mut self.keys) {
@@ -712,5 +757,49 @@ mod tests {
         t.set_screen_area(None);
         assert!(t.entered.is_some());
         assert!(t.keys.contains(&0x04), "lo del mouse compartido sigue apretado");
+    }
+
+    /// Con un controlador capaz, empujar hacia fuera por cualquier borde
+    /// expuesto avisa `Exit` una vez por empujón y no suelta el cursor: recién
+    /// el `Leave` lo suelta. Al volver a moverse hacia dentro se rearma.
+    #[test]
+    fn con_controlador_capaz_el_exit_avisa_sin_soltar_y_se_rearma_hacia_dentro() {
+        use crate::layout::Rect;
+        let mut t = target();
+        t.layout3_capable = true;
+        // El cursor de los tests está en (0, 0): esquina de izquierda y arriba.
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        t.entered = Some(Side::Left);
+        t.handle(Msg::Key { hid: 0x04, down: true });
+
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Exit { side: Side::Left, .. })));
+        assert!(t.entered.is_some(), "no suelta el cursor al avisar");
+        assert!(t.keys.contains(&0x04), "nada queda apretado: sigue controlado");
+        // Seguir empujando el mismo lado no repite el aviso.
+        assert_eq!(t.handle(Msg::Move { dx: -5, dy: 0 }), None);
+        // Hacia dentro se rearma, y el próximo empujón avisa de nuevo.
+        assert_eq!(t.handle(Msg::Move { dx: 2, dy: 0 }), None);
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Exit { side: Side::Left, .. })));
+        // Por cualquier otro borde expuesto (arriba), también.
+        assert!(matches!(t.handle(Msg::Move { dx: 0, dy: -5 }), Some(Msg::Exit { side: Side::Top, .. })));
+        assert!(t.entered.is_some());
+        // Recién el `Leave` del controlador suelta todo.
+        t.handle(Msg::Leave);
+        assert!(t.entered.is_none());
+        assert!(t.keys.is_empty());
+    }
+
+    /// Con un controlador viejo, por un lado que no es el de entrada no pasa
+    /// nada, y por el de entrada devuelve el cursor como hoy.
+    #[test]
+    fn con_controlador_viejo_solo_devuelve_por_el_lado_de_entrada() {
+        use crate::layout::Rect;
+        let mut t = target();
+        t.screens = Screens(vec![Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }]);
+        t.entered = Some(Side::Left);
+        assert_eq!(t.handle(Msg::Move { dx: 0, dy: -5 }), None, "arriba no es el lado de entrada");
+        assert!(t.entered.is_some());
+        assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Back { .. })));
+        assert!(t.entered.is_none());
     }
 }

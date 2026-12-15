@@ -667,6 +667,60 @@ pub fn to_side(layout: &Layout3, local: &str, remote: &str) -> Option<Side> {
     }
 }
 
+/// Fusiona dos documentos: manda `theirs` (posición de cada equipo que trae)
+/// y se conservan los equipos de `ours` que `theirs` no trae. El `rev` es el
+/// mayor de los dos.
+pub fn merge_layouts(ours: &Layout3, theirs: &Layout3) -> Layout3 {
+    let mut devices = theirs.devices.clone();
+    for d in &ours.devices {
+        if !devices.iter().any(|e| e.id == d.id) {
+            devices.push(d.clone());
+        }
+    }
+    Layout3 { rev: ours.rev.max(theirs.rev), devices }
+}
+
+/// [`Layout3`] desde los `Placement` viejos: este equipo en sus `Screens` y
+/// cada equipo remoto pegado al lado dicho, como en [`from_sides`].
+pub fn from_placements(local: &str, local_screens: &Screens, placements: &[(String, Side)]) -> Layout3 {
+    let r = local_screens.bounds().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+    let mut layout = Layout3 { rev: 0, devices: vec![DeviceRect { id: local.to_string(), x: r.x, y: r.y, w: r.w, h: r.h, rot: 0 }] };
+    for (remote, side) in placements {
+        layout = place_beside(&layout, local, remote, *side, local_screens);
+    }
+    layout
+}
+
+/// Pega `remote` al lado `side` de `local`, centrado en ese lado. Si el
+/// documento no trae a `local`, lo crea desde `local_screens` (como
+/// [`from_sides`]); si ya trae a `remote`, conserva su tamaño. El `rev` no
+/// cambia: quien llama lo ajusta.
+pub fn place_beside(layout: &Layout3, local: &str, remote: &str, side: Side, local_screens: &Screens) -> Layout3 {
+    if !layout.devices.iter().any(|d| d.id == local) {
+        return from_sides(local, local_screens, remote, side);
+    }
+    let local_rect = layout.devices.iter().find(|d| d.id == local).unwrap();
+    let (w, h) = layout
+        .devices
+        .iter()
+        .find(|d| d.id == remote)
+        .map_or((local_rect.w, local_rect.h), |d| (d.w, d.h));
+    let rot = layout.devices.iter().find(|d| d.id == remote).map_or(0, |d| d.rot);
+    let (x, y) = match side {
+        Side::Right => (local_rect.right(), local_rect.cy() - h / 2.0),
+        Side::Left => (local_rect.x - w, local_rect.cy() - h / 2.0),
+        Side::Bottom => (local_rect.cx() - w / 2.0, local_rect.bottom()),
+        Side::Top => (local_rect.cx() - w / 2.0, local_rect.y - h),
+    };
+    let rect = DeviceRect { id: remote.to_string(), x, y, w, h, rot };
+    let mut devices = layout.devices.clone();
+    match devices.iter_mut().find(|d| d.id == remote) {
+        Some(existing) => *existing = rect,
+        None => devices.push(rect),
+    }
+    Layout3 { rev: layout.rev, devices }
+}
+
 /// Los vecinos alcanzables desde `id` por las aristas: `(lado, destino)`.
 pub fn neighbors(edges: &[Edge], id: &str) -> Vec<(Side, String)> {
     let mut out = Vec::new();
@@ -975,6 +1029,44 @@ mod layout3_tests {
         let ns = neighbors(&es, "b");
         assert!(ns.contains(&(Side::Left, "a".to_string())));
         assert!(ns.contains(&(Side::Right, "c".to_string())));
+    }
+
+    #[test]
+    fn la_fusion_adopta_lo_que_trae_el_otro_y_conserva_lo_propio() {
+        let ours = Layout3 {
+            rev: 5,
+            devices: vec![dev("a", 0., 0., 100., 100.), dev("b", 100., 0., 100., 100.), dev("c", 200., 0., 100., 100.)],
+        };
+        let theirs = Layout3 { rev: 9, devices: vec![dev("a", 0., 10., 100., 100.), dev("b", 100., 10., 100., 100.)] };
+        let merged = merge_layouts(&ours, &theirs);
+        assert_eq!(merged.rev, 9);
+        // a y b quedan donde dice theirs; c, que no trae, se conserva.
+        assert_eq!(merged.devices.len(), 3);
+        assert_eq!(merged.devices[0].y, 10.);
+        assert_eq!(merged.devices[2].id, "c");
+        // Con rev menor en theirs, el rev de la fusión es el mayor igual.
+        let other = Layout3 { rev: 3, devices: vec![dev("a", 0., 20., 100., 100.)] };
+        assert_eq!(merge_layouts(&ours, &other).rev, 5);
+    }
+
+    #[test]
+    fn desde_varios_placements_y_pegar_al_lado_centrado() {
+        let screens = Screens(vec![Rect { x: 0., y: 0., w: 100., h: 100. }]);
+        let layout = from_placements("yo", &screens, &[("b".into(), Side::Right), ("c".into(), Side::Bottom)]);
+        assert_eq!(layout.devices.len(), 3);
+        assert_eq!(to_side(&layout, "yo", "b"), Some(Side::Right));
+        assert_eq!(to_side(&layout, "yo", "c"), Some(Side::Bottom));
+
+        // Pegar un equipo ya presente conserva su tamaño y lo centra en el lado.
+        let layout = Layout3 { rev: 7, devices: vec![dev("yo", 0., 0., 100., 100.), dev("b", 50., 50., 20., 20.)] };
+        let pegado = place_beside(&layout, "yo", "b", Side::Right, &screens);
+        assert_eq!(pegado.rev, 7);
+        let b = pegado.devices.iter().find(|d| d.id == "b").unwrap();
+        assert_eq!((b.x, b.y, b.w, b.h), (100., 40., 20., 20.));
+        // Uno nuevo debajo queda centrado en horizontal, con el tamaño de este.
+        let pegado = place_beside(&layout, "yo", "c", Side::Bottom, &screens);
+        let c = pegado.devices.iter().find(|d| d.id == "c").unwrap();
+        assert_eq!((c.x, c.y, c.w, c.h), (0., 100., 100., 100.));
     }
 
     #[test]
