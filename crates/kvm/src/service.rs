@@ -970,6 +970,33 @@ fn virtual_cursor_there(shared: &Shared, id: EndpointId) -> bool {
     })
 }
 
+/// Si a ese virtual todavía le falta su `Leave`: el cursor está allá, o ya
+/// volvió y la bomba no lo procesa aún. Sacarlo del mapa en ese momento
+/// dejaría al celular creyendo que el cursor sigue adentro.
+fn virtual_leave_pending(shared: &Shared, id: EndpointId) -> bool {
+    let Some(entry) = virtual_entry(shared, id) else { return false };
+    let waiting = {
+        let rt = lock(&entry.runtime);
+        rt.gone || (rt.entered && !rt.leave_sent)
+    };
+    waiting || virtual_cursor_there(shared, id)
+}
+
+/// Marca un virtual como ido y trae el cursor si está allá: la bomba lo saca
+/// al procesar el `Leave` y pone `replacement` (el último que se pidió).
+fn retire_virtual(shared: &Shared, id: EndpointId, replacement: Option<Arc<VirtualEntry>>) {
+    if let Some(entry) = virtual_entry(shared, id) {
+        let mut rt = lock(&entry.runtime);
+        rt.gone = true;
+        rt.replacement = replacement;
+    }
+    if virtual_cursor_there(shared, id) {
+        if let Some(grab) = shared.grab.get() {
+            grab.recall_with(ReturnReason::ConnectionLost);
+        }
+    }
+}
+
 /// El documento de aquí más los rectángulos virtuales, solo para calcular
 /// aristas y cruces en este equipo: este documento ampliado jamás se guarda
 /// en `layout3_doc` ni se manda a ningún equipo.
@@ -1884,17 +1911,12 @@ impl Service {
             if !is_virtual(shared, id) {
                 return Ok(());
             }
-            if virtual_cursor_there(shared, id) {
+            if virtual_leave_pending(shared, id) {
                 // Con el cursor allá, la vuelta va por el canal del `Grab`
                 // (detrás de lo que ya venía encolado, para no reordenar): se
                 // marca como ido y la bomba lo saca del mapa al procesar el
                 // `Leave` (con su suelta y un solo `Leave` al sink).
-                if let Some(entry) = virtual_entry(shared, id) {
-                    lock(&entry.runtime).gone = true;
-                }
-                if let Some(grab) = shared.grab.get() {
-                    grab.recall_with(ReturnReason::ConnectionLost);
-                }
+                retire_virtual(shared, id, None);
             } else {
                 lock(&shared.virtuals).remove(&id);
             }
@@ -1926,15 +1948,8 @@ impl Service {
         // suelta y el `Leave` al sink anterior, una sola vez, por el canal
         // del `Grab` para no reordenar lo encolado): el nuevo entra al mapa
         // cuando la bomba procesa ese `Leave`.
-        if is_virtual(shared, id) && virtual_cursor_there(shared, id) {
-            if let Some(anterior) = virtual_entry(shared, id) {
-                let mut rt = lock(&anterior.runtime);
-                rt.gone = true;
-                rt.replacement = Some(nueva);
-            }
-            if let Some(grab) = shared.grab.get() {
-                grab.recall_with(ReturnReason::ConnectionLost);
-            }
+        if virtual_leave_pending(shared, id) {
+            retire_virtual(shared, id, Some(nueva));
             refresh_grab_exits(shared);
             update_connected(shared);
             return Ok(());
@@ -7138,6 +7153,51 @@ pub(crate) mod tests {
         pc.virtual_left(vid, ReturnReason::LocalUse);
         esperar_sink(&log, |v| leaves(v) == 1).await;
         assert!(!grab.is_remote());
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Dos cambios seguidos con el cursor adentro (dos giros del celular) antes
+    /// de que la bomba procese la vuelta: queda el último, y quitarlo lo quita.
+    #[tokio::test]
+    async fn dos_cambios_seguidos_del_virtual_dejan_el_ultimo() {
+        use crate::layout::{Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-virtual-canje-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, _pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        let vid = iroh::SecretKey::generate().public();
+        let con = |w: f64| {
+            let rect = DeviceRect { id: vid.to_string(), x: -w, y: 0., w, h: 1080., rot: 0 };
+            Some(VirtualDevice { name: "Celular".into(), rect, size: (w, 1080.) })
+        };
+        pc.set_layout3(Layout3 { rev: 0, devices: vec![DeviceRect { id: pc.id().to_string(), x: 0., y: 0., w: 1920., h: 1080., rot: 0 }] });
+        let (log, sink) = sink_log();
+        pc.set_virtual(vid, con(500.), Some(sink.clone())).unwrap();
+        let grab = pc.shared.grab.get().expect("el gancho del PC").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        assert_eq!(grab.on_move(0., 540., -5., 0., true), Verdict::Swallow, "no cruzó");
+        esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+
+        // Sin ceder el hilo entre medio: la bomba todavía no ve el `Leave`.
+        pc.set_virtual(vid, con(600.), Some(sink.clone())).unwrap();
+        pc.set_virtual(vid, con(700.), Some(sink.clone())).unwrap();
+        esperar_sink(&log, |v| leaves(v) == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let puestos = pc.virtuals();
+        assert_eq!(puestos.len(), 1);
+        assert_eq!(puestos[0].1.size.0, 700.);
+
+        assert_eq!(grab.on_move(0., 540., -5., 0., true), Verdict::Swallow, "no volvió a cruzar");
+        esperar_sink(&log, |v| v.iter().filter(|i| matches!(i, VirtualInput::Enter { .. })).count() == 2).await;
+        pc.set_virtual(vid, con(800.), Some(sink)).unwrap();
+        pc.set_virtual(vid, None, None).unwrap();
+        esperar_sink(&log, |v| leaves(v) == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pc.virtuals().is_empty(), "el reemplazo entró después de quitarlo");
 
         pc.stop();
         mac.stop();

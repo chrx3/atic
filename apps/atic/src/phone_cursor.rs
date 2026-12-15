@@ -269,6 +269,13 @@ struct PhoneState {
     translator: Translator,
 }
 
+impl PhoneState {
+    fn announce(&mut self, features: &[String]) {
+        self.announces_cursor = features.iter().any(|f| f == feature::CURSOR_IN);
+        self.announces_combos = features.iter().any(|f| f == feature::KEY_COMBOS);
+    }
+}
+
 /// Lo ya puesto en el servicio kvm vigente: el dispositivo y qué
 /// escritorio atiende su `sink` (si el canal del celular reinicia, el
 /// `sink` viejo apunta a un `Desktop` muerto y hay que reponerlo).
@@ -314,8 +321,7 @@ pub fn note_connected(id: &str, features: &[String]) {
         let mut bridge = BRIDGE.lock_or_recover();
         let state = bridge.phones.entry(id.to_string()).or_default();
         state.connected = true;
-        state.announces_cursor = features.iter().any(|f| f == feature::CURSOR_IN);
-        state.announces_combos = features.iter().any(|f| f == feature::KEY_COMBOS);
+        state.announce(features);
         state.translator.clear();
         bridge.gen += 1;
     }
@@ -344,7 +350,12 @@ pub fn note_display(id: &str, width: u32, height: u32) {
     }
     {
         let mut bridge = BRIDGE.lock_or_recover();
-        bridge.phones.entry(id.to_string()).or_default().size = Some((width, height));
+        let state = bridge.phones.entry(id.to_string()).or_default();
+        // El celular avisa con cada cambio de su pantalla, no solo al girar.
+        if state.size == Some((width, height)) {
+            return;
+        }
+        state.size = Some((width, height));
         bridge.gen += 1;
     }
     refresh();
@@ -427,11 +438,18 @@ pub fn refresh() {
     let desktop = desktop.expect("recién mirado");
     let desktop_ptr = Arc::as_ptr(&desktop).cast::<u8>() as usize;
 
-    // 2. Nombres de los vinculados, en el estado propio.
+    // 2. Nombres de los vinculados y lo que anuncian ahora, en el estado
+    // propio: el celular prende y apaga su opción con la sesión abierta, sin
+    // volver a conectarse.
+    let announced: Vec<Vec<String>> = paired.iter().map(|(id, _)| desktop.phone_features(id)).collect();
     {
         let mut bridge = BRIDGE.lock_or_recover();
-        for (id, name) in &paired {
-            bridge.phones.entry(id.clone()).or_default().name = name.clone();
+        for ((id, name), features) in paired.iter().zip(&announced) {
+            let state = bridge.phones.entry(id.clone()).or_default();
+            state.name = name.clone();
+            if state.connected {
+                state.announce(features);
+            }
         }
     }
 
@@ -573,7 +591,12 @@ fn sink_for(desktop: Arc<Desktop>, device_id: String) -> Arc<dyn Fn(VirtualInput
         for action in actions {
             match action {
                 Action::Enter { x, y } => {
-                    desktop.cursor_enter(&device_id, x, y);
+                    if !desktop.cursor_enter(&device_id, x, y) {
+                        // Allá lo apagaron recién: sin esto el cursor quedaría
+                        // escondido aquí. En otro hilo, porque este es el de kvm.
+                        let id = device_id.clone();
+                        std::thread::spawn(move || note_cursor_left(&id, CursorLeft::Denied));
+                    }
                 }
                 Action::Leave => {
                     desktop.cursor_leave(&device_id);
@@ -917,6 +940,15 @@ mod tests {
             translate(VirtualInput::Key { hid: 0x2C, down: true }, &mut tr, false, &space),
             vec![Action::Input(InputEvent::Key { key: PcKey::Space })]
         );
+    }
+
+    #[test]
+    fn el_celular_prende_y_apaga_su_opcion_sin_reconectar() {
+        let mut state = PhoneState { connected: true, ..Default::default() };
+        state.announce(&[feature::CURSOR_IN.to_string(), feature::KEY_COMBOS.to_string()]);
+        assert!(state.announces_cursor && state.announces_combos);
+        state.announce(&[feature::KEY_COMBOS.to_string()]);
+        assert!(!state.announces_cursor && state.announces_combos);
     }
 
     #[test]

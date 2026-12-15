@@ -1,8 +1,9 @@
 # Control entre dispositivos: plan
 
-Estado al 2026-11-28. Es un plan: no hay código escrito.
+Plan escrito el 2026-11-28.
 
-**Avance al 2026-12-14** (sin probar con dos equipos reales ni en Windows):
+**Avance al 2026-12-15** (sin probar con dos equipos reales, en un teléfono ni
+en Windows; el código de Windows solo pasa `cargo check`):
 
 - Fase 1: `Msg::Approach` (borde que avisa, ≤30/s, `CAP_APPROACH`), franja en
   el borde de entrada, gota del cruce a ~620 ms sin rebote, brillo rojo cuando
@@ -15,7 +16,22 @@ Estado al 2026-11-28. Es un plan: no hay código escrito.
   un equipo girado no se des-rota y los `Move` no se rotan; hoy nada pone
   `rot` ≠ 0), en una esquina un empuje en diagonal avisa un solo lado, y un
   equipo olvidado puede volver al documento si otro lo sigue mandando (no se
-  muestra ni se cruza a él). «Identificar» no está. Sale de tres revisiones
+  muestra ni se cruza a él). «Identificar» no está.
+- Equipo simulado: un segundo proceso en el mismo equipo hace de otro frente a
+  la pill real, sin tocar mouse ni portapapeles ([`EQUIPO_SIMULADO.md`](EQUIPO_SIMULADO.md)).
+- Fase 3: `xfer2` (progreso, velocidad, cancelar, pausar y reanudar tras un
+  corte) y `clip2` (acuse e historial de los últimos 5). El arrastre al borde
+  envía al soltar. Falta la carpeta común, que se decide aparte.
+- Fase 4: hasta 60 fps, cuadro viejo a 200 ms (500 ms por un enlace lento),
+  puntero aparte (`screen_cursor`), toque (`touch`) y el celular como un
+  rectángulo más del lienzo (`cursor_in`, `Service::set_virtual`,
+  `phone_cursor.rs`). Falta el codificador por hardware de Windows y medir la
+  latencia. Un modificador apretado antes de cruzar al celular no cuenta allá.
+- Fase 5: cámara y micrófono del celular (`camera`, `mic`), apagados de fábrica
+  y con permiso en cada pedido; ventana de cámara y pista de reunión. Falta la
+  salida para OBS.
+
+Sale de tres revisiones
 de solo lectura del repo (mejoras al control entre equipos, celular como monitor,
 celular como cámara y micrófono) y de los prototipos de `docs/demos/compartir/`,
 cuyo README lista lo que cada uno pediría al protocolo. Las rutas y líneas son
