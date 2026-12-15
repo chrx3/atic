@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::keys;
-use crate::layout::{Screens, Side};
+use crate::layout::{Rect, Screens, Side};
 use crate::proto::{Blocked, Button, Msg, Os, YieldReason};
 
 /// Con `ATIC_KVM_TRACE=1` se anota cada movimiento cerca del borde de arriba (ver `Target::handle`).
@@ -19,8 +19,16 @@ const SCREENS_EVERY: Duration = Duration::from_secs(1);
 /// Cada cuánto se mira si el sistema deja inyectar (`sys::input_blocked`) mientras llega algo.
 const BLOCKED_EVERY: Duration = Duration::from_millis(300);
 /// Si hubo uso local hace menos que esto, [`Msg::Enter`] no se acepta: se
-/// contesta [`Msg::Yield`] `Busy` (o [`Msg::Back`] a uno viejo).
-const LOCAL_USE_BUSY: Duration = Duration::from_millis(1500);
+/// contesta [`Msg::Yield`] `Busy` (o [`Msg::Back`] a uno viejo). También es
+/// lo que dura la pausa del control de pantalla ajena por uso local.
+pub(crate) const LOCAL_USE_BUSY: Duration = Duration::from_millis(1500);
+
+/// El punto del monitor compartido (`area`, en coordenadas del cursor de
+/// este equipo) que mando quien mira con una fracción (`x`, `y`): se sujetan
+/// a 0..1, así que un valor fuera de rango cae en el borde.
+pub(crate) fn area_point(area: &Rect, x: f64, y: f64) -> (f64, f64) {
+    (area.x + x.clamp(0.0, 1.0) * area.w, area.y + y.clamp(0.0, 1.0) * area.h)
+}
 
 /// Una entrada física de este equipo, para el detector de uso local. Lo
 /// inyectado ([`Target`]) nunca llega aquí: solo lo ve [`crate::source::Grab`],
@@ -115,6 +123,11 @@ pub struct Target {
     /// Cuándo se usó este equipo localmente por última vez (lo lleva el
     /// servicio desde el gancho): si fue hace poco, un `Enter` no se acepta.
     last_local_use: Option<Instant>,
+    /// El monitor que este equipo comparte con quien lo mira y controla
+    /// ([`Msg::PointerAt`]): `Some` solo mientras el control está en `On`.
+    /// Con él, botones, rueda y teclas se aceptan aunque el cursor del
+    /// mouse compartido no esté aquí (`entered` es `None`).
+    screen_area: Option<Rect>,
     /// El otro entiende [`Msg::Yield`]: sin esto, al ceder o rechazar se le
     /// manda [`Msg::Back`] como siempre.
     yield_capable: bool,
@@ -148,6 +161,7 @@ impl Target {
             entered: None,
             entered_along: 0.5,
             last_local_use: None,
+            screen_area: None,
             yield_capable: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
@@ -251,11 +265,21 @@ impl Target {
                     tracing::info!(x, y, dx, dy, nx, ny, rx, ry, ?side, "kvm trace: movimiento cerca del borde de arriba");
                 }
             }
+            Msg::PointerAt { x, y } => {
+                // Solo con el control en `On` (el servicio pone el área solo
+                // entonces): sin área, el puntero de quien mira no hace nada.
+                let Some(area) = self.screen_area else { return None };
+                let (x, y) = area_point(&area, x, y);
+                crate::sys::move_to(x, y, 0.0, 0.0);
+            }
             // Botones, rueda y teclas solo con el cursor aquí, igual que el
-            // movimiento. Al salir se suelta todo (`release_all`), así que una
+            // movimiento, o con el control de pantalla ajena en `On` (hay
+            // área). Al salir se suelta todo (`release_all`), así que una
             // subida que llega después no deja nada apretado.
             Msg::Button { button, down } => {
-                self.entered?;
+                if self.entered.is_none() && self.screen_area.is_none() {
+                    return None;
+                }
                 self.check_blocked();
                 if down {
                     self.buttons.insert(button);
@@ -268,11 +292,15 @@ impl Target {
                 crate::sys::button(button, down);
             }
             Msg::Wheel { dx, dy } => {
-                self.entered?;
+                if self.entered.is_none() && self.screen_area.is_none() {
+                    return None;
+                }
                 crate::sys::wheel(dx, dy);
             }
             Msg::Key { hid, down } => {
-                self.entered?;
+                if self.entered.is_none() && self.screen_area.is_none() {
+                    return None;
+                }
                 self.check_blocked();
                 let sent = hid;
                 let hid = if self.swap { keys::swap_ctrl_meta(hid) } else { hid };
@@ -296,6 +324,7 @@ impl Target {
             | Msg::Ping
             | Msg::Pong
             | Msg::Held
+            | Msg::Control { .. }
             | Msg::Blocked { .. } => {}
         }
         None
@@ -324,6 +353,21 @@ impl Target {
     /// gancho): con uso reciente, un `Enter` se rechaza (`Busy`).
     pub fn set_last_local_use(&mut self, at: Option<Instant>) {
         self.last_local_use = at;
+    }
+
+    /// El monitor que se comparte con quien mira y controla esta pantalla
+    /// (`None` al terminar el control): el servicio lo pone solo mientras el
+    /// control está en `On`. Al quitarlo se suelta todo lo apretado por ese
+    /// control, para que no queden teclas ni botones pegados; si el cursor
+    /// del mouse compartido está aquí (`entered`), lo suyo no se toca.
+    pub fn set_screen_area(&mut self, area: Option<Rect>) {
+        if self.screen_area == area {
+            return;
+        }
+        self.screen_area = area;
+        if area.is_none() && self.entered.is_none() {
+            self.release_all();
+        }
     }
 
     /// Si el otro entiende [`Msg::Yield`]: al ceder o rechazar se le manda eso;
@@ -612,5 +656,60 @@ mod tests {
             t.handle(Msg::Enter { side: Side::Right, along: 0.4 }),
             Some(Msg::Yield { reason: YieldReason::Blocked })
         );
+    }
+
+    /// La fracción que manda quien mira cae en el punto correcto del monitor
+    /// compartido, y fuera de 0..1 se sujeta al borde.
+    #[test]
+    fn el_punto_del_area_se_calcula_y_se_sujeta() {
+        let area = Rect { x: 100.0, y: 200.0, w: 800.0, h: 600.0 };
+        assert_eq!(area_point(&area, 0.0, 0.0), (100.0, 200.0));
+        assert_eq!(area_point(&area, 0.5, 0.5), (500.0, 500.0));
+        assert_eq!(area_point(&area, 1.0, 1.0), (900.0, 800.0));
+        assert_eq!(area_point(&area, -0.5, 2.0), (100.0, 800.0));
+        assert_eq!(area_point(&area, 1.5, -1.0), (900.0, 200.0));
+    }
+
+    /// Sin área (control apagado o en pausa) el puntero de quien mira no hace
+    /// nada; con área, botones y teclas se aceptan sin que el cursor del
+    /// mouse compartido esté aquí, y al quitar el área se suelta lo apretado.
+    #[test]
+    fn sin_area_no_acepta_el_puntero_y_con_area_si_acepta_botones_y_teclas() {
+        let area = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let mut t = target();
+        assert_eq!(t.handle(Msg::PointerAt { x: 0.5, y: 0.5 }), None);
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        t.handle(Msg::Key { hid: 0x04, down: true });
+        assert!(t.keys.is_empty() && t.buttons.is_empty(), "sin área no se inyecta nada");
+
+        t.set_screen_area(Some(area));
+        assert_eq!(t.handle(Msg::PointerAt { x: 0.5, y: 0.5 }), None);
+        t.handle(Msg::Button { button: Button::Left, down: true });
+        t.handle(Msg::Key { hid: 0x04, down: true });
+        t.handle(Msg::Wheel { dx: 0.0, dy: 1.0 });
+        assert!(t.keys.contains(&0x04) && t.buttons.contains(&Button::Left), "con área se acepta sin entered");
+        assert!(t.entered.is_none());
+
+        // Al quitar el área (pasa a pausa o se apaga) nada queda apretado.
+        t.set_screen_area(None);
+        assert!(t.keys.is_empty() && t.buttons.is_empty(), "sin área se suelta lo apretado");
+        // Y lo que llegue después ya no se acepta.
+        t.handle(Msg::Key { hid: 0x05, down: true });
+        t.handle(Msg::Button { button: Button::Right, down: true });
+        assert!(t.keys.is_empty() && t.buttons.is_empty());
+    }
+
+    /// Quitar el área mientras el cursor del mouse compartido está aquí no
+    /// suelta lo que ese cursor tiene apretado.
+    #[test]
+    fn quitar_el_area_con_el_cursor_aqui_no_suelta_lo_del_mouse_compartido() {
+        let area = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        let mut t = target();
+        t.handle(Msg::Enter { side: Side::Left, along: 0.5 });
+        t.handle(Msg::Key { hid: 0x04, down: true });
+        t.set_screen_area(Some(area));
+        t.set_screen_area(None);
+        assert!(t.entered.is_some());
+        assert!(t.keys.contains(&0x04), "lo del mouse compartido sigue apretado");
     }
 }
