@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
@@ -38,6 +38,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::i18n::{t, tf};
 use crate::file_fly::{self, FlyEvent};
 use crate::received_files::{self, ReceivedFile};
+
+/// Cómo llega la conexión con un equipo (directo o por relay): lo muestra la
+/// UI junto a la latencia. Lo define el crate (`atic-kvm`).
+pub use atic_kvm::Route;
 
 /// Cuánto se escucha la red al buscar computadores.
 const SEARCH: Duration = Duration::from_secs(4);
@@ -94,6 +98,10 @@ struct Prefs {
     /// la miran. Apagado por defecto y nunca heredado de `screen`.
     #[serde(default)]
     screen_control: BTreeSet<String>,
+    /// La última vez que cada equipo (por su id) estuvo conectado, en ms
+    /// desde 1970. Los `share.json` de antes no lo traen: se lee vacío.
+    #[serde(default)]
+    last_seen: BTreeMap<String, u64>,
 }
 
 impl Default for Prefs {
@@ -106,6 +114,7 @@ impl Default for Prefs {
             cross_fx: true,
             screen: BTreeMap::new(),
             screen_control: BTreeSet::new(),
+            last_seen: BTreeMap::new(),
         }
     }
 }
@@ -134,6 +143,23 @@ impl Prefs {
         if access == ScreenAccess::Never {
             self.screen_control.remove(id);
         }
+    }
+
+    /// En pausa: lo que antes era el interruptor global apagado (el valor
+    /// guardado `enabled: Some(false)` se reutiliza tal cual).
+    fn paused(&self) -> bool {
+        self.enabled == Some(false)
+    }
+
+    /// Cuándo estuvo conectado `id` por última vez, si se sabe.
+    fn last_seen_at(&self, id: &str) -> Option<SystemTime> {
+        self.last_seen.get(id).map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(*ms))
+    }
+
+    /// Anota que `id` estuvo conectado ahora.
+    fn touch_seen(&mut self, id: &str) {
+        let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        self.last_seen.insert(id.to_string(), ms);
     }
 }
 
@@ -168,6 +194,56 @@ pub struct PeerRow {
     pub screen_control: bool,
     /// El otro entiende «controlar» (con una versión anterior, no).
     pub can_control: bool,
+    /// Por dónde va la conexión ahora; `None` sin conexión o si no se sabe.
+    pub route: Option<Route>,
+    /// La latencia de la conexión (ms), si se midió.
+    pub rtt_ms: Option<u32>,
+    /// La última vez que estuvo conectado (guardado); `None` si nunca.
+    pub last_seen: Option<SystemTime>,
+    /// Se está intentando conectar ahora: el punto de estado pulsa.
+    pub connecting: bool,
+}
+
+/// Qué pasó hace poco entre este equipo y otro (solo en memoria).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    /// Llegó texto copiado en el otro.
+    ClipText,
+    /// Llegó una imagen copiada en el otro.
+    ClipImage,
+    /// Llegaron archivos del otro.
+    FilesIn,
+    /// Se mandaron archivos al otro.
+    FilesOut,
+    /// El otro está usando el mouse y el teclado de este.
+    ControlledBy,
+    /// El otro está viendo esta pantalla.
+    WatchedBy,
+}
+
+/// Lo que pasó hace poco entre equipos (del más nuevo al más viejo, máximo 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub kind: ActivityKind,
+    pub id: String,
+    pub name: String,
+    /// Extracto de lo copiado (≤ 24 caracteres) o el primer archivo («+N» si
+    /// hay más), cuando se sabe.
+    pub detail: Option<String>,
+    pub at: SystemTime,
+}
+
+/// El último acercamiento de un cursor ajeno al borde de este equipo: el
+/// cursor de `id` va hacia el borde `side`; `along` (0 a 1) dice por dónde
+/// y `near` (0 a 1) qué tan cerca está (0 = apagar el aviso). Lo dibuja
+/// `cross_overlay.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApproachNow {
+    pub id: String,
+    pub side: Side,
+    pub along: f64,
+    pub near: f32,
+    pub at: Instant,
 }
 
 /// Un equipo vinculado pide ver esta pantalla y se espera la respuesta.
@@ -207,10 +283,14 @@ impl From<PairingState> for PairWindow {
 pub struct Status {
     /// El interruptor de la sección.
     pub enabled: bool,
+    /// «Pausar»: todo cortado (lo que antes hacía el interruptor apagado).
+    pub paused: bool,
     pub running: bool,
     pub starting: bool,
     /// El id de este equipo (para vincular sin la búsqueda).
     pub id: String,
+    /// El nombre de este equipo como lo ven los otros.
+    pub this_name: String,
     pub peers: Vec<PeerRow>,
     pub clipboard: bool,
     /// El efecto al cruzar (borde que respira y anillo del control).
@@ -238,6 +318,8 @@ pub struct Status {
     pub received: Vec<ReceivedFile>,
     /// Llegó algo hace poco: el notch lo muestra resaltado arriba.
     pub received_fresh: bool,
+    /// Lo que pasó hace poco entre equipos, del más nuevo al más viejo.
+    pub activity: Vec<Activity>,
     /// El último cruce del cursor, con el punto exacto (para el efecto).
     pub crossed: Option<Crossed>,
     /// El último vuelo hacia la pill (`file_fly.rs`): lado y altura de
@@ -288,7 +370,7 @@ impl Status {
     /// Lo que más importa primero: dónde anda el cursor y, si no, con quién
     /// hay conexión (con el que se comparte, si está).
     pub fn headline(&self) -> Headline {
-        if !self.enabled {
+        if self.paused || !self.enabled {
             return Headline::Off;
         }
         if !self.running {
@@ -362,6 +444,32 @@ struct State {
     watching: BTreeMap<u64, (EndpointId, String)>,
     /// Quién controla esta pantalla ahora: equipo, nombre y si está en pausa.
     controlled_by: Option<(EndpointId, String, bool)>,
+    /// Lo que pasó hace poco entre equipos, del más nuevo al más viejo (máx. 5).
+    activity: Vec<Activity>,
+    /// Los equipos que se están intentando conectar ahora (por su id).
+    connecting: BTreeSet<String>,
+    /// El último acercamiento de un cursor ajeno al borde de este equipo.
+    approach: Option<ApproachNow>,
+}
+
+/// Anota `activity` al principio de la lista (lo más nuevo primero, máximo 5).
+fn push_activity(list: &mut Vec<Activity>, activity: Activity) {
+    list.insert(0, activity);
+    list.truncate(5);
+}
+
+/// Una actividad de ahora, con el equipo `id` (como lo ven los otros, `name`).
+fn activity_now(kind: ActivityKind, id: &str, name: &str, detail: Option<String>) -> Activity {
+    Activity { kind, id: id.to_string(), name: name.to_string(), detail, at: SystemTime::now() }
+}
+
+/// El detalle de unos archivos que llegaron: el nombre del primero, y «+N»
+/// si hay más. Sin archivos (o sin nombre que mostrar), nada.
+fn file_detail(paths: &[PathBuf]) -> Option<String> {
+    let first = paths.first()?;
+    let name = first.file_name()?.to_string_lossy().into_owned();
+    let extra = paths.len() - 1;
+    Some(if extra > 0 { format!("{name} +{extra}") } else { name })
 }
 
 /// Los avisos cortos del tab.
@@ -616,6 +724,14 @@ static SCREEN_CONTROL_STATES: LazyLock<Mutex<BTreeMap<String, ControlState>>> = 
 /// `share.json` se lee y se escribe de a uno.
 static PREFS: Mutex<()> = Mutex::new(());
 
+/// El nombre de este equipo sin el servicio arriba (el que ven los otros es
+/// el que se le dio al arrancar). Se calcula una vez: en macOS pregunta con
+/// un proceso (`phone::computer_name`) y `status()` se lee seguido.
+fn own_name() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| crate::phone::computer_name().unwrap_or_else(|| t("pill.kvm.thisComputer").to_string())).clone()
+}
+
 fn dir() -> Option<PathBuf> {
     Some(AppDirs::new().ok()?.data_dir().join("kvm"))
 }
@@ -721,8 +837,8 @@ fn open() -> Result<(), String> {
     let (events, rx) = mpsc::unbounded_channel();
     let service = Arc::new(rt.block_on(Service::start_in_keychain(&dir, name, events)).map_err(|e| format!("{e:#}"))?);
     let prefs = load_prefs();
-    // Se apagó mientras arrancaba.
-    if prefs.enabled == Some(false) {
+    // Se apagó (o se pausó) mientras arrancaba.
+    if prefs.paused() {
         shutdown(Running { rt, service });
         return Ok(());
     }
@@ -807,14 +923,26 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 abort_pairing_locked(&mut state);
                 state.notice = Some(Notice::Error(tf("pill.kvm.pairFailed", &[("reason", &reason)])));
             }
-            Event::Connected { name, .. } => tracing::info!("computadores: «{name}» conectado"),
+            Event::Connected { id, name } => {
+                tracing::info!("computadores: «{name}» conectado");
+                STATE.lock_or_recover().connecting.remove(&id.to_string());
+                let key = id.to_string();
+                edit_prefs(|prefs| prefs.touch_seen(&key));
+            }
             Event::Disconnected { id, name } => {
                 tracing::info!("computadores: «{name}» se desconectó");
                 SCREEN_CONTROL_STATES.lock_or_recover().remove(&id.to_string());
                 let mut state = STATE.lock_or_recover();
+                state.connecting.remove(&id.to_string());
+                if state.approach.as_ref().is_some_and(|a| a.id == id.to_string()) {
+                    state.approach = None;
+                }
                 if state.controlled_by.as_ref().is_some_and(|(by, _, _)| *by == id) {
                     state.controlled_by = None;
                 }
+                drop(state);
+                let key = id.to_string();
+                edit_prefs(|prefs| prefs.touch_seen(&key));
             }
             // Por qué volvió el cursor (o no entró): los motivos que avisan en
             // el tab también quedan en el log. `Busy` no volvió: no entró.
@@ -832,13 +960,46 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             }
             Event::Reclaimed { name, .. } => tracing::info!("computadores: el dueño tomó su mouse de vuelta de «{name}»"),
             // Dónde anda el cursor y lo copiado allá: los lleva `Live` (el tab).
-            // El cruce además ensucia el overlay (`take_cross_dirty`).
-            Event::Away { .. } | Event::Home | Event::Controlled { .. } | Event::Crossed { .. } => {
+            // El cruce además ensucia el overlay (`take_cross_dirty`) y apaga el
+            // aviso del borde: el cursor ya cruzó (o volvió).
+            Event::Away { .. } | Event::Home | Event::Crossed { .. } => {
+                STATE.lock_or_recover().approach = None;
                 CROSS_DIRTY.store(true, Ordering::SeqCst)
             }
-            Event::Clipboard { .. } => {}
+            Event::Controlled { id, name, on } => {
+                if on {
+                    let mut state = STATE.lock_or_recover();
+                    push_activity(
+                        &mut state.activity,
+                        activity_now(ActivityKind::ControlledBy, &id.to_string(), &name, None),
+                    );
+                }
+                CROSS_DIRTY.store(true, Ordering::SeqCst);
+            }
+            // Un cursor ajeno se acerca al borde de este equipo: queda para el
+            // overlay (`cross_overlay.rs`) y ensucia para que se sincronice.
+            Event::Approach { id, side, along, near } => {
+                STATE.lock_or_recover().approach =
+                    Some(ApproachNow { id: id.to_string(), side, along, near, at: now });
+                CROSS_DIRTY.store(true, Ordering::SeqCst);
+            }
+            Event::Clipboard { id, name, image } => {
+                // El evento no trae el texto y leer el portapapeles local aquí
+                // no sale barato (sin una dependencia nueva): el detalle queda
+                // en nada y la actividad igual dice qué llegó.
+                let kind = if image { ActivityKind::ClipImage } else { ActivityKind::ClipText };
+                let mut state = STATE.lock_or_recover();
+                push_activity(&mut state.activity, activity_now(kind, &id.to_string(), &name, None));
+            }
             // Los archivos que van y vienen: también los dice el tab (`Live`).
-            Event::FilesSending { .. } | Event::FilesSent { .. } => {}
+            Event::FilesSending { .. } => {}
+            Event::FilesSent { id, name, .. } => {
+                let mut state = STATE.lock_or_recover();
+                push_activity(
+                    &mut state.activity,
+                    activity_now(ActivityKind::FilesOut, &id.to_string(), &name, None),
+                );
+            }
             Event::FilesReceived { id, name, paths, purpose, .. } => {
                 tracing::info!("computadores: {} archivo(s) de «{name}»", paths.len());
                 let entry = ReceivedFile {
@@ -847,6 +1008,13 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                     purpose,
                     paths: paths.clone(),
                 };
+                {
+                    let mut state = STATE.lock_or_recover();
+                    push_activity(
+                        &mut state.activity,
+                        activity_now(ActivityKind::FilesIn, &id.to_string(), &name, file_detail(&paths)),
+                    );
+                }
                 let files = {
                     let mut state = STATE.lock_or_recover();
                     received_files::push(&mut state.received, entry);
@@ -963,7 +1131,12 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::ScreenWatched { ask, id, name, on } => {
                 if on {
                     tracing::info!("computadores: «{name}» empezó a ver tu pantalla");
-                    STATE.lock_or_recover().watching.insert(ask, (id, name));
+                    let mut state = STATE.lock_or_recover();
+                    push_activity(
+                        &mut state.activity,
+                        activity_now(ActivityKind::WatchedBy, &id.to_string(), &name, None),
+                    );
+                    state.watching.insert(ask, (id, name));
                 } else {
                     tracing::info!("computadores: «{name}» dejó de ver tu pantalla");
                     STATE.lock_or_recover().watching.remove(&ask);
@@ -1245,7 +1418,8 @@ pub fn tab_status() -> Option<(String, u32)> {
 pub fn status() -> Status {
     let prefs = load_prefs();
     let starting = STARTING.load(Ordering::SeqCst);
-    let (running, id, peers, pair_window, invite_code) = {
+    let connecting = STATE.lock_or_recover().connecting.clone();
+    let (running, id, this_name, peers, pair_window, invite_code) = {
         let guard = RUNNING.lock_or_recover();
         match guard.as_ref() {
             Some(running) => {
@@ -1255,24 +1429,39 @@ pub fn status() -> Status {
                 let mut peers: Vec<PeerRow> = service
                     .peers()
                     .into_iter()
-                    .map(|(id, peer)| PeerRow {
-                        id: id.to_string(),
-                        side: service.placement(&id).map(|p| p.side),
-                        claim: service.claim(&id),
-                        name: peer.name,
-                        mac: peer.os == Os::Macos,
-                        connected: connected.contains(&id),
-                        sharing: sharing == Some(id),
-                        screen: service.screen_capable(&id),
-                        screen_access: prefs.screen_access(&id.to_string()),
-                        screen_control: prefs.screen_control.contains(&id.to_string()),
-                        can_control: service.screen_control_capable(&id),
+                    .map(|(id, peer)| {
+                        let key = id.to_string();
+                        let quality = service.link_quality(&id);
+                        PeerRow {
+                            id: key.clone(),
+                            side: service.placement(&id).map(|p| p.side),
+                            claim: service.claim(&id),
+                            name: peer.name,
+                            mac: peer.os == Os::Macos,
+                            connected: connected.contains(&id),
+                            sharing: sharing == Some(id),
+                            screen: service.screen_capable(&id),
+                            screen_access: prefs.screen_access(&key),
+                            screen_control: prefs.screen_control.contains(&key),
+                            can_control: service.screen_control_capable(&id),
+                            route: quality.and_then(|q| q.route),
+                            rtt_ms: quality.and_then(|q| q.rtt_ms),
+                            last_seen: prefs.last_seen_at(&key),
+                            connecting: connecting.contains(&key),
+                        }
                     })
                     .collect();
                 peers.sort_by_key(|p| p.name.to_lowercase());
-                (true, service.id().to_string(), peers, PairWindow::from(service.pairing_state()), service.invite_code())
+                (
+                    true,
+                    service.id().to_string(),
+                    service.name().to_string(),
+                    peers,
+                    PairWindow::from(service.pairing_state()),
+                    service.invite_code(),
+                )
             }
-            None => (false, String::new(), Vec::new(), PairWindow::Closed, None),
+            None => (false, String::new(), own_name(), Vec::new(), PairWindow::Closed, None),
         }
     };
     let mut state = STATE.lock_or_recover();
@@ -1291,9 +1480,11 @@ pub fn status() -> Status {
     });
     Status {
         enabled: running || starting || prefs.enabled == Some(true),
+        paused: prefs.paused(),
         running,
         starting,
         id,
+        this_name,
         peers,
         clipboard: prefs.clipboard,
         cross_fx: prefs.cross_fx,
@@ -1312,6 +1503,7 @@ pub fn status() -> Status {
         away: state.live.away.as_ref().map(|(_, name)| name.clone()),
         controlled: state.live.controlled.as_ref().map(|(_, name)| name.clone()),
         received: state.received.clone(),
+        activity: state.activity.clone(),
         received_fresh: state.files_at.is_some_and(|at| at.elapsed() < Duration::from_secs(received_files::FRESH_SECS)),
         received_fly: state.fly.clone(),
         crossed,
@@ -1352,6 +1544,24 @@ pub fn set_enabled(on: bool) {
     if let Some(running) = running {
         let _ = std::thread::Builder::new().name("computadores-stop".into()).spawn(move || shutdown(running));
     }
+}
+
+/// «Pausar»: corta todo de una sola vez (lo que hacía el interruptor global
+/// apagado). Si el cursor de este equipo está en otro, primero vuelve y
+/// después se pausa: pausar nunca deja atrapado. Reanudar no abre el vínculo
+/// (eso queda para el interruptor de Ajustes, [`set_enabled`]).
+pub fn set_paused(paused: bool) {
+    if paused {
+        let away = STATE.lock_or_recover().live.away.is_some();
+        if away {
+            come_back();
+        }
+        set_enabled(false);
+        return;
+    }
+    edit_prefs(|prefs| prefs.enabled = Some(true));
+    set_notice(None);
+    launch();
 }
 
 /// «Permitir vincular»: por un rato se atiende a un equipo que pida vincularse
@@ -1591,6 +1801,48 @@ pub fn come_back() {
     with_service(|service| service.come_back());
 }
 
+/// Reintenta conectar con `id` ahora (el botón «Reintentar» del panel).
+/// Mientras dura el intento, su fila va con `connecting` prendido.
+pub fn retry(id: &str) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    let (rt, service) = {
+        let guard = RUNNING.lock_or_recover();
+        let Some(running) = guard.as_ref() else { return };
+        (running.rt.handle().clone(), running.service.clone())
+    };
+    STATE.lock_or_recover().connecting.insert(id.to_string());
+    rt.spawn(async move {
+        if let Err(error) = service.connect(peer).await {
+            tracing::warn!(error = %format!("{error:#}"), "computadores: no se pudo reconectar");
+        }
+        STATE.lock_or_recover().connecting.remove(&peer.to_string());
+    });
+}
+
+/// El último acercamiento de un cursor ajeno al borde de este equipo, si lo
+/// hubo: lo lee el overlay para dibujar la franja que avisa (`cross_overlay.rs`).
+pub fn approach() -> Option<ApproachNow> {
+    STATE.lock_or_recover().approach.clone()
+}
+
+/// Cuándo fue algo, en palabras cortas: «ahora», «hace 2 min», «hace 3 h»,
+/// «hace 2 días» (para el «visto por última vez» de un equipo). Una hora que
+/// quedó en el futuro se dice «ahora».
+pub fn ago_text(at: SystemTime) -> String {
+    let secs = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
+    if secs < 60 {
+        return t("pill.devices.ago.now").to_string();
+    }
+    let (one, many, n) = if secs < 3_600 {
+        ("pill.devices.ago.minute", "pill.devices.ago.minutes", secs / 60)
+    } else if secs < 86_400 {
+        ("pill.devices.ago.hour", "pill.devices.ago.hours", secs / 3_600)
+    } else {
+        ("pill.devices.ago.day", "pill.devices.ago.days", secs / 86_400)
+    };
+    tf(if n == 1 { one } else { many }, &[("n", &n)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1601,6 +1853,85 @@ mod tests {
         assert_eq!(prefs, Prefs::default());
         assert!(prefs.clipboard);
         assert_eq!(prefs.enabled, None);
+    }
+
+    /// La migración al «Pausar»: el `enabled: false` guardado es la pausa, y
+    /// lo demás (prendido o nunca tocado) no queda en pausa.
+    #[test]
+    fn enabled_apagado_es_pausa_y_lo_otro_no() {
+        let off: Prefs = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(off.paused());
+        let on: Prefs = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(!on.paused());
+        let never: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!never.paused());
+    }
+
+    /// `last_seen`: un `share.json` viejo (sin la clave) se lee vacío y uno
+    /// nuevo viaja como ms desde 1970 por equipo.
+    #[test]
+    fn last_seen_viaja_en_share_json_y_el_viejo_no_lo_trae() {
+        let old: Prefs = serde_json::from_str(r#"{"enabled":true,"clipboard":false}"#).unwrap();
+        assert!(old.last_seen.is_empty());
+        assert_eq!(old.last_seen_at("a"), None);
+        let mut prefs = Prefs::default();
+        prefs.last_seen.insert("a".into(), 1_700_000_000_000);
+        assert_eq!(
+            prefs.last_seen_at("a"),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""last_seen":{"a":1700000000000}"#), "{json}");
+        let back: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_seen_at("a"), prefs.last_seen_at("a"));
+        assert_eq!(back.last_seen_at("b"), None);
+        // Al tocar un equipo queda anotado ahora.
+        prefs.touch_seen("b");
+        let at = prefs.last_seen_at("b").expect("recién tocado");
+        assert!(SystemTime::now().duration_since(at).unwrap() < Duration::from_secs(2));
+    }
+
+    /// La actividad guarda solo lo último (5), del más nuevo al más viejo.
+    #[test]
+    fn la_actividad_guarda_lo_ultimo_cinco_del_mas_nuevo_al_viejo() {
+        let at = SystemTime::now();
+        let mk = |i: u64| Activity {
+            kind: ActivityKind::ClipText,
+            id: "a".into(),
+            name: format!("eq{i}"),
+            detail: None,
+            at: at + Duration::from_secs(i),
+        };
+        let mut list: Vec<Activity> = Vec::new();
+        for i in 0..7 {
+            push_activity(&mut list, mk(i));
+        }
+        assert_eq!(list.len(), 5);
+        let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["eq6", "eq5", "eq4", "eq3", "eq2"]);
+    }
+
+    #[test]
+    fn el_detalle_de_archivos_es_el_primero_y_cuenta_el_resto() {
+        assert_eq!(file_detail(&[]), None);
+        assert_eq!(file_detail(&[PathBuf::from("/tmp/captura.png")]).as_deref(), Some("captura.png"));
+        assert_eq!(
+            file_detail(&[PathBuf::from("/tmp/captura.png"), PathBuf::from("/tmp/otra.pdf")]).as_deref(),
+            Some("captura.png +1")
+        );
+    }
+
+    #[test]
+    fn ago_text_dice_minutos_horas_y_dias() {
+        let now = SystemTime::now();
+        // Solo el número manda: la frase cambia con el idioma.
+        assert!(ago_text(now - Duration::from_secs(2 * 60)).contains('2'), "{}", ago_text(now - Duration::from_secs(120)));
+        assert!(ago_text(now - Duration::from_secs(60)).contains('1'));
+        assert!(ago_text(now - Duration::from_secs(3 * 3_600)).contains('3'));
+        assert!(ago_text(now - Duration::from_secs(2 * 86_400)).contains('2'));
+        assert!(ago_text(now - Duration::from_secs(86_400)).contains('1'));
+        // Recién pasado (o en el futuro): sin número.
+        assert!(!ago_text(now).chars().any(|c| c.is_ascii_digit()), "{}", ago_text(now));
     }
 
     #[test]
@@ -1719,6 +2050,10 @@ mod tests {
             screen_access: ScreenAccess::Ask,
             screen_control: false,
             can_control: false,
+            route: None,
+            rtt_ms: None,
+            last_seen: None,
+            connecting: false,
         }
     }
 
@@ -1767,6 +2102,17 @@ mod tests {
         assert_eq!(status.headline(), Headline::Away("B".into()));
         // Apagado gana a todo.
         status.enabled = false;
+        assert_eq!(status.headline(), Headline::Off);
+    }
+
+    #[test]
+    fn en_pausa_el_titular_es_off_aunque_aparezca_prendido() {
+        let mut status = Status::default();
+        status.enabled = true;
+        status.running = true;
+        status.peers = vec![peer("A", true, false)];
+        assert_eq!(status.headline(), Headline::Connected("A".into()));
+        status.paused = true;
         assert_eq!(status.headline(), Headline::Off);
     }
 

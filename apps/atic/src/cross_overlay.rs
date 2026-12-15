@@ -2,12 +2,21 @@
 //! cursor pasa de un equipo a otro como una gota de agua.
 //!
 //! - **Sale de este equipo:** cae una gota en el borde, en el punto exacto del
-//!   cruce. El agua se abulta, rebota y se hunde, y salen ondas hacia adentro
+//!   cruce. El agua se abulta una sola vez y salen ondas hacia adentro
 //!   mientras una ola viaja por el borde.
-//! - **Entra a este equipo:** algo sale del agua rebotando hacia la pantalla,
-//!   con rebotes que se amortiguan; en cada toque sale una onda más chica.
+//! - **Entra a este equipo:** algo sale del agua hacia la pantalla en un solo
+//!   arco que se asienta, sin rebotes marcados; en los toques sale una onda
+//!   más chica. El cruce entero dura ~620 ms en dos tramos (viaje y
+//!   asentamiento) con la curva *emphasized decelerate* de M3.
+//! - **El cursor de otro se acerca al borde de este equipo:** una franja de
+//!   luz en el borde, centrada donde viene, que se enciende según qué tan
+//!   cerca está y se apaga con un fundido de ~300 ms.
 //! - **Mientras lo controlan desde otro equipo:** un marco semitransparente
 //!   de unos 8 px con el color del equipo, quieto (no pide cuadros en reposo).
+//! - **Mientras otro mira esta pantalla (o la controla):** un brillo suave
+//!   en todo el borde con el color de error, quieto tras un fundido de
+//!   ~620 ms. Es un aviso de privacidad: siempre visible, aunque el efecto
+//!   del cruce esté apagado.
 //!
 //! Todo es semitransparente y vive en ventanas `PopUp` transparentes, con los
 //! clics pasantes y sin foco. El punto del cruce llega de kvm (`Event::Crossed`)
@@ -23,7 +32,7 @@
 //!
 //! El progreso sale del tiempo desde el cruce, no de lo último dibujado: abrir
 //! la ventana a mitad del efecto lo muestra en su punto. Con movimiento
-//! reducido no hay gota ni ondas (queda el marco).
+//! reducido no hay gota, ni ondas, ni franja del borde (quedan los marcos).
 //!
 //! Para medirlo: `PILL_FPS=1` imprime, al terminar cada efecto, un informe del
 //! radar (`Radar`): cuadros, ritmo, el peor tirón y cuánto tarda armar cada
@@ -45,21 +54,32 @@ use gpui::{
     WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
-use crate::anim::{ease_smooth_out, segment};
+use crate::anim::{cubic_bezier, ease_smooth_out, segment};
 use crate::computers::{self, Crossed};
 use crate::tweak::num;
 
 /// Cada tramo del fundido del marco, en ms.
 pub const CROSS_FADE_MS: f32 = 310.0;
-/// Cuánto dura el efecto del cruce, en segundos.
-pub const SPLASH_SECS: f32 = 2.0;
+/// El fundido del brillo de «te están mirando», en ms (~620 ms, el ritmo de
+/// dos tramos de la pill).
+pub const WATCH_FADE_MS: f32 = 620.0;
+/// Cuánto dura el efecto del cruce, en segundos: ~620 ms en dos tramos.
+pub const SPLASH_SECS: f32 = 0.62;
+/// El primer tramo del cruce (el viaje), en segundos: la gota cae / lo que
+/// sale del agua llega. El segundo tramo es el asentamiento.
+const SPLASH_TRAVEL_SECS: f32 = 0.31;
+/// La franja que avisa el acercamiento: cuánto se apaga después de que el
+/// cursor deja de acercarse (ms) y cada cuánto se redibuja mientras tanto.
+const APPROACH_FADE_MS: f32 = 300.0;
+const APPROACH_STALE_SECS: f32 = 0.5;
+const APPROACH_FPS: f32 = 30.0;
 /// La ventana chica del efecto: cuánto entra desde el borde y hasta dónde llega a
 /// cada lado del cruce (px). Cabe la ola, las ondas y los rebotes.
 const SPLASH_DEPTH: f32 = 360.0;
 const SPLASH_SPAN: f32 = 480.0;
 
 /// Lo que dura cada onda que sale del punto del cruce.
-const RIPPLE_SECS: f32 = 1.15;
+const RIPPLE_SECS: f32 = 0.34;
 /// Cuántas columnas dibujan la ola que viaja por el borde, y hasta dónde llega
 /// (en px a cada lado del cruce).
 const WAVE_COLUMNS: usize = 44;
@@ -67,16 +87,12 @@ const WAVE_SPAN: f32 = 420.0;
 /// El largo de onda de la ola, su alcance y su velocidad (ciclos por segundo).
 const WAVE_LENGTH: f32 = 130.0;
 const WAVE_REACH: f32 = 210.0;
-const WAVE_FREQ: f32 = 1.5;
-/// Los rebotes del objeto que sale del agua: cuándo empieza cada uno, cuánto
-/// dura y qué tan alto llega (1 es el primero).
-const BOUNCES: [(f32, f32, f32); 3] = [(0.0, 0.56, 1.0), (0.56, 0.30, 0.36), (0.86, 0.18, 0.13)];
-/// Cuándo se hunde del todo el objeto, tras el último rebote.
-const BALL_SINKS: f32 = 1.04;
-/// Los toques con el agua y el tamaño relativo de la onda de cada uno.
-const BALL_RIPPLES: [(f32, f32); 4] = [(0.0, 1.0), (0.56, 0.7), (0.86, 0.45), (1.04, 0.3)];
+const WAVE_FREQ: f32 = 2.2;
+/// Los toques con el agua al llegar lo que sale de ella, y el tamaño relativo
+/// de la onda de cada uno: el del aterrizaje y uno más chico al asentarse.
+const BALL_RIPPLES: [(f32, f32); 2] = [(0.20, 1.0), (0.32, 0.6)];
 /// Las ondas de la gota que cae: cuándo sale cada una y su tamaño relativo.
-const DROP_RIPPLES: [(f32, f32); 3] = [(0.0, 1.0), (0.12, 0.8), (0.26, 0.6)];
+const DROP_RIPPLES: [(f32, f32); 3] = [(0.08, 1.0), (0.18, 0.8), (0.28, 0.6)];
 
 /// Un rectángulo en px, para ubicar una pantalla dentro del conjunto.
 /// (`file_fly.rs` lo reutiliza para la ventana del vuelo.)
@@ -97,19 +113,40 @@ struct Splash {
     since: Instant,
 }
 
-/// El marco de quien controla este equipo.
+/// El marco de este equipo: quién lo controla con el mouse, o quién lo está
+/// mirando. Uno solo a la vez por pantalla (el de mirar manda: es el aviso
+/// de privacidad).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameKind {
+    /// Otro equipo usa el mouse y el teclado de este (con su color).
+    Controlled { mac: bool },
+    /// Otro equipo está viendo esta pantalla (o controlándola).
+    Watched,
+}
+
+impl FrameKind {
+    /// Cuánto tarda su fundido de entrada y salida, en ms.
+    fn fade_ms(self) -> f32 {
+        match self {
+            FrameKind::Controlled { .. } => CROSS_FADE_MS,
+            FrameKind::Watched => WATCH_FADE_MS,
+        }
+    }
+}
+
+/// Un marco en curso: su clase y desde cuándo.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
-    mac: bool,
+    kind: FrameKind,
     since: Instant,
 }
 
-/// El marco de quien controla este equipo, en una ventana del tamaño de la
-/// pantalla (hay una por pantalla). Quieta, no pide cuadros.
+/// El marco de este equipo, en una ventana del tamaño de la pantalla (hay una
+/// por pantalla). Quieta, no pide cuadros fuera del fundido.
 pub struct FrameView {
     frame: Option<Frame>,
-    /// El marco que se está yendo: color, cuándo se fue y cuánto se veía.
-    leaving: Option<(bool, Instant, f32)>,
+    /// El marco que se está yendo: clase, cuándo se fue y cuánto se veía.
+    leaving: Option<(FrameKind, Instant, f32)>,
 }
 
 impl FrameView {
@@ -117,25 +154,34 @@ impl FrameView {
         Self { frame: None, leaving: None }
     }
 
-    /// Pone la ventana al día con el estado de Computadores.
+    /// Pone la ventana al día con el estado de Computadores. El brillo de
+    /// «te están mirando» vale siempre; el marco de control del mouse, solo
+    /// con el efecto del cruce prendido (`cross_fx`).
     fn sync(&mut self, status: &computers::Status, cx: &mut Context<Self>) {
-        let wants = status.controlled.as_deref().map(|name| peer_is_mac(status, name));
-        match (self.frame, wants) {
-            (None, Some(mac)) => self.frame = Some(Frame { mac, since: Instant::now() }),
-            (Some(frame), None) => {
-                let seen = enter_alpha(frame.since.elapsed().as_secs_f32() * 1000.0);
-                self.leaving = Some((frame.mac, Instant::now(), seen));
-                self.frame = None;
+        let watched = !status.watched_by.is_empty() || status.controlled_by.is_some();
+        let wants = if watched {
+            Some(FrameKind::Watched)
+        } else if status.cross_fx {
+            status.controlled.as_deref().map(|name| FrameKind::Controlled { mac: peer_is_mac(status, name) })
+        } else {
+            None
+        };
+        if self.frame.map(|f| f.kind) != wants {
+            if let Some(frame) = self.frame {
+                let seen = enter_alpha_ms(frame.since.elapsed().as_secs_f32() * 1000.0, frame.kind.fade_ms());
+                self.leaving = Some((frame.kind, Instant::now(), seen));
             }
-            _ => {}
+            self.frame = wants.map(|kind| Frame { kind, since: Instant::now() });
         }
         cx.notify();
     }
 
     /// Si el fundido de entrada o el de salida sigue en curso (hay que pedir cuadros).
     fn fading(&self) -> bool {
-        let fading_in = self.frame.is_some_and(|f| f.since.elapsed().as_secs_f32() * 1000.0 < CROSS_FADE_MS);
-        let fading_out = self.leaving.is_some_and(|(_, at, _)| at.elapsed().as_secs_f32() * 1000.0 < CROSS_FADE_MS);
+        let fading_in =
+            self.frame.is_some_and(|f| f.since.elapsed().as_secs_f32() * 1000.0 < f.kind.fade_ms());
+        let fading_out =
+            self.leaving.is_some_and(|(kind, at, _)| at.elapsed().as_secs_f32() * 1000.0 < kind.fade_ms());
         fading_in || fading_out
     }
 
@@ -147,21 +193,21 @@ impl FrameView {
 
 impl Render for FrameView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if self.leaving.is_some_and(|(_, at, _)| at.elapsed().as_secs_f32() * 1000.0 >= CROSS_FADE_MS) {
+        if self.leaving.is_some_and(|(kind, at, _)| at.elapsed().as_secs_f32() * 1000.0 >= kind.fade_ms()) {
             self.leaving = None;
         }
         let size = window.viewport_size();
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let mut root = div().size_full();
-        if let Some((mac, at, seen)) = self.leaving {
+        if let Some((kind, at, seen)) = self.leaving {
             let out = at.elapsed().as_secs_f32() * 1000.0;
-            if let Some(el) = paint_frame(mac, seen * leave_alpha(out), w, h) {
+            if let Some(el) = paint_frame_kind(kind, seen * leave_alpha_ms(out, kind.fade_ms()), w, h) {
                 root = root.child(el);
             }
         }
         if let Some(frame) = self.frame {
-            let alpha = enter_alpha(frame.since.elapsed().as_secs_f32() * 1000.0);
-            if let Some(el) = paint_frame(frame.mac, alpha, w, h) {
+            let alpha = enter_alpha_ms(frame.since.elapsed().as_secs_f32() * 1000.0, frame.kind.fade_ms());
+            if let Some(el) = paint_frame_kind(frame.kind, alpha, w, h) {
                 root = root.child(el);
             }
         }
@@ -170,6 +216,14 @@ impl Render for FrameView {
             window.request_animation_frame();
         }
         root
+    }
+}
+
+/// El marco de `kind` con esa opacidad (0 a 1), o nada si ya no se ve.
+fn paint_frame_kind(kind: FrameKind, alpha: f32, w: f32, h: f32) -> Option<AnyElement> {
+    match kind {
+        FrameKind::Controlled { mac } => paint_frame(mac, alpha, w, h),
+        FrameKind::Watched => paint_watch_frame(alpha, w, h),
     }
 }
 
@@ -230,13 +284,165 @@ impl Render for SplashView {
     }
 }
 
+/// La franja que avisa que un cursor ajeno se acerca al borde de este equipo,
+/// en una ventana chica pegada al borde (14 px de grosor por todo el lado).
+/// Sigue al último [`computers::approach`] a ≤30 fps mientras cambia y queda
+/// quieta en reposo: si no llega nada por 500 ms, o el cursor cruzó, se apaga
+/// con un fundido de ~300 ms y la ventana se cierra sola (`tick`).
+/// Con movimiento reducido no se abre (como la gota del cruce).
+pub struct ApproachView {
+    side: Side,
+    /// La pantalla (en nativos) y el escritorio entero, para ubicar el punto.
+    screen: Area,
+    desk: Area,
+    /// El fundido de salida: cuándo empezó y desde qué opacidad (`near`).
+    fade: Option<(Instant, f32)>,
+    /// Lo último que se vio: qué tan cerca y por dónde (para el fundido).
+    last_near: f32,
+    last_along: f64,
+    /// Cuándo se dibujó el cuadro anterior (para el tope de 30 fps).
+    last_frame: Option<Instant>,
+}
+
+impl ApproachView {
+    fn new(side: Side, screen: Area, desk: Area, near: f32, along: f64) -> Self {
+        Self { side, screen, desk, fade: None, last_near: near, last_along: along, last_frame: None }
+    }
+
+    /// Si ya se apagó del todo: la ventana cierra sola.
+    fn expired(&self) -> bool {
+        self.fade.is_some_and(|(at, _)| at.elapsed().as_secs_f32() * 1000.0 >= APPROACH_FADE_MS)
+    }
+
+    /// El punto del acercamiento en esta pantalla (fracción 0 a 1 del lado),
+    /// si cae aquí; si no, nada (otra pantalla se encarga al sincronizar).
+    fn along_on_screen(&self, along: f64) -> Option<f32> {
+        let (gx, gy) = edge_global(self.side, along as f32, self.desk);
+        if !contains(self.screen, gx, gy) {
+            return None;
+        }
+        let frac = match self.side {
+            Side::Left | Side::Right => (gy - self.screen.y) / self.screen.h.max(1.0),
+            Side::Top | Side::Bottom => (gx - self.screen.x) / self.screen.w.max(1.0),
+        };
+        Some(frac.clamp(0.0, 1.0))
+    }
+
+    /// Pide el cuadro siguiente a lo más 30 fps (con un temporizador de lo
+    /// que falta), como el efecto del cruce.
+    fn next_frame(&mut self, cx: &mut Context<Self>) {
+        let spent = self.last_frame.map_or(0.0, |at| at.elapsed().as_secs_f32());
+        let wait = (1.0 / APPROACH_FPS - spent).max(0.0);
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(wait)).await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        self.last_frame = Some(Instant::now());
+    }
+}
+
+impl Render for ApproachView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let reduced = crate::anim::reduced_motion();
+        // Lo que hay ahora: reciente, cerca y de este lado (y de esta pantalla).
+        let fresh = computers::approach().filter(|a| {
+            a.side == self.side
+                && a.near > 0.0
+                && a.at.elapsed().as_secs_f32() < APPROACH_STALE_SECS
+                && self.along_on_screen(a.along).is_some()
+        });
+        let mut root = div().size_full();
+        let size = window.viewport_size();
+        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let alpha = if let Some(a) = &fresh {
+            // Vuelve lo reciente: se cancela cualquier fundido en curso.
+            self.fade = None;
+            self.last_near = a.near;
+            self.last_along = a.along;
+            if reduced { 0.0 } else { a.near }
+        } else if reduced {
+            self.fade = Some((now, 0.0));
+            0.0
+        } else {
+            // Sin novedades (se alejó, cruzó o no llegó nada más): fundido out.
+            let (at, from) = *self.fade.get_or_insert((now, self.last_near));
+            from * leave_alpha_ms(at.elapsed().as_secs_f32() * 1000.0, APPROACH_FADE_MS)
+        };
+        if !reduced {
+            if let Some(frac) = self.along_on_screen(self.last_along) {
+                if let Some(el) = paint_approach(self.side, frac, alpha, w, h) {
+                    root = root.child(el);
+                }
+            }
+        }
+        // Mientras cambia (o se apaga) pide el cuadro siguiente; en reposo, no.
+        if fresh.is_some() || (self.fade.is_some() && !self.expired()) {
+            self.next_frame(cx);
+        }
+        root
+    }
+}
+
+/// La franja del borde: de largo ~40 % del lado, centrada en `frac`, con el
+/// color primario y opacidad proporcional a qué tan cerca viene el cursor.
+fn paint_approach(side: Side, frac: f32, near: f32, w: f32, h: f32) -> Option<AnyElement> {
+    let alpha = near.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return None;
+    }
+    let mut color = peer_color(true);
+    color.a = (color.a * alpha).clamp(0.0, 1.0);
+    let len_frac = num("cross.approach_len", 0.40).clamp(0.05, 1.0);
+    let el = match side {
+        Side::Left | Side::Right => {
+            let seg = h * len_frac;
+            let y = (frac * h - seg / 2.0).clamp(0.0, (h - seg).max(0.0));
+            blob(0.0, y, w, seg, color)
+        }
+        Side::Top | Side::Bottom => {
+            let seg = w * len_frac;
+            let x = (frac * w - seg / 2.0).clamp(0.0, (w - seg).max(0.0));
+            blob(x, 0.0, seg, h, color)
+        }
+    };
+    Some(el.into_any_element())
+}
+
 /// El marco de quien controla: tres capas semitransparentes que se apagan
 /// hacia adentro, unos 8 px en total.
 fn paint_frame(mac: bool, alpha: f32, w: f32, h: f32) -> Option<AnyElement> {
+    frame_layers(
+        peer_color(mac),
+        alpha,
+        w,
+        h,
+        num("cross.frame_a", 0.30),
+        num("cross.frame_b", 0.17),
+        num("cross.frame_c", 0.38),
+    )
+}
+
+/// El brillo de «te están mirando»: el mismo marco de capas (~10 px) con el
+/// color de error, suave y semitransparente.
+fn paint_watch_frame(alpha: f32, w: f32, h: f32) -> Option<AnyElement> {
+    frame_layers(
+        error_color(),
+        alpha,
+        w,
+        h,
+        num("cross.watch_a", 0.55),
+        num("cross.watch_b", 0.30),
+        num("cross.watch_c", 0.45),
+    )
+}
+
+/// Tres capas de un color que se apagan hacia adentro (4 + 4 + 2 px).
+fn frame_layers(base: Hsla, alpha: f32, w: f32, h: f32, a: f32, b: f32, c: f32) -> Option<AnyElement> {
     if alpha <= 0.0 {
         return None;
     }
-    let base = peer_color(mac);
     let layer = |inset: f32, weight: f32, thick: u8| {
         let mut color = base;
         color.a = (color.a * weight * alpha).clamp(0.0, 1.0);
@@ -254,20 +460,31 @@ fn paint_frame(mac: bool, alpha: f32, w: f32, h: f32) -> Option<AnyElement> {
         div()
             .absolute()
             .size_full()
-            .child(layer(0.0, num("cross.frame_a", 0.30), 4))
-            .child(layer(4.0, num("cross.frame_b", 0.17), 4))
-            .child(layer(8.0, num("cross.frame_c", 0.38), 2))
+            .child(layer(0.0, a, 4))
+            .child(layer(4.0, b, 4))
+            .child(layer(8.0, c, 2))
             .into_any_element(),
     )
+}
+
+/// El color de error del esquema vigente (rojo suave): el token `bad` con un
+/// estilo M3, y si no, el rojo de la tabla de temas (que en claro se oscurece).
+fn error_color() -> Hsla {
+    if let Some(tokens) = crate::theme::styled() {
+        return tokens.bad;
+    }
+    crate::theme::hsla(0xe5705f)
 }
 
 /// El efecto del cruce a `t` segundos de que pasó, en el punto `at` de esta
 /// pantalla (de `w` por `h`).
 fn paint_splash(splash: Splash, t: f32, at: (f32, f32), w: f32, h: f32) -> AnyElement {
     let base = peer_color(splash.mac);
+    // El segundo tramo termina apagando todo el efecto, sin corte de golpe.
+    let fade = splash_fade(t);
     let tint = |weight: f32| {
         let mut color = base;
-        color.a = (color.a * weight).clamp(0.0, 1.0);
+        color.a = (color.a * weight * fade).clamp(0.0, 1.0);
         color
     };
     let (px0, py0) = at;
@@ -298,12 +515,12 @@ fn paint_splash(splash: Splash, t: f32, at: (f32, f32), w: f32, h: f32) -> AnyEl
     }
 
     // Las ondas: anillos que salen del punto y se abren.
-    let ripple_max = num("cross.ripple_max", 300.0);
+    let ripple_max = num("cross.ripple_max", 220.0);
     let table: &[(f32, f32)] = if splash.arrival { &BALL_RIPPLES } else { &DROP_RIPPLES };
     for (delay, scale) in table {
         if let Some((radius, strength)) = ripple(t, *delay, *scale, ripple_max) {
             let mut ring = base;
-            ring.a = (ring.a * 0.55 * strength).clamp(0.0, 1.0);
+            ring.a = (ring.a * 0.55 * strength * fade).clamp(0.0, 1.0);
             root = root.child(
                 div()
                     .absolute()
@@ -337,7 +554,7 @@ fn paint_splash(splash: Splash, t: f32, at: (f32, f32), w: f32, h: f32) -> AnyEl
             root = root.child(blob(cx - bw / 2.0, cy - bh / 2.0, bw, bh, tint(num("cross.ball_alpha", 0.55))));
             // Un brillo para que se lea como burbuja y no como un disco.
             let shine = r * 0.45;
-            let light = Hsla { h: base.h, s: 0.0, l: 1.0, a: (0.30 * scale).clamp(0.0, 1.0) };
+            let light = Hsla { h: base.h, s: 0.0, l: 1.0, a: (0.30 * scale * fade).clamp(0.0, 1.0) };
             root = root.child(blob(cx - r * 0.35 - shine / 2.0, cy - r * 0.35 - shine / 2.0, shine, shine, light));
         }
     } else {
@@ -380,6 +597,11 @@ fn splashes(cx: &mut App) -> Vec<WindowHandle<SplashView>> {
     cx.windows().into_iter().filter_map(|w| w.downcast::<SplashView>()).collect()
 }
 
+/// Las ventanas de la franja del borde que hay abiertas.
+fn approaches(cx: &mut App) -> Vec<WindowHandle<ApproachView>> {
+    cx.windows().into_iter().filter_map(|w| w.downcast::<ApproachView>()).collect()
+}
+
 /// Cierra todo lo del overlay que haya abierto.
 fn close_all(cx: &mut App) {
     for handle in frames(cx) {
@@ -388,35 +610,44 @@ fn close_all(cx: &mut App) {
     for handle in splashes(cx) {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
+    for handle in approaches(cx) {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
 }
 
 /// El último cruce que ya se atendió (`Crossed::seq`).
 static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Pone el overlay al día con Computadores: abre el marco si lo controlan, empieza
-/// el efecto de un cruce nuevo y cierra todo al apagarse o desconectarse.
+/// Pone el overlay al día con Computadores: abre el marco si lo controlan o
+/// lo miran, empieza el efecto de un cruce nuevo, cuida la franja del borde
+/// y cierra todo al apagarse o desconectarse. El brillo de «te están
+/// mirando» no depende del efecto del cruce: siempre se muestra.
 fn apply(cx: &mut App) {
     apply_with(cx, computers::status());
 }
 
 fn apply_with(cx: &mut App, status: computers::Status) {
-    if !status.running || !status.cross_fx {
+    if !status.running {
         close_all(cx);
         return;
     }
+    let watched = !status.watched_by.is_empty() || status.controlled_by.is_some();
     let mut open = frames(cx);
-    if open.is_empty() && status.controlled.is_some() {
+    if open.is_empty() && (watched || (status.cross_fx && status.controlled.is_some())) {
         open = open_frames(cx);
     }
     for handle in &open {
         let status = status.clone();
         let _ = handle.update(cx, |view, _, cx| view.sync(&status, cx));
     }
-    if let Some(crossed) = status.crossed {
-        if crossed.seq != LAST_SEQ.swap(crossed.seq, Ordering::SeqCst) {
-            start_splash(cx, crossed);
+    if status.cross_fx {
+        if let Some(crossed) = status.crossed {
+            if crossed.seq != LAST_SEQ.swap(crossed.seq, Ordering::SeqCst) {
+                start_splash(cx, crossed);
+            }
         }
     }
+    ensure_approach(cx, status.cross_fx);
 }
 
 /// Sincroniza el overlay con Computadores. La pill la llama en su sondeo
@@ -439,6 +670,20 @@ pub fn tick(cx: &mut App) {
     for handle in frames(cx) {
         let _ = handle.update(cx, |view, window, _| {
             if view.idle() {
+                window.remove_window();
+            }
+        });
+    }
+    // La franja del borde: se abre apenas hay un acercamiento reciente (sin
+    // esperar la sincronización de arriba) y se cierra cuando se apagó.
+    let approaching = computers::approach()
+        .is_some_and(|a| a.near > 0.0 && a.at.elapsed().as_secs_f32() < APPROACH_STALE_SECS);
+    if approaching || !approaches(cx).is_empty() {
+        ensure_approach(cx, computers::status().cross_fx);
+    }
+    for handle in approaches(cx) {
+        let _ = handle.update(cx, |view, window, _| {
+            if view.expired() {
                 window.remove_window();
             }
         });
@@ -592,6 +837,77 @@ fn start_splash(cx: &mut App, crossed: Crossed) {
     open_popup::<SplashView>(cx, rect, scale, move |_| SplashView::new(splash, at));
 }
 
+/// Deja abierta (una sola) la ventana de la franja del borde para el último
+/// acercamiento reciente, en la pantalla y el lado que toca. Sin efecto del
+/// cruce o con movimiento reducido no hay franja; sin acercamiento nuevo, la
+/// que esté abierta se apaga sola con su fundido.
+fn ensure_approach(cx: &mut App, cross_fx: bool) {
+    let reduced = crate::anim::reduced_motion();
+    let fresh = computers::approach()
+        .filter(|a| a.near > 0.0 && a.at.elapsed().as_secs_f32() < APPROACH_STALE_SECS);
+    // (pantalla, escritorio, lado, escala, qué tan cerca, por dónde)
+    let desired = if cross_fx && !reduced {
+        fresh.and_then(|a| {
+            let screens = screens();
+            let desk = desk_of(&screens)?;
+            let (gx, gy) = edge_global(a.side, a.along as f32, desk);
+            let screen = screens.iter().copied().find(|s| contains(*s, gx, gy))?;
+            let scale = scale_at(screen.x + 1.0, screen.y + 1.0);
+            Some((screen, desk, a.side, scale, a.near, a.along))
+        })
+    } else {
+        None
+    };
+    match desired {
+        Some((screen, desk, side, scale, near, along)) => {
+            let mut keep = false;
+            for handle in approaches(cx) {
+                let matches = handle
+                    .update(cx, |view, _, _| view.side == side && view.screen == screen)
+                    .unwrap_or(false);
+                if matches && !keep {
+                    keep = true;
+                } else {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            if !keep {
+                let rect = approach_rect(side, screen, scale);
+                open_popup::<ApproachView>(cx, rect, scale, move |_| {
+                    ApproachView::new(side, screen, desk, near, along)
+                });
+            }
+        }
+        None => {
+            // Sin el efecto (o con movimiento reducido) la franja no va.
+            if !cross_fx || reduced {
+                for handle in approaches(cx) {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+        }
+    }
+}
+
+/// La ventana de la franja: pegada al `side` de la pantalla, de
+/// `cross.approach_thick` px (14 por defecto) por todo el lado. En lógicos:
+/// en nativos se multiplica por `scale`.
+fn approach_rect(side: Side, screen: Area, scale: f32) -> Area {
+    let thick = num("cross.approach_thick", 14.0) * scale;
+    match side {
+        Side::Left => Area { x: screen.x, y: screen.y, w: thick.min(screen.w), h: screen.h },
+        Side::Right => {
+            let w = thick.min(screen.w);
+            Area { x: screen.x + screen.w - w, y: screen.y, w, h: screen.h }
+        }
+        Side::Top => Area { x: screen.x, y: screen.y, w: screen.w, h: thick.min(screen.h) },
+        Side::Bottom => {
+            let h = thick.min(screen.h);
+            Area { x: screen.x, y: screen.y + screen.h - h, w: screen.w, h }
+        }
+    }
+}
+
 /// El punto del cruce en el escritorio: el lado y la altura (`along`, de 0 a 1)
 /// valen sobre el conjunto de pantallas. (`file_fly.rs` ubica con esto el
 /// borde de origen del vuelo.)
@@ -634,29 +950,50 @@ fn splash_rect(side: Side, (gx, gy): (f32, f32), screen: Area, scale: f32) -> Ar
     }
 }
 
-/// La opacidad de entrada del marco a `elapsed_ms` del cambio: curva suave y
-/// sin pasarse.
-pub fn enter_alpha(elapsed_ms: f32) -> f32 {
-    ease_smooth_out(segment(elapsed_ms, 0.0, CROSS_FADE_MS))
+/// La opacidad de entrada a `elapsed_ms` del cambio, en un fundido de
+/// `fade_ms`: curva suave y sin pasarse.
+pub fn enter_alpha_ms(elapsed_ms: f32, fade_ms: f32) -> f32 {
+    ease_smooth_out(segment(elapsed_ms, 0.0, fade_ms.max(1.0)))
 }
 
-/// La opacidad de salida del marco a `elapsed_ms` de que se fue.
+/// La opacidad de salida a `elapsed_ms` de que se fue, en un fundido de `fade_ms`.
+pub fn leave_alpha_ms(elapsed_ms: f32, fade_ms: f32) -> f32 {
+    1.0 - ease_smooth_out(segment(elapsed_ms, 0.0, fade_ms.max(1.0)))
+}
+
+/// La opacidad de entrada del marco de control (fundido de [`CROSS_FADE_MS`]).
+pub fn enter_alpha(elapsed_ms: f32) -> f32 {
+    enter_alpha_ms(elapsed_ms, CROSS_FADE_MS)
+}
+
+/// La opacidad de salida del marco de control.
 pub fn leave_alpha(elapsed_ms: f32) -> f32 {
-    1.0 - ease_smooth_out(segment(elapsed_ms, 0.0, CROSS_FADE_MS))
+    leave_alpha_ms(elapsed_ms, CROSS_FADE_MS)
+}
+
+/// La curva *emphasized decelerate* de M3 (`cubic-bezier(.05,.7,.1,1)`): sale
+/// rápido y frena suave, sin pasarse del destino. Es la del viaje del cruce.
+pub fn ease_emphasized_decelerate(t: f32) -> f32 {
+    cubic_bezier(0.05, 0.7, 0.1, 1.0, t)
+}
+
+/// Cuánto se ve el efecto del cruce a `t` segundos: entero en el viaje y
+/// apagándose en el último tramo del asentamiento, sin corte de golpe.
+pub fn splash_fade(t: f32) -> f32 {
+    1.0 - ease_smooth_out(segment(t, SPLASH_SECS - 0.18, 0.18))
 }
 
 fn ease_out_cubic(x: f32) -> f32 {
     1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
 }
 
-/// El abultamiento del agua cuando cae la gota (0 a 1): sube, se hunde y
-/// rebota en lóbulos cada vez más chicos, como una oscilación amortiguada.
+/// El abultamiento del agua cuando cae la gota (0 a 1): una sola subida y
+/// bajada en el primer tramo del cruce, sin lóbulos que reboten.
 pub fn bump(t: f32) -> f32 {
-    if t <= 0.0 || t >= 1.0 {
+    if t <= 0.0 || t >= SPLASH_TRAVEL_SECS {
         return 0.0;
     }
-    // El primer lóbulo llega a ~0,52 antes de normalizar.
-    ((TAU * 1.7 * t).sin().abs() * (-4.5 * t).exp() / 0.52).clamp(0.0, 1.0)
+    (std::f32::consts::PI * (t / SPLASH_TRAVEL_SECS)).sin().clamp(0.0, 1.0)
 }
 
 /// Una onda que sale del punto: su radio (px) y su fuerza (0 a 1), o nada si
@@ -670,23 +1007,27 @@ pub fn ripple(t: f32, delay: f32, scale: f32, max_radius: f32) -> Option<(f32, f
 }
 
 /// El objeto que sale del agua a `t` segundos: cuánto sube (0 a 1 de la altura
-/// del primer rebote), cuánto se achata al tocar el agua (0 a 1) y su tamaño
-/// (1, y baja a 0 al hundirse), o nada cuando ya se hundió.
+/// del primer tramo), cuánto se achata al tocar el agua (0 a 1) y su tamaño
+/// (1, y baja al asentarse), o nada cuando el cruce ya terminó. Sin rebotes
+/// marcados: un solo arco de ida (con *emphasized decelerate*) y uno de
+/// vuelta que se asienta con un meneo chico.
 pub fn ball(t: f32) -> Option<(f32, f32, f32)> {
-    if t < 0.0 {
+    if t < 0.0 || t >= SPLASH_SECS {
         return None;
     }
-    for (start, duration, height) in BOUNCES {
-        if t >= start && t < start + duration {
-            let u = (t - start) / duration;
-            let lift = 4.0 * height * u * (1.0 - u);
-            // Se achata cerca del agua, en las puntas del arco.
-            let squash = (1.0 - 4.0 * u * (1.0 - u)).powi(6) * height.sqrt();
-            return Some((lift, squash.clamp(0.0, 1.0), 1.0));
-        }
+    if t < SPLASH_TRAVEL_SECS {
+        let lift = ease_emphasized_decelerate(t / SPLASH_TRAVEL_SECS);
+        // Se achata al salir y al tocar el agua otra vez; en lo alto, no.
+        let squash = (2.0 * lift - 1.0).abs().powi(6);
+        return Some((lift, squash.clamp(0.0, 1.0), 1.0));
     }
-    let sinking = 1.0 - segment(t, BALL_SINKS, 0.25);
-    (sinking > 0.0 && t >= BALL_SINKS).then_some((0.0, 0.0, sinking))
+    let u = (t - SPLASH_TRAVEL_SECS) / (SPLASH_SECS - SPLASH_TRAVEL_SECS);
+    // De vuelta hacia el agua, con un meneo que se apaga (a lo más ~0,07).
+    let lift = (1.0 - ease_smooth_out(u) + 0.07 * (1.0 - u) * (TAU * u).sin()).clamp(0.0, 1.0);
+    // Recién aterrizado se achata un poco; después nada.
+    let squash = if u < 0.3 { (1.0 - u / 0.3) * 0.5 } else { 0.0 };
+    let scale = 1.0 - 0.6 * segment(t, SPLASH_SECS - 0.12, 0.12);
+    Some((lift, squash, scale))
 }
 
 /// Cuánto sobresale la ola del borde a `dist` px del cruce, `t` segundos
@@ -697,7 +1038,7 @@ pub fn wave_thickness(dist: f32, t: f32, amp: f32) -> f32 {
         return 0.0;
     }
     let reach = (dist / WAVE_REACH).powi(2);
-    let fade = (-2.4 * t).exp();
+    let fade = (-3.2 * t).exp();
     let crest = 0.5 + 0.5 * (TAU * (dist / WAVE_LENGTH - t * WAVE_FREQ)).cos();
     amp * (-reach).exp() * fade * crest
 }
@@ -842,13 +1183,13 @@ mod tests {
     const DESK: Area = Area { x: 0.0, y: 0.0, w: 3000.0, h: 1000.0 };
 
     #[test]
-    fn la_gota_rebota_en_lobulos_cada_vez_mas_chicos() {
+    fn la_gota_se_abulta_una_sola_vez_en_el_primer_tramo() {
         assert_eq!(bump(0.0), 0.0);
-        // El primer lóbulo llega arriba hacia los 0,15 s.
-        let peak = (1..60).map(|i| bump(i as f32 * 0.01)).fold(0.0f32, f32::max);
+        // El abultamiento llega arriba a mitad del primer tramo.
+        let peak = (1..40).map(|i| bump(i as f32 * 0.01)).fold(0.0f32, f32::max);
         assert!(peak > 0.95 && peak <= 1.0, "pico: {peak}");
-        // Se apaga: el segundo lóbulo es bastante menor y al final no queda nada.
-        assert!(bump(0.44) < 0.4, "{}", bump(0.44));
+        // Sin rebote: pasado el primer tramo no queda nada.
+        assert_eq!(bump(SPLASH_TRAVEL_SECS), 0.0);
         assert_eq!(bump(1.0), 0.0);
         assert_eq!(bump(5.0), 0.0);
         // Nunca fuera de rango.
@@ -864,38 +1205,59 @@ mod tests {
         assert!(ripple(0.0, 0.1, 1.0, 300.0).is_none());
         assert!(ripple(RIPPLE_SECS + 0.2, 0.1, 1.0, 300.0).is_none());
         // Se abre (el radio crece) y se apaga (la fuerza baja).
-        let (r1, a1) = ripple(0.3, 0.0, 1.0, 300.0).unwrap();
-        let (r2, a2) = ripple(0.8, 0.0, 1.0, 300.0).unwrap();
+        let (r1, a1) = ripple(0.08, 0.0, 1.0, 300.0).unwrap();
+        let (r2, a2) = ripple(0.25, 0.0, 1.0, 300.0).unwrap();
         assert!(r2 > r1 && a2 < a1);
         assert!(r2 <= 14.0 + 300.0 + 1e-3);
         // Una más chica llega menos lejos.
-        let (small, _) = ripple(0.8, 0.0, 0.5, 300.0).unwrap();
+        let (small, _) = ripple(0.25, 0.0, 0.5, 300.0).unwrap();
         assert!(small < r2);
     }
 
     #[test]
-    fn el_objeto_rebota_cada_vez_menos_y_se_hunde() {
+    fn el_cruce_dura_620ms_en_dos_tramos_sin_pasarse() {
+        assert!((SPLASH_SECS - 0.62).abs() < 1e-6);
+        assert!((SPLASH_TRAVEL_SECS * 2.0 - SPLASH_SECS).abs() < 1e-6);
+        // La curva del viaje no se pasa de 1 ni retrocede.
+        let mut prev = 0.0;
+        for i in 0..=20 {
+            let v = ease_emphasized_decelerate(i as f32 / 20.0);
+            assert!((0.0..=1.0).contains(&v) && v >= prev - 1e-6, "t={} v={v}", i as f32 / 20.0);
+            prev = v;
+        }
+        assert_eq!(splash_fade(0.0), 1.0);
+        assert_eq!(splash_fade(SPLASH_SECS), 0.0);
+        assert!(splash_fade(0.4) > 0.9 && splash_fade(0.55) < 0.5);
+    }
+
+    #[test]
+    fn el_objeto_sale_en_un_arco_y_se_asienta_sin_rebotes() {
         // Sale del agua: al principio está pegado a ella.
         let (lift0, _, _) = ball(0.0).unwrap();
         assert_eq!(lift0, 0.0);
-        // El primer rebote llega a la altura completa a mitad de su arco.
-        let (top, _, _) = ball(0.28).unwrap();
-        assert!((top - 1.0).abs() < 0.02, "{top}");
-        // Los siguientes llegan cada vez menos alto.
-        let (second, _, _) = ball(0.56 + 0.15).unwrap();
-        let (third, _, _) = ball(0.86 + 0.09).unwrap();
-        assert!(second < top && third < second, "{top} {second} {third}");
-        // Se achata al tocar el agua y no en lo alto del arco.
-        let (_, near_water, _) = ball(0.5).unwrap();
-        let (_, at_top, _) = ball(0.28).unwrap();
-        assert!(near_water > at_top);
-        // Se hunde y desaparece.
-        let (_, _, half) = ball(BALL_SINKS + 0.12).unwrap();
-        assert!(half > 0.0 && half < 1.0);
-        assert!(ball(BALL_SINKS + 0.3).is_none());
+        // En el primer tramo ya cruzó casi todo el arco (frena suave al final).
+        let (top, _, _) = ball(SPLASH_TRAVEL_SECS - 0.01).unwrap();
+        assert!(top > 0.9 && top <= 1.0, "{top}");
+        // En el segundo tramo vuelve hacia el agua de forma pareja: sin otro
+        // pico que se le acerque al primero.
+        let settle_peak =
+            (31..62).map(|i| ball(i as f32 * 0.01).map(|b| b.0).unwrap_or(0.0)).fold(0.0f32, f32::max);
+        let (mid, _, _) = ball(0.45).unwrap();
+        assert!(mid < top && settle_peak <= 1.0, "asentamiento: pico {settle_peak}, mitad {mid}");
+        // Se achata al salir del agua (t=0) y no en lo alto del arco.
+        let (_, near_water, _) = ball(0.0).unwrap();
+        let (_, at_top, _) = ball(0.15).unwrap();
+        assert!(near_water > at_top, "{near_water} vs {at_top}");
+        // Al final se achica y al terminar el cruce ya no está.
+        let (_, _, last) = ball(SPLASH_SECS - 0.02).unwrap();
+        assert!(last > 0.0 && last < 1.0, "{last}");
+        assert!(ball(SPLASH_SECS).is_none());
         assert!(ball(-0.1).is_none());
-        // Todo termina antes de que acabe el efecto.
-        assert!(BALL_SINKS + 0.25 < SPLASH_SECS);
+        // Nunca fuera de rango.
+        for i in 0..62 {
+            let (lift, _, _) = ball(i as f32 * 0.01).unwrap();
+            assert!((0.0..=1.0).contains(&lift), "t={}: {lift}", i as f32 * 0.01);
+        }
     }
 
     #[test]
@@ -961,6 +1323,27 @@ mod tests {
         let rect = splash_rect(Side::Right, (3100.0, 1000.0), screen, 1.0);
         let (lx, ly) = (3100.0 - rect.x, 1000.0 - rect.y);
         assert!(lx >= 0.0 && lx <= rect.w && ly >= 0.0 && ly <= rect.h);
+    }
+
+    #[test]
+    fn la_ventana_de_la_franja_es_un_borde_de_14px_por_todo_el_lado() {
+        let screen = Area { x: 100.0, y: 50.0, w: 3000.0, h: 2000.0 };
+        // Por la derecha: pegada al borde, fina y de alto entero (el grosor
+        // exacto se afina con `cross.approach_thick`, así que aquí manda la forma).
+        let rect = approach_rect(Side::Right, screen, 1.0);
+        assert_eq!((rect.x + rect.w, rect.y, rect.h), (3100.0, 50.0, 2000.0));
+        assert!(rect.w > 0.0 && rect.w < screen.w / 10.0, "ancho: {}", rect.w);
+        // Por arriba: horizontal, contra el techo y de ancho entero.
+        let rect = approach_rect(Side::Top, screen, 1.0);
+        assert_eq!((rect.y, rect.x, rect.w), (50.0, 100.0, 3000.0));
+        assert!(rect.h > 0.0 && rect.h < screen.h / 10.0, "alto: {}", rect.h);
+        // Con escala 150 %, la ventana mide lo mismo en lógicos: más nativos.
+        let base = approach_rect(Side::Bottom, screen, 1.0);
+        let scaled = approach_rect(Side::Bottom, screen, 1.5);
+        assert_eq!(scaled.h, base.h * 1.5);
+        assert_eq!(scaled.y + scaled.h, 2050.0);
+        assert_eq!(FrameKind::Watched.fade_ms(), WATCH_FADE_MS);
+        assert!((WATCH_FADE_MS - 620.0).abs() < 1e-6);
     }
 
     #[test]
