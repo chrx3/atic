@@ -36,7 +36,7 @@ use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::i18n::{t, tf};
+use crate::i18n::{english, t, tf};
 use crate::file_fly::{self, FlyEvent};
 use crate::received_files::{self, ReceivedFile};
 
@@ -382,6 +382,95 @@ pub struct Activity {
     pub at: SystemTime,
 }
 
+/// En qué va un envío de archivos (tarjeta del notch, arriba de la actividad).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferState {
+    /// Va en curso.
+    Running,
+    /// Se cortó y se reintenta solo: la barra queda quieta.
+    Reconnecting,
+    /// Terminó bien: la tarjeta se queda un rato en «listo».
+    Done,
+    /// Lo canceló alguien.
+    Cancelled,
+    /// Falló, con su motivo.
+    Failed,
+}
+
+/// Un envío de archivos en curso o recién terminado, como lo muestra el notch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// El id del envío (`atic_kvm::Event`), para cancelarlo.
+    pub xfer: u64,
+    /// El otro equipo (su id y su nombre).
+    pub id: String,
+    pub name: String,
+    /// `true`: va hacia el otro; `false`: viene de allá.
+    pub outgoing: bool,
+    /// Cuántos archivos son.
+    pub count: usize,
+    /// Bytes totales y ya pasados.
+    pub total: u64,
+    pub have: u64,
+    /// Velocidad de ahora (bytes por segundo); 0 hasta que se mide.
+    pub bps: u64,
+    pub state: TransferState,
+    /// El motivo de la cancelación o la falla, cuando se sabe.
+    pub reason: Option<String>,
+    /// Cuándo cambió por última vez (al terminar, para que la tarjeta se vaya).
+    pub changed: Instant,
+    /// La fracción de donde partió la última animación de la barra (`have/total`).
+    pub from_fraction: f32,
+    /// Cuántos progresos van: cambia la llave de la animación de la barra.
+    pub progress_seq: u64,
+}
+
+impl Transfer {
+    /// Lo que falta por pasar, en 0..1 (sin total conocido, 0; terminado, 1).
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            return if self.state == TransferState::Done { 1.0 } else { 0.0 };
+        }
+        (self.have.min(self.total) as f32) / (self.total as f32)
+    }
+}
+
+/// Un arrastre de archivos está en el borde, listo para soltar («Suelta para
+/// mandar N archivos a X»): lo dice el tab y, si el notch está abierto, él.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragHint {
+    pub name: String,
+    pub count: usize,
+}
+
+/// De qué tipo es una entrada del historial del portapapeles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipViewKind {
+    Text,
+    Image,
+    Files,
+    Other,
+}
+
+/// Una entrada del historial del portapapeles, como la muestra el notch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipEntryRow {
+    /// El id de la entrada, para volver a copiarla.
+    pub seq: u64,
+    /// De qué equipo vino; `None` si se copió aquí.
+    pub from_name: Option<String>,
+    pub kind: ClipViewKind,
+    /// Cuánto pesa, en bytes.
+    pub size: u64,
+    /// Una línea de muestra (sin saltos de línea).
+    pub preview: String,
+    pub at: SystemTime,
+    /// Llegó a algún otro equipo.
+    pub delivered: bool,
+    /// Se puede volver a copiar.
+    pub can_recopy: bool,
+}
+
 /// El último acercamiento de un cursor ajeno al borde de este equipo: el
 /// cursor de `id` va hacia el borde `side`; `along` (0 a 1) dice por dónde
 /// y `near` (0 a 1) qué tan cerca está (0 = apagar el aviso). Lo dibuja
@@ -481,6 +570,12 @@ pub struct Status {
     /// Quién controla esta pantalla ahora: su nombre y si está en pausa
     /// (porque el dueño está usando su equipo).
     pub controlled_by: Option<(String, bool)>,
+    /// Los envíos de archivos en curso o recién terminados, del más viejo al más nuevo.
+    pub transfers: Vec<Transfer>,
+    /// El historial del portapapeles compartido, del más nuevo al más viejo (máx. 5).
+    pub clip_history: Vec<ClipEntryRow>,
+    /// Hay un arrastre de archivos en el borde, listo para soltar.
+    pub drag_hint: Option<DragHint>,
 }
 
 /// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
@@ -599,6 +694,10 @@ struct State {
     connecting: BTreeSet<String>,
     /// El último acercamiento de un cursor ajeno al borde de este equipo.
     approach: Option<ApproachNow>,
+    /// Los envíos de archivos en curso o recién terminados, del más viejo al más nuevo.
+    transfers: Vec<Transfer>,
+    /// El historial del portapapeles, del más nuevo al más viejo (máx. 5).
+    clip: Vec<ClipEntryRow>,
 }
 
 /// Anota `activity` al principio de la lista (lo más nuevo primero, máximo 5).
@@ -621,6 +720,198 @@ fn file_detail(paths: &[PathBuf]) -> Option<String> {
     Some(if extra > 0 { format!("{name} +{extra}") } else { name })
 }
 
+/// Cuánto se queda la tarjeta en «listo» antes de pasar a la actividad.
+const TRANSFER_DONE_FOR: Duration = Duration::from_secs(3);
+/// Cuánto se queda la tarjeta de una cancelación o una falla, con su motivo.
+const TRANSFER_BAD_FOR: Duration = Duration::from_secs(6);
+
+/// Si la tarjeta de `t` ya cumplió su rato y se va. En curso y reconectando
+/// no se vencen solas.
+fn transfer_expired(t: &Transfer, now: Instant) -> bool {
+    let limit = match t.state {
+        TransferState::Done => TRANSFER_DONE_FOR,
+        TransferState::Cancelled | TransferState::Failed => TRANSFER_BAD_FOR,
+        TransferState::Running | TransferState::Reconnecting => return false,
+    };
+    now.saturating_duration_since(t.changed) >= limit
+}
+
+/// Anota el comienzo (o la reanudación) de un envío: si ya estaba, sigue con
+/// lo que llevaba; si no, entra al final de la lista.
+fn transfer_start(
+    list: &mut Vec<Transfer>,
+    xfer: u64,
+    id: &str,
+    name: &str,
+    outgoing: bool,
+    count: usize,
+    bytes: u64,
+    now: Instant,
+) {
+    if let Some(t) = list.iter_mut().find(|t| t.xfer == xfer) {
+        t.name = name.to_string();
+        t.outgoing = outgoing;
+        t.count = count;
+        t.total = bytes;
+        t.state = TransferState::Running;
+        t.reason = None;
+        t.changed = now;
+        return;
+    }
+    list.push(Transfer {
+        xfer,
+        id: id.to_string(),
+        name: name.to_string(),
+        outgoing,
+        count,
+        total: bytes,
+        have: 0,
+        bps: 0,
+        state: TransferState::Running,
+        reason: None,
+        changed: now,
+        from_fraction: 0.0,
+        progress_seq: 0,
+    });
+}
+
+/// Anota un progreso: la barra anima desde la fracción anterior a la nueva.
+/// Si el envío no se conocía (llegó desordenado), entra con lo que se sabe.
+fn transfer_progress(list: &mut Vec<Transfer>, xfer: u64, outgoing: bool, have: u64, total: u64, bps: u64, now: Instant) {
+    let Some(t) = list.iter_mut().find(|t| t.xfer == xfer) else {
+        list.push(Transfer {
+            xfer,
+            id: String::new(),
+            name: String::new(),
+            outgoing,
+            count: 0,
+            total,
+            have,
+            bps,
+            state: TransferState::Running,
+            reason: None,
+            changed: now,
+            from_fraction: 0.0,
+            progress_seq: 1,
+        });
+        return;
+    };
+    // Un envío ya terminado no vuelve atrás con un progreso tardío.
+    if matches!(t.state, TransferState::Done | TransferState::Cancelled | TransferState::Failed) {
+        return;
+    }
+    t.from_fraction = t.fraction();
+    t.have = have;
+    t.total = total;
+    t.bps = bps;
+    t.state = TransferState::Running;
+    t.reason = None;
+    t.changed = now;
+    t.progress_seq += 1;
+}
+
+/// Anota que un envío se cortó y se está reintentando solo.
+fn transfer_pause(list: &mut Vec<Transfer>, xfer: u64, now: Instant) {
+    if let Some(t) = list.iter_mut().find(|t| t.xfer == xfer) {
+        if t.state == TransferState::Running {
+            t.state = TransferState::Reconnecting;
+            t.changed = now;
+        }
+    }
+}
+
+/// Anota el término de un envío. Devuelve la tarjeta como quedó, si estaba.
+/// Bien terminado, la barra llega al 100 % animando desde donde iba.
+fn transfer_finish(list: &mut Vec<Transfer>, xfer: u64, state: TransferState, reason: Option<String>, now: Instant) -> Option<Transfer> {
+    let t = list.iter_mut().find(|t| t.xfer == xfer)?;
+    t.from_fraction = t.fraction();
+    if state == TransferState::Done && t.total > 0 {
+        t.have = t.total;
+    }
+    t.state = state;
+    t.reason = reason;
+    t.changed = now;
+    t.progress_seq += 1;
+    Some(t.clone())
+}
+
+/// Un aviso de actividad que entra cuando la tarjeta termina de mostrarse
+/// («listo», 3 s): la tarjeta pasa a ser la fila de actividad.
+fn push_activity_later(kind: ActivityKind, id: String, name: String, detail: Option<String>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(TRANSFER_DONE_FOR).await;
+        let mut state = STATE.lock_or_recover();
+        push_activity(&mut state.activity, Activity { kind, id, name, detail, at: SystemTime::now() });
+    });
+}
+
+/// `size` bytes en MB con un decimal, con la coma o el punto según el idioma.
+pub fn mb_text(size: usize) -> String {
+    decimal_text(size as f64 / (1024.0 * 1024.0))
+}
+
+fn decimal_text(value: f64) -> String {
+    let text = format!("{value:.1}");
+    if english() {
+        text
+    } else {
+        text.replace('.', ",")
+    }
+}
+
+/// La velocidad de un envío: «12,3 MB/s» (con coma en español, punto en inglés).
+pub fn speed_text(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{} MB/s", decimal_text(bps as f64 / (1024.0 * 1024.0)))
+    } else if bps >= 1024 {
+        format!("{} KB/s", decimal_text(bps as f64 / 1024.0))
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+/// Lo que falta, en palabras cortas: «quedan 2 min». Sin velocidad medida o
+/// sin nada que falte, nada (la tarjeta dice «calculando…»).
+pub fn eta_text(t: &Transfer) -> Option<String> {
+    if t.bps == 0 || t.have >= t.total {
+        return None;
+    }
+    let secs = (t.total - t.have).div_ceil(t.bps);
+    let (one, many, n) = if secs < 60 {
+        ("pill.devices.panel.xferEtaSecond", "pill.devices.panel.xferEtaSeconds", secs)
+    } else if secs < 3_600 {
+        ("pill.devices.panel.xferEtaMinute", "pill.devices.panel.xferEtaMinutes", secs.div_ceil(60))
+    } else {
+        ("pill.devices.panel.xferEtaHour", "pill.devices.panel.xferEtaHours", secs.div_ceil(3_600))
+    };
+    Some(tf(if n == 1 { one } else { many }, &[("n", &n)]))
+}
+
+/// Una entrada del historial del crate, como la guarda la pill: el equipo que
+/// la mandó por su nombre y la muestra en una sola línea.
+fn clip_row_of(entry: &atic_kvm::ClipEntry) -> ClipEntryRow {
+    let preview: String = entry
+        .preview
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .collect();
+    ClipEntryRow {
+        seq: entry.seq,
+        from_name: entry.from.as_ref().map(|(_, name)| name.clone()),
+        kind: match entry.kind {
+            atic_kvm::ClipItemKind::Text => ClipViewKind::Text,
+            atic_kvm::ClipItemKind::Image => ClipViewKind::Image,
+            atic_kvm::ClipItemKind::Files => ClipViewKind::Files,
+            atic_kvm::ClipItemKind::Other => ClipViewKind::Other,
+        },
+        size: entry.size,
+        preview: preview.trim().to_string(),
+        at: entry.at,
+        delivered: !entry.delivered_to.is_empty(),
+        can_recopy: entry.can_recopy,
+    }
+}
+
 /// Los avisos cortos del tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NoteKind {
@@ -635,6 +926,12 @@ enum NoteKind {
     /// Llegaron archivos copiados en el otro: listos para pegar.
     FilesReady,
     FilesFailed,
+    /// Lo copiado (texto) pasa del tope: no se envió.
+    ClipTextTooBig,
+    /// La imagen copiada pasa del tope: no se envió.
+    ClipImageTooBig,
+    /// Los archivos copiados pasan del tope: hay que arrastrarlos al borde.
+    ClipFilesTooBig,
     /// El otro está usando su equipo: el cursor de este volvió aquí.
     ReturnedLocal,
     /// El otro está en uso: el cursor de este no pudo entrar.
@@ -655,11 +952,14 @@ struct Said {
     name: String,
     count: usize,
     path: Option<PathBuf>,
+    /// Lo que falta para decirlo entero: el motivo de una falla o el peso
+    /// (en MB) de lo copiado que no cabe.
+    detail: String,
 }
 
 impl Said {
     fn new(kind: NoteKind, name: &str) -> Self {
-        Self { kind, name: name.to_string(), count: 0, path: None }
+        Self { kind, name: name.to_string(), count: 0, path: None, detail: String::new() }
     }
 }
 
@@ -682,6 +982,9 @@ struct Live {
     crossings: u64,
     /// El nombre del otro equipo del último cruce (de dónde viene o a dónde va).
     crossed_peer: String,
+    /// Un arrastre de archivos está en el borde de este equipo, listo para
+    /// soltar: a quién y cuántos. Manda sobre el resto del tab.
+    drag: Option<(EndpointId, String, usize)>,
 }
 
 impl Live {
@@ -723,6 +1026,9 @@ impl Live {
                 }
                 if self.controlled.as_ref().is_some_and(|(by, _)| by == id) {
                     self.controlled = None;
+                }
+                if self.drag.as_ref().is_some_and(|(dragged, _, _)| dragged == id) {
+                    self.drag = None;
                 }
                 self.note(*id, name, NoteKind::Disconnected, now);
                 CROSS_DIRTY.store(true, Ordering::SeqCst);
@@ -789,7 +1095,7 @@ impl Live {
             Event::FilesSending { id, name, count, .. } => {
                 self.say(*id, Said { count: *count, ..Said::new(NoteKind::Sending, name) }, now);
             }
-            Event::FilesReceived { id, name, paths, purpose } => {
+            Event::FilesReceived { id, name, paths, purpose, .. } => {
                 let kind = match purpose {
                     Purpose::Drop => NoteKind::Downloaded,
                     Purpose::Clipboard => NoteKind::FilesReady,
@@ -798,15 +1104,42 @@ impl Live {
                 self.arrived(*id, said, now);
             }
             // Sin de quién: se dice siempre (pasa poco y hay que saberlo).
-            Event::FilesFailed { .. } => self.note = Some((Said::new(NoteKind::FilesFailed, ""), now)),
+            Event::FilesFailed { reason, .. } => {
+                self.note = Some((Said { detail: reason.clone(), ..Said::new(NoteKind::FilesFailed, "") }, now))
+            }
+            // Lo copiado pasa del tope: el tab lo dice con su peso (los
+            // archivos, que se mandan arrastrándolos al borde).
+            Event::ClipboardTooBig { kind, size } => {
+                let kind = match kind {
+                    atic_kvm::ClipKind::Text => NoteKind::ClipTextTooBig,
+                    atic_kvm::ClipKind::Image => NoteKind::ClipImageTooBig,
+                    atic_kvm::ClipKind::Files => NoteKind::ClipFilesTooBig,
+                };
+                self.note = Some((Said { detail: mb_text(*size), ..Said::new(kind, "") }, now));
+            }
+            Event::DragArmed { id, name, count } => self.drag = Some((*id, name.clone(), *count)),
+            Event::DragDisarmed => self.drag = None,
             _ => {}
         }
     }
 
-    /// El texto del tab y el color de su punto. Un aviso a la vista va primero;
-    /// después, dónde anda el cursor.
+    /// El texto del tab y el color de su punto. Un arrastre en el borde va
+    /// primero (hay que soltarlo ahora); después, un aviso a la vista y dónde
+    /// anda el cursor.
     fn tab(&self, now: Instant) -> Option<(String, u32)> {
+        if let Some((_, name, count)) = &self.drag {
+            let key = if *count <= 1 {
+                "pill.devices.panel.xferDragOne"
+            } else {
+                "pill.devices.panel.xferDrag"
+            };
+            return Some((tf(key, &[("name", &short_name(name)), ("count", count)]), TAB_BLUE));
+        }
         if let Some(said) = self.showing(now) {
+            // Una falla con motivo se dice con el motivo.
+            if said.kind == NoteKind::FilesFailed && !said.detail.is_empty() {
+                return Some((tf("pill.kvm.tabFilesFailedReason", &[("reason", &said.detail)]), TAB_RED));
+            }
             let name = short_name(&said.name);
             let one = said.count <= 1;
             let (key, color) = match said.kind {
@@ -821,13 +1154,19 @@ impl Live {
                 NoteKind::FilesReady if one => ("pill.kvm.tabFilesReadyOne", TAB_GREEN),
                 NoteKind::FilesReady => ("pill.kvm.tabFilesReady", TAB_GREEN),
                 NoteKind::FilesFailed => ("pill.kvm.tabFilesFailed", TAB_RED),
+                NoteKind::ClipTextTooBig => ("pill.kvm.tabClipTooBigText", TAB_RED),
+                NoteKind::ClipImageTooBig => ("pill.kvm.tabClipTooBigImage", TAB_RED),
+                NoteKind::ClipFilesTooBig => ("pill.kvm.tabClipTooBigFiles", TAB_RED),
                 NoteKind::ReturnedLocal => ("pill.kvm.tabReturnedLocal", TAB_BLUE),
                 NoteKind::Busy => ("pill.kvm.tabBusy", TAB_GRAY),
                 NoteKind::ReturnedBlocked => ("pill.kvm.tabReturnedBlocked", TAB_RED),
                 NoteKind::ReturnedLost => ("pill.kvm.tabReturnedLost", TAB_GRAY),
                 NoteKind::Reclaimed => ("pill.kvm.tabReclaimed", TAB_BLUE),
             };
-            return Some((tf(key, &[("name", &name), ("count", &said.count)]), color));
+            return Some((
+                tf(key, &[("name", &name), ("count", &said.count), ("size", &said.detail)]),
+                color,
+            ));
         }
         if let Some((_, name)) = &self.away {
             return Some((tf("pill.kvm.tabAway", &[("name", &short_name(name))]), TAB_BLUE));
@@ -992,6 +1331,13 @@ fn open() -> Result<(), String> {
         return Ok(());
     }
     service.set_clipboard(prefs.clipboard);
+    // El historial del portapapeles que ya había: entra de una, y de ahí en
+    // adelante lo mantiene el evento `ClipHistory`.
+    {
+        let mut clip: Vec<ClipEntryRow> = service.clip_history().iter().map(clip_row_of).collect();
+        clip.truncate(5);
+        STATE.lock_or_recover().clip = clip;
+    }
     // Otro computador puede pedir ver esta pantalla (y controlarla si tiene permiso).
     service.set_screen_handler(Some(Arc::new(crate::phone_screen::share_with_computer)));
     // El permiso de controlar que quedó guardado, equipo por equipo.
@@ -1163,16 +1509,38 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 let mut state = STATE.lock_or_recover();
                 push_activity(&mut state.activity, activity_now(kind, &id.to_string(), &name, None));
             }
-            // Los archivos que van y vienen: también los dice el tab (`Live`).
-            Event::FilesSending { .. } => {}
-            Event::FilesSent { id, name, .. } => {
+            // Los archivos que van y vienen: también los dice el tab (`Live`) y
+            // la tarjeta de transferencia del notch lleva el progreso.
+            Event::FilesSending { xfer, id, name, count, bytes, .. } => {
                 let mut state = STATE.lock_or_recover();
-                push_activity(
-                    &mut state.activity,
-                    activity_now(ActivityKind::FilesOut, &id.to_string(), &name, None),
-                );
+                transfer_start(&mut state.transfers, xfer, &id.to_string(), &name, true, count, bytes, now);
             }
-            Event::FilesReceived { id, name, paths, purpose, .. } => {
+            Event::FilesIncoming { xfer, id, name, count, bytes, .. } => {
+                let mut state = STATE.lock_or_recover();
+                transfer_start(&mut state.transfers, xfer, &id.to_string(), &name, false, count, bytes, now);
+            }
+            Event::FilesProgress { xfer, outgoing, have, total, bps } => {
+                let mut state = STATE.lock_or_recover();
+                transfer_progress(&mut state.transfers, xfer, outgoing, have, total, bps, now);
+            }
+            Event::FilesPaused { xfer, .. } => {
+                let mut state = STATE.lock_or_recover();
+                transfer_pause(&mut state.transfers, xfer, now);
+            }
+            Event::FilesCancelled { xfer, by_peer, .. } => {
+                let reason = by_peer.then(|| t("pill.devices.panel.xferCancelledByPeer").to_string());
+                let mut state = STATE.lock_or_recover();
+                let _ = transfer_finish(&mut state.transfers, xfer, TransferState::Cancelled, reason, now);
+            }
+            Event::FilesSent { xfer, id, name, .. } => {
+                {
+                    let mut state = STATE.lock_or_recover();
+                    let _ = transfer_finish(&mut state.transfers, xfer, TransferState::Done, None, now);
+                }
+                // La fila de actividad entra cuando la tarjeta se va («listo»).
+                push_activity_later(ActivityKind::FilesOut, id.to_string(), name, None);
+            }
+            Event::FilesReceived { xfer, id, name, paths, purpose, .. } => {
                 tracing::info!("computadores: {} archivo(s) de «{name}»", paths.len());
                 let entry = ReceivedFile {
                     peer: name.clone(),
@@ -1182,11 +1550,10 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 };
                 {
                     let mut state = STATE.lock_or_recover();
-                    push_activity(
-                        &mut state.activity,
-                        activity_now(ActivityKind::FilesIn, &id.to_string(), &name, file_detail(&paths)),
-                    );
+                    let _ = transfer_finish(&mut state.transfers, xfer, TransferState::Done, None, now);
                 }
+                // Como en `FilesSent`: la fila entra cuando la tarjeta se va.
+                push_activity_later(ActivityKind::FilesIn, id.to_string(), name.clone(), file_detail(&paths));
                 let files = {
                     let mut state = STATE.lock_or_recover();
                     received_files::push(&mut state.received, entry);
@@ -1236,18 +1603,41 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                 }
                 FLY_NEW.store(true, Ordering::SeqCst);
             }
-            Event::FilesFailed { reason } => {
+            Event::FilesFailed { xfer, reason } => {
                 tracing::warn!(%reason, "computadores: archivos");
+                // Con envío conocido, su tarjeta queda unos segundos con el
+                // motivo; sin él (o sin envío), basta el aviso.
+                if let Some(xfer) = xfer {
+                    let mut state = STATE.lock_or_recover();
+                    let _ = transfer_finish(&mut state.transfers, xfer, TransferState::Failed, Some(reason.clone()), now);
+                }
                 set_notice(Some(Notice::Error(tf("pill.kvm.filesFailed", &[("reason", &reason)]))));
             }
             // Lo copiado pasa del tope: antes se descartaba sin decir nada.
+            // Los archivos no se mandan solos: hay que arrastrarlos al borde.
             Event::ClipboardTooBig { kind, size } => {
                 let key = match kind {
                     atic_kvm::ClipKind::Text => "pill.kvm.clipTextTooBig",
                     atic_kvm::ClipKind::Image => "pill.kvm.clipImageTooBig",
+                    atic_kvm::ClipKind::Files => "pill.kvm.clipFilesTooBig",
                 };
-                let mb = format!("{:.1}", size as f64 / (1024.0 * 1024.0));
-                set_notice(Some(Notice::Error(tf(key, &[("size", &mb)]))));
+                set_notice(Some(Notice::Error(tf(key, &[("size", &mb_text(size))]))));
+            }
+            // El arrastre en el borde lo lleva `Live` (el tab) y el notch lee
+            // `drag_hint` de ahí; aquí solo hace falta cerrar el match.
+            Event::DragArmed { .. } | Event::DragDisarmed => {}
+            // La lista completa del historial, lo más nuevo primero (máx. 5).
+            Event::ClipHistory { entries } => {
+                let mut clip: Vec<ClipEntryRow> = entries.iter().map(clip_row_of).collect();
+                clip.truncate(5);
+                STATE.lock_or_recover().clip = clip;
+            }
+            // Una entrada llegó a otro equipo: su fila muestra el «llegó».
+            Event::ClipDelivered { seq, .. } => {
+                let mut state = STATE.lock_or_recover();
+                if let Some(entry) = state.clip.iter_mut().find(|entry| entry.seq == seq) {
+                    entry.delivered = true;
+                }
             }
             // El lado se eligió allá después que aquí (el servicio ya lo sigue): se guarda.
             Event::PeerLayout { id, side, rev } => {
@@ -1592,6 +1982,28 @@ pub fn send_files(id: &str, paths: Vec<PathBuf>) -> bool {
     true
 }
 
+/// Cancela el envío `xfer` (el botón de su tarjeta en el notch).
+pub fn cancel_transfer(xfer: u64) {
+    with_service(|service| service.cancel_files(xfer));
+}
+
+/// Vuelve a copiar una entrada del historial al portapapeles («Copiado» en el
+/// notch; si no se puede, el motivo).
+pub fn recopy_clip(seq: u64) -> Result<(), String> {
+    let result = match with_service(|service| service.recopy(seq)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => Err(format!("{error:#}")),
+        None => Err(t("pill.kvm.off").to_string()),
+    };
+    match &result {
+        Ok(()) => set_notice(Some(Notice::Info(t("pill.kvm.copied").to_string()))),
+        Err(reason) => {
+            set_notice(Some(Notice::Error(tf("pill.devices.panel.clipRecopyFailed", &[("reason", reason)]))));
+        }
+    }
+    result
+}
+
 /// Lo que dice el tab de la pill ahora (texto y color del punto), si algo.
 /// Barato: la pill lo pregunta seguido. Que controlen esta pantalla va
 /// primero y después que la miran (punto rojo): es lo que avisa de forma
@@ -1666,6 +2078,9 @@ pub fn status() -> Status {
     let mut state = STATE.lock_or_recover();
     // Los pedidos que pasaron el plazo ya no se muestran.
     state.screen_asks.retain(|(_, at)| at.elapsed() < atic_kvm::service::SCREEN_ASK_TIMEOUT);
+    // Las tarjetas de envíos terminados ya cumplieron su rato («listo» o el motivo).
+    let now = Instant::now();
+    state.transfers.retain(|t| !transfer_expired(t, now));
     let screen_asks: Vec<ScreenAsk> = state.screen_asks.iter().map(|(ask, _)| ask.clone()).collect();
     let mut watched_by: Vec<String> = Vec::new();
     for (_, name) in state.watching.values() {
@@ -1709,6 +2124,13 @@ pub fn status() -> Status {
         screen_asks,
         watched_by,
         controlled_by: state.controlled_by.as_ref().map(|(_, name, paused)| (name.clone(), *paused)),
+        transfers: state.transfers.clone(),
+        clip_history: state.clip.clone(),
+        drag_hint: state
+            .live
+            .drag
+            .as_ref()
+            .map(|(_, name, count)| DragHint { name: name.clone(), count: *count }),
     }
 }
 
@@ -2391,14 +2813,20 @@ mod tests {
         let (mac, _) = ids();
         let now = Instant::now();
         let mut live = Live::default();
-        live.event(&Event::FilesSending { id: mac, name: "Mac".into(), count: 3, bytes: 10, purpose: Purpose::Drop }, now);
+        live.event(
+            &Event::FilesSending { xfer: 1, id: mac, name: "Mac".into(), count: 3, bytes: 10, purpose: Purpose::Drop },
+            now,
+        );
         let sending = text(&live, now).unwrap();
         assert!(sending.contains("Mac") && sending.contains('3'));
         assert!(live.showing(now).unwrap().path.is_none());
         // Lo que llega con el cursor allá se dice al volver, con su ruta.
         live.event(&Event::Away { id: mac, name: "Mac".into() }, now);
         let file = PathBuf::from("/tmp/informe.pdf");
-        live.event(&Event::FilesReceived { id: mac, name: "Mac".into(), paths: vec![file.clone()], purpose: Purpose::Drop }, now);
+        live.event(
+            &Event::FilesReceived { xfer: 2, id: mac, name: "Mac".into(), paths: vec![file.clone()], purpose: Purpose::Drop },
+            now,
+        );
         assert!(text(&live, now).unwrap().contains("Mac"));
         assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::Sending));
         let back = now + Duration::from_secs(1);
@@ -2406,7 +2834,7 @@ mod tests {
         assert_eq!(live.showing(back).and_then(|said| said.path.clone()), Some(file));
         assert!(live.showing(back + NOTE_FOR).is_none());
         // Un error se dice aunque no se sepa de quién.
-        live.event(&Event::FilesFailed { reason: "x".into() }, back);
+        live.event(&Event::FilesFailed { xfer: None, reason: "x".into() }, back);
         assert!(live.showing(back).is_some_and(|said| said.kind == NoteKind::FilesFailed));
     }
 
@@ -2546,5 +2974,101 @@ mod tests {
         let reclaimed = text(&live, now).unwrap();
         assert!(reclaimed.contains("LENOVO"), "{reclaimed}");
         assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::Reclaimed));
+    }
+
+    #[test]
+    fn la_tarjeta_de_un_envio_sigue_el_progreso_y_se_va_a_tiempo() {
+        let now = Instant::now();
+        let mut list: Vec<Transfer> = Vec::new();
+        transfer_start(&mut list, 7, "a", "Mac", true, 3, 1000, now);
+        // El progreso anima desde la fracción anterior.
+        transfer_progress(&mut list, 7, true, 500, 1000, 250, now);
+        let t = &list[0];
+        assert_eq!(t.fraction(), 0.5);
+        assert_eq!(t.from_fraction, 0.0);
+        assert_eq!(t.state, TransferState::Running);
+        // Se cortó: reconectando, sin vencerse sola.
+        transfer_pause(&mut list, 7, now);
+        assert_eq!(list[0].state, TransferState::Reconnecting);
+        assert!(!transfer_expired(&list[0], now + Duration::from_secs(600)));
+        // Vuelve el progreso: en curso de nuevo, desde donde iba.
+        transfer_progress(&mut list, 7, true, 750, 1000, 250, now);
+        assert_eq!(list[0].state, TransferState::Running);
+        assert_eq!(list[0].from_fraction, 0.5);
+        // Bien terminado: 100 % y se va a los 3 s.
+        let done = transfer_finish(&mut list, 7, TransferState::Done, None, now).unwrap();
+        assert_eq!(done.fraction(), 1.0);
+        assert!(!transfer_expired(&list[0], now + Duration::from_millis(2999)));
+        assert!(transfer_expired(&list[0], now + TRANSFER_DONE_FOR));
+        // Un progreso tardío no resucita un envío terminado.
+        transfer_progress(&mut list, 7, true, 10, 1000, 1, now);
+        assert_eq!(list[0].state, TransferState::Done);
+        // Fallado: se queda 6 s con su motivo.
+        transfer_start(&mut list, 8, "b", "LENOVO", false, 1, 10, now);
+        let _ = transfer_finish(&mut list, 8, TransferState::Failed, Some("sin enlace".into()), now);
+        assert_eq!(list[1].reason.as_deref(), Some("sin enlace"));
+        assert!(!transfer_expired(&list[1], now + Duration::from_secs(5)));
+        assert!(transfer_expired(&list[1], now + TRANSFER_BAD_FOR));
+    }
+
+    #[test]
+    fn la_velocidad_y_lo_que_falta_se_dicen_en_palabras_cortas() {
+        assert!(speed_text(12 * 1024 * 1024 + 1024 * 300).contains("MB/s"));
+        assert!(speed_text(2048).contains("KB/s"));
+        assert_eq!(speed_text(512), "512 B/s");
+        let now = Instant::now();
+        let mut t = Transfer {
+            xfer: 1,
+            id: "a".into(),
+            name: "Mac".into(),
+            outgoing: true,
+            count: 1,
+            total: 1000,
+            have: 0,
+            bps: 0,
+            state: TransferState::Running,
+            reason: None,
+            changed: now,
+            from_fraction: 0.0,
+            progress_seq: 0,
+        };
+        // Sin velocidad medida no hay tiempo que decir.
+        assert_eq!(eta_text(&t), None);
+        t.bps = 10;
+        t.total = 1200; // quedan 120 s a 10 B/s: 2 min
+        let far = eta_text(&t).unwrap();
+        assert!(far.contains('2'), "{far}");
+        t.have = 1190; // queda 1 s
+        assert!(eta_text(&t).unwrap().contains('1'));
+        // Sin total no hay fracción inventada.
+        t.total = 0;
+        t.have = 0;
+        assert_eq!(t.fraction(), 0.0);
+    }
+
+    #[test]
+    fn el_arrastre_en_el_borde_manda_en_el_tab_hasta_que_se_suelta() {
+        let (mac, _) = ids();
+        let now = Instant::now();
+        let mut live = Live::default();
+        live.event(&Event::DragArmed { id: mac, name: "Mac de Chris".into(), count: 3 }, now);
+        let armed = text(&live, now).unwrap();
+        assert!(armed.contains("Mac de Chris") && armed.contains('3'), "{armed}");
+        // No vence como un aviso corto: sigue hasta que se arme/desarme.
+        assert_eq!(text(&live, now + NOTE_FOR + Duration::from_secs(60)).as_deref(), Some(armed.as_str()));
+        live.event(&Event::DragDisarmed, now);
+        assert_eq!(live.tab(now), None);
+    }
+
+    #[test]
+    fn lo_copiado_que_pesa_mucho_se_avisa_en_el_tab_con_su_peso() {
+        let now = Instant::now();
+        let mut live = Live::default();
+        live.event(&Event::ClipboardTooBig { kind: atic_kvm::ClipKind::Files, size: 20 * 1024 * 1024 }, now);
+        assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::ClipFilesTooBig));
+        assert!(text(&live, now).unwrap().contains("20"), "{}", text(&live, now).unwrap());
+        let mut live = Live::default();
+        live.event(&Event::ClipboardTooBig { kind: atic_kvm::ClipKind::Text, size: 3 * 1024 * 1024 }, now);
+        assert!(live.showing(now).is_some_and(|said| said.kind == NoteKind::ClipTextTooBig));
     }
 }
