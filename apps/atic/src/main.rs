@@ -30,6 +30,8 @@ mod computers_notch;
 mod computers_settings;
 mod layout_canvas;
 mod cross_overlay;
+#[cfg(target_os = "macos")]
+mod edge_drop;
 mod key_hud;
 mod capture;
 mod scroll_capture;
@@ -5519,6 +5521,12 @@ impl Pill {
             self.kvm_tab = tab;
             cx.notify();
         }
+        // El escudo del borde (macOS): con un arrastre armado en el borde, su
+        // ventana recibe el soltar como copia y Finder no mueve los archivos.
+        #[cfg(target_os = "macos")]
+        if computers::drag_hint_now().is_some() {
+            cx.defer(|cx| edge_drop::sync(cx));
+        }
         if self.ticks.is_multiple_of(6) {
             // El momento del cruce: el overlay se sincroniza solo si algo cambió.
             if computers::take_cross_dirty() {
@@ -5526,6 +5534,9 @@ impl Pill {
             }
             // Cierra lo que ya terminó y, con `PILL_CROSS_DEMO=1`, repite cruces de ejemplo.
             cx.defer(|cx| cross_overlay::tick(cx));
+            // El escudo del borde: se desarma con gracia o se cierra sin señales.
+            #[cfg(target_os = "macos")]
+            cx.defer(|cx| edge_drop::tick(cx));
             // Las teclas del atajo y lo que el sistema no deja, mientras se usa otro equipo.
             cx.defer(|cx| key_hud::tick(cx));
             // El vuelo del archivo recibido: cierra lo que ya aterrizó y, con
