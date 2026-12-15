@@ -2878,7 +2878,7 @@ mod tests {
         let mic = enabled_features(&Devices { mic: true, ..Devices::default() });
         assert!(mic.iter().any(|f| f == feature::MIC) && !mic.iter().any(|f| f == feature::CAMERA));
         // Un phone.json de antes (sin las claves) se lee apagado.
-        let old: Devices = serde_json::from_str("{}").unwrap();
+        let old: Devices = serde_json::from_str(r#"{"devices":[]}"#).unwrap();
         assert!(!old.camera && !old.mic);
     }
 

@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(rect_borde(Side::Left, SCREEN, 64.0), Area { x: 100.0, y: 50.0, w: 64.0, h: 800.0 });
         assert_eq!(rect_borde(Side::Right, SCREEN, 64.0), Area { x: 1036.0, y: 50.0, w: 64.0, h: 800.0 });
         assert_eq!(rect_borde(Side::Top, SCREEN, 64.0), Area { x: 100.0, y: 50.0, w: 1000.0, h: 64.0 });
-        assert_eq!(rect_borde(Side::Bottom, SCREEN, 64.0), Area { x: 100.0, y: 736.0, w: 1000.0, h: 64.0 });
+        assert_eq!(rect_borde(Side::Bottom, SCREEN, 64.0), Area { x: 100.0, y: 786.0, w: 1000.0, h: 64.0 });
         // Más ancha que la pantalla: no se sale de ella.
         let tiny = Area { x: 0.0, y: 0.0, w: 40.0, h: 30.0 };
         assert_eq!(rect_borde(Side::Right, tiny, 64.0).w, 40.0);
