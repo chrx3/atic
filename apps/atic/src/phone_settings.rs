@@ -260,6 +260,57 @@ impl Render for PhonePane {
             for (index, (id, name, connected)) in status.devices.iter().cloned().enumerate() {
                 let unpair_id = id.clone();
                 let mut actions = div().flex().gap(px(6.));
+                // Cámara y micrófono del celular: se piden aquí y se aceptan
+                // allá, cada vez. Si ya está llegando algo, «Detener» lo corta
+                // aunque no haya ventana (micrófono solo).
+                if status.camera_live.contains(&id) {
+                    let stop_id = id.clone();
+                    actions = actions.child(button(
+                        SharedString::from(format!("phone-camera-stop-{index}")),
+                        t("pill.phone.stop"),
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            phone::stop_camera(&stop_id);
+                            crate::phone_camera::close_camera_windows_for(&stop_id, cx);
+                            pane.status = phone::status();
+                            cx.notify();
+                        }),
+                    ));
+                } else {
+                    if status.can_camera.contains(&id) {
+                        let cam_id = id.clone();
+                        actions = actions.child(button(
+                            SharedString::from(format!("phone-camera-{index}")),
+                            t("pill.phone.cameraButton"),
+                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                pane.error = (!phone::request_camera(&cam_id, true, false)).then(|| t("pill.phone.cameraFailed").into());
+                                pane.status = phone::status();
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    if status.can_mic.contains(&id) {
+                        let mic_id = id.clone();
+                        actions = actions.child(button(
+                            SharedString::from(format!("phone-mic-{index}")),
+                            t("pill.phone.micButton"),
+                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                pane.error = (!phone::request_camera(&mic_id, false, true)).then(|| t("pill.phone.cameraFailed").into());
+                                pane.status = phone::status();
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                }
+                if status.camera_waiting.contains(&id) {
+                    actions = actions.child(
+                        div()
+                            .flex_none()
+                            .type_style(type_scale::BODY_MEDIUM)
+                            .text_color(hsla(MUTED))
+                            .child(t("pill.phone.cameraWaiting"))
+                            .into_any_element(),
+                    );
+                }
                 // Pedirle la pantalla al celular: allá hay que aceptar.
                 if status.can_screen.contains(&id) {
                     actions = actions.child(button(
@@ -292,6 +343,7 @@ impl Render for PhonePane {
             let clipboard = status.clipboard;
             let (prompt, control) = (status.prompt, status.control);
             let (files, bypass) = (status.files, status.bypass);
+            let (camera, mic) = (status.camera, status.mic);
             body = body
                 .child(heading(t("settings.phone.devices")))
                 .child(devices)
@@ -369,6 +421,42 @@ impl Render for PhonePane {
                                 bypass,
                                 cx.listener(move |pane, _: &ClickEvent, _, cx| {
                                     if let Err(error) = phone::set_project_access(files, !bypass) {
+                                        pane.error = Some(error.into());
+                                    }
+                                    pane.status = phone::status();
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        // La cámara y el micrófono del celular: apagados de
+                        // fábrica. El celular pide permiso cada vez (no basta
+                        // este interruptor). Apagarlos corta lo que llegue.
+                        .child(row(
+                            t("pill.phone.camera"),
+                            t("pill.phone.cameraHint"),
+                            switch(
+                                "phone-camera",
+                                camera,
+                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                    if let Err(error) = phone::set_camera_access(!camera, mic) {
+                                        pane.error = Some(error.into());
+                                    }
+                                    if camera {
+                                        crate::phone_camera::close_camera_windows(cx);
+                                    }
+                                    pane.status = phone::status();
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        .child(row(
+                            t("pill.phone.mic"),
+                            t("pill.phone.micHint"),
+                            switch(
+                                "phone-mic",
+                                mic,
+                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                    if let Err(error) = phone::set_camera_access(camera, !mic) {
                                         pane.error = Some(error.into());
                                     }
                                     pane.status = phone::status();

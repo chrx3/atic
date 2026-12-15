@@ -2019,6 +2019,9 @@ pub fn tab_status() -> Option<(String, u32)> {
     if let Some((_, name)) = state.watching.values().next() {
         return Some((tf("pill.screen.tabWatching", &[("name", &short_name(name))]), TAB_RED));
     }
+    if let Some(tab) = crate::phone_camera::tab_status() {
+        return Some(tab);
+    }
     state.live.tab(Instant::now())
 }
 
