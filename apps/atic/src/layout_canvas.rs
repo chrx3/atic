@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, Bounds, Context, Corners, ElementId, KeyDownEvent, MouseButton, MouseDownEvent,
+    canvas as gpui_canvas, div, prelude::*, px, Bounds, Context, Corners, ElementId, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window,
 };
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
@@ -421,26 +421,26 @@ pub fn canvas(
             Side::Right => div()
                 .absolute()
                 .left(px(sx + sw - thick))
-                .top(px(sy + (edge.lo * sh)))
+                .top(px(sy + (edge.lo as f32 * sh)))
                 .w(px(thick))
-                .h(px(((edge.hi - edge.lo) * sh).max(2.))),
+                .h(px(((edge.hi - edge.lo) as f32 * sh).max(2.))),
             Side::Left => div()
                 .absolute()
                 .left(px(sx))
-                .top(px(sy + (edge.lo * sh)))
+                .top(px(sy + (edge.lo as f32 * sh)))
                 .w(px(thick))
-                .h(px(((edge.hi - edge.lo) * sh).max(2.))),
+                .h(px(((edge.hi - edge.lo) as f32 * sh).max(2.))),
             Side::Bottom => div()
                 .absolute()
-                .left(px(sx + (edge.lo * sw)))
+                .left(px(sx + (edge.lo as f32 * sw)))
                 .top(px(sy + sh - thick))
-                .w(px(((edge.hi - edge.lo) * sw).max(2.)))
+                .w(px(((edge.hi - edge.lo) as f32 * sw).max(2.)))
                 .h(px(thick)),
             Side::Top => div()
                 .absolute()
-                .left(px(sx + (edge.lo * sw)))
+                .left(px(sx + (edge.lo as f32 * sw)))
                 .top(px(sy))
-                .w(px(((edge.hi - edge.lo) * sw).max(2.)))
+                .w(px(((edge.hi - edge.lo) as f32 * sw).max(2.)))
                 .h(px(thick)),
         };
         strips = strips.child(el.rounded(px(thick / 2.)).bg(color));
@@ -465,7 +465,7 @@ pub fn canvas(
     // Medir el lienzo (el prepaint avisa si cambió el ancho: puede pasar
     // al abrir el acordeón o al cambiar el tamaño de la ventana).
     let measure_state = state.clone();
-    let measure = canvas(
+    let measure = gpui_canvas(
         move |bounds, window, _| {
             let changed = {
                 let mut st = measure_state.borrow_mut();
@@ -636,7 +636,8 @@ mod tests {
         for (x, y) in [(0., 0.), (-300., 120.), (200., 520.), (33.3, -77.7)] {
             let (sx, sy) = tr.to_screen(x, y);
             let (bx, by) = tr.to_doc(sx, sy);
-            assert!((bx - x).abs() < 1e-9 && (by - y).abs() < 1e-9, "({x},{y}) -> ({sx},{sy}) -> ({bx},{by})");
+            // El lienzo va en f32: la vuelta es exacta hasta su precisión.
+            assert!((bx - x).abs() < 1e-3 && (by - y).abs() < 1e-3, "({x},{y}) -> ({sx},{sy}) -> ({bx},{by})");
         }
     }
 

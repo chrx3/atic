@@ -77,7 +77,7 @@ pub enum ScreenAccess {
 }
 
 /// Lo propio de la pill, en `kvm/share.json`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "PrefsSaved")]
 struct Prefs {
     /// `None`: nunca se tocó el interruptor (arranca sola si hay equipos vinculados).
