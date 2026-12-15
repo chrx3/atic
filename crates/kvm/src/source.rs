@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::keys;
-use crate::layout::{Screens, Side};
+use crate::layout::{Rect, Screens, Side};
 use crate::proto::{Button, Msg};
 use crate::service::ReturnReason;
 use crate::target::{LocalInput, LocalUse};
@@ -43,6 +43,13 @@ type DragHook = Box<dyn Fn() + Send + Sync>;
 /// cruzar por el borde durante esto: quien aplicó el `Yield` está empujando el
 /// borde, y sin enfriamiento rebotaría entrando y saliendo sin parar.
 const YIELD_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// A menos de esto (unidades del cursor del sistema) del borde de cruce, el
+/// otro equipo ya puede saber que el cursor se acerca (ver [`approach_near`]).
+pub(crate) const APPROACH_ZONE: f64 = 80.0;
+/// Como mucho un aviso de cercanía cada tanto: ~30 por segundo (34 ms, para
+/// no pasarse). El aviso con `near` 0 al salir de la zona va aparte, una vez.
+const APPROACH_INTERVAL: Duration = Duration::from_millis(34);
 
 /// Detector puro de «sacudir el mouse» para traer el cursor de vuelta sin
 /// esperar al otro (como Ctrl+Alt+Esc): cuenta cambios de dirección
@@ -111,6 +118,82 @@ impl Shake {
     }
 }
 
+/// Si el punto `(x, y)` está a menos de `zone` del borde `side` de `screens`
+/// por el tramo que de verdad cruza (el expuesto, como en
+/// [`Screens::at_edge`]), a qué fracción de todo ese lado está (`along`, la
+/// misma semántica que `Enter.along`) y cuán cerca (`near` = 1 −
+/// distancia/`zone`: 1 pegado al borde). Fuera de la zona, `None`.
+///
+/// El punto se sujeta a su pantalla como en `at_edge` (el gancho de Windows
+/// puede darlo un poco más allá del borde: ahí la distancia es 0). Sin
+/// asignaciones: solo recorre las pantallas.
+pub fn approach_near(screens: &Screens, side: Side, x: f64, y: f64, zone: f64) -> Option<(f64, f32)> {
+    if !(zone > 0.0) {
+        return None;
+    }
+    let r = nearest_screen(screens, x, y)?;
+    let (cx, cy) = screen_clamp(r, x, y);
+    let dist = match side {
+        Side::Left => cx - r.x,
+        Side::Right => screen_right(r) - cx,
+        Side::Top => cy - r.y,
+        Side::Bottom => screen_bottom(r) - cy,
+    };
+    if dist < 0.0 || dist >= zone {
+        return None;
+    }
+    // El tramo que cruza es el expuesto: un poco más allá de la línea del
+    // borde (no del punto, que puede estar hacia dentro) no debe caer en
+    // otra pantalla de este equipo (lo mismo que `at_edge`).
+    let (bx, by) = match side {
+        Side::Left => (r.x - 1.5, cy),
+        Side::Right => (screen_right(r) + 1.5, cy),
+        Side::Top => (cx, r.y - 1.5),
+        Side::Bottom => (cx, screen_bottom(r) + 1.5),
+    };
+    if screens.0.iter().any(|o| screen_contains(o, bx, by)) {
+        return None;
+    }
+    let b = screens.bounds()?;
+    let vertical = matches!(side, Side::Left | Side::Right);
+    let (lo, hi) = if vertical { (b.y, screen_bottom(&b)) } else { (b.x, screen_right(&b)) };
+    let c = if vertical { cy } else { cx };
+    let along = if hi <= lo { 0.5 } else { ((c - lo) / (hi - lo)).clamp(0.0, 1.0) };
+    let near = (1.0 - dist / zone).clamp(0.0, 1.0) as f32;
+    Some((along, near))
+}
+
+fn screen_right(r: &Rect) -> f64 {
+    // Como `Rect::right` en `layout` (privado allá): el último píxel de la pantalla.
+    (r.x + r.w - 1.0).max(r.x)
+}
+
+fn screen_bottom(r: &Rect) -> f64 {
+    (r.y + r.h - 1.0).max(r.y)
+}
+
+fn screen_contains(r: &Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+fn screen_clamp(r: &Rect, x: f64, y: f64) -> (f64, f64) {
+    (x.clamp(r.x, screen_right(r)), y.clamp(r.y, screen_bottom(r)))
+}
+
+/// La pantalla que contiene el punto, o la más cercana (como `display_near`
+/// en `layout`, que es privado allá).
+fn nearest_screen(screens: &Screens, x: f64, y: f64) -> Option<&Rect> {
+    screens.0.iter().find(|r| screen_contains(r, x, y)).or_else(|| {
+        screens.0.iter().min_by(|a, b| {
+            let (ax, ay) = screen_clamp(a, x, y);
+            let (bx, by) = screen_clamp(b, x, y);
+            let da = (ax - x).powi(2) + (ay - y).powi(2);
+            let db = (bx - x).powi(2) + (by - y).powi(2);
+            da.total_cmp(&db)
+        })
+    })
+}
+
 pub struct Grab {
     state: Mutex<State>,
     tx: UnboundedSender<Msg>,
@@ -145,6 +228,13 @@ struct State {
     pending_reason: Option<ReturnReason>,
     /// Hasta cuándo no se cruza por el borde (tras un `Yield` del otro).
     cooldown_until: Option<Instant>,
+    /// Cuándo salió el último aviso de cercanía (el ritmo lo manda
+    /// [`APPROACH_INTERVAL`]) y a qué fracción del borde fue.
+    approach_at: Option<Instant>,
+    approach_along: f64,
+    /// El otro equipo sabe que estábamos en la zona: al salir se le manda un
+    /// solo `near` 0 para apagar su borde.
+    approach_lit: bool,
 }
 
 impl Grab {
@@ -168,6 +258,9 @@ impl Grab {
                 shake: Shake::default(),
                 pending_reason: None,
                 cooldown_until: None,
+                approach_at: None,
+                approach_along: 0.5,
+                approach_lit: false,
             }),
             tx,
             on_drag_edge: Mutex::new(None),
@@ -235,7 +328,11 @@ impl Grab {
 
     /// Cambia de qué lado está el otro, o deja de compartir (`None`).
     pub fn set_side(&self, side: Option<Side>) {
-        self.lock().side = side;
+        let mut s = self.lock();
+        s.side = side;
+        // Lo que el borde anterior sabía de la cercanía ya no vale para el nuevo.
+        s.approach_at = None;
+        s.approach_lit = false;
     }
 
     /// Por dónde puede salir un arrastre hacia el otro: su lado y estas
@@ -257,6 +354,10 @@ impl Grab {
     pub fn set_connected(&self, connected: bool) {
         let mut s = self.lock();
         s.connected = connected;
+        if !connected {
+            s.approach_at = None;
+            s.approach_lit = false;
+        }
         let to = if !connected && s.remote {
             s.pending_reason = Some(ReturnReason::ConnectionLost);
             let along = s.exit_along;
@@ -311,6 +412,41 @@ impl Grab {
             // Arrastrando con el botón izquierdo contra el borde: el cursor no cruza
             // (un arrastre no se parte entre dos equipos), pero lo que se arrastra puede ir.
             let dragging = s.local_buttons.len() == 1 && s.local_buttons.contains(&Button::Left);
+            // La cercanía al borde de cruce se avisa al otro (a lo más cada
+            // `APPROACH_INTERVAL`; al salir de la zona, un solo `near` 0), para
+            // que allá se encienda su borde antes de que el cursor cruce. Si
+            // este mismo movimiento cruza, no se avisa: el `Enter` ya apaga el
+            // aviso en el equipo que recibe. Sin sesión no se manda nada (y el
+            // servicio, además, solo lo pasa a quien anunció la capacidad).
+            let now = Instant::now();
+            if s.connected {
+                let crossing = s.local_buttons.is_empty()
+                    && pushing
+                    && s.cooldown_until.is_none_or(|hasta| now >= hasta)
+                    && s.screens.at_edge(side, x, y).is_some();
+                if crossing {
+                    s.approach_at = None;
+                    s.approach_lit = false;
+                } else {
+                    match approach_near(&s.screens, side, x, y, APPROACH_ZONE) {
+                        Some((along, near)) => {
+                            if s.approach_at.is_none_or(|at| now.duration_since(at) >= APPROACH_INTERVAL) {
+                                s.approach_at = Some(now);
+                                s.approach_lit = true;
+                                s.approach_along = along;
+                                let _ = self.tx.send(Msg::Approach { side: side.opposite(), along, near });
+                            }
+                        }
+                        None if s.approach_lit => {
+                            s.approach_lit = false;
+                            s.approach_at = None;
+                            let along = s.approach_along;
+                            let _ = self.tx.send(Msg::Approach { side: side.opposite(), along, near: 0.0 });
+                        }
+                        None => {}
+                    }
+                }
+            }
             if s.connected && dragging && pushing && !s.drag_told && s.screens.at_edge(side, x, y).is_some() {
                 s.drag_told = true;
                 drop(s);
@@ -336,6 +472,9 @@ impl Grab {
             s.pending_reason = None;
             s.shake.reset();
             s.cooldown_until = None;
+            // El Enter apaga el aviso en el otro equipo: aquí no se manda un `near` 0.
+            s.approach_at = None;
+            s.approach_lit = false;
             let park = s.screens.inward(side, along, crate::sys::PARK_INSET).unwrap_or((x, y));
             let _ = self.tx.send(Msg::Enter { side: side.opposite(), along });
             drop(s);
@@ -474,6 +613,8 @@ impl Grab {
 fn come_back(s: &mut State, along: f64) -> Option<(f64, f64)> {
     s.remote = false;
     s.shake.reset();
+    s.approach_at = None;
+    s.approach_lit = false;
     tracing::debug!(along, "el cursor vuelve");
     s.screens.inward(s.exit_side, along, 2.0)
 }
@@ -756,5 +897,134 @@ mod tests {
         let before = told.load(Ordering::Relaxed);
         g.on_button(Button::Right, true);
         assert_eq!(told.load(Ordering::Relaxed), before);
+    }
+
+    /// La zona es de menos de 80 px del borde: pegado vale 1, a 40 px vale
+    /// 0,5, a 80 px ya no, y la fracción se mide sobre todo el lado.
+    #[test]
+    fn la_zona_de_cercania_cubre_el_borde_y_decae_con_la_distancia() {
+        let s = Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]);
+        let zone = 80.0;
+
+        let (along, near) = approach_near(&s, Side::Right, 1919., 540., zone).unwrap();
+        assert!((along - 540.0 / 1079.0).abs() < 1e-9);
+        assert_eq!(near, 1.0);
+        let (_, near) = approach_near(&s, Side::Right, 1879., 540., zone).unwrap();
+        assert!((near - 0.5).abs() < 1e-6, "{near}");
+        let (_, near) = approach_near(&s, Side::Right, 1840., 540., zone).unwrap();
+        assert!((near - 0.0125).abs() < 1e-6, "{near}");
+        assert_eq!(approach_near(&s, Side::Right, 1839., 540., zone), None, "a 80 px ya no es menos de 80");
+        assert_eq!(approach_near(&s, Side::Right, 1000., 540., zone), None);
+
+        assert_eq!(approach_near(&s, Side::Left, 0., 540., zone).unwrap().1, 1.0);
+        assert_eq!(approach_near(&s, Side::Left, 40., 540., zone).unwrap().1, 0.5);
+        assert_eq!(approach_near(&s, Side::Left, 80., 540., zone), None);
+        assert_eq!(approach_near(&s, Side::Top, 960., 0., zone).unwrap().1, 1.0);
+        assert_eq!(approach_near(&s, Side::Top, 960., 40., zone).unwrap().1, 0.5);
+        assert_eq!(approach_near(&s, Side::Top, 960., 80., zone), None);
+        assert_eq!(approach_near(&s, Side::Bottom, 960., 1079., zone).unwrap().1, 1.0);
+        assert_eq!(approach_near(&s, Side::Bottom, 960., 1039., zone).unwrap().1, 0.5);
+
+        // Las esquinas: pegado a la esquina igual vale 1, con la fracción en
+        // el extremo del lado.
+        assert_eq!(approach_near(&s, Side::Right, 1919., 0., zone), Some((0.0, 1.0)));
+        assert_eq!(approach_near(&s, Side::Right, 1919., 1079., zone).unwrap().0, 1.0);
+        let (along, near) = approach_near(&s, Side::Right, 1840., 0., zone).unwrap();
+        assert_eq!(along, 0.0);
+        assert!((near - 0.0125).abs() < 1e-6, "{near}");
+
+        // Un poco más allá del borde (el gancho de Windows) cuenta como pegado.
+        assert_eq!(approach_near(&s, Side::Right, 1925., 540., zone).unwrap().1, 1.0);
+        // Sin zona o sin pantallas no hay aviso.
+        assert_eq!(approach_near(&s, Side::Right, 1919., 540., 0.0), None);
+        assert_eq!(approach_near(&Screens::default(), Side::Right, 1919., 540., zone), None);
+    }
+
+    /// Con dos monitores solo cuenta el tramo expuesto: el borde tapado por
+    /// el monitor vecino no avisa, aunque el cursor esté pegado a él.
+    #[test]
+    fn la_zona_solo_cubre_el_tramo_expuesto_con_dos_monitores() {
+        // El segundo empieza 500 px más abajo que el primero.
+        let s = Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }, Rect { x: 1920., y: 500., w: 1920., h: 1080. }]);
+        let zone = 80.0;
+        // Derecha del primero: expuesto arriba de los 500, tapado desde ahí.
+        let (along, near) = approach_near(&s, Side::Right, 1919., 100., zone).unwrap();
+        assert!((along - 100.0 / 1579.0).abs() < 1e-9);
+        assert_eq!(near, 1.0);
+        let (_, near) = approach_near(&s, Side::Right, 1880., 100., zone).unwrap();
+        assert!((near - 0.5125).abs() < 1e-6, "{near}");
+        assert_eq!(approach_near(&s, Side::Right, 1919., 700., zone), None);
+        assert_eq!(approach_near(&s, Side::Right, 1880., 700., zone), None);
+        // Derecha del segundo sí, en todo su alto.
+        assert!(approach_near(&s, Side::Right, 3839., 1500., zone).is_some());
+        // Izquierda del segundo: tapado donde está el primero, expuesto abajo.
+        assert_eq!(approach_near(&s, Side::Left, 1920., 700., zone), None);
+        assert!(approach_near(&s, Side::Left, 1920., 1200., zone).is_some());
+    }
+
+    /// Acercarse avisa con el lado del otro equipo, a lo más cada tanto; al
+    /// salir de la zona va un solo `near` 0, y volver a entrar avisa de nuevo.
+    #[test]
+    fn acercarse_avisa_con_ritmo_y_alejarse_apaga_una_sola_vez() {
+        let (g, mut rx) = grab();
+        assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        let msgs = drain(&mut rx);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(matches!(&msgs[0], Msg::Approach { side: Side::Left, along, near } if (*along - 540.0 / 1079.0).abs() < 1e-9 && (*near - 0.1375).abs() < 1e-6), "{msgs:?}");
+
+        // Recién entrado, otro movimiento en la zona no repite al tiro (el ritmo).
+        assert_eq!(g.on_move(1840., 540., 5., 0., true), Verdict::Pass);
+        assert!(drain(&mut rx).is_empty());
+
+        // Pasado el intervalo, sí vuelve a avisar con la cercanía nueva.
+        g.lock().approach_at = Some(Instant::now() - Duration::from_millis(100));
+        assert_eq!(g.on_move(1845., 540., 5., 0., true), Verdict::Pass);
+        let msgs = drain(&mut rx);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(matches!(&msgs[0], Msg::Approach { side: Side::Left, near, .. } if (*near - 0.075).abs() < 1e-6), "{msgs:?}");
+
+        // Al salir de la zona: un solo aviso con near 0.
+        assert_eq!(g.on_move(1000., 540., -5., 0., true), Verdict::Pass);
+        let msgs = drain(&mut rx);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(matches!(&msgs[0], Msg::Approach { side: Side::Left, near: 0.0, .. }), "{msgs:?}");
+        assert_eq!(g.on_move(1000., 540., -5., 0., true), Verdict::Pass);
+        assert!(drain(&mut rx).is_empty(), "el apagado va una sola vez");
+
+        // Volver a entrar avisa de nuevo.
+        assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        let msgs = drain(&mut rx);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(matches!(&msgs[0], Msg::Approach { near, .. } if *near > 0.0), "{msgs:?}");
+    }
+
+    /// El movimiento que cruza no manda cercanía (el `Enter` apaga en el otro
+    /// equipo); con el cursor afuera o sin sesión tampoco se avisa.
+    #[test]
+    fn cruzar_no_manda_cercania_en_ese_movimiento_y_sin_sesion_no_avisa() {
+        let (g, mut rx) = grab();
+        assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        assert_eq!(drain(&mut rx).len(), 1);
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert!(g.is_remote());
+        let msgs = drain(&mut rx);
+        assert_eq!(msgs.len(), 1, "solo el Enter, sin Approach: {msgs:?}");
+        assert!(matches!(msgs[0], Msg::Enter { side: Side::Left, .. }));
+
+        // Con el cursor en el otro, moverse no avisa cercanía: va el Move.
+        assert_eq!(g.on_move(1919., 540., -3., 0., true), Verdict::Swallow);
+        assert_eq!(drain(&mut rx), vec![Msg::Move { dx: -3, dy: 0 }]);
+        g.back(0.5);
+
+        // Sin sesión, pegado al borde no se manda nada.
+        let (g, mut rx) = grab();
+        g.set_connected(false);
+        assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        assert!(drain(&mut rx).is_empty());
+        // Sin compartir (sin lado), tampoco.
+        g.set_connected(true);
+        g.set_side(None);
+        assert_eq!(g.on_move(1850., 540., 5., 0., true), Verdict::Pass);
+        assert!(drain(&mut rx).is_empty());
     }
 }

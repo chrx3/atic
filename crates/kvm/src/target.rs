@@ -316,6 +316,7 @@ impl Target {
                 self.entered = None;
             }
             Msg::Hello { .. }
+            | Msg::Approach { .. }
             | Msg::Back { .. }
             | Msg::Yield { .. }
             | Msg::ClipText { .. }
