@@ -4275,14 +4275,21 @@ fn coalesce(first: Msg, rx: &mut mpsc::UnboundedReceiver<Msg>, batch: &mut Vec<M
     }
 }
 
+/// Cuántos envíos (o imágenes del portapapeles) de un mismo equipo se reciben
+/// a la vez: los que siguen esperan en la conexión a que termine alguno.
+const MAX_INCOMING: usize = 16;
+
 /// Atiende las corrientes de un solo sentido del otro mientras dura la sesión:
 /// las imágenes del portapapeles (si el otro anunció [`CAP_CLIP_STREAM`]) y los
 /// envíos de archivos de antes de `xfer2`.
 async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, conn: Connection) {
-    while let Ok(mut stream) = conn.accept_uni().await {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INCOMING));
+    while let Ok(slot) = slots.clone().acquire_owned().await {
+        let Ok(mut stream) = conn.accept_uni().await else { break };
         let shared = shared.clone();
         let name = name.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             // El primer frame dice qué es: una imagen del portapapeles o un envío de archivos.
             let value: serde_json::Value = match read_frame::<_, serde_json::Value>(&mut stream).await {
                 Ok(Some(value)) => value,
@@ -4355,10 +4362,13 @@ async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, co
 /// antes de que esta tarea partiera), así que todo lo que se acepta aquí es
 /// un envío de archivos.
 async fn receive_bi_streams(shared: Arc<Shared>, peer: EndpointId, name: String, conn: Connection) {
-    while let Ok((send, mut recv)) = conn.accept_bi().await {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INCOMING));
+    while let Ok(slot) = slots.clone().acquire_owned().await {
+        let Ok((send, mut recv)) = conn.accept_bi().await else { break };
         let shared = shared.clone();
         let name = name.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let value: serde_json::Value = match read_frame::<_, serde_json::Value>(&mut recv).await {
                 Ok(Some(value)) => value,
                 Ok(None) => return,

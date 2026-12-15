@@ -349,10 +349,22 @@ pub(crate) fn safe_parts(path: &str) -> Option<Vec<String>> {
                 && p != "."
                 && p != ".."
                 && !p.contains(['\\', ':', '\0'])
-                && !(cfg!(windows) && p.contains(['<', '>', '"', '|', '?', '*']))
+                && !(cfg!(windows) && !windows_name(p))
                 && matches!(Path::new(p).components().next(), Some(Component::Normal(_)))
         });
     ok.then_some(parts)
+}
+
+/// Si Windows acepta `name` tal cual: sin los caracteres prohibidos, sin
+/// punto ni espacio al final (los quita en silencio y el archivo queda con
+/// otro nombre) y sin ser un dispositivo (`CON`, `NUL.txt`, `COM1`…).
+fn windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|port| {
+            stem.strip_prefix(port).is_some_and(|n| n.chars().count() == 1 && n.contains(['1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³']))
+        });
+    !device && !name.ends_with(['.', ' ']) && !name.contains(|c: char| c.is_control() || "<>\"|?*".contains(c))
 }
 
 /// `name`, o `name (2)`, `name (3)`… el primero que no existe en `dir`.
@@ -387,6 +399,16 @@ pub fn downloads_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn los_nombres_que_windows_no_acepta() {
+        for ok in ["foto.png", "CONTRATO.pdf", "com.txt", "COM10", "año 2026", ".env", "nul-1"] {
+            assert!(windows_name(ok), "{ok}");
+        }
+        for bad in ["CON", "nul.txt", "Aux.tar.gz", "COM1", "lpt9.log", "nota.", "nota ", "a?b", "a\tb", "CON .txt"] {
+            assert!(!windows_name(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn las_rutas_raras_se_rechazan() {
