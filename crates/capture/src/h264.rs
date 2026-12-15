@@ -269,7 +269,7 @@ mod tests {
         let n = 24;
         for _ in 0..n {
             let t = std::time::Instant::now();
-            let frame = crate::engine::capture_monitor_for_stream(&monitor).expect("captura");
+            let frame = crate::engine::capture_monitor_for_stream(&monitor, true).expect("captura");
             capture += t.elapsed().as_secs_f32();
             let t = std::time::Instant::now();
             for (_, data) in encoder.encode(&frame.bgra, frame.width(), frame.height()).unwrap() {
