@@ -139,18 +139,31 @@ pub(crate) fn image_preview(png: &[u8]) -> String {
     png_dimensions(png).map_or_else(String::new, |(w, h)| format!("{w}×{h}"))
 }
 
-/// Los nombres de las raíces de unos archivos copiados, separados por «, ».
+/// Los nombres de las raíces de unos archivos copiados, separados por «, »,
+/// recortados a ~120 caracteres (como la vista previa del texto).
 pub(crate) fn files_preview(paths: &[PathBuf]) -> String {
-    paths
+    let joined = paths
         .iter()
         .map(|p| p.file_name().and_then(|n| n.to_str()).map(|n| n.to_string()).unwrap_or_else(|| p.display().to_string()))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    joined.chars().take(120).collect::<String>().trim_end().to_string()
 }
 
+/// Lo más que se recorren entradas al pesar unas rutas copiadas: copiar una
+/// carpeta enorme no puede trabar el recorrido sin fin (el envío mismo ya
+/// tiene su propio tope de entradas al listar).
+const MAX_PATHS_SIZE_ENTRIES: usize = 20_000;
+
 /// Lo que pesan en total unas rutas (los enlaces no se siguen, como al mandar).
+/// Acotado en entradas y con suma saturada: es una estimación para decidir si
+/// se manda, no un inventario exacto.
 pub(crate) fn paths_size(paths: &[PathBuf]) -> u64 {
-    fn walk(path: &Path, total: &mut u64) {
+    fn walk(path: &Path, total: &mut u64, seen: &mut usize) {
+        if *seen >= MAX_PATHS_SIZE_ENTRIES {
+            return;
+        }
+        *seen += 1;
         let Ok(meta) = std::fs::symlink_metadata(path) else { return };
         if meta.file_type().is_symlink() {
             return;
@@ -158,16 +171,20 @@ pub(crate) fn paths_size(paths: &[PathBuf]) -> u64 {
         if meta.is_dir() {
             if let Ok(entries) = std::fs::read_dir(path) {
                 for entry in entries.flatten() {
-                    walk(&entry.path(), total);
+                    walk(&entry.path(), total, seen);
+                    if *seen >= MAX_PATHS_SIZE_ENTRIES {
+                        return;
+                    }
                 }
             }
         } else {
-            *total += meta.len();
+            *total = total.saturating_add(meta.len());
         }
     }
     let mut total = 0;
+    let mut seen = 0;
     for path in paths {
-        walk(path, &mut total);
+        walk(path, &mut total, &mut seen);
     }
     total
 }
@@ -416,5 +433,15 @@ mod tests {
         let paths = vec![PathBuf::from("/tmp/foto.png"), PathBuf::from("/tmp/Carpeta"), PathBuf::from("suelto")];
         assert_eq!(files_preview(&paths), "foto.png, Carpeta, suelto");
         assert_eq!(files_preview(&[]), "");
+    }
+
+    /// La vista previa de archivos se recorta a ~120 caracteres, como la del
+    /// texto, aunque haya muchas raíces con nombres largos.
+    #[test]
+    fn la_vista_previa_de_archivos_se_recorta_a_120() {
+        let paths: Vec<PathBuf> = (0..30).map(|i| PathBuf::from(format!("/tmp/archivo-numero-{i}.png"))).collect();
+        let preview = files_preview(&paths);
+        assert!(preview.chars().count() <= 120, "{preview:?}");
+        assert!(preview.starts_with("archivo-numero-0.png"), "{preview:?}");
     }
 }
