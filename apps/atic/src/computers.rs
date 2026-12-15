@@ -78,7 +78,7 @@ pub enum ScreenAccess {
 
 /// Lo propio de la pill, en `kvm/share.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(from = "PrefsSaved")]
+#[serde(from = "PrefsSaved", into = "PrefsSaved")]
 struct Prefs {
     /// `None`: nunca se tocó el interruptor (arranca sola si hay equipos vinculados).
     enabled: Option<bool>,
@@ -127,8 +127,10 @@ impl Default for Prefs {
 
 /// El `share.json` tal cual está en disco, con el `share` viejo (un solo
 /// equipo) y el `shares` nuevo (varios). Al leerlo, `shares` manda; si no
-/// viene, el `share` viejo queda como lista de uno.
-#[derive(Deserialize)]
+/// viene, el `share` viejo queda como lista de uno. Al guardar se escribe
+/// también `share` (el primero de la lista): una versión anterior de la pill
+/// que lea este archivo sigue compartiendo con ese equipo.
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct PrefsSaved {
     enabled: Option<bool>,
@@ -162,6 +164,23 @@ impl Default for PrefsSaved {
             screen_control: BTreeSet::new(),
             last_seen: BTreeMap::new(),
             layout3: Layout3::default(),
+        }
+    }
+}
+
+impl From<Prefs> for PrefsSaved {
+    fn from(prefs: Prefs) -> Self {
+        Self {
+            enabled: prefs.enabled,
+            share: prefs.shares.first().cloned(),
+            shares: prefs.shares,
+            cross_fx: prefs.cross_fx,
+            sides: prefs.sides,
+            clipboard: prefs.clipboard,
+            screen: prefs.screen,
+            screen_control: prefs.screen_control,
+            last_seen: prefs.last_seen,
+            layout3: prefs.layout3,
         }
     }
 }
@@ -217,8 +236,36 @@ fn doc_with_peer_side(doc: &Layout3, this: &str, peer: &str, side: Side) -> Layo
 
 /// Pone a `peer` a la derecha del propio si no está en el documento: el
 /// lugar por defecto al compartir con quien nunca se ubicó en el lienzo.
+/// Si ya hay otro en ese lugar, prueba la izquierda, abajo y arriba; con
+/// los cuatro ocupados, queda debajo del más bajo de la columna derecha.
+/// Nunca dos equipos encimados (uno taparía al otro y no se cruzaría a él).
 fn doc_with_peer(doc: &Layout3, this: &str, peer: &str) -> Layout3 {
-    doc_with_peer_side(doc, this, peer, Side::Right)
+    if doc.devices.iter().any(|d| d.id == peer) {
+        return doc.clone();
+    }
+    let overlaps = |doc: &Layout3| {
+        let Some(new) = doc.devices.iter().find(|d| d.id == peer) else { return false };
+        doc.devices.iter().filter(|d| d.id != peer).any(|d| {
+            new.x < d.x + d.w - 0.5 && d.x < new.x + new.w - 0.5 && new.y < d.y + d.h - 0.5 && d.y < new.y + new.h - 0.5
+        })
+    };
+    for side in [Side::Right, Side::Left, Side::Bottom, Side::Top] {
+        let next = doc_with_peer_side(doc, this, peer, side);
+        if !overlaps(&next) {
+            return next;
+        }
+    }
+    let mut next = doc_with_peer_side(doc, this, peer, Side::Right);
+    let lowest = next
+        .devices
+        .iter()
+        .filter(|d| d.id != peer)
+        .map(|d| d.y + d.h)
+        .fold(f64::MIN, f64::max);
+    if let Some(new) = next.devices.iter_mut().find(|d| d.id == peer) {
+        new.y = lowest;
+    }
+    next
 }
 
 /// Prendido salvo que se haya apagado a mano (los `share.json` de antes no
@@ -969,7 +1016,9 @@ fn open() -> Result<(), String> {
     // El orden libre guardado manda; si no hay, el servicio lo deriva solo
     // de los lados de arriba.
     if !prefs.layout3.devices.is_empty() {
-        service.set_layout3(prefs.layout3.clone());
+        // Sin subir su `rev`: si otro equipo lo cambió mientras este estaba
+        // apagado, el suyo gana al conectarse.
+        service.restore_layout3(prefs.layout3.clone());
     }
     if PAIR_ON_START.swap(false, Ordering::SeqCst) {
         service.open_pairing(PAIR_OPEN);
@@ -987,8 +1036,9 @@ fn open() -> Result<(), String> {
         let current = service.layout3();
         let doc = doc_with_peer(&current, &this, id);
         if doc != current {
-            service.set_layout3(doc.clone());
-            edit_prefs(|prefs| prefs.layout3 = doc);
+            service.set_layout3(doc);
+            let saved = service.layout3();
+            edit_prefs(|prefs| prefs.layout3 = saved);
         }
         let _enter = rt.enter();
         if service.set_share(peer, true).is_err() {
@@ -1201,8 +1251,12 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             }
             // El lado se eligió allá después que aquí (el servicio ya lo sigue): se guarda.
             Event::PeerLayout { id, side, rev } => {
+                // El servicio ya movió a ese equipo en el documento: se guarda
+                // también, o al arrancar el documento viejo lo pisaría.
+                let doc = service.layout3();
                 edit_prefs(|prefs| {
                     prefs.sides.insert(id.to_string(), Placement { side, rev });
+                    prefs.layout3 = doc;
                 });
             }
             // El orden libre cambió allá (o el servicio lo derivó): se guarda tal cual.
@@ -1218,8 +1272,9 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                     let current = service.layout3();
                     let doc = doc_with_peer_side(&current, &this, &id.to_string(), side);
                     if doc != current {
-                        service.set_layout3(doc.clone());
-                        edit_prefs(|prefs| prefs.layout3 = doc);
+                        service.set_layout3(doc);
+                        let saved = service.layout3();
+                        edit_prefs(|prefs| prefs.layout3 = saved);
                     }
                     match service.set_share(id, true) {
                         Ok(()) => {
@@ -1885,9 +1940,15 @@ pub fn layout3() -> Option<Layout3> {
 
 /// Guarda el documento `layout3` y se lo pasa al servicio, que sube su
 /// revisión y lo manda a los demás equipos que comparten.
+/// Se guarda el documento como quedó en el servicio (con su `rev` ya subido),
+/// para que al arrancar no parezca más viejo de lo que es.
 pub fn set_layout3(doc: Layout3) {
-    edit_prefs(|prefs| prefs.layout3 = doc.clone());
-    with_service(|service| service.set_layout3(doc));
+    let saved = with_service(|service| {
+        service.set_layout3(doc.clone());
+        service.layout3()
+    })
+    .unwrap_or(doc);
+    edit_prefs(|prefs| prefs.layout3 = saved);
 }
 
 /// Deja a `peer` en el documento (a la derecha del propio si faltaba),
@@ -1948,8 +2009,13 @@ pub fn set_side(id: &str, side: Side) {
         let rev = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         Placement { side, rev }
     });
+    // El servicio pegó a ese equipo de ese lado en el documento: se guarda.
+    let doc = with_service(|service| service.layout3());
     edit_prefs(|prefs| {
         prefs.sides.insert(id.to_string(), placement);
+        if let Some(doc) = doc {
+            prefs.layout3 = doc;
+        }
     });
     if matches!(STATE.lock_or_recover().notice, Some(Notice::Info(_))) {
         set_notice(None);
@@ -2158,7 +2224,8 @@ mod tests {
 
     /// La migración `share` (uno solo) → `shares` (varios): el viejo queda
     /// como lista de uno, el nuevo manda si viene y sin ninguno va vacío.
-    /// Al guardar ya no sale la clave vieja.
+    /// Al guardar sale también la clave vieja con el primero: una versión
+    /// anterior que lea el archivo sigue compartiendo con ese equipo.
     #[test]
     fn share_viejo_migra_a_shares_y_el_nuevo_manda() {
         let old: Prefs = serde_json::from_str(r#"{"share":"a"}"#).unwrap();
@@ -2171,7 +2238,12 @@ mod tests {
         assert_eq!(both.shares, ["b"]);
         let json = serde_json::to_string(&old).unwrap();
         assert!(json.contains(r#""shares":["a"]"#), "{json}");
-        assert!(!json.contains(r#""share":""#), "{json}");
+        assert!(json.contains(r#""share":"a""#), "{json}");
+        let two: Prefs = serde_json::from_str(r#"{"shares":["b","c"]}"#).unwrap();
+        let json = serde_json::to_string(&two).unwrap();
+        assert!(json.contains(r#""share":"b""#), "{json}");
+        let empty = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(empty.contains(r#""share":null"#), "{empty}");
     }
 
     /// `layout3` en `share.json`: el viejo sin la clave se lee vacío y el
@@ -2212,6 +2284,10 @@ mod tests {
         let peer = left.devices.iter().find(|d| d.id == "otro").unwrap();
         assert_eq!((peer.x, peer.y), (-700., 50.));
         // Sin el propio: se parte de un rectángulo nominal y el otro va igual.
+        // Un segundo equipo sin lugar no queda encima del primero.
+        let third = doc_with_peer(&next, "yo", "tercero");
+        let at = |doc: &Layout3, id: &str| doc.devices.iter().find(|d| d.id == id).map(|d| (d.x, d.y)).unwrap();
+        assert_ne!(at(&third, "tercero"), at(&third, "otro"));
         let bare = doc_with_peer(&Layout3::default(), "yo", "otro");
         assert_eq!(bare.devices.len(), 2);
         assert_eq!(to_side(&bare, "yo", "otro"), Some(Side::Right));

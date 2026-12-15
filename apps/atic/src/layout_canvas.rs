@@ -339,8 +339,18 @@ pub fn canvas(
 ) -> gpui::AnyElement {
     let scheme = *gpui_m3::Theme::of(cx);
     let reduced = crate::anim::reduced_motion() || gpui_m3::MotionSettings::get(cx).reduced;
-    let (display, animating) = state.borrow_mut().display_doc(&doc, reduced);
-    let tr = fit(&display, state.borrow().width(), HEIGHT);
+    let (mut display, animating) = state.borrow_mut().display_doc(&doc, reduced);
+    // Solo este equipo y los vinculados: un equipo olvidado (o uno que solo
+    // conoce otro de la cadena) puede seguir en el documento compartido.
+    display.devices.retain(|d| d.id == this_id || names.contains_key(&d.id));
+    // Mientras se arrastra, la escala queda congelada: si se recalculara con
+    // el rectángulo que se aleja, el lienzo se achicaría bajo el puntero y
+    // cada movimiento lo alejaría más.
+    let frozen = {
+        let st = state.borrow();
+        if st.drag.is_some() { st.transform } else { None }
+    };
+    let tr = frozen.unwrap_or_else(|| fit(&display, state.borrow().width(), HEIGHT));
     state.borrow_mut().transform = Some(tr);
     // Asentándose se piden cuadros solo mientras dura el movimiento.
     if animating {

@@ -681,16 +681,19 @@ fn handle_exit_like(shared: &Arc<Shared>, from: EndpointId, link_id: u64, side: 
         return;
     }
     // El vínculo con el siguiente no está arriba: se abre bajo demanda con el
-    // conector de siempre y, cuando aparezca, una tarea liviana completa el
-    // paso (si el cursor sigue en `from` para entonces). Abrir la conexión
-    // no se espera aquí: su futuro no es `Send` dentro de esta sesión.
+    // conector de siempre y, si aparece dentro de 1 s, una tarea liviana
+    // completa el paso (si el cursor sigue en `from`). Si tarda más se
+    // abandona: el usuario ya siguió en `from` y un paso tardío le sacaría el
+    // cursor de las manos; el próximo empujón cruza con el vínculo ya abierto.
+    // Abrir la conexión no se espera aquí: su futuro no es `Send` dentro de
+    // esta sesión.
     if shared.node.peer(&dest).is_none() {
         return;
     }
     spawn_connector(shared, dest);
     let (shared2, grab2, tx2) = (shared.clone(), grab.clone(), tx.clone());
     tokio::spawn(async move {
-        for _ in 0..300 {
+        for _ in 0..50 {
             if lock(&shared2.links).contains_key(&dest) {
                 break;
             }
@@ -906,6 +909,12 @@ impl Service {
         self.shared.node.forget(id)?;
         lock(&self.shared.layouts).remove(id);
         lock(&self.shared.claims).remove(id);
+        // Sale también del orden de pantallas de este equipo (la fusión nunca
+        // quita equipos: si otro lo sigue mandando vuelve, pero sin vínculo
+        // no hay salida hacia él y la pill no lo muestra).
+        let key = id.to_string();
+        lock(&self.shared.layout3_doc).devices.retain(|d| d.id != key);
+        refresh_grab_exits(&self.shared);
         if let Some(link) = lock(&self.shared.links).remove(id) {
             link.conn.close(2u32.into(), b"olvidado");
         }
@@ -1060,6 +1069,30 @@ impl Service {
         *lock(&shared.layout3_doc) = doc.clone();
         sync_placements_from_doc(shared, &doc, false);
         send_layout3_to_capable(shared, &doc, None);
+        refresh_grab_exits(shared);
+    }
+
+    /// Pone el documento guardado al arrancar, SIN subir su `rev`: si otro
+    /// equipo lo cambió mientras este estaba apagado, el suyo (más nuevo)
+    /// gana al conectarse. Un lado elegido después de guardarlo (un
+    /// `Placement` con `rev` mayor, p. ej. lo que dijo un equipo viejo) se
+    /// pega encima. Llamar después de `set_placements`.
+    pub fn restore_layout3(&self, saved: Layout3) {
+        let shared = &self.shared;
+        let me = shared.node.id().to_string();
+        let mut doc = saved;
+        let mut newer: Vec<(EndpointId, Placement)> =
+            lock(&shared.layouts).iter().filter(|(_, p)| p.rev > doc.rev).map(|(peer, p)| (*peer, *p)).collect();
+        newer.sort_by_key(|(_, p)| p.rev);
+        for (peer, placement) in newer {
+            let id = peer.to_string();
+            if crate::layout::to_side(&doc, &me, &id) != Some(placement.side) {
+                doc = crate::layout::place_beside(&doc, &me, &id, placement.side, &sys::screens());
+            }
+            doc.rev = doc.rev.max(placement.rev);
+        }
+        *lock(&shared.layout3_doc) = doc.clone();
+        sync_placements_from_doc(shared, &doc, false);
         refresh_grab_exits(shared);
     }
 
@@ -2529,6 +2562,33 @@ mod tests {
         pc.pair(mac.id(), async move { Ok(code_rx.await?) }).await.unwrap();
         let mac_rx = shown.await.unwrap();
         (pc, pc_rx, mac, mac_rx)
+    }
+
+    /// Lo guardado se restaura sin subir su `rev` (si otro lo cambió mientras
+    /// este estaba apagado, gana el del otro), y un lado elegido después de
+    /// guardarlo se pega encima.
+    #[tokio::test]
+    async fn restaurar_el_orden_no_sube_su_rev_y_respeta_un_lado_mas_nuevo() {
+        use crate::layout::{DeviceRect, Layout3};
+        let base = std::env::temp_dir().join(format!("atic-kvm-restaurar-{}", std::process::id()));
+        let (pc, _pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        let (me, other) = (pc.id().to_string(), mac.id().to_string());
+        let rect = |id: &str, x: f64| DeviceRect { id: id.into(), x, y: 0., w: 1920., h: 1080., rot: 0 };
+        let saved = Layout3 { rev: 100, devices: vec![rect(&me, 0.), rect(&other, 1920.)] };
+
+        pc.restore_layout3(saved.clone());
+        assert_eq!(pc.layout3(), saved, "sin lados más nuevos queda tal cual, con su rev");
+
+        // Después de guardarlo, el otro (viejo) dijo que está a la izquierda.
+        pc.set_placements([(mac.id(), Placement { side: Side::Left, rev: 200 })]);
+        pc.restore_layout3(saved);
+        let doc = pc.layout3();
+        assert_eq!(doc.rev, 200);
+        assert_eq!(crate::layout::to_side(&doc, &me, &other), Some(Side::Left));
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// Con el cursor en el otro equipo, una sesión nueva con él reemplaza a la vieja (un corte
