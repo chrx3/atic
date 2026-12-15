@@ -422,7 +422,7 @@ impl ComputersPane {
                 t("pill.devices.settings.forgetThis"),
                 scheme.error,
                 cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                    pane.forget_armed = Some(forget_id);
+                    pane.forget_armed = Some(forget_id.clone());
                     cx.notify();
                 }),
                 window,

@@ -148,7 +148,7 @@ impl ComputersNotch {
             h += NOTE_H;
         }
         if !s.enabled {
-            h += NOTE_H;
+            h += if s.paused { NOTE_H } else { EMPTY_H };
         } else if !s.running && !s.paused {
             h += NOTE_H;
         } else if s.peers.is_empty() {
@@ -1299,9 +1299,10 @@ impl Render for ComputersNotch {
         if let Some(notice) = &status.notice {
             body = body.child(self.notice(notice, c, cx));
         }
-        if !status.enabled {
-            body = body.child(Self::note(t("pill.kvm.notchOff"), c.muted, None));
-        } else if !status.running && !status.paused {
+        if status.paused && !status.enabled {
+            // En pausa el servicio está apagado y no hay lista de equipos.
+            body = body.child(Self::note(t("pill.devices.panel.pausedHint"), c.muted, None));
+        } else if !status.running && !status.paused && status.enabled {
             let text = if status.starting { t("pill.kvm.starting") } else { "" };
             body = body.child(Self::note(text, c.muted, None));
         } else if status.peers.is_empty() {

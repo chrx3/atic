@@ -1566,8 +1566,12 @@ pub fn set_paused(paused: bool) {
 
 /// «Permitir vincular»: por un rato se atiende a un equipo que pida vincularse
 /// con este. Se cierra solo al vincularse uno o al pasar el plazo.
+/// Sin servicio (instalación nueva o en pausa) lo prende, y el vínculo se
+/// abre al arrancar: ya no hay interruptor global que prender antes.
 pub fn open_pairing() {
-    with_service(|service| service.open_pairing(PAIR_OPEN));
+    if with_service(|service| service.open_pairing(PAIR_OPEN)).is_none() {
+        set_enabled(true);
+    }
 }
 
 pub fn close_pairing() {
