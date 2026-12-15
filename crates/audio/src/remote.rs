@@ -28,15 +28,43 @@
 //! al decodificador); un hueco largo se salta de una y la pista del WAV se
 //! rellena con silencio al ubicar el bloque siguiente por su `pts`.
 //!
+//! Deriva entre relojes y compensación: el `pts` viene del reloj del celular
+//! y la llegada del reloj del PC; si derivan (50 ppm son 180 ms por hora), ni
+//! la posición en el WAV ni la reproducción pueden salir solo del `pts`
+//! anclado al primer paquete. Por eso el buffer estima el tránsito
+//! (llegada − `pts`) por ventanas de ~20 s y guarda el mínimo de cada ventana
+//! (el mínimo no lo mueven el jitter ni las colas pasajeras). Cuando ese
+//! mínimo se aparta del ancla más de ~20 ms, corrige el ancla de reproducción
+//! (la demora de reproducción se mantiene cerca del objetivo aunque el
+//! celular genere más rápido o más lento que el PC) y, de a poco (máx. 10 ms
+//! por ventana), el ancla de posición de la sesión: ese es el error que
+//! quedaría si no se corrigiera, acotado por diseño bajo los 50 ms. Un
+//! escalón brusco del mínimo entre ventanas (p. ej. la demora de red sube
+//! 150 ms y queda ahí) se toma como cambio de red, no de reloj: el ancla de
+//! reproducción se desplaza con él, pero la de posición no se mueve (la
+//! captura no se corrió; solo llegó más tarde), solo se re-basela su
+//! referencia. Una limitación honesta: una subida de la demora mínima
+//! *gradual* durante muchas ventanas es indistinguible de una deriva de
+//! reloj solo con el mínimo de tránsito, y se corregirá como si fuera deriva.
+//!
 //! Compensación de la demora en la pista de reunión: el primer paquete de la
 //! sesión ancla su `pts` a la hora de llegada menos la demora objetivo del
 //! buffer menos un cuadro (20 ms). Así la demora del buffer (60–200 ms) no
-//! desplaza la pista y el error que queda es solo la demora de red de un
-//! camino, que en una red local debiera ser bastante menor que 50 ms. De ahí
-//! en adelante la posición de cada bloque sale de su `pts` (reloj del celular)
-//! anclado una sola vez: si los relojes derivan entre sí, la línea de tiempo
-//! del WAV corrige con saltos chicos o silencio cuando la deriva pasa de la
-//! tolerancia de 40 ms, en vez de acumularla.
+//! desplaza la pista y el error que queda es la demora de red de un camino
+//! (en una red local, bastante menor que 50 ms), más la deriva residual entre
+//! correcciones del párrafo anterior.
+//!
+//! Un solo consumidor saca paquetes del buffer: la sesión de reunión tiene
+//! prioridad. Mientras hay una sesión activa sobre un id, el monitor no toca
+//! el buffer y solo lee el nivel ya decodificado por la sesión; al terminar,
+//! retoma limpio (buffer y decodificador nuevos). Una segunda sesión sobre
+//! el mismo id mientras la primera está activa falla con un error claro, en
+//! vez de robarle paquetes: un micrófono, una sesión.
+//!
+//! Si el buffer llega al tope sin consumidor (nadie reproduciendo), se bota
+//! el paquete más viejo y se acepta el nuevo, ajustando el próximo `seq`
+//! esperado: nunca queda 1 s de audio viejo esperando. Tanto la sesión como
+//! el monitor parten con el buffer limpio al adjuntarse.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -83,6 +111,17 @@ const PTS_RESYNC_US: u64 = 2_000_000;
 const SEQ_REGRESSION: i64 = 20;
 /// Muestra máxima de entrada al decodificar (120 ms a 48 kHz).
 const DECODE_CAPACITY: usize = 5_760;
+/// Ventana de estimación del tránsito mínimo (llegada − pts).
+const TRANSIT_WINDOW: Duration = Duration::from_secs(20);
+/// Desviación del mínimo de tránsito que gatilla corregir las anclas.
+const TRANSIT_THRESHOLD_US: i128 = 20_000;
+/// Corrección máxima del ancla de posición por ventana (500 ppm por ventana):
+/// lo gradual se sigue, un escalón no corre la pista.
+const POSITION_MAX_PER_WINDOW_US: i64 = 10_000;
+/// Salto del mínimo entre ventanas que se lee como escalón de red: más que
+/// esto en una ventana (~30 ms en 20 s, 1500 ppm) no es deriva de reloj
+/// plausible, es un cambio de la demora de red.
+const NETWORK_STEP_US: i128 = 30_000;
 
 // ---------------------------------------------------------------------------
 // Buffer de jitter (puro: entra seq/pts/llegada, sale en orden; reloj inyectado)
@@ -107,8 +146,6 @@ pub enum PushOutcome {
     TooLate,
     /// Vacío o más grande que el tope: basura.
     Garbage,
-    /// El buffer está lleno (tope duro de paquetes o bytes).
-    DroppedFull,
     /// El emisor reinició (`seq`/`pts` saltaron): se resincronizó y hay que
     /// resetear el decodificador antes del próximo paquete.
     Restarted,
@@ -154,9 +191,15 @@ pub enum Playout {
 /// del intervalo entre llegadas respecto del intervalo entre `pts`, solo en
 /// paquetes consecutivos en orden) con tope de 200 ms, y baja sola cuando las
 /// llegadas vuelven a ser parejas (el promedio móvil decae con cada muestra
-/// buena). El salto de `pts` mayor a 2 s, o un `seq` que retrocede mucho con
-/// el `pts` también retrocedido, se toma como reinicio del celular: se borra el
-/// buffer, se reancla y se marca reset del decodificador.
+/// buena). Además estima el tránsito (llegada − `pts`) por ventanas de ~20 s
+/// y corrige las anclas de reproducción y de posición cuando el mínimo de
+/// tránsito se aparta > ~20 ms (ver `note_transit` y la doc del módulo): sin
+/// eso, un celular 100 ppm más rápido llenaría el buffer en horas y la pista
+/// se correría 360 ms por hora. El salto de `pts` mayor a 2 s, o un `seq` que
+/// retrocede mucho con el `pts` también retrocedido, se toma como reinicio
+/// del celular: se borra el buffer, se reancla y se marca reset del
+/// decodificador. Con el buffer al tope se bota el paquete más viejo, nunca
+/// el nuevo.
 pub struct JitterBuffer {
     packets: BTreeMap<i64, Packet>,
     buffered_bytes: usize,
@@ -165,7 +208,9 @@ pub struct JitterBuffer {
     /// `seq` extendido ya reproducidos hasta el mayor visto (para desenvolver).
     highest_seq: Option<i64>,
     /// Ancla: primer paquete de la época actual (seq, llegada, pts).
-    anchor: Option<(i64, Duration, u64)>,
+    /// (seq, llegada en µs con signo, pts). Con signo a propósito: corregir
+    /// la deriva puede correr la llegada del ancla antes del cero del reloj.
+    anchor: Option<(i64, i128, u64)>,
     /// Último reproducido (seq extendido, pts), para predecir y detectar reinicio.
     last_played: Option<(i64, u64)>,
     /// Último paquete aceptado en orden de llegada, para medir jitter.
@@ -173,15 +218,17 @@ pub struct JitterBuffer {
     /// Estimación de jitter en ms (promedio móvil exponencial).
     jitter_ms: f64,
     decoder_reset_pending: bool,
-}
-
-fn add_signed_ms(base: Duration, ms: i64) -> Duration {
-    if ms >= 0 {
-        base + Duration::from_millis(ms as u64)
-    } else {
-        base.checked_sub(Duration::from_millis((-ms) as u64))
-            .unwrap_or(Duration::ZERO)
-    }
+    /// Ventana actual de tránsito: inicio (llegada), mínimo visto y el
+    /// mínimo de la ventana anterior (para detectar escalones de red).
+    transit_window_start: Option<Duration>,
+    transit_window_min_us: Option<i128>,
+    transit_prev_window_min_us: Option<i128>,
+    /// Referencia de tránsito del ancla de posición: el mínimo de tránsito
+    /// con el que la posición dejó de corregirse la última vez.
+    position_transit_us: Option<i128>,
+    /// Corrección de posición acumulada pendiente de que la tome el
+    /// consumidor (µs, con signo): hay que sumarla a su ancla de sesión.
+    position_shift_pending_us: i64,
 }
 
 /// Desenvuelve un `seq` u32 cerca de una referencia ya extendida.
@@ -202,6 +249,11 @@ impl JitterBuffer {
             last_push: None,
             jitter_ms: 0.0,
             decoder_reset_pending: false,
+            transit_window_start: None,
+            transit_window_min_us: None,
+            transit_prev_window_min_us: None,
+            position_transit_us: None,
+            position_shift_pending_us: 0,
         }
     }
 
@@ -252,9 +304,105 @@ impl JitterBuffer {
     }
 
     fn due_at(&self, seq_ext: i64) -> Option<Duration> {
-        let (anchor_seq, anchor_arrival, _) = self.anchor?;
-        let offset_ms = (seq_ext - anchor_seq) * (FRAME_MS as i64);
-        Some(add_signed_ms(anchor_arrival, offset_ms) + self.target_delay())
+        let (anchor_seq, anchor_arrival_us, _) = self.anchor?;
+        let offset_us = (seq_ext - anchor_seq) as i128 * (FRAME_MS as i128 * 1_000);
+        let due_us = anchor_arrival_us + offset_us + self.target_delay().as_micros() as i128;
+        Some(Duration::from_micros(due_us.max(0) as u64))
+    }
+
+    /// Tránsito de un paquete: llegada (reloj del PC) − `pts` (reloj del
+    /// celular), en µs con signo. Su mínimo por ventana sigue la deriva entre
+    /// relojes sin que lo mueva el jitter de caminos individuales.
+    fn transit_us(arrival_us: i128, pts_us: u64) -> i128 {
+        arrival_us - pts_us as i128
+    }
+
+    /// Toma la corrección de posición acumulada (µs con signo) para que el
+    /// consumidor la sume a su ancla de sesión. 0 = nada nuevo.
+    pub fn take_position_shift(&mut self) -> i64 {
+        let shift = self.position_shift_pending_us;
+        self.position_shift_pending_us = 0;
+        shift
+    }
+
+    /// Abre época de tránsito con este paquete (primer paquete o reinicio).
+    fn transit_begin(&mut self, arrival: Duration, pts_us: u64) {
+        let transit = Self::transit_us(arrival.as_micros() as i128, pts_us);
+        self.transit_window_start = Some(arrival);
+        self.transit_window_min_us = Some(transit);
+        self.transit_prev_window_min_us = None;
+        self.position_transit_us = Some(transit);
+        self.position_shift_pending_us = 0;
+    }
+
+    /// Registra el tránsito de un paquete aceptado y, al cerrar cada ventana
+    /// de ~20 s, corrige las anclas si el mínimo se apartó > ~20 ms:
+    ///
+    /// - Reproducción: el ancla se desplaza por todo el apartamiento, así la
+    ///   ocupación del buffer vuelve al objetivo aunque el celular genere
+    ///   más rápido o más lento que el PC, o la demora de red cambie para
+    ///   siempre. El salto se siente como un hueco (silencio) o una ráfaga
+    ///   corta, no como un atraso acumulado.
+    /// - Posición: de a poco, máx. `POSITION_MAX_PER_WINDOW_US` por ventana,
+    ///   y solo si el cambio fue gradual. Si el mínimo saltó > 30 ms entre
+    ///   ventanas (escalón de red), la referencia se re-basela sin mover la
+    ///   posición: la captura no se corrió, solo llegó más tarde.
+    fn note_transit(&mut self, arrival: Duration, pts_us: u64) {
+        let transit = Self::transit_us(arrival.as_micros() as i128, pts_us);
+        let Some(window_start) = self.transit_window_start else {
+            self.transit_begin(arrival, pts_us);
+            return;
+        };
+        if arrival.saturating_sub(window_start) < TRANSIT_WINDOW {
+            let min = self.transit_window_min_us.get_or_insert(transit);
+            *min = (*min).min(transit);
+            return;
+        }
+
+        // Ventana cerrada: se evalúa su mínimo y se abre una nueva con este
+        // paquete como primera muestra.
+        let window_min = self.transit_window_min_us.take().unwrap_or(transit);
+        let step = self
+            .transit_prev_window_min_us
+            .map(|prev| window_min.abs_diff(prev));
+        self.transit_prev_window_min_us = Some(window_min);
+        self.transit_window_start = Some(arrival);
+        self.transit_window_min_us = Some(transit);
+
+        let Some((_, anchor_arrival_us, anchor_pts)) = self.anchor else {
+            return;
+        };
+        let playback_transit = Self::transit_us(anchor_arrival_us, anchor_pts);
+        let playback_diff = window_min - playback_transit;
+        if playback_diff.abs() > TRANSIT_THRESHOLD_US {
+            if let Some((_, ref mut arr, _)) = self.anchor {
+                *arr += playback_diff;
+            }
+        }
+
+        let Some(position_transit) = self.position_transit_us else {
+            self.position_transit_us = Some(window_min);
+            return;
+        };
+        let position_diff = window_min - position_transit;
+        if position_diff.abs() <= TRANSIT_THRESHOLD_US {
+            return;
+        }
+        if step.is_some_and(|delta| delta > NETWORK_STEP_US as u128) {
+            // Escalón de red: la reproducción ya se desplazó arriba; la
+            // posición no se mueve, solo se re-basela su referencia.
+            self.position_transit_us = Some(window_min);
+        } else {
+            // Deriva gradual: corrección de a poco, como mucho por ventana.
+            let apply = position_diff.clamp(
+                -(POSITION_MAX_PER_WINDOW_US as i128),
+                POSITION_MAX_PER_WINDOW_US as i128,
+            ) as i64;
+            self.position_shift_pending_us = self
+                .position_shift_pending_us
+                .saturating_add(apply);
+            self.position_transit_us = Some(position_transit + apply as i128);
+        }
     }
 
     /// Reinicio del emisor: se borra el buffer y este paquete abre época nueva.
@@ -263,11 +411,12 @@ impl JitterBuffer {
         self.buffered_bytes = opus.len();
         self.next_seq = Some(seq_ext);
         self.highest_seq = Some(seq_ext);
-        self.anchor = Some((seq_ext, arrival, pts_us));
+        self.anchor = Some((seq_ext, arrival.as_micros() as i128, pts_us));
         self.last_played = None;
         self.last_push = Some((seq_ext, arrival, pts_us));
         self.jitter_ms = 0.0;
         self.decoder_reset_pending = true;
+        self.transit_begin(arrival, pts_us);
         self.packets.insert(
             seq_ext,
             Packet::Real {
@@ -289,11 +438,6 @@ impl JitterBuffer {
         if opus.is_empty() || opus.len() > MAX_PACKET_BYTES {
             return PushOutcome::Garbage;
         }
-        if self.packets.len() >= MAX_BUFFERED_PACKETS
-            || self.buffered_bytes + opus.len() > MAX_BUFFERED_BYTES
-        {
-            return PushOutcome::DroppedFull;
-        }
         if self.packets.contains_key(&(self
             .highest_seq
             .map(|h| unwrap_seq(seq, h))
@@ -307,8 +451,9 @@ impl JitterBuffer {
             let seq_ext = seq as i64;
             self.highest_seq = Some(seq_ext);
             self.next_seq = Some(seq_ext);
-            self.anchor = Some((seq_ext, arrival, pts_us));
+            self.anchor = Some((seq_ext, arrival.as_micros() as i128, pts_us));
             self.last_push = Some((seq_ext, arrival, pts_us));
+            self.transit_begin(arrival, pts_us);
             self.buffered_bytes += opus.len();
             self.packets.insert(
                 seq_ext,
@@ -362,6 +507,24 @@ impl JitterBuffer {
         }
 
         self.update_jitter(seq_ext, arrival, pts_us);
+        self.note_transit(arrival, pts_us);
+        // Tope alcanzado sin consumidor: se bota el paquete más viejo (y se
+        // ajusta el próximo esperado) y se acepta el nuevo. Nunca queda
+        // audio viejo de hasta 1 s esperando al consumidor.
+        while self.packets.len() >= MAX_BUFFERED_PACKETS
+            || self.buffered_bytes + opus.len() > MAX_BUFFERED_BYTES
+        {
+            let Some((oldest, Packet::Real { opus: old_opus, .. })) = self.packets.pop_first()
+            else {
+                break;
+            };
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(old_opus.len());
+            if let Some(next) = self.next_seq {
+                if oldest >= next {
+                    self.next_seq = Some(oldest + 1);
+                }
+            }
+        }
         if seq_ext > highest {
             self.highest_seq = Some(seq_ext);
         }
@@ -591,6 +754,13 @@ impl RemoteInner {
             .unwrap_or(false)
     }
 
+    fn take_position_shift(&self) -> i64 {
+        self.buffer
+            .lock()
+            .map(|mut b| b.take_position_shift())
+            .unwrap_or(0)
+    }
+
     fn reset_buffer(&self) {
         if let Ok(mut buffer) = self.buffer.lock() {
             buffer.reset();
@@ -608,6 +778,42 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn registry() -> &'static Mutex<HashMap<String, RegistryEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Sesiones de reunión activas por id de micrófono remoto (id → token). Un
+/// solo consumidor saca paquetes del buffer: la sesión tiene el token y el
+/// monitor solo lee el nivel que ella publicó. El token vive por id (no por
+/// generación), así una reconexión del mismo id no suelta la exclusividad.
+static SESSION_CLAIMS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn session_claims() -> &'static Mutex<HashMap<String, u64>> {
+    SESSION_CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reclama la sesión exclusiva del id. `None` si otra sesión ya la tiene.
+fn try_claim_session(id: &str) -> Option<u64> {
+    let token = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut claims = session_claims().lock().ok()?;
+    if claims.contains_key(id) {
+        return None;
+    }
+    claims.insert(id.to_string(), token);
+    Some(token)
+}
+
+fn release_session(id: &str, token: u64) {
+    if let Ok(mut claims) = session_claims().lock() {
+        if claims.get(id) == Some(&token) {
+            claims.remove(id);
+        }
+    }
+}
+
+fn has_active_session(id: &str) -> bool {
+    session_claims()
+        .lock()
+        .map(|claims| claims.contains_key(id))
+        .unwrap_or(false)
 }
 
 /// Handle de un micrófono remoto registrado. Mientras vive, el micrófono
@@ -741,6 +947,10 @@ pub fn level(id: &str) -> f32 {
 pub struct RemoteStreamGuard {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    /// Reclamo de la sesión exclusiva (id, token): se suelta recién cuando el
+    /// hilo consumidor terminó, para que nadie más saque paquetes mientras
+    /// este feeder aún puede estar vivo.
+    claim: Option<(String, u64)>,
 }
 
 impl Drop for RemoteStreamGuard {
@@ -749,6 +959,9 @@ impl Drop for RemoteStreamGuard {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        if let Some((id, token)) = self.claim.take() {
+            release_session(&id, token);
+        }
     }
 }
 
@@ -756,6 +969,9 @@ impl Drop for RemoteStreamGuard {
 /// local: la supresión de ruido va en el escritor, el tap sale decodificado).
 /// Si el id no está registrado, devuelve el mismo
 /// [`AudioError::InputDeviceNotFound`] que un micrófono local que no está.
+/// Si otra sesión ya está grabando este id, falla con
+/// [`AudioError::Config`] («ya está en uso»): un micrófono, una sesión, y
+/// nadie le roba paquetes a la sesión activa.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_remote_mic(
     path: &Path,
@@ -771,6 +987,13 @@ pub(crate) fn start_remote_mic(
     let inner =
         lookup(remote_id).ok_or_else(|| AudioError::InputDeviceNotFound(requested_id.to_string()))?;
     let name = inner.name.clone();
+    // Reclamo exclusivo antes de abrir nada: sin esto, dos sesiones (o una
+    // sesión y el monitor) se robarían paquetes del mismo buffer.
+    let Some(claim_token) = try_claim_session(remote_id) else {
+        return Err(AudioError::Config(
+            "el micrófono remoto ya está en uso en otra sesión".into(),
+        ));
+    };
     tracing::info!(%name, "usando micrófono remoto");
 
     let (tx, rx) = std::sync::mpsc::channel::<TimedBuffer>();
@@ -819,30 +1042,43 @@ pub(crate) fn start_remote_mic(
                 feeder_id, tx, meter, events, stt_tap, origin, english, feeder_stop,
             )
         })
-        .map_err(AudioError::Io)?;
+        .map_err(AudioError::Io);
+    let join = match join {
+        Ok(join) => join,
+        Err(err) => {
+            release_session(remote_id, claim_token);
+            return Err(err);
+        }
+    };
     Ok((
         RemoteStreamGuard {
             stop,
             join: Some(join),
+            claim: Some((remote_id.to_string(), claim_token)),
         },
         writer,
         name,
     ))
 }
 
-/// Posición en la sesión de un `pts`, desde el ancla de la sesión.
-fn session_at(anchor_session: Duration, anchor_pts: u64, pts_us: u64) -> Duration {
-    if pts_us >= anchor_pts {
-        anchor_session + Duration::from_micros(pts_us - anchor_pts)
+/// Posición en la sesión de un `pts`, desde el ancla de la sesión (µs con
+/// signo: corregir la deriva puede correr el ancla antes del cero de la
+/// sesión, y saturaría en silencio).
+fn session_at(anchor_session_us: i128, anchor_pts: u64, pts_us: u64) -> Duration {
+    let us = if pts_us >= anchor_pts {
+        anchor_session_us + (pts_us - anchor_pts) as i128
     } else {
-        anchor_session.saturating_sub(Duration::from_micros(anchor_pts - pts_us))
-    }
+        anchor_session_us - (anchor_pts - pts_us) as i128
+    };
+    Duration::from_micros(us.max(0) as u64)
 }
 
 /// Hilo consumidor de la pista de reunión: sigue el registro por id (no al
 /// handle), así una desconexión deja silencio en la pista, avisa una vez y la
 /// vuelta del mismo id retoma sola. La posición de cada bloque sale del `pts`
-/// anclado al primer paquete (ver la compensación en la doc del módulo).
+/// anclado al primer paquete, corregida de a poco con la estimación de
+/// tránsito del buffer (ver la doc del módulo). Es el único consumidor del
+/// buffer mientras vive: el monitor solo lee el nivel que este publica.
 fn run_session_feeder(
     remote_id: String,
     tx: std::sync::mpsc::Sender<TimedBuffer>,
@@ -858,7 +1094,7 @@ fn run_session_feeder(
     let mut last_name = String::new();
     let mut connected_seen = false;
     let mut warned_disconnect = false;
-    let mut anchor: Option<(Duration, u64)> = None; // (sessión, pts)
+    let mut anchor: Option<(i128, u64)> = None; // (sessión µs con signo, pts)
 
     while !stop.load(Ordering::Relaxed) {
         let Some(inner) = lookup(&remote_id) else {
@@ -891,6 +1127,15 @@ fn run_session_feeder(
             anchor = None;
             decoder.reset();
             inner.reset_buffer();
+        }
+
+        // Corrección de deriva del buffer: se suma al ancla de posición de
+        // la sesión (la de reproducción ya la absorbió el buffer).
+        let shift = inner.take_position_shift();
+        if shift != 0 {
+            if let Some((anchor_session, _)) = &mut anchor {
+                *anchor_session += i128::from(shift);
+            }
         }
 
         // Drena lo que vence ahora (con tope por vuelta: si hubo una pausa,
@@ -968,16 +1213,15 @@ fn run_session_feeder(
     /// `pts`: llegada/playout menos la demora del buffer menos un cuadro.
     /// El error restante es la demora de red de un camino (ver doc del módulo).
     fn anchor_at(
-        anchor: &mut Option<(Duration, u64)>,
+        anchor: &mut Option<(i128, u64)>,
         origin: Instant,
         inner: &RemoteInner,
         pts_us: u64,
     ) -> Duration {
         if anchor.is_none() {
-            let session = origin.elapsed();
-            let at = session
-                .saturating_sub(inner.target_delay())
-                .saturating_sub(FRAME_DUR);
+            let at = origin.elapsed().as_micros() as i128
+                - inner.target_delay().as_micros() as i128
+                - FRAME_DUR.as_micros() as i128;
             *anchor = Some((at, pts_us));
         }
         let (anchor_session, anchor_pts) = anchor.expect("ancla recién puesta");
@@ -987,6 +1231,10 @@ fn run_session_feeder(
 
 /// Consumidor liviano para [`crate::monitor_inputs`]: decodifica en orden y
 /// solo publica el nivel; no graba ni manda al tap. Sigue el registro por id.
+/// La sesión de reunión manda: mientras hay una activa sobre este id, este
+/// hilo no saca paquetes del buffer —solo publica el nivel que la sesión ya
+/// decodificó— y al terminar la sesión retoma con buffer y decodificador
+/// limpios, sin audio viejo.
 pub(crate) fn spawn_monitor_feeder(
     remote_id: String,
     meter: LevelMeter,
@@ -997,14 +1245,28 @@ pub(crate) fn spawn_monitor_feeder(
         .spawn(move || {
             let mut decoder = OpusDecoderWrap::new();
             let mut current_generation: Option<u64> = None;
+            let mut blocked_by_session = false;
             while !stop.load(Ordering::Relaxed) {
                 let Some(inner) = lookup(&remote_id) else {
                     meter.observe(0.0);
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 };
-                if current_generation != Some(inner.generation) {
+                if has_active_session(&remote_id) {
+                    // La sesión tiene el buffer: acá solo se lee su nivel.
+                    blocked_by_session = true;
                     current_generation = Some(inner.generation);
+                    let level =
+                        f32::from_bits(inner.level_bits.load(Ordering::Relaxed));
+                    meter.observe(level);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                if current_generation != Some(inner.generation) || blocked_by_session {
+                    // Adjunte inicial, registro nuevo o fin de la sesión: se
+                    // parte limpio, sin el audio que quedó en el buffer.
+                    current_generation = Some(inner.generation);
+                    blocked_by_session = false;
                     decoder.reset();
                     inner.reset_buffer();
                 }
@@ -1139,7 +1401,7 @@ mod tests {
         let mut packets = 0;
         let mut plcs = 0;
         let mut last = None;
-        let mut play = |b: &mut JitterBuffer, k: u32, packets: &mut i32, plcs: &mut i32, last: &mut Option<u32>| {
+        let play = |b: &mut JitterBuffer, k: u32, packets: &mut i32, plcs: &mut i32, last: &mut Option<u32>| {
             match b.pop_due(ms(60 + u64::from(k) * 20)) {
                 Some(Playout::Packet { seq, .. }) => {
                     *packets += 1;
@@ -1234,13 +1496,19 @@ mod tests {
         );
         assert_eq!(b.buffered_len(), 0);
 
-        // Sin consumir: el buffer nunca pasa del tope, pase lo que pase.
+        // Sin consumir: el buffer nunca pasa del tope y bota el más viejo,
+        // no el nuevo — quedan los últimos 50 paquetes, el próximo esperado
+        // es el 950 (nunca 1 s de audio viejo esperando).
         for i in 0..1000u32 {
-            b.push(i, u64::from(i) * 20_000, &pk(), ms(0));
+            assert_eq!(
+                b.push(i, u64::from(i) * 20_000, &pk(), ms(0)),
+                PushOutcome::Accepted,
+                "el paquete nuevo siempre entra"
+            );
         }
         assert_eq!(b.buffered_len(), MAX_BUFFERED_PACKETS);
         assert!(b.buffered_bytes() <= MAX_BUFFERED_BYTES);
-        assert_eq!(b.push(5000, 100_000_000, &pk(), ms(0)), PushOutcome::DroppedFull);
+        assert_eq!(b.next_expected(), Some(950));
     }
 
     #[test]
@@ -1270,6 +1538,162 @@ mod tests {
             "la demora bajó al estabilizarse la red"
         );
         assert!(b.target_delay() <= ms(200));
+    }
+
+
+    // -- Deriva entre relojes (una hora simulada, reloj inyectado) -----------
+
+    struct SimStats {
+        max_error_us: i128,
+        max_buffered: usize,
+        max_buffered_tail: usize,
+        plc_tail: usize,
+        packets: usize,
+    }
+
+    /// Simula `total_ms` de sesión paquete a paquete. El celular captura un
+    /// cuadro cada 20 ms de *su* reloj: el `pts` avanza nominal y la captura
+    /// real (reloj del PC) se espacía ∓`ppm` (un celular rápido entrega cada
+    /// ~19,998 ms PC). La red demora `net(captura_ms)` y todo llega al buffer
+    /// con ese reloj inyectado. La posición de cada cuadro se calcula como
+    /// hace el feeder de sesión (ancla la primera vez, correcciones de
+    /// posición después) y se compara contra la captura real en el PC.
+    fn simula<F: Fn(u64) -> u64>(
+        ppm: i32,
+        total_ms: u64,
+        tail_from_ms: u64,
+        net: F,
+    ) -> SimStats {
+        const BASE_PTS: i128 = 100_000_000_000; // uptime del celular, µs
+        // µs PC de la captura del cuadro k, con la deriva: su reloj corre a
+        // (1 + ppm/1e6) del PC, así que sus 20 ms ocupan 20/(1+ppm) ms PC.
+        let captura_us = |k: i64| -> i128 {
+            let nominal = (k as i128) * 20_000;
+            nominal - nominal * i128::from(ppm) / 1_000_000
+        };
+        let mut b = JitterBuffer::new();
+        let mut anchor: Option<(i128, u64)> = None; // (sesión µs, pts)
+        let mut stats = SimStats {
+            max_error_us: 0,
+            max_buffered: 0,
+            max_buffered_tail: 0,
+            plc_tail: 0,
+            packets: 0,
+        };
+        let drain = |b: &mut JitterBuffer,
+                     anchor: &mut Option<(i128, u64)>,
+                     now_us: i128,
+                     captura_us: &dyn Fn(i64) -> i128,
+                     stats: &mut SimStats,
+                     contar_cola: bool| {
+            let shift = b.take_position_shift();
+            if shift != 0 {
+                if let Some((anchor_session, _)) = anchor {
+                    *anchor_session += i128::from(shift);
+                }
+            }
+            loop {
+                let Some(play) = b.pop_due(Duration::from_micros(now_us.max(0) as u64)) else {
+                    break;
+                };
+                let (seq_ext, pts_us) = match &play {
+                    Playout::Packet { seq_ext, pts_us, .. } => (*seq_ext, *pts_us),
+                    Playout::Plc { seq_ext, pts_us, .. } => {
+                        if contar_cola {
+                            stats.plc_tail += 1;
+                        }
+                        (*seq_ext, *pts_us)
+                    }
+                    Playout::Silence { .. } => continue,
+                };
+                if anchor.is_none() {
+                    let at =
+                        now_us - b.target_delay().as_micros() as i128 - 20_000;
+                    *anchor = Some((at, pts_us));
+                }
+                let (anchor_session, anchor_pts) = anchor.unwrap();
+                let mapped = if pts_us >= anchor_pts {
+                    anchor_session + (pts_us - anchor_pts) as i128
+                } else {
+                    anchor_session - (anchor_pts - pts_us) as i128
+                };
+                let true_us = captura_us(seq_ext);
+                stats.max_error_us = stats.max_error_us.max((mapped - true_us).abs());
+                stats.packets += 1;
+            }
+        };
+        let frames = (total_ms / FRAME_MS) as i64;
+        for seq in 0..frames {
+            let captura = captura_us(seq);
+            let pts = (BASE_PTS + (seq as i128) * 20_000) as u64;
+            let arrival_us = captura + i128::from(net((captura / 1_000) as u64)) * 1_000;
+            b.push(
+                seq as u32,
+                pts,
+                &pk(),
+                Duration::from_micros(arrival_us.max(0) as u64),
+            );
+            stats.max_buffered = stats.max_buffered.max(b.buffered_len());
+            let en_cola = (captura / 1_000) as u64 >= tail_from_ms;
+            if en_cola {
+                stats.max_buffered_tail = stats.max_buffered_tail.max(b.buffered_len());
+            }
+            drain(&mut b, &mut anchor, arrival_us, &captura_us, &mut stats, en_cola);
+        }
+        // Drena el resto con el reloj avanzando.
+        let mut now_us = captura_us(frames - 1)
+            + i128::from(net((captura_us(frames - 1) / 1_000) as u64)) * 1_000;
+        for _ in 0..60 {
+            now_us += 20_000;
+            drain(&mut b, &mut anchor, now_us, &captura_us, &mut stats, false);
+        }
+        stats
+    }
+
+    #[test]
+    fn deriva_100ppm_una_hora_error_bajo_50ms() {
+        for ppm in [100i32, -100] {
+            let stats = simula(ppm, 3_600_000, 3_600_000 - 60_000, |_| 10);
+            let err_ms = stats.max_error_us / 1_000;
+            eprintln!(
+                "deriva {ppm} ppm en 1 h: error máx. de posición {err_ms} ms, \
+                 buffer máx. {} paquetes (objetivo ~3)",
+                stats.max_buffered
+            );
+            assert!(
+                stats.max_error_us < 50_000,
+                "error de posición máx. {err_ms} ms con {ppm} ppm (debe ser < 50 ms)"
+            );
+            assert!(
+                stats.max_buffered <= 8,
+                "buffer acotado cerca del objetivo con {ppm} ppm: {} paquetes",
+                stats.max_buffered
+            );
+            assert!(stats.packets > 170_000, "se reprodujo la hora casi completa");
+        }
+    }
+
+    #[test]
+    fn escalon_de_demora_de_red_150ms_se_absorbe() {
+        // Demora de red permanente: 10 ms hasta el segundo 100, 160 ms desde ahí.
+        let stats = simula(0, 300_000, 160_000, |captura| {
+            if captura >= 100_000 { 160 } else { 10 }
+        });
+        let err_ms = stats.max_error_us / 1_000;
+        eprintln!(
+            "escalón +150 ms: error máx. {err_ms} ms, buffer en el último tramo {}, PLC ahí {}",
+            stats.max_buffered_tail, stats.plc_tail
+        );
+        assert!(
+            stats.max_error_us < 50_000,
+            "el escalón de red no debe correr la posición: {err_ms} ms"
+        );
+        assert_eq!(stats.plc_tail, 0, "tras absorber el escalón no quedan huecos");
+        assert!(
+            stats.max_buffered_tail <= 8,
+            "buffer cerca del objetivo tras el escalón: {} paquetes",
+            stats.max_buffered_tail
+        );
     }
 
     #[test]
@@ -1528,6 +1952,128 @@ mod tests {
         let samples: Vec<f32> = reader.into_samples::<f32>().map(Result::unwrap).collect();
         assert!(samples.iter().any(|s| s.abs() > 0.05), "hay tono en el WAV");
         let _ = std::fs::remove_dir_all(mic_path.parent().unwrap());
+    }
+
+
+    #[test]
+    fn sesion_tiene_prioridad_sobre_el_monitor_y_no_hay_doble_sesion() {
+        let id = unique_id("prioridad");
+        let mic = register(&id, "Celular prioritario");
+        let mic_path = temp_wav("prioridad");
+        let (tap_tx, tap_rx) = mpsc::sync_channel::<AudioTapChunk>(64);
+        let (events_tx, _events_rx) = mpsc::channel::<CaptureEvent>();
+        let handle = CaptureSession::start(
+            remote_config(mic_path.clone(), &id, Some(tap_tx)),
+            events_tx,
+        )
+        .expect("primera sesión");
+        thread::sleep(Duration::from_millis(40));
+
+        // Segunda sesión sobre el mismo id: error claro, no roba paquetes.
+        let (events2_tx, _events2_rx) = mpsc::channel::<CaptureEvent>();
+        let second = CaptureSession::start(
+            remote_config(temp_wav("prioridad2"), &id, None),
+            events2_tx,
+        );
+        match second {
+            Err(AudioError::Config(msg)) => {
+                assert!(msg.contains("ya está en uso"), "mensaje claro: {msg}");
+            }
+            Err(other) => panic!("error inesperado: {other:?}"),
+            Ok(handle2) => {
+                handle2.stop();
+                panic!("la segunda sesión no debió abrir");
+            }
+        }
+
+        // Monitor abierto durante la grabación: no toca el buffer, solo lee
+        // el nivel que la sesión ya publicó.
+        let meter = LevelMeter::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = spawn_monitor_feeder(id.clone(), meter.clone(), Arc::clone(&stop));
+        let packets = encode_tone_packets(25, 440.0);
+        for (i, packet) in packets.iter().enumerate() {
+            mic.push(i as u32, (i as u64) * 20_000, packet);
+        }
+        let chunks = wait_tap_count(&tap_rx, 25);
+        assert_eq!(chunks.len(), 25, "la sesión recibió todos los paquetes");
+        // El nivel del monitor refleja el de la sesión.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while level(&id) <= 0.05 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(level(&id) > 0.05, "nivel publicado por la sesión");
+
+        let summary = handle.stop();
+        assert!(summary.mic_written);
+
+        // Al terminar la sesión, el monitor retoma solo (limpio): se le
+        // mandan paquetes de silencio y su medidor pasa a cero consumiéndolos.
+        thread::sleep(Duration::from_millis(300));
+        let before = meter.buffers();
+        let silence = encode_silence_packets(10);
+        for (i, packet) in silence.iter().enumerate() {
+            mic.push(200 + i as u32, 4_000_000 + (i as u64) * 20_000, packet);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (meter.buffers() <= before + 3 || meter.current() > 0.001)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(meter.buffers() > before + 3, "el monitor retomó tras la sesión");
+        assert!(
+            meter.current() < 0.001,
+            "consumiendo los paquetes nuevos de silencio: {}",
+            meter.current()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = monitor.join();
+        drop(mic);
+        let _ = std::fs::remove_dir_all(mic_path.parent().unwrap());
+    }
+
+    fn encode_silence_packets(n: usize) -> Vec<Vec<u8>> {
+        let mut encoder =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)
+                .expect("encoder opus");
+        (0..n)
+            .map(|_| encoder.encode_vec(&vec![0i16; FRAME_SAMPLES], 4096).expect("encode"))
+            .collect()
+    }
+
+    #[test]
+    fn monitor_parte_limpio_sin_audio_viejo() {
+        let id = unique_id("monitor-limpio");
+        let mic = register(&id, "Celular del monitor");
+        // Sin consumidor, el buffer se llena de audio viejo (y bota el más
+        // viejo al pasar el tope): al abrir el monitor no debe oírse nada
+        // de eso, parte limpio.
+        let packets = encode_tone_packets(60, 440.0);
+        for (i, packet) in packets.iter().enumerate() {
+            mic.push(i as u32, (i as u64) * 20_000, packet);
+        }
+        let meter = LevelMeter::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let monitor = spawn_monitor_feeder(id.clone(), meter.clone(), Arc::clone(&stop));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(meter.buffers(), 0, "nada del audio viejo llegó al medidor");
+        assert_eq!(meter.current(), 0.0);
+
+        // Recién paquetes empujados después de abrir aparecen.
+        for (i, packet) in packets.iter().take(5).enumerate() {
+            mic.push(100 + i as u32, 2_000_000 + (i as u64) * 20_000, packet);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while meter.current() <= 0.05 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(meter.current() > 0.05, "el monitor oye lo nuevo");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = monitor.join();
+        drop(mic);
     }
 
     #[test]

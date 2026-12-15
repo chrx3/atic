@@ -107,6 +107,8 @@ impl AudioError {
             Self::Config(msg) => {
                 if en && msg == "debes habilitar al menos una pista (mic o sistema)" {
                     "Enable at least one track (mic or system)".into()
+                } else if en && msg == "el micrófono remoto ya está en uso en otra sesión" {
+                    "This remote microphone is already in use in another session".into()
                 } else if en && msg == "no se pudo abrir ninguna pista de audio" {
                     "Could not open any audio track".into()
                 } else if en {
