@@ -1599,3 +1599,289 @@ async fn soltar_la_camara_la_apaga_y_una_nueva_reemplaza_a_la_anterior() {
     phone.shutdown().await;
     desktop.shutdown().await;
 }
+
+/// Un par listo para el cursor cruzado: el PC prendió `cursor_in` y el celular
+/// prendió su interruptor y ya se anunció.
+async fn cursor_ready() -> (Desktop, UnboundedReceiver<DesktopEvent>, Phone, UnboundedReceiver<PhoneEvent>, String) {
+    use atic_sync::feature;
+    let (desktop, desk_events, phone, mut events, device) = paired_pair().await;
+    desktop.enable(vec![feature::ACCESS.into(), feature::CURSOR_IN.into()], None);
+    next(&mut events, "cursor prendido en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::CURSOR_IN))
+    })
+    .await;
+    phone.set_cursor_in_enabled(true);
+    wait_phone_feature(&desktop, &device, feature::CURSOR_IN, true).await;
+    (desktop, desk_events, phone, events, device)
+}
+
+/// Que en un rato no llegue ninguna entrada de cursor ni de pantalla al celular.
+async fn sin_entrada_de_cursor(events: &mut UnboundedReceiver<PhoneEvent>) {
+    let nada = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            match events.recv().await {
+                Some(e @ (PhoneEvent::CursorInput(_) | PhoneEvent::ScreenInput(_))) => panic!("llegó entrada que no debía: {e:?}"),
+                Some(_) => continue,
+                None => return,
+            }
+        }
+    })
+    .await;
+    assert!(nada.is_err(), "llegó entrada que no debía");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_cursor_cruza_maneja_y_sale_sin_compartir_pantalla() {
+    use atic_sync::InputEvent;
+    let (desktop, _desk_events, phone, mut events, device) = cursor_ready().await;
+    assert!(phone.cursor_in_enabled());
+
+    // Sin haber entrado, la entrada del PC no llega (no se comparte pantalla).
+    assert!(desktop.cursor_input(&device, InputEvent::Move { dx: 3.0, dy: 0.0 }));
+    sin_entrada_de_cursor(&mut events).await;
+
+    // Coordenadas sin número o fuera del cuadro ni salen del PC.
+    assert!(!desktop.cursor_enter(&device, f32::NAN, 0.5));
+    assert!(!desktop.cursor_enter(&device, 0.5, 1.5));
+
+    assert!(desktop.cursor_enter(&device, 0.25, 0.75));
+    let got = next(&mut events, "cursor adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    assert_eq!(got, PhoneEvent::CursorEnter { x: 0.25, y: 0.75 });
+
+    // Adentro, la entrada válida llega como cursor sin compartir pantalla.
+    assert!(desktop.cursor_input(&device, InputEvent::Move { dx: 3.0, dy: -1.0 }));
+    assert!(desktop.cursor_input(&device, InputEvent::Text { text: "hola".into() }));
+    let got = next(&mut events, "entrada del cursor", |e| matches!(e, PhoneEvent::CursorInput(_))).await;
+    assert_eq!(got, PhoneEvent::CursorInput(InputEvent::Move { dx: 3.0, dy: -1.0 }));
+    let got = next(&mut events, "texto del cursor", |e| matches!(e, PhoneEvent::CursorInput(_))).await;
+    assert_eq!(got, PhoneEvent::CursorInput(InputEvent::Text { text: "hola".into() }));
+    // Una entrada inválida no sale del PC.
+    assert!(!desktop.cursor_input(&device, InputEvent::Text { text: String::new() }));
+
+    assert!(desktop.cursor_leave(&device));
+    next(&mut events, "cursor afuera", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    assert!(desktop.cursor_input(&device, InputEvent::Move { dx: 1.0, dy: 0.0 }));
+    sin_entrada_de_cursor(&mut events).await;
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apagado_por_defecto_el_cursor_no_entra() {
+    use atic_sync::{feature, CursorLeft, InputEvent};
+    let (desktop, mut desk_events, phone, mut events, device) = paired_pair().await;
+    desktop.enable(vec![feature::ACCESS.into(), feature::CURSOR_IN.into()], None);
+    next(&mut events, "cursor prendido en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::CURSOR_IN))
+    })
+    .await;
+    // El celular todavía no prendió su interruptor: no se anuncia y nada sale.
+    assert!(!phone.cursor_in_enabled());
+    assert!(!desktop.phone_features(&device).iter().any(|f| f == feature::CURSOR_IN));
+    assert!(!desktop.cursor_enter(&device, 0.5, 0.5));
+    assert!(!desktop.cursor_leave(&device));
+    assert!(!desktop.cursor_input(&device, InputEvent::Move { dx: 1.0, dy: 0.0 }));
+    assert!(phone.send_display(1080, 2400), "el tamaño vale y queda recordado");
+    assert!(!phone.cursor_left(&desktop.id(), CursorLeft::Local));
+    // Y al PC no le llega ningún tamaño: su opción propia está apagada acá.
+    let nada = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            match desk_events.recv().await {
+                Some(e @ DesktopEvent::PhoneDisplay { .. }) => panic!("llegó un tamaño que no debía: {e:?}"),
+                Some(_) => continue,
+                None => return,
+            }
+        }
+    })
+    .await;
+    assert!(nada.is_err());
+    sin_entrada_de_cursor(&mut events).await;
+    // La sesión sigue viva para lo de siempre.
+    assert!(phone.command(&desktop.id(), atic_sync::PcCommand::MediaToggle));
+    next(&mut desk_events, "comando", |e| matches!(e, DesktopEvent::Command { .. })).await;
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apagar_la_opcion_saca_el_cursor_y_avisar_tambien() {
+    use atic_sync::{feature, CursorLeft};
+    let (desktop, mut desk_events, phone, mut events, device) = cursor_ready().await;
+
+    // El usuario toca el celular: `cursor_left` saca el cursor y avisa al PC.
+    assert!(desktop.cursor_enter(&device, 0.5, 0.5));
+    next(&mut events, "cursor adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    assert!(phone.cursor_left(&desktop.id(), CursorLeft::Local));
+    next(&mut events, "cursor afuera local", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    let got = next(&mut desk_events, "aviso al PC", |e| matches!(e, DesktopEvent::CursorLeft { .. })).await;
+    assert_eq!(got, DesktopEvent::CursorLeft { device_id: device.clone(), reason: CursorLeft::Local });
+
+    // Adentro de nuevo, apagar la opción saca el cursor y avisa `Denied`.
+    assert!(desktop.cursor_enter(&device, 0.5, 0.5));
+    next(&mut events, "cursor adentro de nuevo", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    phone.set_cursor_in_enabled(false);
+    next(&mut events, "cursor afuera al apagar", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    let got = next(&mut desk_events, "denied al PC", |e| matches!(e, DesktopEvent::CursorLeft { .. })).await;
+    assert_eq!(got, DesktopEvent::CursorLeft { device_id: device.clone(), reason: CursorLeft::Denied });
+    wait_phone_feature(&desktop, &device, feature::CURSOR_IN, false).await;
+    assert!(!phone.cursor_in_enabled());
+    assert!(!desktop.cursor_enter(&device, 0.5, 0.5));
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn un_segundo_pc_no_entra_mientras_uno_esta_adentro() {
+    use atic_sync::{feature, CursorLeft, InputEvent};
+    let phone = phone(generate_secret_key()).await;
+    let (a, mut a_events) = desktop(vec![], generate_secret_key()).await;
+    let (b, mut b_events) = desktop(vec![], generate_secret_key()).await;
+    let mut channels = Vec::new();
+    let mut devices = Vec::new();
+    for (pc, pc_events) in [(&a, &mut a_events), (&b, &mut b_events)] {
+        pc.enable(vec![feature::ACCESS.into(), feature::CURSOR_IN.into()], None);
+        let (tx, mut events) = unbounded_channel();
+        phone.connect(Target::from_ticket(&pc.pairing_ticket().await).unwrap(), tx);
+        devices.push(approve(pc, pc_events).await);
+        next(&mut events, "conectado", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { .. }))).await;
+        channels.push(events);
+    }
+    phone.set_cursor_in_enabled(true);
+    wait_phone_feature(&a, &devices[0], feature::CURSOR_IN, true).await;
+    wait_phone_feature(&b, &devices[1], feature::CURSOR_IN, true).await;
+    let (mut from_a, mut from_b) = (channels.remove(0), channels.remove(0));
+
+    // A entra; B intenta entrar y se le contesta `Other` sin dejarlo pasar.
+    assert!(a.cursor_enter(&devices[0], 0.25, 0.25));
+    next(&mut from_a, "cursor de A adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    assert!(b.cursor_enter(&devices[1], 0.5, 0.5));
+    let got = next(&mut b_events, "rechazo a B", |e| matches!(e, DesktopEvent::CursorLeft { .. })).await;
+    assert_eq!(got, DesktopEvent::CursorLeft { device_id: devices[1].clone(), reason: CursorLeft::Other });
+    assert!(b.cursor_input(&devices[1], InputEvent::Move { dx: 4.0, dy: 0.0 }));
+    sin_entrada_de_cursor(&mut from_b).await;
+
+    // La de A sí maneja; al salir A, B ya puede entrar.
+    assert!(a.cursor_input(&devices[0], InputEvent::Move { dx: 2.0, dy: 0.0 }));
+    next(&mut from_a, "entrada de A", |e| matches!(e, PhoneEvent::CursorInput(_))).await;
+    assert!(a.cursor_leave(&devices[0]));
+    next(&mut from_a, "cursor de A afuera", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    assert!(b.cursor_enter(&devices[1], 0.5, 0.5));
+    let got = next(&mut from_b, "cursor de B adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    assert_eq!(got, PhoneEvent::CursorEnter { x: 0.5, y: 0.5 });
+
+    phone.shutdown().await;
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_tamano_llega_al_conectar_y_al_girar() {
+    use atic_sync::feature;
+    let (desktop, mut desk_events) = desktop(vec![], generate_secret_key()).await;
+    desktop.enable(vec![feature::ACCESS.into(), feature::CURSOR_IN.into()], None);
+    let phone = phone(generate_secret_key()).await;
+    phone.set_cursor_in_enabled(true);
+    // Antes de conectar: vale y queda recordado para el saludo.
+    assert!(phone.send_display(1080, 2400));
+    let (tx, mut events) = unbounded_channel();
+    phone.connect(Target::from_ticket(&desktop.pairing_ticket().await).unwrap(), tx);
+    approve(&desktop, &mut desk_events).await;
+    next(&mut events, "conectado", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { .. }))).await;
+    next(&mut desk_events, "conectado en el PC", |e| matches!(e, DesktopEvent::Connected { .. })).await;
+
+    let got = next(&mut desk_events, "tamaño al conectar", |e| matches!(e, DesktopEvent::PhoneDisplay { .. })).await;
+    assert!(matches!(&got, DesktopEvent::PhoneDisplay { width: 1080, height: 2400, .. }), "{got:?}");
+
+    // Al girar, el nuevo tamaño reemplaza al anterior.
+    assert!(phone.send_display(2400, 1080));
+    let got = next(&mut desk_events, "tamaño girado", |e| matches!(e, DesktopEvent::PhoneDisplay { .. })).await;
+    assert!(matches!(&got, DesktopEvent::PhoneDisplay { width: 2400, height: 1080, .. }), "{got:?}");
+
+    // Fuera de rango no sale ni reemplaza.
+    assert!(!phone.send_display(63, 1080));
+    assert!(!phone.send_display(1080, 16385));
+    let nada = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            match desk_events.recv().await {
+                Some(e @ DesktopEvent::PhoneDisplay { .. }) => panic!("llegó un tamaño que no debía: {e:?}"),
+                Some(_) => continue,
+                None => return,
+            }
+        }
+    })
+    .await;
+    assert!(nada.is_err());
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn un_pc_viejo_no_recibe_el_cursor_ni_el_display_y_la_sesion_sigue() {
+    use atic_sync::{CursorLeft, InputEvent};
+    // Un PC sin prender nada es como el de antes: no conoce los mensajes nuevos.
+    let (desktop, _desk_events, phone, mut events, device) = paired_pair().await;
+    let id = desktop.id();
+    phone.set_cursor_in_enabled(true);
+    assert!(phone.send_display(1080, 2400));
+    assert!(!phone.cursor_left(&id, CursorLeft::Local));
+    assert!(!desktop.cursor_enter(&device, 0.5, 0.5));
+    assert!(!desktop.cursor_leave(&device));
+    assert!(!desktop.cursor_input(&device, InputEvent::Move { dx: 1.0, dy: 0.0 }));
+    // Lo de siempre sigue andando.
+    assert!(phone.command(&id, atic_sync::PcCommand::MediaToggle));
+    sin_entrada_de_cursor(&mut events).await;
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_un_celular_viejo_el_pc_no_le_manda_el_cursor() {
+    use atic_sync::proto::{read_frame, write_frame, ToDesktop, ToPhone, ALPN};
+    use atic_sync::feature;
+    // Un celular de antes, a mano: saluda sin `cursor_in` y no conoce el mensaje.
+    let key = iroh::SecretKey::generate();
+    let (desktop, mut desk_events) = desktop(vec![key.public().to_string()], generate_secret_key()).await;
+    desktop.enable(vec![feature::ACCESS.into(), feature::CURSOR_IN.into()], None);
+    let ticket = atic_sync::ticket::PairingTicket::decode(&desktop.pairing_ticket().await).unwrap();
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(key).bind().await.unwrap();
+    let conn = endpoint.connect(ticket.addr, ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &ToDesktop::Hello { device_name: "Celular viejo".into(), features: vec![feature::FILES.into()], install_id: None }).await.unwrap();
+    let welcome: ToPhone = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(welcome, ToPhone::Welcome { .. }));
+    let DesktopEvent::Connected { device_id, .. } = next(&mut desk_events, "conectado en el PC", |e| matches!(e, DesktopEvent::Connected { .. })).await else {
+        unreachable!()
+    };
+    for _ in 0..3 {
+        let _: ToPhone = read_frame(&mut recv).await.unwrap().unwrap();
+    }
+    assert!(!desktop.cursor_enter(&device_id, 0.5, 0.5));
+    assert!(!desktop.cursor_leave(&device_id));
+    assert!(!desktop.cursor_input(&device_id, atic_sync::InputEvent::Move { dx: 1.0, dy: 0.0 }));
+    let nada = tokio::time::timeout(Duration::from_millis(500), read_frame::<_, ToPhone>(&mut recv)).await;
+    assert!(nada.is_err(), "llegó algo que no debía: {nada:?}");
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cortar_la_sesion_estando_adentro_emite_cursor_leave() {
+    // Cortando desde el celular (`disconnect` aborta la tarea de la sesión).
+    let (desktop, _desk_events, phone, mut events, device) = cursor_ready().await;
+    assert!(desktop.cursor_enter(&device, 0.5, 0.5));
+    next(&mut events, "cursor adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    phone.disconnect(&desktop.id());
+    next(&mut events, "cursor afuera al desconectar", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    phone.shutdown().await;
+    desktop.shutdown().await;
+
+    // Cortando desde el PC (la sesión termina y el celular se entera solo).
+    let (desktop, _desk_events, phone, mut events, device) = cursor_ready().await;
+    assert!(desktop.cursor_enter(&device, 0.5, 0.5));
+    next(&mut events, "cursor adentro", |e| matches!(e, PhoneEvent::CursorEnter { .. })).await;
+    desktop.shutdown().await;
+    next(&mut events, "cursor afuera al cortar el PC", |e| matches!(e, PhoneEvent::CursorLeave)).await;
+    phone.shutdown().await;
+}

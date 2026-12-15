@@ -29,7 +29,7 @@ use crate::{
         read_frame, write_frame, AgentCard, ClipItem, Decision, PcCommand, PcState, ToDesktop, ToPhone, ALPN,
         MAX_CLIP_BYTES,
     },
-    proto::{feature, CallAction, CallState, FileHeader, FileKind, InputEvent, PhoneNotice, MAX_FILE_BYTES},
+    proto::{feature, CallAction, CallState, CursorAction, CursorLeft, FileHeader, FileKind, InputEvent, PhoneNotice, MAX_FILE_BYTES},
     ticket::PairingTicket,
 };
 
@@ -95,6 +95,17 @@ pub enum LinkStatus {
 pub enum PhoneEvent {
     /// Entrada del PC sobre la pantalla compartida.
     ScreenInput(InputEvent),
+    /// El cursor de ese PC entró en este celular (0..1 sobre la pantalla ya
+    /// girada, [`feature::CURSOR_IN`]): dibujar el puntero y manejar el real.
+    CursorEnter { x: f32, y: f32 },
+    /// El cursor de ese PC salió (o la sesión se cortó estando adentro):
+    /// soltar lo que esté apretado. También llega al apagar la opción o al
+    /// avisar [`crate::CursorLeft`] con [`Phone::cursor_left`].
+    CursorLeave,
+    /// Entrada del PC con su cursor adentro (sin compartir pantalla). Distinto
+    /// de [`PhoneEvent::ScreenInput`] para que la app sepa cuál puntero mueve.
+    /// Si además se comparte con control, adentro gana: sale esto y no lo otro.
+    CursorInput(InputEvent),
     /// El puntero del PC sobre el cuadro que este celular mira (0..1), para
     /// dibujarlo encima del video ([`feature::SCREEN_CURSOR`]).
     ScreenCursor { x: f32, y: f32, visible: bool },
@@ -235,16 +246,18 @@ impl ScreenControl {
     }
 }
 
-/// Qué tanto cámara y micrófono este celular ofrece a los PCs. Apagados por
-/// defecto: el PC solo puede pedir lo que va prendido acá, y cada sesión la
-/// acepta el usuario en la app.
+/// Lo que este celular ofrece a los PCs apagado por defecto: la cámara, el
+/// micrófono y dejar entrar el cursor del PC ([`feature::CURSOR_IN`]). El PC
+/// solo puede pedir (o mandar) lo que va prendido acá, y cada sesión la acepta
+/// el usuario en la app.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CameraMic {
+struct PhoneSwitches {
     camera: bool,
     mic: bool,
+    cursor_in: bool,
 }
 
-impl CameraMic {
+impl PhoneSwitches {
     /// Solo pasa un pedido de lo prendido (o de parar).
     fn allows(&self, open: bool, camera: bool, mic: bool) -> bool {
         !open || ((camera || mic) && (!camera || self.camera) && (!mic || self.mic))
@@ -273,8 +286,15 @@ pub struct Phone {
     device_name: String,
     install_id: Option<String>,
     screen_control: Arc<Mutex<ScreenControl>>,
-    /// Cámara y micrófono ofrecidos ([`Phone::set_camera_enabled`]).
-    camera_mic: Arc<Mutex<CameraMic>>,
+    /// Cámara, micrófono y cursor ofrecidos ([`Phone::set_camera_enabled`],
+    /// [`Phone::set_cursor_in_enabled`]).
+    switches: Arc<Mutex<PhoneSwitches>>,
+    /// El PC ([`PairedDesktop::id`]) cuyo cursor está adentro ahora, si hay
+    /// uno: un solo PC a la vez en todo el celular.
+    cursor_inside: Arc<Mutex<Option<String>>>,
+    /// Tamaño de la pantalla girada ([`Phone::send_display`]), recordado para
+    /// mandarlo solo al conectar un PC nuevo que anuncie [`feature::CURSOR_IN`].
+    display: Arc<Mutex<Option<(u32, u32)>>>,
     inbox: Option<PathBuf>,
     /// Tope de un archivo que manda un PC ([`Phone::set_file_limit`]).
     file_limit: Arc<AtomicU64>,
@@ -295,7 +315,9 @@ impl Phone {
             device_name: config.device_name,
             install_id: config.install_id,
             screen_control: Default::default(),
-            camera_mic: Default::default(),
+            switches: Default::default(),
+            cursor_inside: Default::default(),
+            display: Default::default(),
             inbox: config.inbox,
             file_limit: Arc::new(AtomicU64::new(MAX_FILE_BYTES)),
             sessions: Mutex::new(HashMap::new()),
@@ -327,7 +349,7 @@ impl Phone {
             let compatible = session.live.lock_or_recover().as_ref().is_some_and(|(_, fs)| fs.iter().any(|f| f == feature::SCREEN_CONTROL));
             if compatible {
                 if let Some(tx) = session.outbox.lock_or_recover().as_ref() {
-                    let _ = tx.send(ToDesktop::Features { features: phone_features(control.allows(id), *self.camera_mic.lock_or_recover()) });
+                    let _ = tx.send(ToDesktop::Features { features: phone_features(control.allows(id), *self.switches.lock_or_recover()) });
                 }
             }
         }
@@ -340,41 +362,108 @@ impl Phone {
     /// sesión la acepta el usuario ([`PhoneEvent::ShareCamera`]).
     pub fn set_camera_enabled(&self, enabled: bool) {
         let cm = {
-            let mut guard = self.camera_mic.lock_or_recover();
+            let mut guard = self.switches.lock_or_recover();
             guard.camera = enabled;
             *guard
         };
-        self.apply_camera_mic(cm);
+        self.apply_switches(cm);
     }
 
     /// Prende o apaga ofrecer el micrófono a los PCs ([`feature::MIC`]). Como
     /// [`Phone::set_camera_enabled`]: apagado por defecto y reanuncia en vivo.
     pub fn set_mic_enabled(&self, enabled: bool) {
         let cm = {
-            let mut guard = self.camera_mic.lock_or_recover();
+            let mut guard = self.switches.lock_or_recover();
             guard.mic = enabled;
             *guard
         };
-        self.apply_camera_mic(cm);
+        self.apply_switches(cm);
     }
 
     /// Si la cámara va ofrecida a los PCs ahora.
     pub fn camera_enabled(&self) -> bool {
-        self.camera_mic.lock_or_recover().camera
+        self.switches.lock_or_recover().camera
     }
 
     /// Si el micrófono va ofrecido a los PCs ahora.
     pub fn mic_enabled(&self) -> bool {
-        self.camera_mic.lock_or_recover().mic
+        self.switches.lock_or_recover().mic
     }
 
-    /// Reanuncia cámara/micrófono a los PCs conectados que entienden el aviso
-    /// (anuncian [`feature::CAMERA`] o [`feature::MIC`]); un PC viejo no recibe
-    /// el mensaje nuevo y no se entera, como corresponde.
-    fn apply_camera_mic(&self, cm: CameraMic) {
+    /// Prende o apaga dejar entrar el cursor del PC ([`feature::CURSOR_IN`]).
+    /// Apagada por defecto: no se anuncia y ningún `Enter` llega. Vale en vivo:
+    /// se reanuncia con [`ToDesktop::Features`]. Apagarla con un cursor adentro
+    /// lo saca al tiro: [`PhoneEvent::CursorLeave`] acá y
+    /// [`crate::CursorLeft::Denied`] en ese PC.
+    pub fn set_cursor_in_enabled(&self, enabled: bool) {
+        let switches = {
+            let mut guard = self.switches.lock_or_recover();
+            guard.cursor_in = enabled;
+            *guard
+        };
+        if !enabled {
+            if let Some(desktop) = self.cursor_inside.lock_or_recover().take() {
+                self.emit_cursor_leave(&desktop);
+                let _ = self.send_to(&desktop, ToDesktop::CursorLeft { reason: CursorLeft::Denied });
+            }
+        }
+        self.apply_switches(switches);
+    }
+
+    /// Si el cursor del PC puede entrar ahora.
+    pub fn cursor_in_enabled(&self) -> bool {
+        self.switches.lock_or_recover().cursor_in
+    }
+
+    /// Le avisa a ese PC que su cursor salió de este celular ([`ToDesktop::CursorLeft`]):
+    /// el usuario tocó el celular, se bloqueó, no hay permiso… Si ese PC era el
+    /// que estaba adentro, también sale [`PhoneEvent::CursorLeave`] acá.
+    /// `false` si la opción está apagada o ese PC no anunció [`feature::CURSOR_IN`]
+    /// (un PC viejo no conoce el mensaje y cortaría la sesión).
+    pub fn cursor_left(&self, desktop: &str, reason: CursorLeft) -> bool {
+        if !self.cursor_in_enabled() || !self.supports(desktop, feature::CURSOR_IN) {
+            return false;
+        }
+        let was_inside = {
+            let mut inside = self.cursor_inside.lock_or_recover();
+            inside.as_deref() == Some(desktop) && inside.take().is_some()
+        };
+        if was_inside {
+            self.emit_cursor_leave(desktop);
+        }
+        self.send_to(desktop, ToDesktop::CursorLeft { reason })
+    }
+
+    /// Tamaño en píxeles de la pantalla de este celular tal como está girada
+    /// ahora, para que el PC sepa dónde cruza su cursor. Va a todos los PCs que
+    /// anuncian [`feature::CURSOR_IN`] y se recuerda para mandarlo solo al
+    /// conectar uno nuevo. `false` si el tamaño no vale (fuera de 64..=16384):
+    /// no se recuerda y no reemplaza al anterior.
+    pub fn send_display(&self, width: u32, height: u32) -> bool {
+        if !crate::proto::display_size_ok(width, height) {
+            return false;
+        }
+        *self.display.lock_or_recover() = Some((width, height));
+        if self.cursor_in_enabled() {
+            self.broadcast_if(feature::CURSOR_IN, ToDesktop::PhoneDisplay { width, height });
+        }
+        true
+    }
+
+    /// [`PhoneEvent::CursorLeave`] por el canal de ese PC (si su sesión sigue).
+    fn emit_cursor_leave(&self, desktop: &str) {
+        if let Some(session) = self.sessions.lock_or_recover().get(desktop) {
+            let _ = session.events.send(PhoneEvent::CursorLeave);
+        }
+    }
+
+    /// Reanuncia los interruptores a los PCs conectados que entienden el aviso
+    /// (anuncian [`feature::CAMERA`], [`feature::MIC`] o [`feature::CURSOR_IN`]);
+    /// un PC viejo no recibe el mensaje nuevo y no se entera, como corresponde.
+    fn apply_switches(&self, cm: PhoneSwitches) {
         for (id, session) in self.sessions.lock_or_recover().iter() {
             let compatible = session.live.lock_or_recover().as_ref().is_some_and(|(_, fs)| {
-                fs.iter().any(|f| f == feature::CAMERA || f == feature::MIC)
+                fs.iter().any(|f| f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN)
             });
             if compatible {
                 if let Some(tx) = session.outbox.lock_or_recover().as_ref() {
@@ -411,7 +500,9 @@ impl Phone {
                 device_name: self.device_name.clone(),
                 install_id: self.install_id.clone(),
                 screen_control: self.screen_control.clone(),
-                camera_mic: self.camera_mic.clone(),
+                switches: self.switches.clone(),
+                cursor_inside: self.cursor_inside.clone(),
+                display: self.display.clone(),
                 inbox: self.inbox.clone(),
                 file_limit: self.file_limit.clone(),
                 events: events.clone(),
@@ -914,14 +1005,26 @@ impl Phone {
             .count()
     }
 
-    /// Deja de hablar con un PC (desvincularlo, o reconectar ya).
+    /// Deja de hablar con un PC (desvincularlo, o reconectar ya). Si su cursor
+    /// estaba adentro, sale [`PhoneEvent::CursorLeave`] por su canal antes de
+    /// cortar: la tarea se aborta y no alcanzaría a avisar.
     pub fn disconnect(&self, desktop: &str) {
+        let was_inside = {
+            let mut inside = self.cursor_inside.lock_or_recover();
+            inside.as_deref() == Some(desktop) && inside.take().is_some()
+        };
+        if was_inside {
+            self.emit_cursor_leave(desktop);
+        }
         if let Some(session) = self.sessions.lock_or_recover().remove(desktop) {
             session.task.abort();
         }
     }
 
     pub fn disconnect_all(&self) {
+        if let Some(desktop) = self.cursor_inside.lock_or_recover().take() {
+            self.emit_cursor_leave(&desktop);
+        }
         for (_, session) in self.sessions.lock_or_recover().drain() {
             session.task.abort();
         }
@@ -1016,14 +1119,36 @@ fn screen_input_allowed(enabled: bool, sharing: bool, event: &InputEvent) -> boo
     enabled && sharing && event.valid()
 }
 
-fn phone_features(control: bool, camera_mic: CameraMic) -> Vec<String> {
-    // CAMERA y MIC no van en `feature::all`: solo se anuncian prendidas acá.
+/// Por qué lado entra un [`ToPhone::Input`] de un PC: con su cursor adentro va
+/// como cursor (aunque también se comparta con control: adentro gana, para que
+/// la app no mezcle los dos punteros); sin él, como siempre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputSide {
+    Screen,
+    Cursor,
+}
+
+fn input_side(inside_by_this: bool, control: bool, sharing: bool, event: &InputEvent) -> Option<InputSide> {
+    if inside_by_this && event.valid() {
+        Some(InputSide::Cursor)
+    } else if screen_input_allowed(control, sharing, event) {
+        Some(InputSide::Screen)
+    } else {
+        None
+    }
+}
+
+fn phone_features(control: bool, switches: PhoneSwitches) -> Vec<String> {
+    // CAMERA, MIC y CURSOR_IN no van en `feature::all`: solo se anuncian prendidas acá.
     let mut features: Vec<String> = feature::all().into_iter().filter(|f| control || f != feature::SCREEN_CONTROL).collect();
-    if camera_mic.camera {
+    if switches.camera {
         features.push(feature::CAMERA.to_string());
     }
-    if camera_mic.mic {
+    if switches.mic {
         features.push(feature::MIC.to_string());
+    }
+    if switches.cursor_in {
+        features.push(feature::CURSOR_IN.to_string());
     }
     features
 }
@@ -1041,7 +1166,9 @@ struct Ctx {
     device_name: String,
     install_id: Option<String>,
     screen_control: Arc<Mutex<ScreenControl>>,
-    camera_mic: Arc<Mutex<CameraMic>>,
+    switches: Arc<Mutex<PhoneSwitches>>,
+    cursor_inside: Arc<Mutex<Option<String>>>,
+    display: Arc<Mutex<Option<(u32, u32)>>>,
     inbox: Option<PathBuf>,
     file_limit: Arc<AtomicU64>,
     events: mpsc::UnboundedSender<PhoneEvent>,
@@ -1059,9 +1186,19 @@ impl Ctx {
         self.screen_control.lock_or_recover().allows(&self.desktop)
     }
 
-    /// El interruptor de cámara/micrófono, copiado (sin guard cruzando un `await`).
-    fn cm(&self) -> CameraMic {
-        *self.camera_mic.lock_or_recover()
+    /// Los interruptores de este celular, copiados (sin guard cruzando un `await`).
+    fn switches(&self) -> PhoneSwitches {
+        *self.switches.lock_or_recover()
+    }
+
+    /// Si el cursor de este PC está adentro ahora.
+    fn cursor_inside_by_this(&self) -> bool {
+        self.cursor_inside.lock_or_recover().as_deref() == Some(self.desktop.as_str())
+    }
+
+    /// Si este PC anunció [`feature::CURSOR_IN`] en su saludo (o en el último aviso).
+    fn desktop_knows_cursor(&self) -> bool {
+        self.live.lock_or_recover().as_ref().is_some_and(|(_, fs)| fs.iter().any(|f| f == feature::CURSOR_IN))
     }
 }
 
@@ -1077,6 +1214,15 @@ async fn supervise(ctx: Ctx, mut target: Target, wake: Arc<Notify>) {
         let ended = session(&ctx, &mut target, &mut welcomed).await;
         *ctx.outbox.lock_or_recover() = None;
         *ctx.live.lock_or_recover() = None;
+        // Si el cursor de este PC estaba adentro, la sesión cortada lo deja
+        // afuera: la app suelta lo apretado con [`PhoneEvent::CursorLeave`].
+        let was_inside = {
+            let mut inside = ctx.cursor_inside.lock_or_recover();
+            inside.as_deref() == Some(ctx.desktop.as_str()) && inside.take().is_some()
+        };
+        if was_inside {
+            emit(PhoneEvent::CursorLeave);
+        }
         // Lo que esperaba respuesta de esta sesión ya no la va a tener.
         ctx.answers.clear();
         ctx.offers.lock_or_recover().clear();
@@ -1132,12 +1278,12 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
         Target::Ticket(t) => ToDesktop::Pair {
             token: t.token.clone(),
             device_name: ctx.device_name.clone(),
-            features: phone_features(ctx.control(), ctx.cm()),
+            features: phone_features(ctx.control(), ctx.switches()),
             install_id: ctx.install_id.clone(),
         },
         Target::Known(_) => ToDesktop::Hello {
             device_name: ctx.device_name.clone(),
-            features: phone_features(ctx.control(), ctx.cm()),
+            features: phone_features(ctx.control(), ctx.switches()),
             install_id: ctx.install_id.clone(),
         },
     };
@@ -1175,8 +1321,16 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     *ctx.outbox.lock_or_recover() = Some(tx.clone());
-    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC) {
-        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.cm()) }).await?;
+    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN) {
+        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.switches()) }).await?;
+    }
+    // El tamaño girado que ya se conoce va solo a este PC, si los dos tienen la
+    // función: un PC viejo no conoce [`ToDesktop::PhoneDisplay`].
+    if ctx.switches().cursor_in && features.iter().any(|f| f == feature::CURSOR_IN) {
+        let display = *ctx.display.lock_or_recover();
+        if let Some((width, height)) = display {
+            write_frame(&mut send, &ToDesktop::PhoneDisplay { width, height }).await?;
+        }
     }
     // Lectura en tarea propia: dentro del `select!` se cortaría a medias.
     let (mut incoming, _reader) = crate::proto::spawn_reader::<_, ToPhone>(recv);
@@ -1196,23 +1350,75 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::CallAction { action }) => emit(PhoneEvent::CallAction(action)),
                 Some(ToPhone::Ring { on }) => emit(PhoneEvent::Ring(on)),
                 Some(ToPhone::OpenUrl { url }) if crate::is_web_url(&url) => emit(PhoneEvent::OpenUrl(url)),
-                Some(ToPhone::Input { event }) if screen_input_allowed(ctx.control(), ctx.sharing.load(Ordering::SeqCst) > 0, &event) => emit(PhoneEvent::ScreenInput(event)),
+                // Adentro del cursor de este PC, la entrada va como cursor aunque
+                // también se comparta con control ([`input_side`]); si no, como siempre.
+                Some(ToPhone::Input { event }) => {
+                    let cursor_side = ctx.cursor_inside_by_this() && ctx.switches().cursor_in && ctx.desktop_knows_cursor();
+                    match input_side(cursor_side, ctx.control(), ctx.sharing.load(Ordering::SeqCst) > 0, &event) {
+                        Some(InputSide::Cursor) => emit(PhoneEvent::CursorInput(event)),
+                        Some(InputSide::Screen) => emit(PhoneEvent::ScreenInput(event)),
+                        None => {}
+                    }
+                }
                 Some(ToPhone::Cursor { x, y, visible }) => emit(PhoneEvent::ScreenCursor { x, y, visible }),
+                // El cursor de este PC cruza ([`feature::CURSOR_IN`]): solo con la
+                // opción prendida acá y anunciada por este PC. Un solo PC adentro
+                // a la vez: el `Enter` de otro se contesta `Other` y se ignora.
+                Some(ToPhone::CursorIn { action }) => match action {
+                    CursorAction::Enter { x, y }
+                        if action.valid() && ctx.switches().cursor_in && ctx.desktop_knows_cursor() =>
+                    {
+                        let clamped = (crate::proto::en_el_cuadro_recortado(x), crate::proto::en_el_cuadro_recortado(y));
+                        let ocupado_por_otro = {
+                            let mut inside = ctx.cursor_inside.lock_or_recover();
+                            match inside.as_deref() {
+                                Some(id) if id != ctx.desktop.as_str() => true,
+                                _ => {
+                                    *inside = Some(ctx.desktop.clone());
+                                    false
+                                }
+                            }
+                        };
+                        if ocupado_por_otro {
+                            let _ = tx.send(ToDesktop::CursorLeft { reason: CursorLeft::Other });
+                        } else {
+                            emit(PhoneEvent::CursorEnter { x: clamped.0, y: clamped.1 });
+                        }
+                    }
+                    // Coordenadas fuera del cuadro o sin número, u opción apagada:
+                    // se descarta en silencio (un PC obediente ni lo manda).
+                    CursorAction::Enter { .. } => {}
+                    CursorAction::Leave => {
+                        let was_inside = {
+                            let mut inside = ctx.cursor_inside.lock_or_recover();
+                            inside.as_deref() == Some(ctx.desktop.as_str()) && inside.take().is_some()
+                        };
+                        if was_inside {
+                            emit(PhoneEvent::CursorLeave);
+                        }
+                    }
+                },
                 Some(ToPhone::TakePhoto) => emit(PhoneEvent::TakePhoto),
                 Some(ToPhone::RequestControl) => emit(PhoneEvent::ControlRequested),
                 Some(ToPhone::ShareScreen { open }) => emit(PhoneEvent::ShareScreen { open }),
                 // El pedido de cámara/micrófono solo pasa si está prendido lo que
                 // pide (parar siempre pasa): apagado acá, ni el aviso llega.
                 Some(ToPhone::ShareCamera { open, camera, mic })
-                    if ctx.cm().allows(open, camera, mic) =>
+                    if ctx.switches().allows(open, camera, mic) =>
                 {
                     emit(PhoneEvent::ShareCamera { open, camera, mic })
                 }
                 // Se prendió o apagó algo en el PC: el mismo aviso de conectado,
                 // con lo nuevo, y lo que se puede mandar cambia desde ya.
                 Some(ToPhone::Features { features }) => {
-                    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC) {
-                        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.cm()) }).await?;
+                    if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN) {
+                        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.switches()) }).await?;
+                    }
+                    // Si este PC dejó de anunciar el cursor con el suyo adentro,
+                    // el cursor sale: ya no hay lado que lo reciba.
+                    if ctx.cursor_inside_by_this() && !features.iter().any(|f| f == feature::CURSOR_IN) {
+                        let _ = ctx.cursor_inside.lock_or_recover().take();
+                        emit(PhoneEvent::CursorLeave);
                     }
                     if let Some((_, current)) = ctx.live.lock_or_recover().as_mut() {
                         *current = features.clone();
@@ -1291,7 +1497,7 @@ mod tests {
         assert!(!screen_input_allowed(false, true, &event));
         assert!(!screen_input_allowed(true, false, &event));
         assert!(!screen_input_allowed(true, true, &InputEvent::Text { text: String::new() }));
-        let off = CameraMic::default();
+        let off = PhoneSwitches::default();
         assert!(!phone_features(false, off).iter().any(|f| f == feature::SCREEN_CONTROL));
         assert!(phone_features(true, off).iter().any(|f| f == feature::SCREEN_CONTROL));
         // El toque real es entrada válida mientras se comparte, y estas funciones
@@ -1301,17 +1507,25 @@ mod tests {
         assert!(!screen_input_allowed(true, true, &InputEvent::Touch { id: 0, phase: crate::TouchPhase::Down, x: f32::NAN, y: 0.5, pressure: 1.0 }));
         assert!(phone_features(false, off).iter().any(|f| f == feature::TOUCH));
         assert!(phone_features(false, off).iter().any(|f| f == feature::SCREEN_CURSOR));
-        // Cámara y micrófono van apagados por defecto y no salen en `all`: solo
+        // Cámara, micrófono y cursor van apagados por defecto y no salen en `all`: solo
         // prendidos se anuncian, y un pedido de lo apagado no pasa.
-        assert!(!phone_features(false, off).iter().any(|f| f == feature::CAMERA || f == feature::MIC));
-        assert!(!feature::all().iter().any(|f| f == feature::CAMERA || f == feature::MIC));
-        let on = CameraMic { camera: true, mic: true };
+        assert!(!phone_features(false, off).iter().any(|f| f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN));
+        assert!(!feature::all().iter().any(|f| f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN));
+        let on = PhoneSwitches { camera: true, mic: true, cursor_in: true };
         assert!(phone_features(false, on).iter().any(|f| f == feature::CAMERA));
         assert!(phone_features(false, on).iter().any(|f| f == feature::MIC));
+        assert!(phone_features(false, on).iter().any(|f| f == feature::CURSOR_IN));
         assert!(!off.allows(true, true, false));
         assert!(!off.allows(true, false, true));
         assert!(off.allows(false, false, false));
         assert!(on.allows(true, true, true));
+        // Con el cursor adentro la entrada es del cursor, compartiendo o no;
+        // sin él, solo pasa compartiendo con control, como siempre.
+        assert_eq!(input_side(true, false, false, &event), Some(InputSide::Cursor));
+        assert_eq!(input_side(true, true, true, &event), Some(InputSide::Cursor));
+        assert_eq!(input_side(false, true, true, &event), Some(InputSide::Screen));
+        assert_eq!(input_side(false, false, false, &event), None);
+        assert_eq!(input_side(true, false, false, &InputEvent::Text { text: String::new() }), None);
     }
 
     #[test]
