@@ -143,6 +143,7 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::Connected { name, .. } => println!("«{name}» conectado."),
             Event::Disconnected { name, .. } => println!("«{name}» se desconectó."),
             Event::PeerLayout { id, side, .. } => println!("«{}» está {} (lo eligieron allá).", name_of(&id), side_name(side)),
+            Event::Layout3Changed { doc } => println!("orden de pantallas actualizado (rev {}): {} equipo(s).", doc.rev, doc.devices.len()),
             Event::PeerShares { id, side } => {
                 if share_back && service.sharing().is_none() {
                     match service.share(Some(Share { peer: id, side })) {

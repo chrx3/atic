@@ -34,10 +34,10 @@ use tokio::task::JoinHandle;
 
 use crate::clip::{Clip, ClipKind, Copied, Noticed};
 use crate::files::{self, Purpose};
-use crate::layout::{Rect, Side};
+use crate::layout::{Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_YIELD};
-use crate::source::Grab;
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_YIELD};
+use crate::source::{Grab, GrabExit};
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
 
@@ -113,6 +113,9 @@ pub enum Event {
     /// De qué lado de este está `id` cambió por lo que dijo el otro (lo
     /// eligieron allá después que aquí): hay que guardarlo.
     PeerLayout { id: EndpointId, side: Side, rev: u64 },
+    /// El documento de orden (`layout3`) cambió por lo que dijo otro equipo:
+    /// hay que guardarlo.
+    Layout3Changed { doc: Layout3 },
     /// El otro comparte su mouse y teclado con este equipo (lo dijo al
     /// conectarse), y ya se sabe de qué lado está: sirve para compartir de
     /// vuelta sin configurar nada.
@@ -202,6 +205,9 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 const PING_LOST: Duration = Duration::from_secs(3);
 /// Cada cuánto el vigilante mira si el cursor que está en el otro sigue bien allá.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
+/// Hueco máximo, en unidades del documento, entre dos rectángulos para que
+/// compartan un borde por el que se puede cruzar.
+const EDGE_TOLERANCE: f64 = 4.0;
 /// Con qué se cierra la sesión que sobra o la del equipo que dejó de contestar.
 const CLOSE_DUPLICATE: u32 = 4;
 const CLOSE_SILENT: u32 = 5;
@@ -217,7 +223,13 @@ struct Shared {
     links: Mutex<HashMap<EndpointId, Link>>,
     next_link: AtomicU64,
     share: Mutex<Option<Share>>,
-    connector: Mutex<Option<JoinHandle<()>>>,
+    /// Los equipos con que se comparte, en orden de agregado. El primero es
+    /// el de `share` (para quien aún usa el modelo de uno solo).
+    share_peers: Mutex<Vec<EndpointId>>,
+    /// El documento de orden completo; vacío si nadie lo puso todavía (en
+    /// ese caso se deriva de los `Placement` viejos).
+    layout3_doc: Mutex<Layout3>,
+    connectors: Mutex<HashMap<EndpointId, JoinHandle<()>>>,
     grab: OnceLock<Arc<Grab>>,
     /// Por dónde salió el cursor, mientras está en el otro equipo.
     cross: Mutex<Option<Cross>>,
@@ -287,6 +299,8 @@ struct Link {
     outgoing: bool,
     /// El otro entiende [`Msg::Layout`].
     layout2: bool,
+    /// El otro entiende [`Msg::Layout3`] y [`Msg::Exit`].
+    layout3: bool,
     /// El otro manda y entiende [`Msg::Held`]: confirma cuando tiene el cursor.
     held: bool,
     /// El otro manda y entiende las imágenes del portapapeles por su propia corriente.
@@ -301,6 +315,9 @@ struct Link {
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
 struct Cross {
+    /// El equipo donde está el cursor (puede ser un salto más allá del
+    /// primero en una cadena).
+    peer: EndpointId,
     link: u64,
     since: Instant,
     /// La última confirmación ([`Msg::Held`]) de esa sesión.
@@ -311,6 +328,378 @@ struct Cross {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Los equipos con que se comparte: la lista de [`Service::set_share`] más,
+/// por compatibilidad, el `share` viejo de uno solo si no está en la lista.
+fn share_peers_of(shared: &Shared) -> Vec<EndpointId> {
+    let mut peers = lock(&shared.share_peers).clone();
+    if let Some(share) = *lock(&shared.share) {
+        if !peers.contains(&share.peer) {
+            peers.insert(0, share.peer);
+        }
+    }
+    peers
+}
+
+/// De qué lado de este está `peer`, según lo que haya más a mano (el compartido
+/// viejo, el `Placement` acordado o el documento); `Right` si nada se sabe.
+fn side_for_peer(shared: &Shared, peer: EndpointId) -> Side {
+    if let Some(share) = *lock(&shared.share) {
+        if share.peer == peer {
+            return share.side;
+        }
+    }
+    if let Some(placement) = lock(&shared.layouts).get(&peer).copied() {
+        return placement.side;
+    }
+    let doc = current_doc(shared);
+    crate::layout::to_side(&doc, &shared.node.id().to_string(), &peer.to_string()).unwrap_or(Side::Right)
+}
+
+/// El documento vigente: el guardado, o derivado de los `Placement` viejos
+/// (con [`crate::layout::from_placements`]) si todavía no hay ninguno.
+fn current_doc(shared: &Shared) -> Layout3 {
+    let stored = lock(&shared.layout3_doc).clone();
+    if !stored.devices.is_empty() {
+        return stored;
+    }
+    let mut placements: Vec<(String, Side)> = lock(&shared.layouts)
+        .iter()
+        .map(|(peer, placement)| (peer.to_string(), placement.side))
+        .collect();
+    if placements.is_empty() {
+        return stored;
+    }
+    placements.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::layout::from_placements(&shared.node.id().to_string(), &sys::screens(), &placements)
+}
+
+/// Deja el `share` viejo apuntando al primero de la lista (o a ninguno).
+fn sync_legacy_share(shared: &Shared) {
+    let peers = lock(&shared.share_peers).clone();
+    let first = peers.first().copied();
+    if let Some(peer) = first {
+        let side = side_for_peer(shared, peer);
+        *lock(&shared.share) = Some(Share { peer, side });
+    } else {
+        *lock(&shared.share) = None;
+    }
+}
+
+fn spawn_connector(shared: &Arc<Shared>, peer: EndpointId) {
+    let mut connectors = lock(&shared.connectors);
+    if !connectors.contains_key(&peer) {
+        connectors.insert(peer, tokio::spawn(connect_loop(shared.clone(), peer)));
+    }
+}
+
+fn abort_connector(shared: &Shared, peer: &EndpointId) {
+    if let Some(task) = lock(&shared.connectors).remove(peer) {
+        task.abort();
+    }
+}
+
+fn abort_all_connectors(shared: &Shared) {
+    for (_, task) in lock(&shared.connectors).drain() {
+        task.abort();
+    }
+}
+
+/// Pega `peer` al lado dicho en el documento guardado (lo crea desde los
+/// `Placement` si faltaba) y devuelve el documento ya guardado.
+fn peg_doc_from_placement(shared: &Shared, peer: EndpointId, side: Side, rev: u64) -> Layout3 {
+    let base = current_doc(shared);
+    let mut doc = crate::layout::place_beside(&base, &shared.node.id().to_string(), &peer.to_string(), side, &sys::screens());
+    doc.rev = doc.rev.max(rev);
+    *lock(&shared.layout3_doc) = doc.clone();
+    doc
+}
+
+/// Refleja en los `Placement` lo que el documento dice de cada equipo (para
+/// los vínculos viejos) y avisa `PeerLayout` si `avisar` y cambió el lado.
+fn sync_placements_from_doc(shared: &Shared, doc: &Layout3, avisar: bool) {
+    let me = shared.node.id();
+    for device in &doc.devices {
+        let Ok(peer) = device.id.parse::<EndpointId>() else { continue };
+        if peer == me {
+            continue;
+        }
+        let Some(side) = crate::layout::to_side(doc, &me.to_string(), &device.id) else { continue };
+        let placement = {
+            let mut layouts = lock(&shared.layouts);
+            let prev = layouts.get(&peer).copied();
+            match prev {
+                None => {
+                    let placement = Placement { side, rev: doc.rev };
+                    layouts.insert(peer, placement);
+                    Some(placement)
+                }
+                Some(prev) if prev.side != side && doc.rev >= prev.rev => {
+                    let placement = Placement { side, rev: doc.rev };
+                    layouts.insert(peer, placement);
+                    Some(placement)
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(placement) = placement {
+            follow_side(shared, peer, side);
+            if avisar {
+                let _ = shared.events.send(Event::PeerLayout { id: peer, side, rev: placement.rev });
+            }
+            send_layout(shared, peer, placement);
+        }
+    }
+}
+
+/// Manda el documento a todos los vínculos capaces, salvo `except` si viene.
+fn send_layout3_to_capable(shared: &Shared, doc: &Layout3, except: Option<EndpointId>) {
+    let targets: Vec<UnboundedSender<Msg>> = lock(&shared.links)
+        .iter()
+        .filter(|(peer, link)| link.layout3 && except.is_none_or(|e| **peer != e))
+        .map(|(_, link)| link.tx.clone())
+        .collect();
+    for tx in targets {
+        let _ = tx.send(Msg::Layout3 { doc: doc.clone() });
+    }
+}
+
+/// Le dice a `peer` el orden acordado: el documento si lo entiende; si no, su
+/// lado (`Msg::Layout` como hoy).
+fn send_placement_or_doc(shared: &Shared, peer: EndpointId, placement: Placement) {
+    let capable = lock(&shared.links).get(&peer).is_some_and(|l| l.layout3);
+    if capable {
+        let doc = current_doc(shared);
+        if !doc.devices.is_empty() {
+            if let Some(link) = lock(&shared.links).get(&peer) {
+                let _ = link.tx.send(Msg::Layout3 { doc });
+            }
+            return;
+        }
+    }
+    send_layout(shared, peer, placement);
+}
+
+/// Lo que dijo `from` por `layout3`: si gana (rev mayor; empate, el id mayor),
+/// se adopta lo que trae y se conservan los equipos propios que no trae; se
+/// reenvía a los demás vínculos capaces cuando algo cambió aquí, para que una
+/// cadena A–B–C se entere sin bucles (un documento igual al que llegó no se
+/// devuelve a quien lo mandó). Si pierde, se le devuelve el de aquí.
+fn heard_layout3(shared: &Arc<Shared>, from: EndpointId, incoming: Layout3) {
+    if incoming.devices.is_empty() {
+        if lock(&shared.layout3_doc).devices.is_empty() {
+            *lock(&shared.layout3_doc) = incoming;
+        }
+        return;
+    }
+    let ours = current_doc(shared);
+    if incoming == ours {
+        return;
+    }
+    let own = shared.node.id();
+    let incoming_wins = incoming.rev > ours.rev || (incoming.rev == ours.rev && from > own);
+    if !incoming_wins {
+        if let Some(link) = lock(&shared.links).get(&from).filter(|l| l.layout3) {
+            let _ = link.tx.send(Msg::Layout3 { doc: ours });
+        }
+        return;
+    }
+    let merged = crate::layout::merge_layouts(&ours, &incoming);
+    if merged == ours {
+        return;
+    }
+    *lock(&shared.layout3_doc) = merged.clone();
+    sync_placements_from_doc(shared, &merged, true);
+    let _ = shared.events.send(Event::Layout3Changed { doc: merged.clone() });
+    // A quien lo mandó solo si la fusión es más de lo que él traía (equipos
+    // propios que él no tenía); a los demás, siempre que algo cambió aquí.
+    let except = if merged == incoming { Some(from) } else { None };
+    send_layout3_to_capable(shared, &merged, except);
+    refresh_grab_exits(shared);
+}
+
+/// Le da las salidas vigentes al `Grab`: las aristas del documento desde este
+/// equipo hacia los equipos con que se comparte y con vínculo arriba. Sin
+/// documento, queda el modo viejo de un solo lado.
+fn refresh_grab_exits(shared: &Shared) {
+    let Some(grab) = shared.grab.get() else { return };
+    let doc = current_doc(shared);
+    if doc.devices.is_empty() {
+        grab.clear_exits();
+        // Foto primero: el candado del escrutinio de un `match` vive hasta el
+        // final del `match` y `share_peers_of` lo volvería a pedir.
+        let legacy = *lock(&shared.share);
+        let side = match legacy {
+            Some(share) => Some(share.side),
+            None => share_peers_of(shared).first().map(|peer| side_for_peer(shared, *peer)),
+        };
+        grab.set_side(side);
+        return;
+    }
+    let me = shared.node.id().to_string();
+    let peers = share_peers_of(shared);
+    let connected: HashSet<EndpointId> = lock(&shared.links).keys().copied().collect();
+    let mut exits = Vec::new();
+    for edge in crate::layout::edges(&doc, EDGE_TOLERANCE) {
+        if edge.from != me {
+            continue;
+        }
+        let Ok(peer) = edge.to.parse::<EndpointId>() else { continue };
+        if !peers.contains(&peer) || !connected.contains(&peer) {
+            continue;
+        }
+        let to_rot = doc.devices.iter().find(|d| d.id == edge.to).map_or(0, |d| d.rot);
+        exits.push(GrabExit {
+            peer: Some(peer),
+            side: edge.side,
+            lo: edge.lo,
+            hi: edge.hi,
+            to_lo: edge.to_lo,
+            to_hi: edge.to_hi,
+            to_side: edge.side.opposite(),
+            gap: edge.gap,
+            to_rot,
+        });
+    }
+    grab.set_exits(exits);
+}
+
+/// Si el cursor está afuera, lo trae de vuelta avisándole a donde está: al
+/// dejar de compartir con ese equipo (o al cambiar de equipo) el otro no debe
+/// quedar con botones o teclas apretadas esperando un cursor que no viene.
+fn retire_remote(shared: &Shared, fallback: Option<EndpointId>) {
+    let Some(grab) = shared.grab.get() else { return };
+    if !grab.is_remote() {
+        return;
+    }
+    let dest = grab
+        .remote_peer()
+        .or(fallback)
+        .or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer))
+        .or_else(|| share_peers_of(shared).first().copied());
+    if let Some(peer) = dest {
+        if let Some(tx) = lock(&shared.links).get(&peer).map(|l| l.tx.clone()) {
+            let _ = tx.send(Msg::Leave);
+        }
+    }
+    grab.set_connected(false);
+    let _ = grab.take_return_reason();
+    *lock(&shared.cross) = None;
+    let _ = shared.events.send(Event::Home);
+}
+
+/// Completa el paso del cursor de `from` a `dest`: `Leave` a quien lo tiene
+/// y `Enter` al siguiente, con el `Grab` ya apuntando al destino. Solo si el
+/// cursor sigue donde salió (nadie lo trajo de vuelta mientras tanto).
+fn pass_cursor_to(shared: &Shared, grab: &Grab, from_tx: &UnboundedSender<Msg>, from: EndpointId, from_link: u64, dest: EndpointId, side_in: Side, along_in: f64) -> bool {
+    if !grab.is_remote() {
+        return false;
+    }
+    let cur = lock(&shared.cross).as_ref().map(|c| (c.peer, c.link, c.side));
+    if let Some((peer, link, _)) = cur {
+        if peer != from || link != from_link {
+            return false;
+        }
+    }
+    let Some((dest_link_id, dest_tx)) = lock(&shared.links).get(&dest).map(|l| (l.id, l.tx.clone())) else { return false };
+    let _ = from_tx.send(Msg::Leave);
+    let _ = dest_tx.send(Msg::Enter { side: side_in, along: along_in });
+    grab.move_remote_to(Some(dest));
+    let exit_side = cur.map_or_else(|| grab.exit_side(), |(_, _, side)| side);
+    *lock(&shared.cross) = Some(Cross { peer: dest, link: dest_link_id, since: Instant::now(), held: None, side: exit_side });
+    tracing::info!(to = %dest.fmt_short(), "kvm: el cursor pasa de un equipo al siguiente de la cadena");
+    true
+}
+
+/// Un `Exit` (o un `Back` de un viejo, que es el `Exit` por su lado de
+/// entrada): el controlador calcula por el documento a dónde va el cursor.
+/// Si es este equipo, vuelve aquí; si es otro con que se comparte, se le
+/// manda `Leave` a quien avisa y `Enter` a ese otro, y el cursor sigue afuera
+/// (apuntando al nuevo destino); si no hay destino, no pasa nada y quien
+/// avisó conserva el cursor.
+fn handle_exit_like(shared: &Arc<Shared>, from: EndpointId, link_id: u64, side: Side, along: f64, is_exit: bool, tx: &UnboundedSender<Msg>) {
+    let Some(grab) = shared.grab.get().cloned() else { return };
+    if !grab.is_remote() {
+        return;
+    }
+    let cross_snap = lock(&shared.cross).as_ref().map(|c| (c.peer, c.link, c.side));
+    let ours = match cross_snap {
+        Some((peer, link, _)) => peer == from && link == link_id,
+        None => grab.remote_peer() == Some(from) || (grab.remote_peer().is_none() && share_peers_of(shared).contains(&from)),
+    };
+    if !ours {
+        return;
+    }
+    let me = shared.node.id();
+    let doc = current_doc(shared);
+    let fallback_side = crate::layout::to_side(&doc, &from.to_string(), &me.to_string()).unwrap_or_else(|| cross_snap.map_or(side, |(_, _, exit)| exit.opposite()));
+    let (from_side, from_along) = if is_exit { (side, along) } else { (fallback_side, along) };
+    let crossing = crate::layout::cross(&crate::layout::edges(&doc, EDGE_TOLERANCE), &from.to_string(), from_side, from_along);
+
+    // Vuelve a este equipo (o, un viejo sin arista en el documento, como hoy).
+    let go_home = |shared: &Shared, grab: &Grab, tx: &UnboundedSender<Msg>, home_side: Option<Side>, home_along: f64| {
+        if let Some(side) = home_side {
+            grab.back_at(side, home_along);
+        } else {
+            grab.back(home_along);
+        }
+        *lock(&shared.cross) = None;
+        let _ = tx.send(Msg::Leave);
+        if let Some((_, _, exit)) = cross_snap {
+            let _ = shared.events.send(Event::Crossed { arrival: true, side: exit, along: home_along });
+        }
+        let _ = shared.events.send(Event::Home);
+    };
+
+    let Some(cr) = crossing else {
+        if !is_exit {
+            go_home(shared, &grab, tx, None, along);
+        }
+        return;
+    };
+    let Ok(dest) = cr.to.parse::<EndpointId>() else {
+        if !is_exit {
+            go_home(shared, &grab, tx, None, along);
+        }
+        return;
+    };
+    let to_rot = doc.devices.iter().find(|d| d.id == cr.to).map_or(0, |d| d.rot);
+    let (side_in, along_in) = crate::layout::reorient(cr.side_in, cr.along_in, to_rot);
+    if dest == me {
+        go_home(shared, &grab, tx, Some(side_in), along_in);
+        return;
+    }
+    if !is_exit || !share_peers_of(shared).contains(&dest) {
+        if !is_exit {
+            go_home(shared, &grab, tx, None, along);
+        }
+        return;
+    }
+    if lock(&shared.links).contains_key(&dest) {
+        pass_cursor_to(shared, &grab, tx, from, link_id, dest, side_in, along_in);
+        return;
+    }
+    // El vínculo con el siguiente no está arriba: se abre bajo demanda con el
+    // conector de siempre y, cuando aparezca, una tarea liviana completa el
+    // paso (si el cursor sigue en `from` para entonces). Abrir la conexión
+    // no se espera aquí: su futuro no es `Send` dentro de esta sesión.
+    if shared.node.peer(&dest).is_none() {
+        return;
+    }
+    spawn_connector(shared, dest);
+    let (shared2, grab2, tx2) = (shared.clone(), grab.clone(), tx.clone());
+    tokio::spawn(async move {
+        for _ in 0..300 {
+            if lock(&shared2.links).contains_key(&dest) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if lock(&shared2.links).contains_key(&dest) {
+            pass_cursor_to(&shared2, &grab2, &tx2, from, link_id, dest, side_in, along_in);
+        }
+    });
 }
 
 impl Service {
@@ -335,7 +724,9 @@ impl Service {
             links: Mutex::new(HashMap::new()),
             next_link: AtomicU64::new(1),
             share: Mutex::new(None),
-            connector: Mutex::new(None),
+            share_peers: Mutex::new(Vec::new()),
+            layout3_doc: Mutex::new(Layout3::default()),
+            connectors: Mutex::new(HashMap::new()),
             grab: OnceLock::new(),
             cross: Mutex::new(None),
             clip: Arc::new(Clip::default()),
@@ -498,8 +889,8 @@ impl Service {
 
     /// Olvida un equipo y corta su sesión.
     pub fn forget(&self, id: &EndpointId) -> Result<()> {
-        if lock(&self.shared.share).is_some_and(|s| s.peer == *id) {
-            self.share(None)?;
+        if share_peers_of(&self.shared).contains(id) {
+            self.set_share(*id, false)?;
         }
         self.stop_screen(Some(*id));
         // El control de su pantalla termina en `Off` (lo mandó `stop_screen`
@@ -548,8 +939,18 @@ impl Service {
         self.shared.clipboard.store(on, Ordering::Relaxed);
     }
 
+    /// El primero de los equipos con que se comparte, para quien aún usa el
+    /// modelo de uno solo (ver [`Service::shares`]).
     pub fn sharing(&self) -> Option<Share> {
-        *lock(&self.shared.share)
+        let legacy = *lock(&self.shared.share);
+        if let Some(share) = legacy {
+            let first = share_peers_of(&self.shared).first().copied();
+            if first.is_none_or(|peer| peer == share.peer) {
+                return Some(share);
+            }
+        }
+        let peer = *share_peers_of(&self.shared).first()?;
+        Some(Share { peer, side: side_for_peer(&self.shared, peer) })
     }
 
     /// Lo guardado de una vez anterior (al arrancar): de qué lado está cada
@@ -566,7 +967,9 @@ impl Service {
             };
             if newer {
                 follow_side(&self.shared, peer, placement.side);
-                send_layout(&self.shared, peer, placement);
+                peg_doc_from_placement(&self.shared, peer, placement.side, placement.rev);
+                refresh_grab_exits(&self.shared);
+                send_placement_or_doc(&self.shared, peer, placement);
             }
         }
     }
@@ -598,7 +1001,9 @@ impl Service {
         };
         lock(&shared.claims).remove(&peer);
         follow_side(shared, peer, side);
-        send_layout(shared, peer, placement);
+        peg_doc_from_placement(shared, peer, side, placement.rev);
+        refresh_grab_exits(shared);
+        send_placement_or_doc(shared, peer, placement);
         placement
     }
 
@@ -607,28 +1012,16 @@ impl Service {
     /// el permiso para escuchar el teclado y el mouse.
     pub fn share(&self, share: Option<Share>) -> Result<()> {
         let shared = &self.shared;
-        if let Some(task) = lock(&shared.connector).take() {
-            task.abort();
-        }
-        let previous = std::mem::replace(&mut *lock(&shared.share), share);
+        abort_all_connectors(shared);
+        let previous = *lock(&shared.share);
+        *lock(&shared.share) = share;
+        *lock(&shared.share_peers) = share.map(|s| vec![s.peer]).unwrap_or_default();
         // Pausar o cambiar de equipo con el cursor afuera: primero vuelve,
-        // avisándole al otro por su sesión (directo por `links`, porque el
-        // `pump` descarta lo que llega sin `share`). Así el otro no queda con
-        // botones o teclas apretadas esperando un cursor que ya no viene.
+        // avisándole al otro por su sesión (directo por `links`). Así el otro
+        // no queda con botones o teclas apretadas esperando un cursor que ya
+        // no viene.
         if previous != share {
-            if let Some(grab) = shared.grab.get() {
-                if grab.is_remote() {
-                    if let Some(prev) = previous {
-                        if let Some(tx) = lock(&shared.links).get(&prev.peer).map(|l| l.tx.clone()) {
-                            let _ = tx.send(Msg::Leave);
-                        }
-                    }
-                    grab.set_connected(false);
-                    let _ = grab.take_return_reason();
-                    *lock(&shared.cross) = None;
-                    let _ = shared.events.send(Event::Home);
-                }
-            }
+            retire_remote(shared, previous.map(|s| s.peer));
         }
         // Compartir por un lado que no es el acordado es elegirlo.
         if let Some(share) = share {
@@ -641,13 +1034,84 @@ impl Service {
                 grab.set_side(None);
                 disconnect_grab(shared, grab);
             }
+            refresh_grab_exits(shared);
             return Ok(());
         };
         let grab = ensure_grab(shared)?;
         grab.set_side(Some(share.side));
+        spawn_connector(shared, share.peer);
         update_connected(shared);
-        *lock(&shared.connector) = Some(tokio::spawn(connect_loop(shared.clone(), share.peer)));
         Ok(())
+    }
+
+    /// Pone el documento de orden completo (lo guardado o lo arrastrado en el
+    /// lienzo): sube su `rev` si no supera al vigente y lo manda a los
+    /// vínculos capaces; a los viejos les llega su lado derivado.
+    pub fn set_layout3(&self, mut doc: Layout3) {
+        let shared = &self.shared;
+        let prev_rev = {
+            let stored_rev = lock(&shared.layout3_doc).rev;
+            let placed_rev = lock(&shared.layouts).values().map(|p| p.rev).max().unwrap_or(0);
+            stored_rev.max(placed_rev)
+        };
+        if doc.rev <= prev_rev {
+            doc.rev = now_ms().max(prev_rev + 1);
+        }
+        *lock(&shared.layout3_doc) = doc.clone();
+        sync_placements_from_doc(shared, &doc, false);
+        send_layout3_to_capable(shared, &doc, None);
+        refresh_grab_exits(shared);
+    }
+
+    /// El documento de orden vigente (derivado de los `Placement` viejos si
+    /// todavía no se puso ninguno).
+    pub fn layout3(&self) -> Layout3 {
+        current_doc(&self.shared)
+    }
+
+    /// «Llevar el mouse» a `peer` (o dejar de hacerlo). Puede haber varios a
+    /// la vez: el cursor cruza a cada uno por su borde del documento.
+    pub fn set_share(&self, peer: EndpointId, on: bool) -> Result<()> {
+        let shared = &self.shared;
+        if on {
+            ensure_grab(shared)?;
+            {
+                let mut peers = lock(&shared.share_peers);
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+            sync_legacy_share(shared);
+            spawn_connector(shared, peer);
+            refresh_grab_exits(shared);
+            update_connected(shared);
+            return Ok(());
+        }
+        abort_connector(shared, &peer);
+        let was_first = share_peers_of(shared).first() == Some(&peer);
+        {
+            let mut peers = lock(&shared.share_peers);
+            peers.retain(|p| *p != peer);
+        }
+        if lock(&shared.share).is_some_and(|s| s.peer == peer) {
+            sync_legacy_share(shared);
+        }
+        // Si el cursor estaba en ese equipo, vuelve aquí y se le avisa.
+        let there = shared.grab.get().is_some_and(|g| {
+            g.is_remote()
+                && (g.remote_peer() == Some(peer) || lock(&shared.cross).as_ref().is_some_and(|c| c.peer == peer) || (g.remote_peer().is_none() && was_first))
+        });
+        if there {
+            retire_remote(shared, Some(peer));
+        }
+        refresh_grab_exits(shared);
+        update_connected(shared);
+        Ok(())
+    }
+
+    /// Los equipos con que se comparte este mouse y teclado.
+    pub fn shares(&self) -> Vec<EndpointId> {
+        share_peers_of(&self.shared)
     }
 
     /// El botón «Volver»: trae el cursor de vuelta como Ctrl+Alt+Esc (llega
@@ -805,13 +1269,13 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
     {
         let weak = Arc::downgrade(shared);
         let runtime = tokio::runtime::Handle::current();
-        grab.on_drag_edge(move || {
+        grab.on_drag_edge(move |dest| {
             let Some(shared) = weak.upgrade() else { return };
             runtime.spawn(async move {
-                let Some(share) = *lock(&shared.share) else { return };
+                let Some(peer) = dest.or_else(|| share_peers_of(&shared).first().copied()) else { return };
                 let paths = tokio::task::spawn_blocking(sys::dragged_files).await.unwrap_or_default();
                 if !paths.is_empty() {
-                    send_files(shared, share.peer, paths, Purpose::Drop).await;
+                    send_files(shared, peer, paths, Purpose::Drop).await;
                 }
             });
         });
@@ -819,17 +1283,25 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
     tokio::spawn(watchdog(shared.clone()));
     let pump = shared.clone();
     tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let Some(share) = *lock(&pump.share) else { continue };
+        while let Some((dest, msg)) = rx.recv().await {
+            // Cada mensaje del `Grab` lleva su destino; sin destino (modo
+            // viejo), va al primero con que se comparte o a donde estaba el
+            // cursor. Sin ninguno de los dos, no hay a dónde mandarlo.
+            let peer = dest
+                .or_else(|| lock(&pump.cross).as_ref().map(|c| c.peer))
+                .or_else(|| share_peers_of(&pump).first().copied());
+            let Some(peer) = peer else { continue };
             match &msg {
-                Msg::Enter { side, along } => {
-                    let link = lock(&pump.links).get(&share.peer).map(|l| l.id);
-                    *lock(&pump.cross) = link.map(|link| Cross { link, since: Instant::now(), held: None, side: side.opposite() });
-                    let name = pump.node.peer(&share.peer).map(|p| p.name).unwrap_or_default();
-                    let _ = pump.events.send(Event::Away { id: share.peer, name });
-                    // `side` es el lado del otro por donde entra: por aquí salió por el opuesto.
-                    tracing::info!(exit = ?side.opposite(), along, "kvm: el cursor sale de este equipo");
-                    let _ = pump.events.send(Event::Crossed { arrival: false, side: side.opposite(), along: *along });
+                Msg::Enter { side, .. } => {
+                    let link = lock(&pump.links).get(&peer).map(|l| l.id);
+                    // El lado y la altura de salida son los de este equipo
+                    // (el `Enter` puede venir reorientado si el otro está girado).
+                    let (exit_side, exit_along) = pump.grab.get().map(|g| (g.exit_side(), g.exit_along())).unwrap_or_else(|| (side.opposite(), 0.5));
+                    *lock(&pump.cross) = link.map(|link| Cross { peer, link, since: Instant::now(), held: None, side: exit_side });
+                    let name = pump.node.peer(&peer).map(|p| p.name).unwrap_or_default();
+                    let _ = pump.events.send(Event::Away { id: peer, name });
+                    tracing::info!(exit = ?exit_side, along = exit_along, "kvm: el cursor sale de este equipo");
+                    let _ = pump.events.send(Event::Crossed { arrival: false, side: exit_side, along: exit_along });
                 }
                 Msg::Leave => {
                     *lock(&pump.cross) = None;
@@ -837,13 +1309,13 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                     // La vuelta sin borde (atajo, sacudida, botón, gancho
                     // perdido) deja su motivo anotado en el `Grab`.
                     if let Some(reason) = pump.grab.get().and_then(|g| g.take_return_reason()) {
-                        let name = pump.node.peer(&share.peer).map(|p| p.name).unwrap_or_default();
-                        let _ = pump.events.send(Event::Returned { id: share.peer, name, reason });
+                        let name = pump.node.peer(&peer).map(|p| p.name).unwrap_or_default();
+                        let _ = pump.events.send(Event::Returned { id: peer, name, reason });
                     }
                 }
                 _ => {}
             }
-            if let Some(link) = lock(&pump.links).get(&share.peer) {
+            if let Some(link) = lock(&pump.links).get(&peer) {
                 // El aviso de cercanía solo va a quien lo entiende: a uno viejo no se le manda nada nuevo.
                 if link.approach || !matches!(msg, Msg::Approach { .. }) {
                     let _ = link.tx.send(msg);
@@ -854,27 +1326,42 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
     Ok(grab)
 }
 
-/// El cursor solo cruza si hay sesión con el equipo con que se comparte.
+/// El cursor solo cruza si hay sesión con algún equipo con que se comparte
+/// (y nadie controla este equipo). Si la sesión del equipo donde está el
+/// cursor se cayó, el cursor vuelve a este equipo aunque otros vínculos sigan.
 fn update_connected(shared: &Shared) {
     let Some(grab) = shared.grab.get() else { return };
-    let up = lock(&shared.share).is_some_and(|s| lock(&shared.links).contains_key(&s.peer))
-        && !shared.controlled_by_peer.load(Ordering::Relaxed);
+    let controlled = shared.controlled_by_peer.load(Ordering::Relaxed);
+    if grab.is_remote() {
+        let target = grab.remote_peer().or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer));
+        let dead = controlled
+            || match target {
+                Some(peer) => !lock(&shared.links).contains_key(&peer),
+                None => share_peers_of(shared).first().is_some_and(|peer| !lock(&shared.links).contains_key(peer)),
+            };
+        if dead {
+            disconnect_grab(shared, grab);
+        }
+    }
+    let up = !controlled && share_peers_of(shared).iter().any(|peer| lock(&shared.links).contains_key(peer));
     if up {
         grab.set_connected(true);
-    } else {
-        disconnect_grab(shared, grab);
+    } else if !grab.is_remote() {
+        grab.set_connected(false);
     }
+    refresh_grab_exits(shared);
 }
 
 /// Sin sesión el cursor no cruza; si estaba en el otro, vuelve (y se avisa).
 fn disconnect_grab(shared: &Shared, grab: &Grab) {
+    let peer = grab.remote_peer().or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer)).or_else(|| share_peers_of(shared).first().copied());
     let was_away = grab.is_remote();
     grab.set_connected(false);
     let _ = grab.take_return_reason();
     *lock(&shared.cross) = None;
     if was_away {
         let _ = shared.events.send(Event::Home);
-        if let Some(peer) = lock(&shared.share).map(|s| s.peer) {
+        if let Some(peer) = peer {
             let name = shared.node.peer(&peer).map(|p| p.name).unwrap_or_default();
             let _ = shared.events.send(Event::Returned { id: peer, name, reason: ReturnReason::ConnectionLost });
         }
@@ -1017,7 +1504,15 @@ fn blocked_too_long(since: Option<Instant>, now: Instant) -> bool {
 /// cursor estaba en `peer`, vuelve: la sesión nueva no sabe que estaba allá y, sin esto, este
 /// equipo seguiría tragándose el mouse y el teclado hacia uno que ya no los inyecta.
 fn session_replaced(shared: &Shared, peer: EndpointId) {
-    if lock(&shared.share).is_some_and(|s| s.peer == peer) {
+    // Solo si el cursor estaba en este equipo: una sesión nueva con otro de
+    // la cadena (al abrir su vínculo para pasarle el cursor) no debe traerlo.
+    let there = shared.grab.get().is_some_and(|grab| {
+        grab.is_remote()
+            && (grab.remote_peer() == Some(peer)
+                || lock(&shared.cross).as_ref().is_some_and(|c| c.peer == peer)
+                || (grab.remote_peer().is_none() && lock(&shared.cross).is_none() && share_peers_of(shared).contains(&peer)))
+    });
+    if there {
         if let Some(grab) = shared.grab.get() {
             disconnect_grab(shared, grab);
         }
@@ -1028,9 +1523,10 @@ fn session_replaced(shared: &Shared, peer: EndpointId) {
 fn hello(shared: &Shared, peer: EndpointId) -> Msg {
     // De qué lado del otro está este equipo, si comparte con él (las versiones
     // anteriores lo leen como «comparte conmigo»: solo entonces).
-    let layout = lock(&shared.share).filter(|s| s.peer == peer).map(|s| s.side.opposite());
+    let layout = share_peers_of(shared).contains(&peer).then(|| side_for_peer(shared, peer).opposite());
     // Y siempre que haya un lado elegido, con cuándo se eligió.
     let place = lock(&shared.layouts).get(&peer).copied();
+    let doc = current_doc(shared);
     Msg::Hello {
         name: shared.node.name.clone(),
         os: Os::current(),
@@ -1039,6 +1535,7 @@ fn hello(shared: &Shared, peer: EndpointId) -> Msg {
         caps: caps(),
         place: place.map(|p| p.side.opposite()),
         layout_rev: place.map_or(0, |p| p.rev),
+        layout3: (!doc.devices.is_empty()).then_some(doc),
     }
 }
 
@@ -1068,9 +1565,10 @@ fn follow_side(shared: &Shared, peer: EndpointId, side: Side) {
     }
 }
 
-/// Le dice a `peer` de qué lado de él está este equipo, si lo entiende.
+/// Le dice a `peer` de qué lado de él está este equipo, si lo entiende y no
+/// entiende el documento (a uno capaz solo le va el documento).
 fn send_layout(shared: &Shared, peer: EndpointId, placement: Placement) {
-    if let Some(link) = lock(&shared.links).get(&peer).filter(|l| l.layout2) {
+    if let Some(link) = lock(&shared.links).get(&peer).filter(|l| l.layout2 && !l.layout3) {
         let _ = link.tx.send(Msg::Layout { side: placement.side.opposite(), rev: placement.rev });
     }
 }
@@ -1091,6 +1589,10 @@ fn heard_layout(shared: &Shared, peer: EndpointId, theirs: Placement, answers: b
     let Some(ours) = ours else {
         lock(&shared.claims).remove(&peer);
         follow_side(shared, peer, theirs.side);
+        // Lo que un viejo dice por `Layout` también entra al documento, pegado
+        // a ese lado y centrado, para los vínculos capaces y las salidas.
+        peg_doc_from_placement(shared, peer, theirs.side, theirs.rev);
+        refresh_grab_exits(shared);
         let _ = shared.events.send(Event::PeerLayout { id: peer, side: theirs.side, rev: theirs.rev });
         return;
     };
@@ -1100,7 +1602,7 @@ fn heard_layout(shared: &Shared, peer: EndpointId, theirs: Placement, answers: b
     };
     if answers {
         // Gana el de aquí: se le repite, por si no lo tenía.
-        send_layout(shared, peer, ours);
+        send_placement_or_doc(shared, peer, ours);
     } else {
         lock(&shared.claims).insert(peer, theirs.side);
     }
@@ -1117,6 +1619,9 @@ fn replaces(new_outgoing: bool, old_outgoing: bool, own: EndpointId, peer: Endpo
 /// Mantiene arriba la sesión con el equipo con que se comparte.
 async fn connect_loop(shared: Arc<Shared>, peer: EndpointId) {
     loop {
+        if !share_peers_of(&shared).contains(&peer) {
+            return;
+        }
         if !lock(&shared.links).contains_key(&peer) {
             match shared.node.connect(peer, hello(&shared, peer)).await {
                 // En su propia tarea: si `share` aborta este conector, la sesión sigue y se limpia
@@ -1255,7 +1760,7 @@ async fn serve_screen_conn(shared: Arc<Shared>, conn: Connection) {
 /// `outgoing`: la abrió este equipo.
 async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, outgoing: bool) {
     let Session { conn, mut send, mut recv, hello } = session;
-    let Msg::Hello { name, os, layout, caps, place, layout_rev, .. } = hello else { return };
+    let Msg::Hello { name, os, layout, caps, place, layout_rev, layout3: hello_doc, .. } = hello else { return };
     let name = clean_name(&name);
     let layout2 = caps.iter().any(|c| c == CAP_LAYOUT2);
     let ping = caps.iter().any(|c| c == CAP_PING);
@@ -1266,9 +1771,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
     let approach_cap = caps.iter().any(|c| c == CAP_APPROACH);
+    let layout3_cap = caps.iter().any(|c| c == CAP_LAYOUT3);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, held, clip_stream, screen, screen_control, approach: approach_cap };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, screen, screen_control, approach: approach_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -1298,9 +1804,23 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     // (quizá el permiso y el área ya estaban puestos).
     refresh_control(&shared, peer);
     // De qué lado dice estar. Una versión anterior solo lo dice si comparte.
-    let claim = if layout2 { place.map(|side| Placement { side, rev: layout_rev }) } else { layout.map(|side| Placement { side, rev: 0 }) };
-    if let Some(theirs) = claim {
-        heard_layout(&shared, peer, theirs, layout2);
+    // Si trajo el documento, manda él y el lado suelto no se aplica (quedaría
+    // pegado al centro pisando el orden libre); si no, vale el lado como hoy.
+    if let Some(doc) = hello_doc {
+        heard_layout3(&shared, peer, doc);
+    } else {
+        let claim = if layout2 { place.map(|side| Placement { side, rev: layout_rev }) } else { layout.map(|side| Placement { side, rev: 0 }) };
+        if let Some(theirs) = claim {
+            heard_layout(&shared, peer, theirs, layout2);
+        }
+    }
+    // Con el documento ya en casa (quizá ajustado al recibir el suyo), se le
+    // manda el vigente a un vínculo capaz, por si el saludo salió antes.
+    if layout3_cap {
+        let doc = current_doc(&shared);
+        if !doc.devices.is_empty() {
+            let _ = tx.send(Msg::Layout3 { doc });
+        }
     }
     if layout.is_some() {
         if let Some(placement) = lock(&shared.layouts).get(&peer).copied() {
@@ -1342,6 +1862,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let receiver = tokio::spawn(receive_streams(shared.clone(), peer, name.clone(), conn.clone()));
     let mut target = Target::new(os);
     target.set_yield_capable(yield_cap);
+    target.set_layout3_capable(layout3_cap);
     target.set_screen_area(screen_area_for(&shared, peer));
     // El mouse del otro está en este equipo.
     let mut controlled = false;
@@ -1419,6 +1940,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         let Incoming::Msg(msg) = incoming else { continue };
         match msg {
             Msg::Layout { side, rev } => heard_layout(&shared, peer, Placement { side, rev }, true),
+            Msg::Layout3 { doc } => heard_layout3(&shared, peer, doc),
+            Msg::Exit { side, along } => {
+                handle_exit_like(&shared, peer, link_id, side, along, true, &tx);
+            }
             Msg::Control { state } => {
                 // Lado que mira: el otro dice si puedo controlar su pantalla.
                 lock(&shared.control_received).insert(peer, state);
@@ -1458,27 +1983,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 }
             }
             Msg::Back { along } => {
-                // Solo vale el `Back` de la sesión por la que salió el cursor: uno que llega por
-                // una sesión vieja o repetida no devuelve un cursor que está en otra.
-                let ours = lock(&shared.cross).as_ref().is_none_or(|c| c.link == link_id);
-                if let Some(grab) = shared.grab.get().filter(|_| ours) {
-                    if grab.is_remote() {
-                        let exit = lock(&shared.cross).as_ref().map(|c| c.side);
-                        tracing::info!(along, ?exit, "kvm: el otro equipo devuelve el cursor");
-                        grab.back(along);
-                        *lock(&shared.cross) = None;
-                        // Se lo confirma al otro: si devolvió el cursor con un arrastre de archivos en
-                        // curso (botón apretado, esperando en el borde), solo así suelta el botón y
-                        // termina el arrastre; si ya había soltado todo, no hace nada.
-                        let _ = tx.send(Msg::Leave);
-                        // Vuelve por el mismo lado por el que salió; antes de `Home`, para que
-                        // el aviso todavía sepa de qué equipo vuelve.
-                        if let Some(side) = exit {
-                            let _ = shared.events.send(Event::Crossed { arrival: true, side, along });
-                        }
-                        let _ = shared.events.send(Event::Home);
-                    }
-                }
+                // Un `Back` de un viejo es el `Exit` por su lado de entrada: el
+                // controlador decide igual (y si el documento no da arista,
+                // vuelve como hoy, confirmándole con `Leave`).
+                handle_exit_like(&shared, peer, link_id, Side::Right, along, false, &tx);
             }
             Msg::Yield { reason } => {
                 // El equipo controlado cedió (uso local, ocupado o
@@ -1591,7 +2099,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 // Un arrastre con el botón apretado llegó al borde de vuelta: si trae archivos
                 // van al equipo que lo controla (a Descargas, como cuando se arrastra desde
                 // allá), y después el cursor vuelve por donde entró.
-                if let Some(along) = target.take_edge_drag() {
+                if let Some((side, along)) = target.take_edge_exit() {
                     let (shared, tx) = (shared.clone(), tx.clone());
                     tokio::spawn(async move {
                         let paths = tokio::task::spawn_blocking(sys::dragged_files).await.unwrap_or_default();
@@ -1599,7 +2107,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                             tracing::info!(n = paths.len(), "kvm: archivos arrastrados hacia el equipo que controla");
                             send_files(shared, peer, paths, Purpose::Drop).await;
                         }
-                        let _ = tx.send(Msg::Back { along });
+                        let _ = tx.send(if layout3_cap { Msg::Exit { side, along } } else { Msg::Back { along } });
                     });
                 }
             }
@@ -1689,7 +2197,14 @@ async fn watchdog(shared: Arc<Shared>) {
             *lock(&shared.peer_blocked) = None;
             continue;
         }
-        let Some(peer) = lock(&shared.share).map(|s| s.peer) else {
+        // El equipo que importa es donde está el cursor ahora (en una cadena
+        // puede ser un salto más allá del primero con que se comparte).
+        let Some(peer) = lock(&shared.cross)
+            .as_ref()
+            .map(|c| c.peer)
+            .or_else(|| grab.remote_peer())
+            .or_else(|| share_peers_of(&shared).first().copied())
+        else {
             tracing::warn!("el cursor estaba en el otro equipo sin compartir: vuelve");
             disconnect_grab(&shared, grab);
             continue;
@@ -1736,9 +2251,12 @@ async fn keep_alive(shared: Arc<Shared>, peer: EndpointId, link_id: u64, tx: Unb
     let mut asking = false;
     loop {
         tokio::time::sleep(PING_EVERY).await;
-        let away = shared.grab.get().is_some_and(|g| g.is_remote())
-            && lock(&shared.share).is_some_and(|s| s.peer == peer)
-            && lock(&shared.links).get(&peer).is_some_and(|l| l.id == link_id);
+        let away = shared.grab.get().is_some_and(|g| {
+            g.is_remote()
+                && (g.remote_peer() == Some(peer)
+                    || lock(&shared.cross).as_ref().is_some_and(|c| c.peer == peer && c.link == link_id)
+                    || (g.remote_peer().is_none() && lock(&shared.cross).is_none() && share_peers_of(&shared).contains(&peer)))
+        }) && lock(&shared.links).get(&peer).is_some_and(|l| l.id == link_id);
         if !away {
             asking = false;
             continue;
@@ -2257,7 +2775,7 @@ mod tests {
     }
 
     fn cross_at(link: u64, since: Instant, held: Option<Instant>) -> Cross {
-        Cross { link, since, held, side: Side::Right }
+        Cross { peer: EndpointId::from_bytes(&[1u8; 32]).unwrap(), link, since, held, side: Side::Right }
     }
 
     #[test]
@@ -2683,6 +3201,207 @@ mod tests {
         let Event::Approach { id, side, near, .. } = next(&mut mac_rx, |e| matches!(e, Event::Approach { near: 0.0, .. })).await else { unreachable!() };
         assert_eq!((id, side, near), (pc.id(), Side::Left, 0.0));
         next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Vincula `a` con `b` (b abre el vínculo), como hace `vinculados`.
+    async fn vincular(a: &Service, b: &Service, mut b_rx: Rx) -> Rx {
+        b.open_pairing(Duration::from_secs(60));
+        let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
+        let shown = tokio::spawn(async move {
+            let Event::PairCode { code, .. } = next(&mut b_rx, |e| matches!(e, Event::PairCode { .. })).await else { unreachable!() };
+            code_tx.send(code).unwrap();
+            next(&mut b_rx, |e| matches!(e, Event::Paired { .. })).await;
+            b_rx
+        });
+        a.pair(b.id(), async move { Ok(code_rx.await?) }).await.unwrap();
+        shown.await.unwrap()
+    }
+
+    fn conocer(a: &Service, b: &Service) {
+        a.node().endpoint.address_lookup().unwrap().add(iroh::address_lookup::MemoryLookup::from_endpoint_info([b.node().endpoint.addr()]));
+        b.node().endpoint.address_lookup().unwrap().add(iroh::address_lookup::MemoryLookup::from_endpoint_info([a.node().endpoint.addr()]));
+    }
+
+    /// Manda un `Exit` crudo desde `desde` hacia `hacia`, como haría su
+    /// `Target` al empujar el borde (eso ya se prueba en `target.rs`): aquí se
+    /// prueba lo que hace el controlador con ese aviso.
+    fn mandar_exit(desde: &Service, hacia: &EndpointId, side: Side, along: f64) {
+        let tx = lock(&desde.shared.links).get(hacia).expect("el vínculo debe estar arriba").tx.clone();
+        tx.send(Msg::Exit { side, along }).unwrap();
+    }
+
+    /// Cadena A–B–C: A comparte con B y con C; el cursor cruza a B, B avisa
+    /// `Exit` hacia C y el cursor termina en C (B recibe `Leave`, C recibe
+    /// `Enter`); desde C vuelve a B y de B a A. Y con «Volver» desde C vuelve
+    /// directo al equipo físico, no a un intermedio.
+    #[tokio::test]
+    async fn la_cadena_a_b_c_pasa_el_cursor_y_vuelve_al_equipo_fisico() {
+        use crate::layout::{DeviceRect, Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-cadena-{}", std::process::id()));
+        let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let (c_tx, c_rx) = mpsc::unbounded_channel();
+        let a = Service::start(&base.join("a"), "A".into(), a_tx).await.unwrap();
+        let b = Service::start(&base.join("b"), "B".into(), b_tx).await.unwrap();
+        let c = Service::start(&base.join("c"), "C".into(), c_tx).await.unwrap();
+        conocer(&a, &b);
+        conocer(&a, &c);
+        let mut b_rx = vincular(&a, &b, b_rx).await;
+        let mut c_rx = vincular(&a, &c, c_rx).await;
+
+        let dev = |id: &EndpointId, x: f64, y: f64| DeviceRect { id: id.to_string(), x, y, w: 100., h: 100., rot: 0 };
+        a.set_layout3(Layout3 {
+            rev: 0,
+            devices: vec![dev(&a.id(), 0., 0.), dev(&b.id(), 100., 0.), dev(&c.id(), 200., 0.)],
+        });
+        a.set_share(b.id(), true).unwrap();
+        a.set_share(c.id(), true).unwrap();
+        assert_eq!(a.shares(), vec![b.id(), c.id()]);
+        assert_eq!(a.sharing().map(|s| s.peer), Some(b.id()), "el primero sigue siendo el de `sharing()`");
+
+        for _ in 0..250 {
+            if a.connected().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(a.connected().len(), 2, "deben estar arriba los dos vínculos");
+
+        let grab = a.shared.grab.get().expect("el gancho de A").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        for _ in 0..250 {
+            if grab.drop_edge().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // A → B por el borde derecho de A.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "el cursor no cruzó a B");
+        assert_eq!(grab.remote_peer(), Some(b.id()));
+        next(&mut b_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+
+        // B → C: B avisa `Exit` por su lado derecho y A pasa el cursor a C.
+        mandar_exit(&b, &a.id(), Side::Right, 0.5);
+        next(&mut b_rx, |e| matches!(e, Event::Controlled { on: false, .. })).await;
+        next(&mut c_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+        assert!(grab.is_remote(), "el cursor debe seguir afuera, en C");
+        assert_eq!(grab.remote_peer(), Some(c.id()));
+        assert_eq!(lock(&a.shared.cross).as_ref().map(|x| x.peer), Some(c.id()));
+
+        // C → B: C avisa `Exit` por su lado izquierdo y el cursor entra a B.
+        mandar_exit(&c, &a.id(), Side::Left, 0.5);
+        next(&mut c_rx, |e| matches!(e, Event::Controlled { on: false, .. })).await;
+        next(&mut b_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+        assert_eq!(grab.remote_peer(), Some(b.id()));
+
+        // B → A: el cursor vuelve al equipo físico.
+        mandar_exit(&b, &a.id(), Side::Left, 0.5);
+        next(&mut a_rx, |e| matches!(e, Event::Home)).await;
+        assert!(!grab.is_remote());
+
+        // Otra vez hasta C, y «Volver» desde ahí: directo a A, no a B.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        next(&mut b_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+        mandar_exit(&b, &a.id(), Side::Right, 0.5);
+        next(&mut c_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+        assert_eq!(grab.remote_peer(), Some(c.id()));
+        a.come_back();
+        next(&mut a_rx, |e| matches!(e, Event::Home)).await;
+        let Event::Returned { id, reason, .. } = next(&mut a_rx, |e| matches!(e, Event::Returned { .. })).await else { unreachable!() };
+        assert_eq!((id, reason), (c.id(), ReturnReason::Button));
+        next(&mut c_rx, |e| matches!(e, Event::Controlled { on: false, .. })).await;
+        assert!(!grab.is_remote());
+
+        a.stop();
+        b.stop();
+        c.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Empate de `rev` entre dos documentos: gana el del id mayor, los dos
+    /// lados quedan con esas posiciones, cada uno conserva su equipo extra y
+    /// el documento deja de cambiar (sin bucle de reenvío).
+    #[tokio::test]
+    async fn el_empate_de_rev_lo_gana_el_id_mayor_y_se_conserva_lo_propio() {
+        use crate::layout::DeviceRect;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-empate-{}", std::process::id()));
+        let (pc, _pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        let dev = |id: &EndpointId, x: f64, y: f64| DeviceRect { id: id.to_string(), x, y, w: 100., h: 100., rot: 0 };
+        let extra = |id: &str, y: f64| DeviceRect { id: id.into(), x: 0., y, w: 10., h: 10., rot: 0 };
+        let doc_pc = Layout3 { rev: 50, devices: vec![dev(&pc.id(), 0., 0.), dev(&mac.id(), 100., 0.), extra("extra-pc", 500.)] };
+        let doc_mac = Layout3 { rev: 50, devices: vec![dev(&mac.id(), 0., 0.), dev(&pc.id(), -100., 0.), extra("extra-mac", 600.)] };
+        pc.set_layout3(doc_pc.clone());
+        mac.set_layout3(doc_mac.clone());
+
+        let (winner_doc, loser_extra) = if pc.id() > mac.id() { (doc_pc, "extra-mac") } else { (doc_mac, "extra-pc") };
+        let pos = |doc: &Layout3, id: &EndpointId| doc.devices.iter().find(|d| d.id == id.to_string()).map(|d| (d.x, d.y));
+        pc.connect(mac.id()).await.unwrap();
+
+        for _ in 0..250 {
+            let (a, b) = (pc.layout3(), mac.layout3());
+            if pos(&a, &pc.id()) == pos(&winner_doc, &pc.id()) && pos(&a, &mac.id()) == pos(&winner_doc, &mac.id()) && pos(&b, &pc.id()) == pos(&winner_doc, &pc.id()) && pos(&b, &mac.id()) == pos(&winner_doc, &mac.id()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (a, b) = (pc.layout3(), mac.layout3());
+        assert_eq!(pos(&a, &pc.id()), pos(&winner_doc, &pc.id()), "el PC quedó con lo del ganador: {a:?}");
+        assert_eq!(pos(&b, &mac.id()), pos(&winner_doc, &mac.id()), "el Mac quedó con lo del ganador: {b:?}");
+        assert_eq!((a.rev, b.rev), (50, 50));
+        // Lo propio se conserva en el perdedor; el ganador no gana lo del otro.
+        let (ganador, perdedor) = if pc.id() > mac.id() { (&a, &b) } else { (&b, &a) };
+        assert!(perdedor.devices.iter().any(|d| d.id == loser_extra), "el perdedor conserva su equipo: {perdedor:?}");
+        assert!(!ganador.devices.iter().any(|d| d.id == loser_extra), "el ganador no adopta el equipo del perdedor: {ganador:?}");
+
+        // Sin bucle: pasado un rato, los documentos no cambian más.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(pc.layout3(), a);
+        assert_eq!(mac.layout3(), b);
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Con un equipo viejo (sin `layout3` en el vínculo), el cursor cruza y
+    /// vuelve con `Back` como hoy.
+    #[tokio::test]
+    async fn con_un_equipo_viejo_el_cursor_vuelve_con_back_como_hoy() {
+        use crate::layout::{Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-viejo-{}", std::process::id()));
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        pc.share(Some(Share { peer: mac.id(), side: Side::Right })).unwrap();
+        next(&mut pc_rx, |e| matches!(e, Event::Connected { .. })).await;
+        // Se simula el viejo en las dos puntas: nadie anuncia `layout3` aquí.
+        lock(&pc.shared.links).get_mut(&mac.id()).expect("el vínculo").layout3 = false;
+        lock(&mac.shared.links).get_mut(&pc.id()).expect("el vínculo").layout3 = false;
+
+        let grab = pc.shared.grab.get().expect("el gancho del PC").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        for _ in 0..250 {
+            if grab.drop_edge().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "el cursor no cruzó");
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+
+        // El viejo devuelve con `Back`, como siempre.
+        let tx = lock(&mac.shared.links).get(&pc.id()).expect("el vínculo").tx.clone();
+        tx.send(Msg::Back { along: 0.5 }).unwrap();
+        next(&mut pc_rx, |e| matches!(e, Event::Home)).await;
+        assert!(!grab.is_remote());
 
         pc.stop();
         mac.stop();

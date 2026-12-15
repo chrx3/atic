@@ -840,7 +840,7 @@ mod tests {
                 // Vinculado: para otro equipo hay que abrirlo de nuevo.
                 assert!(!b.pairing_open());
                 let conn = b.endpoint.accept().await.unwrap().accept().unwrap().await.unwrap();
-                let hello = Msg::Hello { name: "Mac".into(), os: Os::Macos, screens: vec![], layout: None, caps: vec![], place: None, layout_rev: 0 };
+                let hello = Msg::Hello { name: "Mac".into(), os: Os::Macos, screens: vec![], layout: None, caps: vec![], place: None, layout_rev: 0, layout3: None };
                 let mut s = b.accept_session(conn, hello).await.unwrap();
                 let got: Msg = read_frame(&mut s.recv).await.unwrap().unwrap();
                 assert_eq!(got, Msg::Move { dx: 1, dy: 2 });
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(peer.name, "Mac");
         assert!(b.peer(&a.id()).is_some());
 
-        let hello = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: vec![], place: None, layout_rev: 0 };
+        let hello = Msg::Hello { name: "PC".into(), os: Os::Windows, screens: vec![], layout: None, caps: vec![], place: None, layout_rev: 0, layout3: None };
         let mut s = a.connect(b.id(), hello).await.unwrap();
         assert!(matches!(s.hello, Msg::Hello { os: Os::Macos, .. }));
         write_frame(&mut s.send, &Msg::Move { dx: 1, dy: 2 }).await.unwrap();
