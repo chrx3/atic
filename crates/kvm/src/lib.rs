@@ -22,6 +22,11 @@
 //! Las teclas viajan como códigos HID ([`keys`]): no dependen de la
 //! distribución de ningún lado, y cada equipo las lee con la suya.
 
+// El equipo simulado es solo de desarrollo: en release ni se compila.
+#[cfg(all(feature = "simulado", not(debug_assertions)))]
+compile_error!("la feature `simulado` de atic-kvm es solo para desarrollo (compila en debug)");
+
+pub mod board;
 pub mod clip;
 pub mod files;
 pub mod hud;
@@ -31,6 +36,8 @@ pub mod layout;
 pub mod link;
 pub mod proto;
 pub mod service;
+#[cfg(feature = "simulado")]
+pub mod sim;
 pub mod source;
 pub mod sys;
 pub mod target;

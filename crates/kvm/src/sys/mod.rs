@@ -8,17 +8,26 @@
 //!
 //! En los tests todo esto no hace nada: no mueve el cursor de quien los corre.
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(test), not(feature = "simulado")))]
 mod macos;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(test), not(feature = "simulado")))]
 pub use macos::*;
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), not(feature = "simulado")))]
 mod windows;
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), not(feature = "simulado")))]
 pub use self::windows::*;
 
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+// El backend simulado (feature `simulado`, solo desarrollo): reemplaza en
+// compilación a los de arriba, que ni se compilan con ella. El módulo se
+// compila también en los tests (sin la feature) para probar este backend
+// en sí, pero sin la feature no se usa como el backend del servicio.
+#[cfg(any(feature = "simulado", test))]
+pub mod sim;
+#[cfg(feature = "simulado")]
+pub use sim::{button, can_inject, cursor, dragged_files, hold_cursor, input_blocked, key, move_to, prepare, release_cursor, screens, set_target_edge, start_capture, wheel, PARK_INSET};
+
+#[cfg(all(any(test, not(any(target_os = "macos", windows))), not(feature = "simulado")))]
 mod none {
     use std::sync::Arc;
 
@@ -61,7 +70,7 @@ mod none {
     pub fn hold_cursor(_x: f64, _y: f64) {}
     pub fn release_cursor(_x: f64, _y: f64) {}
 }
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(any(test, not(any(target_os = "macos", windows))), not(feature = "simulado")))]
 pub use none::*;
 
 /// La coordenada normalizada (0 a 65535) con que `SendInput` absoluto cae justo en el píxel

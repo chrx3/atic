@@ -1156,6 +1156,14 @@ impl Service {
         }
     }
 
+    /// El portapapeles de este servicio, para el equipo simulado
+    /// (feature `simulado`, en memoria por construcción): escribir ahí es
+    /// como copiar en este equipo, y sale por el camino normal de `Clip::watch`.
+    #[cfg(feature = "simulado")]
+    pub(crate) fn clip(&self) -> Arc<Clip> {
+        self.shared.clip.clone()
+    }
+
     /// Quién comparte esta pantalla cuando un equipo vinculado pide verla;
     /// `None` quita al que había. Sin uno puesto, todo pedido se rechaza.
     pub fn set_screen_handler(&self, handler: Option<Arc<atic_sync::video::ScreenHandler>>) {

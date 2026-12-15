@@ -30,7 +30,8 @@ const USAGE: &str = "Uso:
   atic-kvm compartir <lado> [nombre]  Comparte este mouse y teclado; <lado>: izquierda, derecha, arriba o abajo
   atic-kvm enviar <archivo>... [--a nombre]  Manda archivos o carpetas a las Descargas del otro
   atic-kvm equipos                    Los equipos vinculados
-  atic-kvm olvidar <nombre>           Deja de aceptar a un equipo";
+  atic-kvm olvidar <nombre>           Deja de aceptar a un equipo
+  atic-kvm simular                    Equipo simulado de desarrollo (solo con --features simulado)";
 
 /// Lo que «recibir» acepta pedidos de vínculo desde que arranca.
 const PAIR_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -47,11 +48,30 @@ async fn main() {
     }
 }
 
+// Con la feature `simulado` todo lo que sigue al corte de arriba no corre:
+// este binario solo acepta `simular`.
+#[cfg_attr(feature = "simulado", allow(unreachable_code))]
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("recibir");
     if matches!(command, "-h" | "--help" | "ayuda") {
         println!("{USAGE}");
+        return Ok(());
+    }
+    // Con la feature `simulado` este binario es solo el equipo simulado: el
+    // backend real ni se compila, así que no hay mouse ni pantalla reales.
+    #[cfg(feature = "simulado")]
+    if command == "simular" {
+        return atic_kvm::sim::run(args[1..].to_vec()).await;
+    }
+    #[cfg(feature = "simulado")]
+    bail!("compilado con --features simulado, este binario solo acepta «simular» (y ayuda).\n{USAGE}");
+    // Sin la feature, `simular` explica cómo compilarlo en vez de abrir el servicio real.
+    #[cfg(not(feature = "simulado"))]
+    if command == "simular" {
+        println!("El equipo simulado se compila con la feature `simulado` (solo en debug):");
+        println!("  cargo run --locked -p atic-kvm --features simulado --bin atic-kvm -- simular");
+        println!("Con esa feature el binario reemplaza el backend real en compilación: nunca toca tu mouse, tu pantalla ni tu portapapeles de verdad.");
         return Ok(());
     }
     let (events, rx) = mpsc::unbounded_channel();

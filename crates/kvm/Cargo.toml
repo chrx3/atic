@@ -12,6 +12,9 @@ path = "src/bin/atic-kvm.rs"
 [dependencies]
 atic-core = { path = "../core" }
 atic-clipboard = { path = "../clipboard" }
+# Solo con la feature `simulado` (equipo de desarrollo): codifica la pantalla
+# sintética a H.264. Apagada por defecto, para que el binario normal no la compile.
+atic-capture = { path = "../capture", optional = true }
 # Servir y ver la pantalla del otro por `atic/video/2` (`video::serve_screen`/`watch_screen`).
 atic-sync = { path = "../sync" }
 arboard = "3"
@@ -32,6 +35,12 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 getrandom = "0.3"
+
+[features]
+default = []
+# Equipo simulado de desarrollo (`src/sim.rs`): reemplaza el backend real en
+# compilación. Solo en debug (ver el `compile_error!` en `lib.rs`).
+simulado = ["dep:atic-capture", "atic-capture/h264"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Leer el portapapeles de arrastre (qué archivos se arrastran al borde).

@@ -399,6 +399,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "atic-capture",
  "atic-clipboard",
  "atic-core",
  "atic-sync",

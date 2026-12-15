@@ -779,6 +779,10 @@ mod tests {
         assert_eq!(t.handle(Msg::Move { dx: -5, dy: 0 }), None);
         // Hacia dentro se rearma, y el próximo empujón avisa de nuevo.
         assert_eq!(t.handle(Msg::Move { dx: 2, dy: 0 }), None);
+        // Con el backend simulado el cursor se movió de verdad a (2, 0): se
+        // lo devuelve a la esquina, como si el usuario empujara hasta el borde.
+        // (En el backend `none` de los tests esto no hace nada.)
+        crate::sys::move_to(0.0, 0.0, 0.0, 0.0);
         assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Exit { side: Side::Left, .. })));
         // Por cualquier otro borde expuesto (arriba), también.
         assert!(matches!(t.handle(Msg::Move { dx: 0, dy: -5 }), Some(Msg::Exit { side: Side::Top, .. })));
