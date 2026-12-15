@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use iroh::endpoint::Connection;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 
 use crate::clip::{clip_record, files_preview, find_clip_seq, image_preview, paths_size, push_clip_record, text_preview, Clip, ClipContent, ClipEntry, ClipItemKind, ClipKind, ClipRecord, Copied, Noticed, MAX_RECOPIABLE_PNG};
 use crate::files::{self, Purpose, XferMsg, XFER_CANCELLED, XFER_FAILED};
-use crate::layout::{Layout3, Rect, Side};
+use crate::layout::{DeviceRect, Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
 use crate::proto::{caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
 use crate::source::{DragEdge, Grab, GrabExit};
@@ -210,6 +210,50 @@ pub enum Route { Direct, Relay }
 /// si todavía no se conocen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkQuality { pub route: Option<Route>, pub rtt_ms: Option<u32> }
+
+/// Un dispositivo que no es un equipo kvm (un celular conectado por otro
+/// canal) puesto en el lienzo como un rectángulo más. Es solo local: jamás
+/// entra al documento de orden (`layout3`), ni al saludo ni a lo que se manda
+/// a otros equipos; se junta con él únicamente al calcular las salidas del
+/// gancho (ver [`Service::set_virtual`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualDevice {
+    pub name: String,
+    /// Rectángulo en las unidades del documento (su `id` es el `EndpointId`
+    /// en texto del virtual).
+    pub rect: DeviceRect,
+    /// Tamaño de su pantalla en píxeles, tal como está girada.
+    pub size: (f64, f64),
+}
+
+/// Lo que hay que hacer «allá» en un equipo virtual, en orden. Lo recibe el
+/// `sink` de [`Service::set_virtual`] fuera de todo candado: no debe bloquear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VirtualInput {
+    /// El cursor entró a su pantalla, en fracción 0..1 de su tamaño.
+    Enter { x: f64, y: f64 },
+    /// El cursor va a este punto, en fracción 0..1 de su pantalla.
+    PointerTo { x: f64, y: f64 },
+    Button { button: Button, down: bool },
+    Wheel { dx: f32, dy: f32 },
+    Key { hid: u16, down: bool },
+    /// El cursor se fue de este equipo: soltar todo lo que quedó apretado.
+    Leave,
+}
+
+/// Cada cuánto se juntan los movimientos hacia un equipo virtual: si llegan
+/// más seguido que esto, sale un solo `PointerTo` con la última posición (y
+/// lo pendiente se manda al vencer el plazo o antes de cualquier otro evento).
+const VIRTUAL_POINTER_COALESCE: Duration = Duration::from_millis(8);
+
+/// Cuánto se escala un movimiento del anfitrión a píxeles del virtual: el
+/// lado corto del virtual dividido por 500, acotado a 0.5..4. Así el mismo
+/// gesto del mouse no se siente distinto en un celular de 1080×2400 (factor
+/// 2,16) que en una pantalla de 1440×900 (1,8): el recorrido en píxeles crece
+/// con el tamaño de la pantalla de destino.
+fn virtual_factor(size: (f64, f64)) -> f64 {
+    (size.0.min(size.1) / 500.0).clamp(0.5, 4.0)
+}
 
 /// Entrada de quien mira y controla la pantalla de otro.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -385,6 +429,60 @@ struct Shared {
     /// Generación del arrastre armado: al desarmar o soltar sube, así lo que
     /// un armado ya apagado alcanzó a juntar no queda pendiente.
     drag_epoch: AtomicU64,
+    /// Los equipos virtuales puestos en este lienzo (solo locales, jamás en
+    /// el documento compartido): id, rectángulo, tamaño, sink y la cuenta de
+    /// dónde va el cursor «allá» (el virtual no sabe de bordes).
+    virtuals: Mutex<HashMap<EndpointId, Arc<VirtualEntry>>>,
+}
+
+/// Un equipo virtual puesto y su sink.
+struct VirtualEntry {
+    device: VirtualDevice,
+    sink: Option<Arc<dyn Fn(VirtualInput) + Send + Sync>>,
+    runtime: Mutex<VirtualRuntime>,
+}
+
+/// La cuenta del cursor en un equipo virtual: su posición en píxeles de la
+/// pantalla del virtual, por dónde entró y qué quedó apretado allá.
+struct VirtualRuntime {
+    pos: (f64, f64),
+    entered: bool,
+    leave_sent: bool,
+    /// Lado del rectángulo del virtual (en el lienzo) por donde entró.
+    entry_side: Side,
+    /// Lado de este equipo por donde salió (para dibujar su regreso).
+    exit_side: Side,
+    buttons: HashSet<Button>,
+    keys: HashSet<u16>,
+    /// `PointerTo` pendiente por juntar (normalizado), y desde cuándo.
+    pending: Option<(f64, f64)>,
+    pending_since: Option<Instant>,
+    /// Ya se quitó (o se está cambiando) este virtual y su vuelta va por el
+    /// canal del `Grab`: la bomba lo saca del mapa al procesar el `Leave`,
+    /// en orden con lo que ya venía encolado. Mientras tanto no cuenta como
+    /// puesto (ni en `virtuals()` ni en las salidas).
+    gone: bool,
+    /// El virtual que lo reemplaza, si se cambió con el cursor allá: la
+    /// bomba lo pone en el mapa al procesar el `Leave` del anterior.
+    replacement: Option<Arc<VirtualEntry>>,
+}
+
+impl Default for VirtualRuntime {
+    fn default() -> Self {
+        Self {
+            pos: (0.0, 0.0),
+            entered: false,
+            leave_sent: false,
+            entry_side: Side::Left,
+            exit_side: Side::Right,
+            buttons: HashSet::new(),
+            keys: HashSet::new(),
+            pending: None,
+            pending_since: None,
+            gone: false,
+            replacement: None,
+        }
+    }
 }
 
 /// Un envío en curso y su señal de cancelación local (la que aprieta
@@ -829,13 +927,169 @@ fn heard_layout3(shared: &Arc<Shared>, from: EndpointId, incoming: Layout3) {
     refresh_grab_exits(shared);
 }
 
+/// El virtual puesto con ese id, si hay.
+fn virtual_entry(shared: &Shared, id: EndpointId) -> Option<Arc<VirtualEntry>> {
+    lock(&shared.virtuals).get(&id).cloned()
+}
+
+/// Si `id` es un equipo virtual puesto ahora (solo local).
+fn is_virtual(shared: &Shared, id: EndpointId) -> bool {
+    lock(&shared.virtuals).contains_key(&id)
+}
+
+/// El nombre como se muestra en los eventos: el del virtual si lo es; si no,
+/// el del equipo vinculado del `Node` (como hasta ahora).
+fn peer_name(shared: &Shared, peer: EndpointId) -> String {
+    if let Some(entry) = virtual_entry(shared, peer) {
+        return entry.device.name.clone();
+    }
+    shared.node.peer(&peer).map(|p| p.name).unwrap_or_default()
+}
+
+/// Los virtuales puestos, con su `EndpointId` (los marcados como idos
+/// mientras su vuelta va por la bomba ya no cuentan).
+fn virtuals_snapshot(shared: &Shared) -> Vec<(EndpointId, VirtualDevice)> {
+    lock(&shared.virtuals)
+        .iter()
+        .filter(|(_, entry)| !lock(&entry.runtime).gone)
+        .map(|(id, entry)| (*id, entry.device.clone()))
+        .collect()
+}
+
+/// Si hay al menos un virtual puesto (sin contar a los que ya se quitaron y
+/// esperan su turno en la bomba).
+fn has_virtuals(shared: &Shared) -> bool {
+    lock(&shared.virtuals).values().any(|entry| !lock(&entry.runtime).gone)
+}
+
+/// Si el cursor está ahora en el virtual `id` según el `Grab` (aunque la
+/// bomba aún no haya procesado el `Enter`).
+fn virtual_cursor_there(shared: &Shared, id: EndpointId) -> bool {
+    shared.grab.get().is_some_and(|grab| {
+        grab.is_remote() && (grab.remote_peer() == Some(id) || lock(&shared.cross).as_ref().is_some_and(|c| c.peer == id))
+    })
+}
+
+/// El documento de aquí más los rectángulos virtuales, solo para calcular
+/// aristas y cruces en este equipo: este documento ampliado jamás se guarda
+/// en `layout3_doc` ni se manda a ningún equipo.
+fn augmented_doc(shared: &Shared) -> Layout3 {
+    let mut doc = current_doc(shared);
+    let virtuales = virtuals_snapshot(shared);
+    if virtuales.is_empty() {
+        return doc;
+    }
+    if doc.devices.is_empty() {
+        // Sin documento guardado, este equipo va en sus pantallas (o en una
+        // de 1920×1080 si el sistema no reporta ninguna, como en los tests).
+        let r = sys::screens().bounds().unwrap_or(Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
+        doc.devices.push(DeviceRect { id: shared.node.id().to_string(), x: r.x, y: r.y, w: r.w, h: r.h, rot: 0 });
+    }
+    for (_, device) in virtuales {
+        if !doc.devices.iter().any(|d| d.id == device.rect.id) {
+            doc.devices.push(device.rect);
+        }
+    }
+    doc
+}
+
+/// Manda una tanda al sink del virtual. Se llama sin ningún candado tomado.
+fn send_virtual_inputs(sink: &Option<Arc<dyn Fn(VirtualInput) + Send + Sync>>, inputs: Vec<VirtualInput>) {
+    if let Some(sink) = sink {
+        for input in inputs {
+            sink(input);
+        }
+    }
+}
+
+/// El `PointerTo` pendiente, si hay, consumiéndolo.
+fn take_pending_input(rt: &mut VirtualRuntime) -> Option<VirtualInput> {
+    rt.pending_since = None;
+    rt.pending.take().map(|(x, y)| VirtualInput::PointerTo { x, y })
+}
+
+/// Lo que cierra una estadía en el virtual: primero la posición pendiente,
+/// después soltar en orden todo lo que quedó apretado (botones y teclas,
+/// con su `down: false`) y al final un solo `Leave`.
+fn take_leave_inputs(rt: &mut VirtualRuntime) -> Vec<VirtualInput> {
+    let mut out = Vec::new();
+    if let Some(input) = take_pending_input(rt) {
+        out.push(input);
+    }
+    for button in [Button::Left, Button::Right, Button::Middle, Button::Back, Button::Forward] {
+        if rt.buttons.remove(&button) {
+            out.push(VirtualInput::Button { button, down: false });
+        }
+    }
+    let mut keys: Vec<u16> = rt.keys.drain().collect();
+    keys.sort_unstable();
+    for hid in keys {
+        out.push(VirtualInput::Key { hid, down: false });
+    }
+    out.push(VirtualInput::Leave);
+    rt.entered = false;
+    rt.leave_sent = true;
+    out
+}
+
+/// Manda ya el `PointerTo` que estaba juntándose hacia el virtual `id`.
+fn flush_virtual_pending(shared: &Shared, id: EndpointId) {
+    let Some(entry) = virtual_entry(shared, id) else { return };
+    let input = {
+        let mut rt = lock(&entry.runtime);
+        take_pending_input(&mut rt)
+    };
+    if let Some(input) = input {
+        send_virtual_inputs(&entry.sink, vec![input]);
+    }
+}
+
+/// Manda ya todo `PointerTo` pendiente hacia cualquier virtual.
+fn flush_all_virtual_pending(shared: &Shared) {
+    let ids: Vec<EndpointId> = lock(&shared.virtuals).keys().copied().collect();
+    for id in ids {
+        flush_virtual_pending(shared, id);
+    }
+}
+
+/// Cuándo vence el `PointerTo` pendiente más antiguo, si hay alguno.
+fn virtual_pending_deadline(shared: &Shared) -> Option<Instant> {
+    let entries: Vec<Arc<VirtualEntry>> = lock(&shared.virtuals).values().cloned().collect();
+    entries
+        .iter()
+        .filter_map(|entry| lock(&entry.runtime).pending_since)
+        .map(|since| since + VIRTUAL_POINTER_COALESCE)
+        .min()
+}
+
+/// Cierra la estadía en el virtual `id` de inmediato y sincrónicamente:
+/// manda la posición pendiente, la suelta de lo apretado y un solo `Leave`
+/// a su sink. Devuelve `true` si el cursor estaba allá. Quien llama trae el
+/// cursor de vuelta en el `Grab` por su camino normal (sin esperar a la
+/// bomba), así que por el canal del `Grab` no viene otro `Leave`.
+fn virtual_leave_now(shared: &Shared, id: EndpointId) -> bool {
+    let Some(entry) = virtual_entry(shared, id) else { return false };
+    let inputs = {
+        let mut rt = lock(&entry.runtime);
+        if !rt.entered {
+            return false;
+        }
+        take_leave_inputs(&mut rt)
+    };
+    send_virtual_inputs(&entry.sink, inputs);
+    true
+}
+
 /// Le da las salidas vigentes al `Grab`: las aristas del documento desde este
-/// equipo hacia los equipos con que se comparte y con vínculo arriba. Sin
-/// documento, queda el modo viejo de un solo lado.
+/// equipo hacia los equipos con que se comparte y con vínculo arriba, más
+/// las de los equipos virtuales puestos (estas solo locales, calculadas con
+/// el documento ampliado en [`augmented_doc`]). Sin documento ni virtuales,
+/// queda el modo viejo de un solo lado.
 fn refresh_grab_exits(shared: &Shared) {
     let Some(grab) = shared.grab.get() else { return };
     let doc = current_doc(shared);
-    if doc.devices.is_empty() {
+    let virtuales: HashSet<EndpointId> = virtuals_snapshot(shared).iter().map(|(id, _)| *id).collect();
+    if doc.devices.is_empty() && virtuales.is_empty() {
         grab.clear_exits();
         // Foto primero: el candado del escrutinio de un `match` vive hasta el
         // final del `match` y `share_peers_of` lo volvería a pedir.
@@ -850,13 +1104,17 @@ fn refresh_grab_exits(shared: &Shared) {
     let me = shared.node.id().to_string();
     let peers = share_peers_of(shared);
     let connected: HashSet<EndpointId> = lock(&shared.links).keys().copied().collect();
+    // Las aristas se calculan con el documento ampliado localmente con los
+    // virtuales; ese documento nunca sale de aquí.
+    let doc = augmented_doc(shared);
     let mut exits = Vec::new();
     for edge in crate::layout::edges(&doc, EDGE_TOLERANCE) {
         if edge.from != me {
             continue;
         }
         let Ok(peer) = edge.to.parse::<EndpointId>() else { continue };
-        if !peers.contains(&peer) || !connected.contains(&peer) {
+        let es_virtual = virtuales.contains(&peer);
+        if !es_virtual && (!peers.contains(&peer) || !connected.contains(&peer)) {
             continue;
         }
         let to_rot = doc.devices.iter().find(|d| d.id == edge.to).map_or(0, |d| d.rot);
@@ -870,6 +1128,7 @@ fn refresh_grab_exits(shared: &Shared) {
             to_side: edge.side.opposite(),
             gap: edge.gap,
             to_rot,
+            es_virtual,
         });
     }
     grab.set_exits(exits);
@@ -888,6 +1147,18 @@ fn retire_remote(shared: &Shared, fallback: Option<EndpointId>) {
         .or(fallback)
         .or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer))
         .or_else(|| share_peers_of(shared).first().copied());
+    // En un equipo virtual no hay vínculo al que mandarle el `Leave`: se le
+    // manda a su sink (posición pendiente, suelta de lo apretado y `Leave`,
+    // una sola vez) y el cursor vuelve aquí por el camino de siempre.
+    if let Some(peer) = dest.filter(|peer| is_virtual(shared, *peer)) {
+        if virtual_leave_now(shared, peer) {
+            grab.set_connected(false);
+            let _ = grab.take_return_reason();
+            *lock(&shared.cross) = None;
+            let _ = shared.events.send(Event::Home);
+            return;
+        }
+    }
     if let Some(peer) = dest {
         if let Some(tx) = lock(&shared.links).get(&peer).map(|l| l.tx.clone()) {
             let _ = tx.send(Msg::Leave);
@@ -1074,6 +1345,7 @@ impl Service {
             drag_pending: Mutex::new(None),
             drag_collecting: Mutex::new(None),
             drag_epoch: AtomicU64::new(0),
+            virtuals: Mutex::new(HashMap::new()),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -1588,6 +1860,109 @@ impl Service {
         }
     }
 
+    /// Pone o cambia un equipo virtual en el lienzo (`None` lo quita).
+    ///
+    /// El virtual es solo local: su rectángulo jamás entra al documento de
+    /// orden, ni al saludo, ni a lo que se recibe por [`Service::layout3`];
+    /// se junta con el documento únicamente al calcular las salidas del
+    /// gancho. Con un virtual puesto se instala el gancho y el servicio
+    /// cuenta como «conectado» aunque no haya ningún vínculo kvm, igual que
+    /// el cursor deja de mostrarse aquí al cruzar (el mismo `Grab`).
+    ///
+    /// `sink` recibe en orden lo que hay que hacer «allá» ([`VirtualInput`]),
+    /// sin ningún candado tomado al llamarlo: no debe bloquear. Al quitar el
+    /// virtual (o al cambiarlo) con el cursor allá, el cursor vuelve, se
+    /// suelta lo que quedó apretado y se manda un solo
+    /// [`VirtualInput::Leave`]; las salidas se recalculan.
+    ///
+    /// Error si `id` ya está en el documento, es un equipo kvm vinculado, es
+    /// este mismo equipo, o el rectángulo o el tamaño no son válidos.
+    pub fn set_virtual(&self, id: EndpointId, device: Option<VirtualDevice>, sink: Option<Arc<dyn Fn(VirtualInput) + Send + Sync>>) -> Result<()> {
+        let shared = &self.shared;
+        let Some(mut device) = device else {
+            // Quitar: sin virtual puesto con ese id no hay nada que hacer.
+            if !is_virtual(shared, id) {
+                return Ok(());
+            }
+            if virtual_cursor_there(shared, id) {
+                // Con el cursor allá, la vuelta va por el canal del `Grab`
+                // (detrás de lo que ya venía encolado, para no reordenar): se
+                // marca como ido y la bomba lo saca del mapa al procesar el
+                // `Leave` (con su suelta y un solo `Leave` al sink).
+                if let Some(entry) = virtual_entry(shared, id) {
+                    lock(&entry.runtime).gone = true;
+                }
+                if let Some(grab) = shared.grab.get() {
+                    grab.recall_with(ReturnReason::ConnectionLost);
+                }
+            } else {
+                lock(&shared.virtuals).remove(&id);
+            }
+            refresh_grab_exits(shared);
+            update_connected(shared);
+            return Ok(());
+        };
+        if id == shared.node.id() {
+            bail!("un equipo virtual no puede ser este mismo equipo");
+        }
+        if current_doc(shared).devices.iter().any(|d| d.id == id.to_string()) {
+            bail!("ese id ya está en el documento de orden");
+        }
+        if shared.node.peer(&id).is_some() || lock(&shared.links).contains_key(&id) || share_peers_of(shared).contains(&id) {
+            bail!("ese id ya es un equipo kvm vinculado");
+        }
+        if !device.size.0.is_finite() || !device.size.1.is_finite() || device.size.0 <= 0.0 || device.size.1 <= 0.0 {
+            bail!("el tamaño de la pantalla del virtual no es válido");
+        }
+        if !device.rect.w.is_finite() || !device.rect.h.is_finite() || device.rect.w <= 0.0 || device.rect.h <= 0.0 {
+            bail!("el rectángulo del virtual no es válido");
+        }
+        // El id del rectángulo es el `EndpointId` en texto, por contrato.
+        device.rect.id = id.to_string();
+        // Con un virtual puesto el gancho se instala, como al compartir.
+        ensure_grab(shared)?;
+        let nueva = Arc::new(VirtualEntry { device, sink, runtime: Mutex::new(VirtualRuntime::default()) });
+        // Al cambiarlo con el cursor allá, primero vuelve el cursor (con la
+        // suelta y el `Leave` al sink anterior, una sola vez, por el canal
+        // del `Grab` para no reordenar lo encolado): el nuevo entra al mapa
+        // cuando la bomba procesa ese `Leave`.
+        if is_virtual(shared, id) && virtual_cursor_there(shared, id) {
+            if let Some(anterior) = virtual_entry(shared, id) {
+                let mut rt = lock(&anterior.runtime);
+                rt.gone = true;
+                rt.replacement = Some(nueva);
+            }
+            if let Some(grab) = shared.grab.get() {
+                grab.recall_with(ReturnReason::ConnectionLost);
+            }
+            refresh_grab_exits(shared);
+            update_connected(shared);
+            return Ok(());
+        }
+        lock(&shared.virtuals).insert(id, nueva);
+        refresh_grab_exits(shared);
+        update_connected(shared);
+        Ok(())
+    }
+
+    /// Si el cursor está en el virtual `id`, lo trae de vuelta avisándole a
+    /// su sink (suelta de lo apretado y un solo `Leave`): el celular devolvió
+    /// el cursor (lo tocó su dueño, se bloqueó, se cortó el otro canal…).
+    /// Sin el cursor allá, no hace nada.
+    pub fn virtual_left(&self, id: EndpointId, reason: ReturnReason) {
+        let Some(grab) = self.shared.grab.get() else { return };
+        let there = grab.is_remote()
+            && (grab.remote_peer() == Some(id) || lock(&self.shared.cross).as_ref().is_some_and(|c| c.peer == id));
+        if there {
+            grab.recall_with(reason);
+        }
+    }
+
+    /// Los equipos virtuales puestos ahora, con su id.
+    pub fn virtuals(&self) -> Vec<(EndpointId, VirtualDevice)> {
+        virtuals_snapshot(&self.shared)
+    }
+
     /// El portapapeles de este servicio, para el equipo simulado
     /// (feature `simulado`, en memoria por construcción): escribir ahí es
     /// como copiar en este equipo, y sale por el camino normal de `Clip::watch`.
@@ -1723,6 +2098,10 @@ impl Service {
 fn manejar_drag_edge(shared: Arc<Shared>, runtime: tokio::runtime::Handle, edge: DragEdge) {
     match edge {
         DragEdge::Armed(dest) => {
+            // Hacia un virtual el arrastre no se arma: no hay a quién mandarle archivos.
+            if dest.is_some_and(|peer| is_virtual(&shared, peer)) {
+                return;
+            }
             let epoch = shared.drag_epoch.fetch_add(1, Ordering::Relaxed) + 1;
             let Some(peer) = dest.or_else(|| share_peers_of(&shared).first().copied()) else { return };
             let (tx, rx) = oneshot::channel::<Vec<PathBuf>>();
@@ -1811,7 +2190,24 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
     tokio::spawn(watchdog(shared.clone()));
     let pump = shared.clone();
     tokio::spawn(async move {
-        while let Some((dest, msg)) = rx.recv().await {
+        loop {
+            // Un `PointerTo` juntándose hacia un virtual vence a los 8 ms:
+            // si no llega otro mensaje antes, ahí se manda solo. Nunca queda
+            // atrasado esperando el próximo evento.
+            let item = match virtual_pending_deadline(&pump) {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    tokio::select! {
+                        got = rx.recv() => got,
+                        _ = tokio::time::sleep(wait) => {
+                            flush_all_virtual_pending(&pump);
+                            continue;
+                        }
+                    }
+                }
+                None => rx.recv().await,
+            };
+            let Some((dest, msg)) = item else { break };
             // Cada mensaje del `Grab` lleva su destino; sin destino (modo
             // viejo), va al primero con que se comparte o a donde estaba el
             // cursor. Sin ninguno de los dos, no hay a dónde mandarlo.
@@ -1819,6 +2215,12 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                 .or_else(|| lock(&pump.cross).as_ref().map(|c| c.peer))
                 .or_else(|| share_peers_of(&pump).first().copied());
             let Some(peer) = peer else { continue };
+            // Hacia un equipo virtual nada va a ningún vínculo: la bomba lo
+            // traduce a `VirtualInput` para su sink (ver `handle_virtual_msg`).
+            if let Some(entry) = virtual_entry(&pump, peer) {
+                handle_virtual_msg(&pump, &entry, peer, &msg);
+                continue;
+            }
             match &msg {
                 Msg::Enter { side, .. } => {
                     let link = lock(&pump.links).get(&peer).map(|l| l.id);
@@ -1837,7 +2239,7 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                     // La vuelta sin borde (atajo, sacudida, botón, gancho
                     // perdido) deja su motivo anotado en el `Grab`.
                     if let Some(reason) = pump.grab.get().and_then(|g| g.take_return_reason()) {
-                        let name = pump.node.peer(&peer).map(|p| p.name).unwrap_or_default();
+                        let name = peer_name(&pump, peer);
                         let _ = pump.events.send(Event::Returned { id: peer, name, reason });
                     }
                 }
@@ -1854,6 +2256,214 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
     Ok(grab)
 }
 
+/// Traduce un mensaje del `Grab` dirigido a un equipo virtual a
+/// `VirtualInput`s para su sink. Lo llama la bomba, en orden del canal; el
+/// sink se llama siempre sin candados tomados.
+///
+/// - `Enter`: la posición de entrada, en fracción de su pantalla tal como
+///   está girada (por el documento ampliado, en el lienzo).
+/// - `Move`: mueve la posición guardada (en píxeles del virtual, escalada
+///   con [`virtual_factor`]) y queda pendiente de juntarse por
+///   [`VIRTUAL_POINTER_COALESCE`]; antes de un botón, rueda o tecla se manda
+///   lo pendiente, para nunca reordenar.
+/// - Empujar hacia fuera más allá del borde por donde entró, dentro del
+///   solape con este equipo y sin botones apretados, devuelve el cursor por
+///   ahí a la altura que corresponde (el mismo `cross` + `Grab::back_at` de
+///   un `Msg::Exit` normal). Por cualquier otro borde (o fuera del solape)
+///   el cursor se queda pegado al borde. No hay cruce de un virtual a un
+///   tercer equipo: con un botón apretado tampoco vuelve (un arrastre no se
+///   parte), igual que entre equipos.
+/// - `Leave` del `Grab` (atajo, sacudida, «Volver», gancho perdido o
+///   [`Service::virtual_left`]): manda la posición pendiente, suelta lo
+///   apretado y un solo `Leave`.
+/// - `Approach` hacia un virtual se descarta: no hay a quién avisar.
+fn handle_virtual_msg(shared: &Shared, entry: &Arc<VirtualEntry>, peer: EndpointId, msg: &Msg) {
+    let size = entry.device.size;
+    let normalized = |pos: (f64, f64)| (pos.0 / size.0, pos.1 / size.1);
+    match msg {
+        Msg::Enter { side, along } => {
+            let (exit_side, exit_along) = shared.grab.get().map(|g| (g.exit_side(), g.exit_along())).unwrap_or_else(|| (side.opposite(), *along));
+            let me = shared.node.id().to_string();
+            let doc = augmented_doc(shared);
+            let cr = crate::layout::cross(&crate::layout::edges(&doc, EDGE_TOLERANCE), &me, exit_side, exit_along).filter(|c| c.to == peer.to_string());
+            let enter_at = |side_in: Side, along_in: f64| match side_in {
+                Side::Left => (0.0, along_in),
+                Side::Right => (1.0, along_in),
+                Side::Top => (along_in, 0.0),
+                Side::Bottom => (along_in, 1.0),
+            };
+            let (entry_side, norm) = match &cr {
+                Some(c) => (c.side_in, enter_at(c.side_in, c.along_in)),
+                None => (*side, enter_at(*side, *along)),
+            };
+            {
+                let mut rt = lock(&entry.runtime);
+                // Si justo lo quitaron o cambiaron con el cursor en camino,
+                // el `Leave` que ya viene encolado atrás lo sigue sabiendo.
+                let (gone, replacement) = (rt.gone, rt.replacement.take());
+                *rt = VirtualRuntime {
+                    pos: (norm.0 * size.0, norm.1 * size.1),
+                    entered: true,
+                    leave_sent: false,
+                    entry_side,
+                    exit_side,
+                    buttons: HashSet::new(),
+                    keys: HashSet::new(),
+                    pending: None,
+                    pending_since: None,
+                    gone,
+                    replacement,
+                };
+            }
+            // Sin vínculo: `link` 0 solo marca el cruce; el vigilante salta a los virtuales.
+            *lock(&shared.cross) = Some(Cross { peer, link: 0, since: Instant::now(), held: None, side: exit_side });
+            send_virtual_inputs(&entry.sink, vec![VirtualInput::Enter { x: norm.0, y: norm.1 }]);
+            let name = entry.device.name.clone();
+            let _ = shared.events.send(Event::Away { id: peer, name });
+            let _ = shared.events.send(Event::Crossed { arrival: false, side: exit_side, along: exit_along });
+        }
+        Msg::Move { dx, dy } => {
+            enum Outcome {
+                Pending,
+                Return { clamped: (f64, f64), along: f64, entry_side: Side, exit_side: Side },
+            }
+            let outcome = {
+                let mut rt = lock(&entry.runtime);
+                if !rt.entered {
+                    return;
+                }
+                let factor = virtual_factor(size);
+                let raw = (rt.pos.0 + *dx as f64 * factor, rt.pos.1 + *dy as f64 * factor);
+                let clamped = (raw.0.clamp(0.0, size.0), raw.1.clamp(0.0, size.1));
+                rt.pos = clamped;
+                let beyond = match rt.entry_side {
+                    Side::Left => raw.0 < 0.0,
+                    Side::Right => raw.0 > size.0,
+                    Side::Top => raw.1 < 0.0,
+                    Side::Bottom => raw.1 > size.1,
+                };
+                let outward = rt.entry_side.outward(*dx as f64, *dy as f64);
+                if beyond && outward > 0.0 && rt.buttons.is_empty() {
+                    // A qué fracción del borde del virtual quedó el cursor.
+                    let along = match rt.entry_side {
+                        Side::Left | Side::Right => clamped.1 / size.1,
+                        Side::Top | Side::Bottom => clamped.0 / size.0,
+                    };
+                    Outcome::Return { clamped, along, entry_side: rt.entry_side, exit_side: rt.exit_side }
+                } else {
+                    // Se junta: el plazo corre desde el primer movimiento sin mandar.
+                    if rt.pending.is_none() {
+                        rt.pending_since = Some(Instant::now());
+                    }
+                    rt.pending = Some(normalized(clamped));
+                    Outcome::Pending
+                }
+            };
+            let Outcome::Return { clamped, along, entry_side, exit_side } = outcome else { return };
+            // ¿Vuelve a este equipo por el borde de entrada, dentro del
+            // solape? El mismo cálculo que un `Exit` entre equipos. Si el
+            // cruce da a otro equipo o a ninguno, se queda pegado al borde
+            // (sin cruce de virtual a un tercero, documentado arriba).
+            let doc = augmented_doc(shared);
+            let cr = crate::layout::cross(&crate::layout::edges(&doc, EDGE_TOLERANCE), &peer.to_string(), entry_side, along)
+                .filter(|c| c.to == shared.node.id().to_string());
+            match cr {
+                Some(cr) => {
+                    let inputs = {
+                        let mut rt = lock(&entry.runtime);
+                        rt.pending = Some(normalized(clamped));
+                        take_leave_inputs(&mut rt)
+                    };
+                    send_virtual_inputs(&entry.sink, inputs);
+                    if let Some(grab) = shared.grab.get() {
+                        grab.back_at(cr.side_in, cr.along_in);
+                    }
+                    *lock(&shared.cross) = None;
+                    let _ = shared.events.send(Event::Crossed { arrival: true, side: exit_side, along: cr.along_in });
+                    let _ = shared.events.send(Event::Home);
+                }
+                None => {
+                    // Pegado al borde: la posición sujeta queda pendiente, como un movimiento más.
+                    let mut rt = lock(&entry.runtime);
+                    if rt.entered {
+                        if rt.pending.is_none() {
+                            rt.pending_since = Some(Instant::now());
+                        }
+                        rt.pending = Some(normalized(clamped));
+                    }
+                }
+            }
+        }
+        Msg::Button { button, down } => {
+            // Antes de otro evento, la posición pendiente: nunca se reordena.
+            flush_virtual_pending(shared, peer);
+            {
+                let mut rt = lock(&entry.runtime);
+                if rt.entered {
+                    if *down {
+                        rt.buttons.insert(*button);
+                    } else {
+                        rt.buttons.remove(button);
+                    }
+                }
+            }
+            send_virtual_inputs(&entry.sink, vec![VirtualInput::Button { button: *button, down: *down }]);
+        }
+        Msg::Wheel { dx, dy } => {
+            flush_virtual_pending(shared, peer);
+            send_virtual_inputs(&entry.sink, vec![VirtualInput::Wheel { dx: *dx, dy: *dy }]);
+        }
+        Msg::Key { hid, down } => {
+            flush_virtual_pending(shared, peer);
+            {
+                let mut rt = lock(&entry.runtime);
+                if rt.entered {
+                    if *down {
+                        rt.keys.insert(*hid);
+                    } else {
+                        rt.keys.remove(hid);
+                    }
+                }
+            }
+            send_virtual_inputs(&entry.sink, vec![VirtualInput::Key { hid: *hid, down: *down }]);
+        }
+        Msg::Leave => {
+            // Vuelta sin borde comandada por el `Grab` (atajo, sacudida,
+            // «Volver», gancho perdido, `virtual_left`, o quitar/cambiar el
+            // virtual con el cursor allá): posición pendiente, suelta de lo
+            // apretado y un solo `Leave`, una vez.
+            virtual_leave_now(shared, peer);
+            // El nombre se lee antes de sacarlo del mapa, para el `Returned`.
+            let name = peer_name(shared, peer);
+            // Si este virtual se quitó o se cambió, aquí sale del mapa (y
+            // entra su reemplazo, si hay), antes de avisar la vuelta.
+            let (gone, replacement) = {
+                let mut rt = lock(&entry.runtime);
+                (rt.gone, rt.replacement.take())
+            };
+            if gone {
+                {
+                    let mut virtuales = lock(&shared.virtuals);
+                    virtuales.remove(&peer);
+                    if let Some(nueva) = replacement {
+                        virtuales.insert(peer, nueva);
+                    }
+                }
+                refresh_grab_exits(shared);
+                update_connected(shared);
+            }
+            *lock(&shared.cross) = None;
+            let _ = shared.events.send(Event::Home);
+            if let Some(reason) = shared.grab.get().and_then(|g| g.take_return_reason()) {
+                let _ = shared.events.send(Event::Returned { id: peer, name, reason });
+            }
+        }
+        // No hay a quién avisarle la cercanía: se descarta.
+        Msg::Approach { .. } => {}
+        _ => {}
+    }
+}
+
 /// El cursor solo cruza si hay sesión con algún equipo con que se comparte
 /// (y nadie controla este equipo). Si la sesión del equipo donde está el
 /// cursor se cayó, el cursor vuelve a este equipo aunque otros vínculos sigan.
@@ -1864,6 +2474,9 @@ fn update_connected(shared: &Shared) {
         let target = grab.remote_peer().or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer));
         let dead = controlled
             || match target {
+                // Un virtual no tiene sesión que se pueda caer: mientras siga
+                // puesto, el cursor está bien allá.
+                Some(peer) if is_virtual(shared, peer) => false,
                 Some(peer) => !lock(&shared.links).contains_key(&peer),
                 None => share_peers_of(shared).first().is_some_and(|peer| !lock(&shared.links).contains_key(peer)),
             };
@@ -1871,7 +2484,10 @@ fn update_connected(shared: &Shared) {
             disconnect_grab(shared, grab);
         }
     }
-    let up = !controlled && share_peers_of(shared).iter().any(|peer| lock(&shared.links).contains_key(peer));
+    // Con un virtual puesto cuenta como «conectado» aunque no haya ningún
+    // vínculo kvm arriba.
+    let up = !controlled
+        && (share_peers_of(shared).iter().any(|peer| lock(&shared.links).contains_key(peer)) || has_virtuals(shared));
     if up {
         grab.set_connected(true);
     } else if !grab.is_remote() {
@@ -1884,13 +2500,20 @@ fn update_connected(shared: &Shared) {
 fn disconnect_grab(shared: &Shared, grab: &Grab) {
     let peer = grab.remote_peer().or_else(|| lock(&shared.cross).as_ref().map(|c| c.peer)).or_else(|| share_peers_of(shared).first().copied());
     let was_away = grab.is_remote();
+    // Si estaba en un virtual, su `Leave` va a su sink (con la suelta de lo
+    // apretado), no a ningún vínculo.
+    if was_away {
+        if let Some(peer) = peer.filter(|peer| is_virtual(shared, *peer)) {
+            virtual_leave_now(shared, peer);
+        }
+    }
     grab.set_connected(false);
     let _ = grab.take_return_reason();
     *lock(&shared.cross) = None;
     if was_away {
         let _ = shared.events.send(Event::Home);
         if let Some(peer) = peer {
-            let name = shared.node.peer(&peer).map(|p| p.name).unwrap_or_default();
+            let name = peer_name(shared, peer);
             let _ = shared.events.send(Event::Returned { id: peer, name, reason: ReturnReason::ConnectionLost });
         }
     }
@@ -2766,6 +3389,13 @@ async fn watchdog(shared: Arc<Shared>) {
             disconnect_grab(&shared, grab);
             continue;
         };
+        // En un equipo virtual no hay sesión que vigilar ni confirmación que
+        // esperar (ni `Ping`/`Held`): el cursor está bien allá mientras el
+        // virtual siga puesto.
+        if is_virtual(&shared, peer) {
+            unlogged = None;
+            continue;
+        }
         let link = lock(&shared.links).get(&peer).map(|l| (l.id, l.held, l.conn.clone()));
         let now = Instant::now();
         // El otro equipo lleva bloqueado más de 2 s con el cursor allá (p. ej.
@@ -6117,5 +6747,406 @@ pub(crate) mod tests {
         pc.stop();
         mac.stop();
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    // -----------------------------------------------------------------------
+    // Equipos virtuales (solo locales): un rectángulo más en el lienzo al que
+    // el cursor sale como a un equipo, pero sin vínculo ni documento.
+    // -----------------------------------------------------------------------
+
+    type SinkLog = Arc<Mutex<Vec<VirtualInput>>>;
+
+    fn sink_log() -> (SinkLog, Arc<dyn Fn(VirtualInput) + Send + Sync>) {
+        let log: SinkLog = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        (log, Arc::new(move |input| seen.lock().unwrap().push(input)))
+    }
+
+    async fn esperar_sink(log: &SinkLog, what: impl Fn(&[VirtualInput]) -> bool) -> Vec<VirtualInput> {
+        for _ in 0..400 {
+            let seen = log.lock().unwrap().clone();
+            if what(&seen) {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no llegó lo esperado al sink: {:?}", log.lock().unwrap());
+    }
+
+    fn leaves(seen: &[VirtualInput]) -> usize {
+        seen.iter().filter(|input| matches!(input, VirtualInput::Leave)).count()
+    }
+
+    fn indice(seen: &[VirtualInput], what: impl Fn(&VirtualInput) -> bool) -> Option<usize> {
+        seen.iter().position(what)
+    }
+
+    /// Un servicio solo, con el documento de este equipo (1920×1080 en el
+    /// origen) y un virtual puesto a la derecha o a la izquierda según el
+    /// rectángulo dado. El gancho es el real del servicio (con la bomba): a
+    /// `Grab` se lo alimenta a mano, sin mouse ni captura reales.
+    async fn servicio_con_virtual(suffix: &str, rect: (f64, f64, f64, f64), size: (f64, f64)) -> (Service, Rx, EndpointId, SinkLog, Arc<Grab>) {
+        use crate::layout::{Rect, Screens};
+        let base = std::env::temp_dir().join(format!("atic-kvm-virtual-{suffix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let svc = Service::start(&base.join("svc"), "Anfitrión".into(), tx).await.unwrap();
+        svc.set_layout3(Layout3 { rev: 0, devices: vec![DeviceRect { id: svc.id().to_string(), x: 0., y: 0., w: 1920., h: 1080., rot: 0 }] });
+        let vid = iroh::SecretKey::generate().public();
+        let (log, sink) = sink_log();
+        svc.set_virtual(
+            vid,
+            Some(VirtualDevice { name: "Celular".into(), rect: DeviceRect { id: vid.to_string(), x: rect.0, y: rect.1, w: rect.2, h: rect.3, rot: 0 }, size }),
+            Some(sink),
+        )
+        .unwrap();
+        let grab = svc.shared.grab.get().expect("el gancho del servicio").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        (svc, rx, vid, log, grab)
+    }
+
+    #[test]
+    fn el_factor_escala_con_el_lado_corto_y_se_acota() {
+        assert!((virtual_factor((1080., 2400.)) - 2.16).abs() < 1e-9);
+        assert!((virtual_factor((1440., 900.)) - 1.8).abs() < 1e-9);
+        assert_eq!(virtual_factor((100., 100.)), 0.5);
+        assert_eq!(virtual_factor((10000., 9000.)), 4.0);
+    }
+
+    /// Cruce por el solape y no fuera de él, posición/factor, pegado a los
+    /// otros bordes y vuelta por el borde de entrada a la altura que
+    /// corresponde, con rectángulos de distinto tamaño.
+    #[tokio::test]
+    async fn un_virtual_cruza_por_el_solape_se_mueve_y_vuelve_por_el_borde() {
+        use crate::source::Verdict;
+
+        // Virtual a la derecha, corrido hacia abajo: el solape con este
+        // equipo es la franja 0,25..0,75 de este lado.
+        let (svc, mut rx, vid, log, grab) = servicio_con_virtual("cruce", (1920., 270., 540., 540.), (1080., 2400.)).await;
+        assert_eq!(svc.virtuals().len(), 1);
+        assert_eq!(svc.virtuals()[0].0, vid);
+
+        // Fuera del solape (arriba): no cruza.
+        assert_eq!(grab.on_move(1919., 100., 5., 0., true), Verdict::Pass);
+        assert!(!grab.is_remote());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(log.lock().unwrap().is_empty(), "fuera del solape no llegó nada: {:?}", log.lock().unwrap());
+
+        // Dentro del solape: cruza y entra a la mitad de su pantalla.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "el cursor no cruzó al virtual");
+        assert_eq!(grab.remote_peer(), Some(vid));
+        let seen = esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+        let Some(VirtualInput::Enter { x, y }) = seen.first() else { unreachable!() };
+        assert!((*x - 0.0).abs() < 0.01 && (*y - 0.5).abs() < 0.01, "Enter({x}, {y})");
+        let Event::Away { id, name } = next(&mut rx, |e| matches!(e, Event::Away { .. })).await else { unreachable!() };
+        assert_eq!((id, name.as_str()), (vid, "Celular"));
+        let Event::Crossed { arrival, side, along } = next(&mut rx, |e| matches!(e, Event::Crossed { arrival: false, .. })).await else { unreachable!() };
+        assert_eq!((arrival, side), (false, Side::Right));
+        assert!((along - 0.5).abs() < 0.01, "{along}");
+
+        // Un movimiento de 10 del anfitrión: factor 2,16 → 21,6 px de 1080.
+        assert_eq!(grab.on_move(1919., 540., 10., 0., true), Verdict::Swallow);
+        let seen = esperar_sink(&log, |v| v.iter().any(|i| matches!(i, VirtualInput::PointerTo { x, .. } if *x > 0.015))).await;
+        let Some(VirtualInput::PointerTo { x, y }) = seen.iter().find(|i| matches!(i, VirtualInput::PointerTo { .. })) else { unreachable!() };
+        assert!((*x - 0.02).abs() < 0.005 && (*y - 0.5).abs() < 0.01, "PointerTo({x}, {y})");
+
+        // Empujar más allá de otros bordes: se queda pegado, sin volver.
+        assert_eq!(grab.on_move(1919., 540., 1000., 1000., true), Verdict::Swallow);
+        let seen = esperar_sink(&log, |v| v.iter().any(|i| matches!(i, VirtualInput::PointerTo { x, y } if *x > 0.99 && *y > 0.99))).await;
+        let _ = seen;
+        assert!(grab.is_remote(), "pegado a la esquina no debió volver");
+        assert_eq!(leaves(&log.lock().unwrap()), 0);
+
+        // De vuelta hacia adentro y después empujando por el borde de
+        // entrada (izquierdo del virtual), dentro del solape: vuelve a este
+        // equipo a la altura que corresponde (0,525 de este lado).
+        assert_eq!(grab.on_move(1919., 540., -10., -500., true), Verdict::Swallow);
+        esperar_sink(&log, |v| v.iter().any(|i| matches!(i, VirtualInput::PointerTo { x, y } if *x < 0.99 && *y > 0.54 && *y < 0.56))).await;
+        assert_eq!(grab.on_move(1919., 540., -1000., 0., true), Verdict::Swallow);
+        let seen = esperar_sink(&log, |v| leaves(v) == 1).await;
+        assert!(!grab.is_remote(), "empujando por el borde de entrada debió volver");
+        let leave_at = indice(&seen, |i| matches!(i, VirtualInput::Leave)).unwrap();
+        assert!(matches!(seen[leave_at - 1], VirtualInput::PointerTo { x, .. } if x == 0.0), "antes del Leave va la posición en el borde: {seen:?}");
+        let Event::Crossed { arrival, side, along } = next(&mut rx, |e| matches!(e, Event::Crossed { arrival: true, .. })).await else { unreachable!() };
+        assert_eq!((arrival, side), (true, Side::Right));
+        assert!((along - 0.525).abs() < 0.01, "volvió a {along}, se esperaba ~0,525");
+        next(&mut rx, |e| matches!(e, Event::Home)).await;
+
+        svc.stop();
+    }
+
+    /// Los movimientos rápidos se juntan en un solo `PointerTo`, pero lo
+    /// pendiente va siempre antes que un botón; y con un botón apretado el
+    /// cursor no vuelve por el borde (un arrastre no se parte).
+    #[tokio::test]
+    async fn los_movimientos_se_juntan_antes_de_un_boton_y_apretado_no_vuelve() {
+        use crate::proto::Button as Btn;
+        use crate::source::Verdict;
+
+        let (svc, _rx, _vid, log, grab) = servicio_con_virtual("junta", (1920., 0., 540., 1080.), (1000., 1000.)).await;
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+
+        // Ráfaga de 5 movimientos: un solo `PointerTo` con la última posición
+        // (factor 2: 5×5×2 = 50 px de 1000).
+        for _ in 0..5 {
+            assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let seen = log.lock().unwrap().clone();
+        let pointers: Vec<_> = seen.iter().filter(|i| matches!(i, VirtualInput::PointerTo { .. })).collect();
+        assert_eq!(pointers.len(), 1, "la ráfaga debió juntarse en uno: {seen:?}");
+        let Some(VirtualInput::PointerTo { x, .. }) = Some(*pointers[0]) else { unreachable!() };
+        assert!((x - 0.05).abs() < 0.005, "{x}");
+
+        // Un movimiento y enseguida el botón: la posición va antes que él.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert_eq!(grab.on_button(Btn::Left, true), Verdict::Swallow);
+        let seen = esperar_sink(&log, |v| v.iter().any(|i| matches!(i, VirtualInput::Button { down: true, .. }))).await;
+        let button_at = indice(&seen, |i| matches!(i, VirtualInput::Button { button: Btn::Left, down: true })).unwrap();
+        assert!(
+            matches!(seen[button_at - 1], VirtualInput::PointerTo { x, .. } if (x - 0.06).abs() < 0.005),
+            "antes del botón va la posición pendiente: {seen:?}"
+        );
+
+        // Con el botón apretado, empujar por el borde de entrada no vuelve.
+        assert_eq!(grab.on_move(1919., 540., -100., 0., true), Verdict::Swallow);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(grab.is_remote(), "arrastrando no debió volver");
+        assert_eq!(leaves(&log.lock().unwrap()), 0);
+
+        // Al soltar y volver a empujar, sí vuelve, con un solo `Leave`.
+        assert_eq!(grab.on_button(Btn::Left, false), Verdict::Swallow);
+        assert_eq!(grab.on_move(1919., 540., -100., 0., true), Verdict::Swallow);
+        let seen = esperar_sink(&log, |v| leaves(v) == 1).await;
+        assert!(!grab.is_remote());
+        assert!(indice(&seen, |i| matches!(i, VirtualInput::Button { button: Btn::Left, down: false })).unwrap() < indice(&seen, |i| matches!(i, VirtualInput::Leave)).unwrap());
+
+        svc.stop();
+    }
+
+    /// Cada forma de volver sin borde (virtual_left, «Volver», atajo,
+    /// sacudida, gancho perdido) suelta lo apretado y manda un solo `Leave`,
+    /// con `Home` y `Returned` con el nombre del virtual y su motivo.
+    #[tokio::test]
+    async fn cada_vuelta_del_virtual_suelta_todo_y_manda_un_solo_leave() {
+        use crate::keys;
+        use crate::proto::Button as Btn;
+        use crate::source::Verdict;
+
+        #[allow(clippy::type_complexity)]
+        let formas: Vec<(&str, ReturnReason, Box<dyn Fn(&Service, EndpointId, &Grab)>)> = vec![
+            ("virtual_left", ReturnReason::LocalUse, Box::new(|svc: &Service, vid, _| svc.virtual_left(vid, ReturnReason::LocalUse))),
+            ("volver", ReturnReason::Button, Box::new(|svc: &Service, _, _| svc.come_back())),
+            (
+                "atajo",
+                ReturnReason::Shortcut,
+                Box::new(|_: &Service, _, grab: &Grab| {
+                    grab.on_key(keys::LEFT_CTRL, true);
+                    grab.on_key(keys::LEFT_ALT, true);
+                    grab.on_key(keys::ESCAPE, true);
+                }),
+            ),
+            (
+                "sacudida",
+                ReturnReason::Shake,
+                Box::new(|_: &Service, _, grab: &Grab| {
+                    for dx in [40.0, -40.0, 40.0, -40.0] {
+                        grab.on_move(1919., 540., dx, 0., true);
+                    }
+                }),
+            ),
+            ("gancho", ReturnReason::ConnectionLost, Box::new(|_: &Service, _, grab: &Grab| grab.recall())),
+        ];
+
+        for (i, (nombre, motivo, volver)) in formas.iter().enumerate() {
+            let (svc, mut rx, vid, log, grab) = servicio_con_virtual(&format!("vuelta-{i}-{nombre}"), (1920., 0., 540., 1080.), (1000., 1000.)).await;
+            assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "{nombre}: no cruzó");
+            esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+            // Botón y tecla apretados allá, y un movimiento pendiente.
+            grab.on_button(Btn::Left, true);
+            grab.on_key(0x04, true);
+            grab.on_move(1919., 540., 5., 0., true);
+
+            volver(&svc, vid, &grab);
+
+            let seen = esperar_sink(&log, |v| leaves(v) == 1).await;
+            let leave_at = indice(&seen, |i| matches!(i, VirtualInput::Leave)).unwrap();
+            for (etiqueta, soltado) in [
+                ("botón", VirtualInput::Button { button: Btn::Left, down: false }),
+                ("tecla", VirtualInput::Key { hid: 0x04, down: false }),
+            ] {
+                let at = indice(&seen, |input| *input == soltado).unwrap_or_else(|| panic!("{nombre}: no se soltó el {etiqueta}: {seen:?}"));
+                assert!(at < leave_at, "{nombre}: el {etiqueta} se suelta antes del Leave: {seen:?}");
+            }
+            assert!(!grab.is_remote(), "{nombre}");
+            next(&mut rx, |e| matches!(e, Event::Home)).await;
+            let Event::Returned { id, name, reason } = next(&mut rx, |e| matches!(e, Event::Returned { .. })).await else { unreachable!() };
+            assert_eq!((id, name.as_str(), reason), (vid, "Celular", *motivo), "{nombre}");
+
+            // Una segunda vuelta no repite el `Leave`.
+            svc.virtual_left(vid, ReturnReason::LocalUse);
+            svc.come_back();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(leaves(&log.lock().unwrap()), 1, "{nombre}: el Leave se repitió");
+
+            svc.stop();
+        }
+    }
+
+    /// Quitar el virtual con el cursor allá: vuelve, con suelta y un solo
+    /// `Leave`, y las salidas se recalculan (ya no cruza por ahí).
+    #[tokio::test]
+    async fn quitar_el_virtual_con_el_cursor_alla_lo_devuelve() {
+        use crate::proto::Button as Btn;
+        use crate::source::Verdict;
+
+        let (svc, mut rx, vid, log, grab) = servicio_con_virtual("quitar", (1920., 0., 540., 1080.), (1000., 1000.)).await;
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+        grab.on_button(Btn::Right, true);
+        grab.on_move(1919., 540., 5., 0., true);
+
+        svc.set_virtual(vid, None, None).unwrap();
+
+        let seen = esperar_sink(&log, |v| leaves(v) == 1).await;
+        assert!(indice(&seen, |i| matches!(i, VirtualInput::Button { button: Btn::Right, down: false })).unwrap() < indice(&seen, |i| matches!(i, VirtualInput::Leave)).unwrap(), "{seen:?}");
+        assert!(!grab.is_remote(), "el cursor quedó allá");
+        next(&mut rx, |e| matches!(e, Event::Home)).await;
+        assert!(svc.virtuals().is_empty(), "el virtual siguió puesto tras el Home");
+        let Event::Returned { id, name, reason } = next(&mut rx, |e| matches!(e, Event::Returned { .. })).await else { unreachable!() };
+        assert_eq!((id, name.as_str(), reason), (vid, "Celular", ReturnReason::ConnectionLost));
+
+        // Las salidas se recalculan: el borde ya no cruza a ninguna parte.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+
+        svc.stop();
+    }
+
+    /// El virtual no entra al documento ni al saludo que ve otro equipo, y un
+    /// id que ya está en el documento o es un equipo vinculado se rechaza.
+    #[tokio::test]
+    async fn el_virtual_queda_fuera_del_documento_y_del_saludo() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-virtual-doc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, _pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        let extra = iroh::SecretKey::generate().public();
+        let dev = |id: &EndpointId, x: f64, y: f64, w: f64, h: f64| DeviceRect { id: id.to_string(), x, y, w, h, rot: 0 };
+        pc.set_layout3(Layout3 {
+            rev: 0,
+            devices: vec![dev(&pc.id(), 0., 0., 1920., 1080.), dev(&mac.id(), 1920., 0., 1920., 1080.), dev(&extra, 0., 1080., 1920., 540.)],
+        });
+
+        let vid = iroh::SecretKey::generate().public();
+        let virtual_de = |id: &EndpointId| {
+            Some(VirtualDevice { name: "Celular".into(), rect: dev(id, 0., 1620., 1920., 540.), size: (1080., 2400.) })
+        };
+        // Un id del documento y uno de un equipo kvm vinculado: error.
+        assert!(pc.set_virtual(extra, virtual_de(&extra), None).is_err(), "id del documento aceptado");
+        assert!(pc.set_virtual(mac.id(), virtual_de(&mac.id()), None).is_err(), "equipo vinculado aceptado");
+        assert!(pc.set_virtual(pc.id(), virtual_de(&pc.id()), None).is_err(), "este mismo equipo aceptado");
+
+        let (log, sink) = sink_log();
+        pc.set_virtual(vid, virtual_de(&vid), Some(sink)).unwrap();
+        assert_eq!(pc.virtuals().len(), 1);
+        assert!(!pc.layout3().devices.iter().any(|d| d.id == vid.to_string()), "el virtual entró al documento de aquí");
+        let _ = log;
+
+        // Al conectarse, el Mac ve el documento (con el equipo extra) sin el virtual.
+        pc.connect(mac.id()).await.unwrap();
+        for _ in 0..250 {
+            if mac.layout3().devices.iter().any(|d| d.id == extra.to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let doc_mac = mac.layout3();
+        assert!(doc_mac.devices.iter().any(|d| d.id == extra.to_string()), "el documento sin el extra llegó: {doc_mac:?}");
+        assert!(!doc_mac.devices.iter().any(|d| d.id == vid.to_string()), "el virtual llegó al otro equipo: {doc_mac:?}");
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Un equipo kvm a un lado y un virtual al otro, en el mismo lienzo: los
+    /// dos cruces funcionan, cada uno por su borde.
+    #[tokio::test]
+    async fn un_kvm_y_un_virtual_conviven_en_bordes_distintos() {
+        use crate::layout::{Rect, Screens};
+        use crate::source::Verdict;
+
+        let base = std::env::temp_dir().join(format!("atic-kvm-virtual-mixto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc, mut pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        let dev = |id: &EndpointId, x: f64, y: f64, w: f64, h: f64| DeviceRect { id: id.to_string(), x, y, w, h, rot: 0 };
+        pc.set_layout3(Layout3 { rev: 0, devices: vec![dev(&pc.id(), 0., 0., 1920., 1080.), dev(&mac.id(), 1920., 0., 1920., 1080.)] });
+        pc.set_share(mac.id(), true).unwrap();
+        for _ in 0..250 {
+            if pc.connected().contains(&mac.id()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pc.connected().contains(&mac.id()), "el vínculo con el Mac no subió");
+
+        let vid = iroh::SecretKey::generate().public();
+        let (log, sink) = sink_log();
+        pc.set_virtual(vid, Some(VirtualDevice { name: "Celular".into(), rect: dev(&vid, -540., 0., 540., 1080.), size: (1080., 2400.) }), Some(sink)).unwrap();
+        let grab = pc.shared.grab.get().expect("el gancho del PC").clone();
+        grab.set_screens(Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]));
+        for _ in 0..250 {
+            if grab.drop_edge().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // A la derecha, al Mac real.
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "no cruzó al Mac");
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: true, .. })).await;
+        pc.come_back();
+        next(&mut mac_rx, |e| matches!(e, Event::Controlled { on: false, .. })).await;
+        next(&mut pc_rx, |e| matches!(e, Event::Home)).await;
+        assert!(!grab.is_remote());
+
+        // A la izquierda, al virtual (entra por su borde derecho).
+        assert_eq!(grab.on_move(0., 540., -5., 0., true), Verdict::Swallow, "no cruzó al virtual");
+        assert_eq!(grab.remote_peer(), Some(vid));
+        let seen = esperar_sink(&log, |v| matches!(v.first(), Some(VirtualInput::Enter { .. }))).await;
+        let Some(VirtualInput::Enter { x, y }) = seen.first() else { unreachable!() };
+        assert!((*x - 1.0).abs() < 0.01 && (*y - 0.5).abs() < 0.01, "Enter({x}, {y})");
+        let Event::Away { id, .. } = next(&mut pc_rx, |e| matches!(e, Event::Away { .. })).await else { unreachable!() };
+        assert_eq!(id, vid);
+
+        pc.virtual_left(vid, ReturnReason::LocalUse);
+        esperar_sink(&log, |v| leaves(v) == 1).await;
+        assert!(!grab.is_remote());
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Arrastrar contra el borde hacia un virtual no arma el arrastre de
+    /// archivos en el servicio (sin `DragArmed`, sin cruzar).
+    #[tokio::test]
+    async fn el_arrastre_hacia_un_virtual_no_se_arma_en_el_servicio() {
+        use crate::proto::Button as Btn;
+        use crate::source::Verdict;
+
+        let (svc, mut rx, _vid, log, grab) = servicio_con_virtual("arrastre", (1920., 0., 540., 1080.), (1000., 1000.)).await;
+        assert_eq!(grab.on_button(Btn::Left, true), Verdict::Pass);
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Pass, "arrastrando no cruza");
+        assert_eq!(grab.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!grab.is_remote());
+        assert!(log.lock().unwrap().is_empty(), "al virtual no le llegó nada: {:?}", log.lock().unwrap());
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, Event::DragArmed { .. }), "se armó un arrastre hacia el virtual: {event:?}");
+        }
+        grab.on_button(Btn::Left, false);
+
+        svc.stop();
     }
 }

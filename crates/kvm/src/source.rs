@@ -133,6 +133,10 @@ pub struct GrabExit {
     pub to_side: Side,
     pub gap: f64,
     pub to_rot: u16,
+    /// Salida hacia un equipo virtual (solo local, ver
+    /// [`crate::service::Service::set_virtual`]): el cursor sí cruza, pero
+    /// un arrastre de archivos al borde no se arma hacia él.
+    pub es_virtual: bool,
 }
 
 /// Tras un [`Msg::Yield`](crate::proto::Msg::Yield) el cursor no vuelve a
@@ -377,6 +381,7 @@ impl State {
                 to_side: side.opposite(),
                 gap: 0.0,
                 to_rot: 0,
+                es_virtual: false,
             })
         } else {
             None
@@ -550,10 +555,11 @@ impl Grab {
     }
 
     /// Por dónde puede salir un arrastre hacia el otro: su lado y estas
-    /// pantallas, si se comparte y hay sesión (si no, `None`).
+    /// pantallas, si se comparte y hay sesión (si no, `None`). Las salidas
+    /// hacia equipos virtuales no cuentan: un arrastre no se arma hacia ellos.
     pub fn drop_edge(&self) -> Option<(Side, Screens)> {
         let s = self.lock();
-        let side = s.exit_at(0).map(|e| e.side).filter(|_| s.connected)?;
+        let side = (0..s.exit_count()).filter_map(|i| s.exit_at(i)).find(|e| !e.es_virtual).map(|e| e.side).filter(|_| s.connected)?;
         Some((side, s.screens.clone()))
     }
 
@@ -648,7 +654,9 @@ impl Grab {
                 if along < exit.lo || along > exit.hi {
                     continue;
                 }
-                if drag_exit.is_none() {
+                // El arrastre al borde no se arma hacia un equipo virtual:
+                // esas salidas quedan fuera de `drag_exit` (sí cruzan sin arrastrar).
+                if drag_exit.is_none() && !exit.es_virtual {
                     drag_exit = Some(exit);
                 }
                 if !s.local_buttons.is_empty() || cooling {
@@ -1368,7 +1376,7 @@ mod tests {
     }
 
     fn salida(peer: EndpointId, side: Side, lo: f64, hi: f64, to_lo: f64, to_hi: f64) -> GrabExit {
-        GrabExit { peer: Some(peer), side, lo, hi, to_lo, to_hi, to_side: side.opposite(), gap: 0.0, to_rot: 0 }
+        GrabExit { peer: Some(peer), side, lo, hi, to_lo, to_hi, to_side: side.opposite(), gap: 0.0, to_rot: 0, es_virtual: false }
     }
 
     fn id_falso() -> EndpointId {
@@ -1438,5 +1446,32 @@ mod tests {
         assert_eq!(g.on_move(1919., 270., 5., 0., true), Verdict::Swallow);
         let msgs = drain(&mut rx);
         assert!(matches!(msgs[0], Msg::Enter { side: Side::Bottom, along } if (along - 0.25).abs() < 0.02), "{msgs:?}");
+    }
+
+    /// Hacia un equipo virtual el arrastre al borde no se arma (no hay a quién
+    /// mandarle archivos), pero el cursor sí cruza sin arrastrar, y
+    /// `drop_edge` lo ignora.
+    #[test]
+    fn el_arrastre_no_se_arma_hacia_un_virtual_pero_el_cursor_si_cruza() {
+        let v = id_falso();
+        let mut salida_v = salida(v, Side::Right, 0., 1., 0., 1.);
+        salida_v.es_virtual = true;
+        let (g, mut rx) = grab_con_salidas(vec![salida_v]);
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        g.on_drag_edge(move |event| seen.lock().unwrap().push(event));
+
+        assert_eq!(g.drop_edge(), None, "sin salida real no hay borde de arrastre");
+        // Arrastrando contra el borde: no cruza (como siempre) y no arma nada.
+        g.on_button(Button::Left, true);
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Pass);
+        assert!(!g.is_remote());
+        g.on_button(Button::Left, false);
+        assert!(events.lock().unwrap().is_empty(), "el arrastre no se armó: {:?}", events.lock().unwrap());
+        assert!(!drain(&mut rx).iter().any(|m| matches!(m, Msg::Enter { .. })));
+
+        // Sin arrastrar, el cursor cruza al virtual con su destino marcado.
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert_eq!(g.remote_peer(), Some(v));
     }
 }
