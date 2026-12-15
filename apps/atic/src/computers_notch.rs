@@ -29,11 +29,14 @@ use crate::computers::{
 use crate::computers_settings::{side_edge, side_label};
 use crate::hover::HoverExt;
 use crate::i18n::{t, tf};
-use crate::phone_setup::{chip, header, ink, Ink};
+use crate::phone_setup::{chip, header, ink, Ink, HEADER_H};
 
-/// Los márgenes de las filas, como los de «Vincular y permisos».
+/// Los márgenes de las filas, como los de «Vincular y permisos». El alto de
+/// los títulos de sección es el del dibujo (`phone_setup::header`).
 const SIDE_PAD: f32 = 8.0;
-const HEADER_H: f32 = 30.0;
+/// El margen de arriba de las tarjetas con aire (`mt`): adentro van con
+/// `h - 2 * CARD_MT`, así que aportan `H - CARD_MT` al alto total.
+const CARD_MT: f32 = 3.0;
 /// El encabezado de «Mis equipos»: título, conteo y el botón «Pausar».
 const PANEL_HEADER_H: f32 = 36.0;
 const NOTE_H: f32 = 34.0;
@@ -144,14 +147,18 @@ impl ComputersNotch {
     /// Lo que mide todo, sin la franja ni el pie del panel. Cada sumando es
     /// el alto fijo de la fila que dibuja el render, en el mismo orden.
     pub fn height(&self) -> f32 {
-        let s = &self.status;
+        Self::height_of(&self.status)
+    }
+
+    /// Lo mismo, para un estado dado (pura: la revisan las pruebas).
+    fn height_of(s: &Status) -> f32 {
         let mut h = PANEL_HEADER_H;
         if !s.watched_by.is_empty() || s.controlled_by.is_some() {
-            h += WATCHING_H;
+            h += WATCHING_H - CARD_MT;
         }
-        h += s.screen_asks.len() as f32 * SCREEN_ASK_H;
+        h += s.screen_asks.len() as f32 * (SCREEN_ASK_H - CARD_MT);
         if s.pair_code.is_some() {
-            h += CODE_H;
+            h += CODE_H - CARD_MT;
         }
         if s.notice.is_some() {
             h += NOTE_H;
@@ -181,7 +188,7 @@ impl ComputersNotch {
             h += NOTE_H;
         }
         // Las tarjetas de envíos en curso o recién terminados, sobre la actividad.
-        h += s.transfers.len() as f32 * TRANSFER_H;
+        h += s.transfers.len() as f32 * (TRANSFER_H - CARD_MT);
         // Actividad reciente: su título y hasta cinco filas.
         if !s.activity.is_empty() {
             h += HEADER_H + s.activity.len().min(5) as f32 * ACTIVITY_H;
@@ -210,10 +217,10 @@ impl ComputersNotch {
     fn pair_code(&self, name: &str, code: &str, c: Ink) -> impl IntoElement {
         let spaced = spaced_code(code);
         div()
-            .h(px(CODE_H - 6.))
+            .h(px(CODE_H - 2.0 * CARD_MT))
             .flex_none()
             .mx(px(SIDE_PAD))
-            .mt(px(3.))
+            .mt(px(CARD_MT))
             .flex()
             .flex_col()
             .items_center()
@@ -249,10 +256,10 @@ impl ComputersNotch {
             None => (c.danger.opacity(0.18), c.text),
         };
         div()
-            .h(px(WATCHING_H - 6.))
+            .h(px(WATCHING_H - 2.0 * CARD_MT))
             .flex_none()
             .mx(px(SIDE_PAD))
-            .mt(px(3.))
+            .mt(px(CARD_MT))
             .px(px(10.))
             .flex()
             .items_center()
@@ -291,10 +298,10 @@ impl ComputersNotch {
     fn screen_ask(&self, ask: &ScreenAsk, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
         let ask_id = ask.ask;
         div()
-            .h(px(SCREEN_ASK_H - 6.))
+            .h(px(SCREEN_ASK_H - 2.0 * CARD_MT))
             .flex_none()
             .mx(px(SIDE_PAD))
-            .mt(px(3.))
+            .mt(px(CARD_MT))
             .px(px(10.))
             .py(px(8.))
             .flex()
@@ -701,8 +708,8 @@ impl ComputersNotch {
             .mx(px(SIDE_PAD))
             .child(
                 div()
-                    .h(px(card_h - 6.))
-                    .mt(px(3.))
+                    .h(px(card_h - 2.0 * CARD_MT))
+                    .mt(px(CARD_MT))
                     .px(px(10.))
                     .py(px(8.))
                     .flex()
@@ -973,10 +980,10 @@ impl ComputersNotch {
             }),
         );
         div()
-            .h(px(TRANSFER_H - 6.))
+            .h(px(TRANSFER_H - 2.0 * CARD_MT))
             .flex_none()
             .mx(px(SIDE_PAD))
-            .mt(px(3.))
+            .mt(px(CARD_MT))
             .px(px(10.))
             .py(px(8.))
             .flex()
@@ -1054,6 +1061,8 @@ impl ComputersNotch {
         };
         let subtitle = format!("{origin} · {}", computers::ago_text(entry.at));
         let seq = entry.seq;
+        // Recopiando en segundo plano: la fila se ve apretada al tiro.
+        let recopying = self.status.clip_recopying == Some(seq);
         let row = div()
             .id(SharedString::from(format!("kvm-notch-clip-{index}")))
             .h(px(CLIP_ROW_H))
@@ -1065,8 +1074,11 @@ impl ComputersNotch {
             .gap(px(8.))
             .rounded(px(12.))
             .bg(c.text.opacity(0.05))
+            .when(recopying, |el| el.opacity(0.55))
             .when(entry.can_recopy, |el| {
                 el.cursor_pointer().on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    // La recopia corre en segundo plano; el refresco muestra
+                    // la fila apretada al tiro y el aviso cuando termina.
                     computers::recopy_clip(seq);
                     view.refresh(cx);
                 }))
@@ -1642,5 +1654,96 @@ impl Render for ComputersNotch {
         body = self.received_section(body, &status, c, cx);
 
         div().id("computers-notch").size_full().overflow_y_scroll().child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computers::ScreenAccess;
+    use std::time::{Instant, SystemTime};
+
+    fn equipo() -> PeerRow {
+        PeerRow {
+            id: "pc".into(),
+            name: "LENOVO".into(),
+            mac: false,
+            connected: true,
+            side: Some(Side::Right),
+            claim: None,
+            sharing: true,
+            screen: true,
+            screen_access: ScreenAccess::Ask,
+            screen_control: false,
+            can_control: false,
+            route: None,
+            rtt_ms: Some(12),
+            last_seen: None,
+            connecting: false,
+        }
+    }
+
+    fn envio(xfer: u64) -> Transfer {
+        Transfer {
+            xfer,
+            id: "pc".into(),
+            name: "LENOVO".into(),
+            outgoing: xfer % 2 == 0,
+            count: 1,
+            total: 100,
+            have: 50,
+            bps: 10,
+            state: TransferState::Running,
+            reason: None,
+            changed: Instant::now(),
+            from_fraction: 0.0,
+            progress_seq: 1,
+        }
+    }
+
+    #[test]
+    fn el_alto_vacio_es_la_suma_de_lo_que_se_dibuja() {
+        let s = Status::default();
+        // Encabezado + vacío + pie de la sección + recibidos (título y nota) + pb.
+        assert_eq!(ComputersNotch::height_of(&s), 36.0 + 48.0 + 34.0 + 30.0 + 34.0 + 6.0);
+    }
+
+    #[test]
+    fn las_tarjetas_con_aire_aportan_su_alto_menos_el_margen() {
+        let mut s = Status::default();
+        s.watched_by = vec!["Mac".into()];
+        s.pair_code = Some(("Mac".into(), "123456".into()));
+        s.screen_asks = vec![ScreenAsk { ask: 1, id: "a".into(), name: "Mac".into(), control: false }];
+        // Cada una va con `mt` de 3 y alto `H - 2*3`: aporta `H - 3`.
+        let extra =
+            (WATCHING_H - CARD_MT) + (CODE_H - CARD_MT) + (SCREEN_ASK_H - CARD_MT);
+        assert_eq!(ComputersNotch::height_of(&s), ComputersNotch::height_of(&Status::default()) + extra);
+    }
+
+    #[test]
+    fn con_todo_lleno_el_alto_es_el_de_lo_dibujado() {
+        let mut s = Status { enabled: true, running: true, ..Status::default() };
+        s.peers = vec![equipo()];
+        s.transfers = (0..3).map(envio).collect();
+        s.activity = (0..5)
+            .map(|_| Activity { kind: ActivityKind::ClipText, id: "pc".into(), name: "LENOVO".into(), detail: None, at: SystemTime::now() })
+            .collect();
+        s.clip_history = (0..5)
+            .map(|i| ClipEntryRow {
+                seq: i,
+                from_name: Some("LENOVO".into()),
+                kind: ClipViewKind::Text,
+                size: 10,
+                preview: "hola".into(),
+                at: SystemTime::now(),
+                delivered: false,
+                can_recopy: true,
+            })
+            .collect();
+        // A mano, desde el dibujo: encabezado 36, tarjeta de equipo 132,
+        // 3 envíos de 79 (82 - 3 del margen), actividad 30 + 5*32, historial
+        // 30 + 5*40, pie 34, recibidos 30 + nota 34, y el `pb` final de 6.
+        let esperado = 36.0 + 132.0 + 3.0 * 79.0 + (30.0 + 5.0 * 32.0) + (30.0 + 5.0 * 40.0) + 34.0 + 30.0 + 34.0 + 6.0;
+        assert_eq!(ComputersNotch::height_of(&s), esperado);
     }
 }
