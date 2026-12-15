@@ -156,6 +156,11 @@ pub enum Msg {
     PointerAt { x: f64, y: f64 },
     /// Quien comparte le dice a quien mira si puede controlar ahora.
     Control { state: ControlState },
+    /// Antes de lo copiado, a quien anunció [`CAP_CLIP2`]: qué es y su número
+    /// (`ts`: milisegundos desde 1970 de la copia).
+    ClipMeta { seq: u64, kind: crate::clip::ClipItemKind, size: u64, ts: u64 },
+    /// Quien recibe ya dejó en su portapapeles lo copiado con ese número.
+    ClipAck { seq: u64 },
 }
 
 /// Si quien mira una pantalla ajena puede controlarla ahora.
@@ -224,9 +229,11 @@ pub const CAP_APPROACH: &str = "approach";
 pub const CAP_XFER2: &str = "xfer2";
 /// Entiende [`Msg::Layout3`], [`Msg::Exit`] y `layout3` del saludo.
 pub const CAP_LAYOUT3: &str = "layout3";
+/// Manda y entiende [`Msg::ClipMeta`] y [`Msg::ClipAck`] del portapapeles.
+pub const CAP_CLIP2: &str = "clip2";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -360,6 +367,8 @@ mod tests {
             Msg::Control { state: ControlState::On },
             Msg::Control { state: ControlState::Paused },
             Msg::Control { state: ControlState::Off },
+            Msg::ClipMeta { seq: 42, kind: crate::clip::ClipItemKind::Text, size: 5, ts: 1_763_000_000_000 },
+            Msg::ClipAck { seq: 42 },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -616,6 +625,46 @@ mod tests {
     #[test]
     fn el_saludo_anuncia_xfer2() {
         assert!(caps().iter().any(|c| c == CAP_XFER2));
+    }
+
+    /// `clip2` va en el saludo, `ClipMeta`/`ClipAck` van y vuelven por serde
+    /// con el JSON esperado, un tipo de copia del futuro se lee como `Other`
+    /// y una versión anterior salta estos mensajes sin cortar la sesión.
+    #[tokio::test]
+    async fn el_clip2_va_y_vuelve_y_uno_viejo_lo_salta() {
+        use crate::clip::ClipItemKind;
+
+        assert!(caps().iter().any(|c| c == CAP_CLIP2));
+        let meta = Msg::ClipMeta { seq: 42, kind: ClipItemKind::Files, size: 1234, ts: 1_763_000_000_000 };
+        assert_eq!(serde_json::to_string(&meta).unwrap(), r#"{"t":"clip_meta","seq":42,"kind":"files","size":1234,"ts":1763000000000}"#);
+        assert_eq!(serde_json::from_str::<Msg>(r#"{"t":"clip_meta","seq":42,"kind":"files","size":1234,"ts":1763000000000}"#).unwrap(), meta);
+        let ack = Msg::ClipAck { seq: 42 };
+        assert_eq!(serde_json::to_string(&ack).unwrap(), r#"{"t":"clip_ack","seq":42}"#);
+        assert_eq!(serde_json::from_str::<Msg>(r#"{"t":"clip_ack","seq":42}"#).unwrap(), ack);
+        // Un tipo de copia que esta versión no conoce se lee como `Other`.
+        let m: Msg = serde_json::from_str(r#"{"t":"clip_meta","seq":1,"kind":"del_futuro","size":0,"ts":0}"#).unwrap();
+        assert_eq!(m, Msg::ClipMeta { seq: 1, kind: ClipItemKind::Other, size: 0, ts: 0 });
+
+        // «Viejo» mira el JSON con su propio enum, sin `clip_meta` ni
+        // `clip_ack`: no los entiende y los salta (`read_msg` lo hace igual
+        // para lo que esta versión no conoce).
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Before {
+            Ping,
+        }
+        assert!(serde_json::from_str::<Before>(&serde_json::to_string(&meta).unwrap()).is_err());
+        assert!(serde_json::from_str::<Before>(&serde_json::to_string(&ack).unwrap()).is_err());
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &serde_json::json!({"t": "clip_meta", "seq": 1, "kind": "text", "size": 2, "ts": 3})).await.unwrap();
+        write_frame(&mut buf, &serde_json::json!({"t": "clip_ack", "seq": 1})).await.unwrap();
+        write_frame(&mut buf, &Msg::Ping).await.unwrap();
+        let mut r = buf.as_slice();
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(Msg::ClipMeta { seq: 1, kind: ClipItemKind::Text, size: 2, ts: 3 })));
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(Msg::ClipAck { seq: 1 })));
+        assert_eq!(read_msg(&mut r).await.unwrap(), Some(Incoming::Msg(Msg::Ping)));
+        assert_eq!(read_msg(&mut r).await.unwrap(), None);
     }
 
     #[test]

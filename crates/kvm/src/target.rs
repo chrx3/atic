@@ -351,6 +351,8 @@ impl Target {
             | Msg::Yield { .. }
             | Msg::ClipText { .. }
             | Msg::ClipImage { .. }
+            | Msg::ClipMeta { .. }
+            | Msg::ClipAck { .. }
             | Msg::Layout { .. }
             | Msg::Layout3 { .. }
             | Msg::Exit { .. }

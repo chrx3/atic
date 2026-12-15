@@ -190,6 +190,10 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::ScreenControl { id, state } => println!("«{}» dice que puedes controlar su pantalla: {state:?}", name_of(&id)),
             Event::ScreenControlledBy { name, state, .. } => println!("«{name}» controla esta pantalla: {state:?}"),
             Event::Approach { id, side, along, near } => println!("«{}» se acerca a este equipo ({} a {:.2}): cerca {:.2}", name_of(&id), side_name(side), along, near),
+            Event::ClipHistory { .. } => {}
+            Event::ClipDelivered { seq, id } => println!("← lo copiado {seq} llegó a «{}»", name_of(&id)),
+            Event::DragArmed { name, count, .. } => println!("→ arrastre armado hacia «{name}»: {count} archivo(s) al soltar"),
+            Event::DragDisarmed => println!("← arrastre desarmado"),
             Event::Blocked { name, reason, here, .. } => match (reason, here) {
                 (Some(reason), true) => println!("el sistema no deja mover el mouse aquí ({reason:?})"),
                 (Some(reason), false) => println!("{name}: el sistema no deja mover el mouse allá ({reason:?})"),

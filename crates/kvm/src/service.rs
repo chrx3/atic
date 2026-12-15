@@ -33,12 +33,14 @@ use tokio::sync::watch;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::clip::{Clip, ClipKind, Copied, Noticed};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+use crate::clip::{clip_record, files_preview, find_clip_seq, image_preview, paths_size, push_clip_record, text_preview, Clip, ClipContent, ClipEntry, ClipItemKind, ClipKind, ClipRecord, Copied, Noticed, MAX_RECOPIABLE_PNG};
 use crate::files::{self, Purpose, XferMsg, XFER_CANCELLED};
 use crate::layout::{Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
-use crate::source::{Grab, GrabExit};
+use crate::proto::{caps, clean_name, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
+use crate::source::{DragEdge, Grab, GrabExit};
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
 
@@ -189,6 +191,15 @@ pub enum Event {
     ScreenControlledBy { id: EndpointId, name: String, state: ControlState },
     /// El cursor de `id` se acerca (o se alejó, `near` = 0) al borde `side` de este equipo.
     Approach { id: EndpointId, side: Side, along: f64, near: f32 },
+    /// Cambió el historial del portapapeles (lista completa, lo más nuevo primero).
+    ClipHistory { entries: Vec<ClipEntry> },
+    /// Lo copiado `seq` llegó al portapapeles de `id` (ClipAck).
+    ClipDelivered { seq: u64, id: EndpointId },
+    /// Un arrastre de archivos llegó al borde hacia `id` y espera a que se
+    /// suelte el botón para mandar `count` archivos (o se desarma).
+    DragArmed { id: EndpointId, name: String, count: usize },
+    /// El arrastre al borde se desarmó o ya se soltó: apagar la pista.
+    DragDisarmed,
 }
 
 /// Por dónde va el vínculo con otro equipo ahora.
@@ -333,6 +344,22 @@ struct Shared {
     /// medias, por (equipo, id del cable): si el emisor reintenta el mismo
     /// envío dentro del plazo, se sigue desde ahí.
     incoming_partial: Mutex<HashMap<(EndpointId, u64), PartialIncoming>>,
+    /// Los últimos copiados (a lo más 5, lo más nuevo primero), con su
+    /// contenido para volver a copiarlos.
+    clip_history: Mutex<Vec<ClipRecord>>,
+    /// El próximo número de copia local: parte en la hora actual (ms).
+    clip_seq: AtomicU64,
+    /// El último `ClipMeta` de cada equipo, esperando su contenido (texto o
+    /// imagen por mensajes o imagen por su corriente).
+    clip_pending: Mutex<HashMap<EndpointId, PendingClip>>,
+    /// El último `ClipMeta` de archivos copiados de cada equipo: su contenido
+    /// llega por otra corriente y puede tardar más que el texto siguiente.
+    clip_pending_files: Mutex<HashMap<EndpointId, PendingClip>>,
+    /// Los archivos de un arrastre armado al borde, esperando a que se suelte.
+    drag_pending: Mutex<Option<(EndpointId, Vec<PathBuf>)>>,
+    /// Generación del arrastre armado: al desarmar o soltar sube, así lo que
+    /// un armado ya apagado alcanzó a juntar no queda pendiente.
+    drag_epoch: AtomicU64,
 }
 
 /// Un envío en curso y su señal de cancelación local (la que aprieta
@@ -432,6 +459,15 @@ impl ProgressMeter {
     }
 }
 
+/// Lo que anunció un `ClipMeta` y todavía no llegó (o no llegó el aviso).
+#[derive(Clone, Copy, Debug)]
+struct PendingClip {
+    seq: u64,
+    kind: ClipItemKind,
+    size: u64,
+    ts: u64,
+}
+
 /// La sesión por la que se le mandan cosas a un equipo.
 struct Link {
     id: u64,
@@ -447,6 +483,8 @@ struct Link {
     held: bool,
     /// El otro manda y entiende las imágenes del portapapeles por su propia corriente.
     clip_stream: bool,
+    /// El otro manda y entiende `ClipMeta`/`ClipAck` del portapapeles.
+    clip2: bool,
     /// El otro sirve su pantalla por `atic/video/2`.
     screen: bool,
     /// El otro mira y controla pantallas ajenas ([`Msg::PointerAt`], [`Msg::Control`]).
@@ -899,6 +937,12 @@ impl Service {
             next_xfer: AtomicU64::new(1),
             xfers: Mutex::new(HashMap::new()),
             incoming_partial: Mutex::new(HashMap::new()),
+            clip_history: Mutex::new(Vec::new()),
+            clip_seq: AtomicU64::new(now_ms()),
+            clip_pending: Mutex::new(HashMap::new()),
+            clip_pending_files: Mutex::new(HashMap::new()),
+            drag_pending: Mutex::new(None),
+            drag_epoch: AtomicU64::new(0),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -915,17 +959,8 @@ impl Service {
                     }
                     match noticed {
                         Noticed::Copied(copied) => match copied {
-                            Copied::Msg(msg) => {
-                                for link in lock(&shared.links).values() {
-                                    send_copied(link, &msg);
-                                }
-                            }
-                            Copied::Files(paths) => {
-                                let peers: Vec<EndpointId> = lock(&shared.links).keys().copied().collect();
-                                for peer in peers {
-                                    tokio::spawn(send_files(shared.clone(), peer, paths.clone(), Purpose::Clipboard));
-                                }
-                            }
+                            Copied::Msg(msg) => send_local_clip(&shared, &msg),
+                            Copied::Files(paths) => send_local_clip_files(&shared, &paths),
                         },
                         Noticed::TooBig { kind, size } => {
                             let _ = shared.events.send(Event::ClipboardTooBig { kind, size });
@@ -1102,6 +1137,39 @@ impl Service {
     /// Compartir el portapapeles con los equipos conectados (prendido por defecto).
     pub fn set_clipboard(&self, on: bool) {
         self.shared.clipboard.store(on, Ordering::Relaxed);
+    }
+
+    /// Los últimos copiados (a lo más 5, lo más nuevo primero): los de este
+    /// equipo y los que llegaron del otro.
+    pub fn clip_history(&self) -> Vec<ClipEntry> {
+        lock(&self.shared.clip_history).iter().map(|r| r.entry.clone()).collect()
+    }
+
+    /// Vuelve a dejar en el portapapeles de este equipo la entrada `seq` (y
+    /// por eso se comparte de nuevo con los equipos conectados).
+    pub fn recopy(&self, seq: u64) -> Result<()> {
+        let found = lock(&self.shared.clip_history).iter().find(|r| r.entry.seq == seq).cloned();
+        let Some(record) = found else { anyhow::bail!("no hay una copia con ese número") };
+        let Some(content) = record.content.clone() else { anyhow::bail!("esa copia no se puede volver a copiar") };
+        let entry = &record.entry;
+        match &content {
+            ClipContent::Text(text) => {
+                let msg = Msg::ClipText { text: text.clone() };
+                self.shared.clip.apply(&msg)?;
+                send_clip_to_links(&self.shared, &msg, entry.seq, entry.kind, entry.size);
+            }
+            ClipContent::Image(png) => {
+                let msg = Msg::ClipImage { png: STANDARD.encode(png) };
+                self.shared.clip.apply(&msg)?;
+                send_clip_to_links(&self.shared, &msg, entry.seq, entry.kind, entry.size);
+            }
+            ClipContent::Files(paths) => {
+                self.shared.clip.set_files(paths)?;
+                send_clip_files_to_links(&self.shared, paths, entry.seq, entry.size);
+            }
+        }
+        touch_clip_record(&self.shared, seq);
+        Ok(())
     }
 
     /// El primero de los equipos con que se comparte, para quien aún usa el
@@ -1454,19 +1522,51 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
             shared.local_use.send_modify(|n| *n = n.wrapping_add(1));
         });
     }
-    // Un arrastre de archivos que llega al borde: los archivos van a Descargas del otro.
+    // Un arrastre de archivos que llega al borde: espera a que se suelte el
+    // botón ahí mismo para mandar los archivos a las Descargas del otro; si
+    // el cursor se aleja, se desarma y no se manda nada.
     {
         let weak = Arc::downgrade(shared);
         let runtime = tokio::runtime::Handle::current();
-        grab.on_drag_edge(move |dest| {
+        grab.on_drag_edge(move |edge| {
             let Some(shared) = weak.upgrade() else { return };
-            runtime.spawn(async move {
-                let Some(peer) = dest.or_else(|| share_peers_of(&shared).first().copied()) else { return };
-                let paths = tokio::task::spawn_blocking(sys::dragged_files).await.unwrap_or_default();
-                if !paths.is_empty() {
-                    send_files(shared, peer, paths, Purpose::Drop).await;
+            match edge {
+                DragEdge::Armed(dest) => {
+                    let epoch = shared.drag_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                    let Some(peer) = dest.or_else(|| share_peers_of(&shared).first().copied()) else { return };
+                    runtime.spawn(async move {
+                        let paths = tokio::task::spawn_blocking(sys::dragged_files).await.unwrap_or_default();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        let name = shared.node.peer(&peer).map(|p| clean_name(&p.name)).unwrap_or_default();
+                        let count = paths.len();
+                        // La época se mira con el candado puesto: un desarme
+                        // que llegó mientras se juntaba ya no deja pendiente.
+                        let mut pending = lock(&shared.drag_pending);
+                        if shared.drag_epoch.load(Ordering::Relaxed) != epoch {
+                            return;
+                        }
+                        *pending = Some((peer, paths));
+                        let _ = shared.events.send(Event::DragArmed { id: peer, name, count });
+                    });
                 }
-            });
+                DragEdge::Disarmed => {
+                    shared.drag_epoch.fetch_add(1, Ordering::Relaxed);
+                    *lock(&shared.drag_pending) = None;
+                    let _ = shared.events.send(Event::DragDisarmed);
+                }
+                DragEdge::Dropped(_) => {
+                    shared.drag_epoch.fetch_add(1, Ordering::Relaxed);
+                    let pending = lock(&shared.drag_pending).take();
+                    let _ = shared.events.send(Event::DragDisarmed);
+                    if let Some((peer, paths)) = pending {
+                        runtime.spawn(async move {
+                            send_files(shared, peer, paths, Purpose::Drop).await;
+                        });
+                    }
+                }
+            }
         });
     }
     tokio::spawn(watchdog(shared.clone()));
@@ -1955,6 +2055,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let ping = caps.iter().any(|c| c == CAP_PING);
     let held = caps.iter().any(|c| c == CAP_HELD);
     let clip_stream = caps.iter().any(|c| c == CAP_CLIP_STREAM);
+    let clip2 = caps.iter().any(|c| c == CAP_CLIP2);
     let screen = caps.iter().any(|c| c == CAP_SCREEN);
     let screen_control = caps.iter().any(|c| c == CAP_SCREEN_CONTROL);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
@@ -1964,7 +2065,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let xfer2_cap = caps.iter().any(|c| c == CAP_XFER2);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, screen, screen_control, approach: approach_cap, xfer2: xfer2_cap };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, approach: approach_cap, xfer2: xfer2_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -2206,15 +2307,29 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                     }
                 }
             }
+            Msg::ClipMeta { seq, kind, size, ts } => {
+                // Lo que sigue por este canal (o por su corriente) es esta copia;
+                // los archivos copiados se recuerdan aparte, hasta que lleguen.
+                let pending = PendingClip { seq, kind, size, ts };
+                if kind == ClipItemKind::Files {
+                    lock(&shared.clip_pending_files).insert(peer, pending);
+                } else {
+                    lock(&shared.clip_pending).insert(peer, pending);
+                }
+            }
+            Msg::ClipAck { seq } => {
+                heard_clip_ack(&shared, peer, seq);
+            }
             Msg::ClipText { .. } | Msg::ClipImage { .. } => {
+                let pending = lock(&shared.clip_pending).remove(&peer);
                 if shared.clipboard.load(Ordering::Relaxed) {
                     let image = matches!(msg, Msg::ClipImage { .. });
                     let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image });
-                    let clip = shared.clip.clone();
+                    let shared2 = shared.clone();
+                    let name2 = name.clone();
+                    let tx2 = tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        if let Err(e) = clip.apply(&msg) {
-                            tracing::warn!("no se pudo escribir el portapapeles: {e:#}");
-                        }
+                        finish_received_clip(&shared2, peer, &name2, &msg, pending, Some(&tx2));
                     });
                 }
             }
@@ -2924,20 +3039,125 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
     }
 }
 
-/// Manda lo copiado a un vínculo: una imagen va por su propia corriente si el
-/// otro la entiende (así no frena el mouse ni el teclado); si no, y todo lo
-/// demás, por el canal de mensajes.
-fn send_copied(link: &Link, msg: &Msg) {
-    if clip_goes_by_stream(msg, link.clip_stream) {
-        let conn = link.conn.clone();
-        let msg = msg.clone();
-        tokio::spawn(async move {
-            if let Err(e) = send_clip_image(&conn, &msg).await {
-                tracing::warn!("no se pudo mandar la imagen por su corriente: {e:#}");
+/// Lo que es una cosa copiada (texto o imagen), para anotarla en el
+/// historial: tipo, tamaño, vista previa y contenido guardable.
+fn clip_parts(msg: &Msg) -> (ClipItemKind, u64, String, Option<ClipContent>) {
+    match msg {
+        Msg::ClipText { text } => (ClipItemKind::Text, text.len() as u64, text_preview(text), Some(ClipContent::Text(text.clone()))),
+        Msg::ClipImage { png } => {
+            let bytes = STANDARD.decode(png).unwrap_or_default();
+            let content = (bytes.len() <= MAX_RECOPIABLE_PNG).then(|| ClipContent::Image(bytes.clone()));
+            (ClipItemKind::Image, bytes.len() as u64, image_preview(&bytes), content)
+        }
+        _ => (ClipItemKind::Other, 0, String::new(), None),
+    }
+}
+
+/// Anota una copia en el historial (a lo más 5) y avisa la lista completa.
+/// Devuelve el `seq` con que quedó anotada (si ya había una igual, el suyo).
+fn record_clip(shared: &Shared, from: Option<(EndpointId, String)>, kind: ClipItemKind, size: u64, preview: String, at: SystemTime, content: Option<ClipContent>, forced: Option<u64>) -> u64 {
+    let (seq, entries) = {
+        let mut history = lock(&shared.clip_history);
+        let seq = find_clip_seq(&history, &from, kind, &content).or(forced).unwrap_or_else(|| {
+            loop {
+                let candidate = shared.clip_seq.fetch_add(1, Ordering::Relaxed);
+                if !history.iter().any(|r| r.entry.seq == candidate) {
+                    break candidate;
+                }
             }
         });
-    } else {
-        let _ = link.tx.send(msg.clone());
+        push_clip_record(&mut history, clip_record(seq, from, kind, size, preview, at, content));
+        (history[0].entry.seq, history.iter().map(|r| r.entry.clone()).collect::<Vec<_>>())
+    };
+    let _ = shared.events.send(Event::ClipHistory { entries });
+    seq
+}
+
+/// Una copia ya anotada vuelve al principio del historial (al recopyar): su
+/// entrega se reinicia y se avisa la lista completa.
+fn touch_clip_record(shared: &Shared, seq: u64) {
+    let entries = {
+        let mut history = lock(&shared.clip_history);
+        let Some(pos) = history.iter().position(|r| r.entry.seq == seq) else { return };
+        let mut record = history.remove(pos);
+        record.entry.at = SystemTime::now();
+        record.entry.delivered_to.clear();
+        history.insert(0, record);
+        history.iter().map(|r| r.entry.clone()).collect::<Vec<_>>()
+    };
+    let _ = shared.events.send(Event::ClipHistory { entries });
+}
+
+/// Llegó un `ClipAck`: esa copia quedó en el portapapeles de `peer`.
+fn heard_clip_ack(shared: &Shared, peer: EndpointId, seq: u64) {
+    let entries = {
+        let mut history = lock(&shared.clip_history);
+        let Some(record) = history.iter_mut().find(|r| r.entry.seq == seq) else {
+            let _ = shared.events.send(Event::ClipDelivered { seq, id: peer });
+            return;
+        };
+        if record.entry.delivered_to.contains(&peer) {
+            let _ = shared.events.send(Event::ClipDelivered { seq, id: peer });
+            return;
+        }
+        record.entry.delivered_to.push(peer);
+        history.iter().map(|r| r.entry.clone()).collect::<Vec<_>>()
+    };
+    let _ = shared.events.send(Event::ClipDelivered { seq, id: peer });
+    let _ = shared.events.send(Event::ClipHistory { entries });
+}
+
+/// Escribe lo que llegó del otro en este portapapeles (bloquea: decodifica la
+/// imagen), lo anota en el historial y, si venía anunciado con su número,
+/// contesta el `ClipAck`. Va en un hilo aparte (`spawn_blocking`).
+fn finish_received_clip(shared: &Shared, peer: EndpointId, name: &str, msg: &Msg, pending: Option<PendingClip>, ack_tx: Option<&UnboundedSender<Msg>>) {
+    if let Err(e) = shared.clip.apply(msg) {
+        tracing::warn!("no se pudo escribir el portapapeles: {e:#}");
+        return;
+    }
+    let (kind, size, preview, content) = clip_parts(msg);
+    let size = pending.filter(|p| p.kind == kind).map_or(size, |p| p.size);
+    let at = pending.filter(|p| p.ts > 0).map_or_else(SystemTime::now, |p| UNIX_EPOCH + Duration::from_millis(p.ts));
+    record_clip(shared, Some((peer, name.to_string())), kind, size, preview, at, content, pending.map(|p| p.seq));
+    if let (Some(pending), Some(tx)) = (pending, ack_tx) {
+        let _ = tx.send(Msg::ClipAck { seq: pending.seq });
+    }
+}
+
+/// Lo que se copió aquí (texto o imagen) entra al historial y va a los
+/// equipos conectados: a quien anunció `clip2`, primero su `ClipMeta`.
+fn send_local_clip(shared: &Arc<Shared>, msg: &Msg) {
+    let (kind, size, preview, content) = clip_parts(msg);
+    let seq = record_clip(shared, None, kind, size, preview, SystemTime::now(), content, None);
+    send_clip_to_links(shared, msg, seq, kind, size);
+}
+
+/// Manda una cosa copiada a todos los vínculos: `ClipMeta` primero a quien
+/// anunció `clip2`; una imagen, por su propia corriente si el otro la
+/// entiende (con el `ClipMeta` como primer frame); todo lo demás, por el
+/// canal de mensajes.
+fn send_clip_to_links(shared: &Shared, msg: &Msg, seq: u64, kind: ClipItemKind, size: u64) {
+    let targets: Vec<(UnboundedSender<Msg>, Connection, bool, bool)> = lock(&shared.links).values().map(|l| (l.tx.clone(), l.conn.clone(), l.clip_stream, l.clip2)).collect();
+    let ts = now_ms();
+    for (tx, conn, clip_stream, clip2) in targets {
+        let meta = clip2.then(|| Msg::ClipMeta { seq, kind, size, ts });
+        // Por la corriente propia el `ClipMeta` va como primer frame; por el
+        // canal de mensajes va delante de la copia.
+        if !clip_goes_by_stream(msg, clip_stream) {
+            if let Some(meta) = &meta {
+                let _ = tx.send(meta.clone());
+            }
+        }
+        if clip_goes_by_stream(msg, clip_stream) {
+            let msg = msg.clone();
+            tokio::spawn(async move {
+                if let Err(e) = send_clip_image(&conn, &msg, meta.as_ref()).await {
+                    tracing::warn!("no se pudo mandar la imagen por su corriente: {e:#}");
+                }
+            });
+        } else {
+            let _ = tx.send(msg.clone());
+        }
     }
 }
 
@@ -2948,13 +3168,38 @@ fn clip_goes_by_stream(msg: &Msg, clip_stream: bool) -> bool {
 }
 
 /// Manda una imagen copiada por una corriente propia de un solo sentido, como
-/// los archivos: la imagen (hasta 32 MB) no frena el mouse ni el teclado.
-async fn send_clip_image(conn: &Connection, msg: &Msg) -> Result<()> {
+/// los archivos: la imagen (hasta 32 MB) no frena el mouse ni el teclado. A
+/// quien anunció `clip2`, el primer frame es su `ClipMeta`.
+async fn send_clip_image(conn: &Connection, msg: &Msg, meta: Option<&Msg>) -> Result<()> {
     let mut stream = conn.open_uni().await.context("no se pudo abrir la corriente")?;
+    if let Some(meta) = meta {
+        write_frame(&mut stream, meta).await?;
+    }
     write_frame(&mut stream, msg).await?;
     stream.finish().context("no se pudo cerrar la corriente")?;
     let _ = stream.stopped().await;
     Ok(())
+}
+
+/// Los archivos copiados aquí entran al historial y van a los equipos
+/// conectados: a quien anunció `clip2`, su `ClipMeta` por mensajes antes.
+fn send_local_clip_files(shared: &Arc<Shared>, paths: &[PathBuf]) {
+    let size = paths_size(paths);
+    let seq = record_clip(shared, None, ClipItemKind::Files, size, files_preview(paths), SystemTime::now(), Some(ClipContent::Files(paths.to_vec())), None);
+    send_clip_files_to_links(shared, paths, seq, size);
+}
+
+/// Manda unos archivos copiados (recién copiados o recopiados) a todos los
+/// vínculos, con su `ClipMeta` delante a quien anunció `clip2`.
+fn send_clip_files_to_links(shared: &Arc<Shared>, paths: &[PathBuf], seq: u64, size: u64) {
+    let targets: Vec<(EndpointId, Option<UnboundedSender<Msg>>)> = lock(&shared.links).iter().map(|(peer, l)| (*peer, l.clip2.then(|| l.tx.clone()))).collect();
+    let ts = now_ms();
+    for (peer, tx) in targets {
+        if let Some(tx) = tx {
+            let _ = tx.send(Msg::ClipMeta { seq, kind: ClipItemKind::Files, size, ts });
+        }
+        tokio::spawn(send_files(shared.clone(), peer, paths.to_vec(), Purpose::Clipboard));
+    }
 }
 
 /// Junta los `Move` que llegan seguidos: sus deltas se suman en uno solo. Un
@@ -3008,13 +3253,46 @@ async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, co
                     Err(e) => return fail(&shared, None, format!("imagen ilegible: {e:#}")),
                 };
                 if shared.clipboard.load(Ordering::Relaxed) {
+                    let pending = lock(&shared.clip_pending).remove(&peer);
                     let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image: true });
-                    let clip = shared.clip.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = clip.apply(&msg) {
-                            tracing::warn!("no se pudo escribir el portapapeles: {e:#}");
-                        }
-                    });
+                    let ack_tx = lock(&shared.links).get(&peer).map(|l| l.tx.clone());
+                    let shared2 = shared.clone();
+                    let name2 = name.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        finish_received_clip(&shared2, peer, &name2, &msg, pending, ack_tx.as_ref());
+                    })
+                    .await;
+                }
+                return;
+            }
+            if value.get("t").and_then(|t| t.as_str()) == Some("clip_meta") {
+                // `clip2`: primero el `ClipMeta`, después la imagen (su número
+                // va de vuelta en el `ClipAck`).
+                let pending = match serde_json::from_value::<Msg>(value) {
+                    Ok(Msg::ClipMeta { seq, kind, size, ts }) => PendingClip { seq, kind, size, ts },
+                    Ok(_) => return fail(&shared, None, "meta ilegible".into()),
+                    Err(e) => return fail(&shared, None, format!("meta ilegible: {e:#}")),
+                };
+                let value: serde_json::Value = match read_frame::<_, serde_json::Value>(&mut stream).await {
+                    Ok(Some(value)) => value,
+                    Ok(None) => return,
+                    Err(e) => return fail(&shared, None, format!("{e:#}")),
+                };
+                let msg = match serde_json::from_value::<Msg>(value) {
+                    Ok(msg) => msg,
+                    Err(e) => return fail(&shared, None, format!("imagen ilegible: {e:#}")),
+                };
+                if shared.clipboard.load(Ordering::Relaxed) {
+                    // El de esta corriente manda; lo que hubiera quedado esperando por mensajes ya no vale.
+                    lock(&shared.clip_pending).remove(&peer);
+                    let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image: true });
+                    let ack_tx = lock(&shared.links).get(&peer).map(|l| l.tx.clone());
+                    let shared2 = shared.clone();
+                    let name2 = name.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        finish_received_clip(&shared2, peer, &name2, &msg, Some(pending), ack_tx.as_ref());
+                    })
+                    .await;
                 }
                 return;
             }
@@ -3250,6 +3528,24 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                 let clip = shared.clip.clone();
                 let clip_roots = roots.clone();
                 let _ = tokio::task::spawn_blocking(move || clip.set_files(&clip_roots)).await;
+                // Llegaron: al historial y, si venía anunciado, su `ClipAck`.
+                let pending = lock(&shared.clip_pending_files).remove(&peer);
+                let at = pending.filter(|p| p.ts > 0).map_or_else(SystemTime::now, |p| UNIX_EPOCH + Duration::from_millis(p.ts));
+                record_clip(
+                    &shared,
+                    Some((peer, name.clone())),
+                    ClipItemKind::Files,
+                    total,
+                    files_preview(&roots),
+                    at,
+                    Some(ClipContent::Files(roots.clone())),
+                    pending.map(|p| p.seq),
+                );
+                if let Some(pending) = pending {
+                    if let Some(link) = lock(&shared.links).get(&peer) {
+                        let _ = link.tx.send(Msg::ClipAck { seq: pending.seq });
+                    }
+                }
             }
             end_xfer(&shared, local, Event::FilesReceived { xfer: local, id: peer, name, paths: roots, purpose: offer.purpose });
         }
@@ -4189,6 +4485,44 @@ mod tests {
         assert!(!clip_goes_by_stream(&Msg::ClipImage { png: "x".into() }, false));
         assert!(!clip_goes_by_stream(&Msg::ClipText { text: "x".into() }, true));
         assert!(!clip_goes_by_stream(&Msg::Move { dx: 1, dy: 0 }, true));
+    }
+
+    /// Copia en un equipo → `ClipMeta` + texto al otro → `ClipAck` de vuelta:
+    /// el que copió marca la entrega en su historial. El texto se manda de
+    /// verdad (el otro intenta escribir su portapapeles, que en un test puede
+    /// no estar), pero el ack que se espera es el que se inyecta a mano, así
+    /// la prueba no depende del portapapeles del sistema.
+    #[tokio::test]
+    async fn una_copia_llega_al_historial_y_el_ack_marca_la_entrega() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-clip2-{}", std::process::id()));
+        let (pc, mut pc_rx, mac, _mac_rx) = vinculados(&base).await;
+        pc.connect(mac.id()).await.unwrap();
+
+        send_local_clip(&pc.shared, &Msg::ClipText { text: "hola clip2".into() });
+        let history = pc.clip_history();
+        assert_eq!(history.len(), 1, "{history:?}");
+        let entry = &history[0];
+        assert_eq!(entry.from, None);
+        assert_eq!(entry.kind, ClipItemKind::Text);
+        assert_eq!(entry.preview, "hola clip2");
+        assert!(entry.can_recopy);
+        let seq = entry.seq;
+
+        // El `ClipAck` del Mac llega por su vínculo, como si ya hubiera pegado.
+        let tx = lock(&mac.shared.links).get(&pc.id()).expect("el vínculo").tx.clone();
+        tx.send(Msg::ClipAck { seq }).unwrap();
+        let Event::ClipDelivered { seq: acked, id } = next(&mut pc_rx, |e| matches!(e, Event::ClipDelivered { .. })).await else { unreachable!() };
+        assert_eq!((acked, id), (seq, mac.id()));
+        // Y el historial completo avisa la entrega.
+        let Event::ClipHistory { entries } = next(&mut pc_rx, |e| matches!(e, Event::ClipHistory { .. })).await else { unreachable!() };
+        assert_eq!(entries[0].delivered_to, vec![mac.id()]);
+        assert_eq!(pc.clip_history()[0].delivered_to, vec![mac.id()]);
+        // Recopyar un número que no existe falla sin tocar nada.
+        assert!(pc.recopy(seq + 999_999).is_err());
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// El estado de control: `On` solo con vista, permiso, área y capacidad;
