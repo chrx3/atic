@@ -27,14 +27,18 @@ pub use macos::{
 
 /// Un monitor entero para transmitirlo (la pantalla del PC en el celular): en macOS a su
 /// resolución nominal, que cuesta mucho menos; en Windows, la captura de siempre.
-pub fn capture_monitor_for_stream(monitor: &MonitorInfo) -> Option<Frame> {
+/// `draw_cursor: false` (el puntero va aparte y quien mira lo dibuja): en Windows la
+/// copia sale sin él; en macOS la imagen nominal nunca lo trae, así que da igual. Con
+/// `true` en Windows el cursor se dibuja sobre el cuadro, como en la captura común.
+pub fn capture_monitor_for_stream(monitor: &MonitorInfo, draw_cursor: bool) -> Option<Frame> {
     #[cfg(target_os = "macos")]
     {
+        let _ = draw_cursor;
         macos::capture_monitor_nominal(monitor)
     }
     #[cfg(windows)]
     {
-        freeze_monitors(std::slice::from_ref(monitor), false).into_iter().next()
+        freeze_monitors(std::slice::from_ref(monitor), draw_cursor).into_iter().next()
     }
 }
 

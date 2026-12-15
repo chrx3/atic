@@ -349,7 +349,7 @@ pub(super) struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    pub(super) fn start(monitor: &crate::MonitorInfo, max_width: u32, bitrate: u32, fps: u32, output: Output, ready: Ready) -> Result<Self, String> {
+    pub(super) fn start(monitor: &crate::MonitorInfo, max_width: u32, bitrate: u32, fps: u32, draw_cursor: bool, output: Output, ready: Ready) -> Result<Self, String> {
         if !available!(macos = 13.0) {
             return Err("ScreenCaptureKit pide macOS 13".into());
         }
@@ -398,8 +398,9 @@ impl Stream {
             config.setHeight(height as usize);
             config.setPixelFormat(NV12);
             config.setMinimumFrameInterval(CMTime { value: 1, timescale: fps.max(1) as i32, flags: CMTimeFlags::Valid, epoch: 0 });
-            config.setShowsCursor(true);
-            config.setQueueDepth(4);
+            config.setShowsCursor(draw_cursor);
+            // 8 cuadros: a 60 fps son los mismos ~130 ms que 4 a 30.
+            config.setQueueDepth(8);
         }
         let queue = DispatchQueue::new("com.ciat.atic.screen-stream", None);
         let handler = StreamOutput::new(OutputIvars { shared: shared.clone() });

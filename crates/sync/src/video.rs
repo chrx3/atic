@@ -63,8 +63,32 @@ const QUEUE: usize = 4;
 const HEAD_2: usize = 9;
 /// v2: cuadros en camino como mucho; con más, quien manda espera (y su cola se llena).
 const MAX_IN_FLIGHT: usize = 12;
-/// v2: un cuadro común que lleva esto sin confirmarse ya no sirve: se abandona.
-const STALE: Duration = Duration::from_millis(200);
+/// v2: un cuadro común que lleva esto sin confirmarse ya no sirve: se abandona. El
+/// límite se calcula ([`stale_limit`]): cerca de 200 ms en una red buena y mayor
+/// según la demora base y el RTT del camino, con tope de 500 ms.
+const STALE_MIN: Duration = Duration::from_millis(200);
+const STALE_MAX: Duration = Duration::from_millis(500);
+
+/// El límite de abandono de un cuadro común en vuelo, según la demora base que se
+/// midió (la más baja de este rato, ver [`RateControl::base`]) y el RTT actual del
+/// camino. Un vuelo sano tarda cerca de la referencia (base o RTT, lo mayor de los
+/// dos), así que el límite da tres veces eso más un margen, acotado entre
+/// [`STALE_MIN`] y [`STALE_MAX`]: con 200 ms fijos, un relay lento abandonaba
+/// cuadros en bucle (keyframe + bitrate a la mitad) aunque el vuelo viniera sano.
+/// Sin base ni RTT conocidos (recién se abandonó y la base se borró, y el camino
+/// todavía no dice su RTT) vale el tope, prudente: no 200 ms.
+fn stale_limit(base: Option<Duration>, rtt: Option<Duration>) -> Duration {
+    let referencia = match (base, rtt) {
+        (Some(b), Some(r)) => Some(b.max(r)),
+        (Some(b), None) => Some(b),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+    let Some(referencia) = referencia else {
+        return STALE_MAX;
+    };
+    (referencia * 3 + Duration::from_millis(150)).clamp(STALE_MIN, STALE_MAX)
+}
 /// v2: el bitrate más bajo al que se baja.
 const MIN_BITRATE: u32 = 300_000;
 /// v2: el bitrate de partida si el camino va por relay.
@@ -437,7 +461,11 @@ async fn pump(
                 // Con un keyframe en camino no: pedir otro sería otro golpe igual de grande
                 // (la cola la baja el bitrate).
                 let key_in_flight = flights.iter().any(|f| f.flags & flags::KEY != 0);
-                if !key_in_flight && flights.iter().any(|f| f.flags == 0 && f.cancel.is_some() && now - f.sent > STALE) {
+                // El abandono según la demora que este camino ya mostró: tras un
+                // abandono la base se borra y manda el RTT (o el tope si tampoco se sabe).
+                let (_, rtt) = path_of(conn);
+                let stale = stale_limit(rate.base(), rtt);
+                if !key_in_flight && flights.iter().any(|f| f.flags == 0 && f.cancel.is_some() && now - f.sent > stale) {
                     for flight in flights.iter_mut().filter(|f| f.flags == 0) {
                         if let Some(cancel) = flight.cancel.take() {
                             let _ = cancel.send(());
@@ -1154,6 +1182,27 @@ mod tests {
         assert_eq!(rate.target, 500_000);
         rate.on_stale(Instant::now());
         assert_eq!(rate.target, MIN_BITRATE);
+    }
+
+    #[test]
+    fn el_limite_de_abandono_sigue_a_la_red() {
+        let ms = Duration::from_millis;
+        // LAN: vuelos de pocos ms, el límite de siempre (200 ms); con 20 ms de
+        // referencia sube apenas, a 210.
+        assert_eq!(stale_limit(Some(ms(5)), Some(ms(8))), ms(200));
+        assert_eq!(stale_limit(Some(ms(20)), Some(ms(20))), ms(210));
+        // RTT de 100 ms: el vuelo sano ya tarda ~100 ms (y con cola en el camino,
+        // bastante más); tres veces la referencia más el margen.
+        assert_eq!(stale_limit(Some(ms(100)), Some(ms(100))), ms(450));
+        // Solo se conoce el RTT (sin base): lo mismo, manda la referencia mayor.
+        assert_eq!(stale_limit(None, Some(ms(100))), ms(450));
+        assert_eq!(stale_limit(Some(ms(30)), Some(ms(100))), ms(450));
+        // Relay lento: el cálculo pasa el tope y queda en 500 ms.
+        assert_eq!(stale_limit(Some(ms(250)), Some(ms(220))), ms(500));
+        assert_eq!(stale_limit(None, Some(ms(400))), ms(500));
+        // Sin base ni RTT (tras un abandono, antes de medir de nuevo): el tope
+        // prudente de 500 ms, no los 200 de una LAN que aquí nadie vio.
+        assert_eq!(stale_limit(None, None), ms(500));
     }
 
     #[test]

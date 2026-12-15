@@ -461,7 +461,7 @@ mod tests {
         let monitor = crate::monitors::enumerate().into_iter().find(|m| m.is_primary).unwrap();
         let frames: Arc<Mutex<Vec<(u8, Vec<u8>)>>> = Arc::default();
         let sink = frames.clone();
-        let stream = super::super::ScreenStream::start(&monitor, 1280, 4_000_000, 30, Box::new(move |f, d| sink.lock().unwrap().push((f, d))), Box::new(|| true)).expect("empieza");
+        let stream = super::super::ScreenStream::start(&monitor, 1280, 4_000_000, 30, true, Box::new(move |f, d| sink.lock().unwrap().push((f, d))), Box::new(|| true)).expect("empieza");
         std::thread::sleep(Duration::from_millis(1500));
         stream.request_keyframe();
         std::thread::sleep(Duration::from_millis(300));

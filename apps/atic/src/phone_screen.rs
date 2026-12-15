@@ -1122,6 +1122,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn el_puntero_se_normaliza_sobre_el_monitor() {
+        // Centro y bordes de la pantalla principal.
+        assert_eq!(normalizar_puntero((960.0, 540.0), (0, 0, 1920, 1080)), (0.5, 0.5, true));
+        assert_eq!(normalizar_puntero((0.0, 0.0), (0, 0, 1920, 1080)), (0.0, 0.0, true));
+        assert_eq!(normalizar_puntero((1920.0, 1080.0), (0, 0, 1920, 1080)), (1.0, 1.0, false));
+        // Monitor a la izquierda, con origen negativo: su centro es visible y el
+        // de la principal queda fuera (invisible, recortado al borde).
+        assert_eq!(normalizar_puntero((-960.0, 540.0), (-1920, 0, 1920, 1080)), (0.5, 0.5, true));
+        assert_eq!(normalizar_puntero((960.0, 540.0), (-1920, 0, 1920, 1080)), (1.0, 0.5, false));
+        assert_eq!(normalizar_puntero((-1920.0, 0.0), (-1920, 0, 1920, 1080)), (0.0, 0.0, true));
+        // Retina: puntero y rectángulo en puntos, el centro sigue siendo 0,5.
+        assert_eq!(normalizar_puntero((756.0, 491.0), (0, 0, 1512, 982)), (0.5, 0.5, true));
+        // Sin número: invisible en la esquina, sin romper nada.
+        assert_eq!(normalizar_puntero((f64::NAN, 10.0), (0, 0, 1920, 1080)), (0.0, 0.0, false));
+        assert_eq!(normalizar_puntero((10.0, f64::INFINITY), (0, 0, 1920, 1080)), (0.0, 0.0, false));
+    }
+
+    #[test]
     fn separa_las_unidades_nal() {
         let bytes = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
         let nals = split_annex_b(&bytes);
@@ -1133,11 +1151,18 @@ mod tests {
 
 // --- La pantalla del PC en el celular --------------------------------------------------
 
-/// Cuadros por segundo de la pantalla del PC, como mucho. Si capturar y codificar
-/// tardan más, o la red no da, sale a lo que alcance.
+/// Cuadros por segundo de la pantalla del PC por software, como mucho. Si
+/// capturar y codificar tardan más, o la red no da, sale a lo que alcance.
 const SHARE_FPS: f32 = 30.;
-/// El bitrate de partida y el tope: la conexión lo baja según la red (`atic_sync::video`).
+/// El bitrate de partida y el tope por software: la conexión lo baja según la red
+/// (`atic_sync::video`).
 const SHARE_BITRATE: u32 = 4_000_000;
+/// Por el camino del sistema (captura y codificador de hardware) se pide el doble:
+/// 60 cuadros/s y un tope de bitrate mayor en proporción. La conexión lo baja solo
+/// si la red no da, y el teléfono (y el otro computador, que comparte el camino)
+/// muestran a 60 sin esfuerzo extra.
+const LIVE_FPS: u32 = 60;
+const LIVE_BITRATE: u32 = 8_000_000;
 
 /// Las pantallas del PC, tal como se las ofrece al celular (`ScreenInfo::index` es su lugar
 /// en la lista).
@@ -1191,10 +1216,89 @@ impl PointerAim {
 impl Drop for PointerAim {
     fn drop(&mut self) {
         match &self.0 {
-            Aim::Phone => crate::platform::control::set_pointer_screen(None),
+            Aim::Phone => {
+                // Al dejar de compartir no queda nada apretado del toque del celular.
+                crate::platform::control::soltar_todo();
+                crate::platform::control::set_pointer_screen(None);
+            }
             Aim::Computer(id) => crate::computers::set_screen_area(id, None),
         }
     }
+}
+
+/// Lo que el hilo del puntero aparte comparte con quien comparte: el rectángulo
+/// (x, y, ancho, alto en el espacio del cursor) del monitor que se está mirando y
+/// la señal de parar. Soltar la guardia para el hilo, sin falta.
+struct EstadoVigia {
+    rect: Mutex<(i32, i32, u32, u32)>,
+    parar: AtomicBool,
+}
+
+struct GuardiaPuntero(Arc<EstadoVigia>);
+
+impl GuardiaPuntero {
+    /// El puntero ahora va sobre otro monitor (`SetMonitor`): se sigue ahí.
+    fn aim(&self, monitor: &atic_capture::MonitorInfo) {
+        let b = &monitor.bounds;
+        *self.0.rect.lock().unwrap_or_else(|e| e.into_inner()) = (b.x, b.y, b.width, b.height);
+    }
+}
+
+impl Drop for GuardiaPuntero {
+    fn drop(&mut self) {
+        self.0.parar.store(true, Ordering::Relaxed);
+    }
+}
+
+/// El puntero del sistema, en el espacio del cursor, normalizado 0..1 sobre el
+/// rectángulo del monitor: `(x, y, visible)`. `visible` false si está en otro monitor
+/// (las coordenadas igual van recortadas 0..1). Puntero y rectángulo van en el
+/// mismo espacio (puntos en macOS, píxeles físicos en Windows), así que la escala
+/// Retina no entra: en puntos, el centro es 0,5 con escala 1 o 2.
+fn normalizar_puntero(puntero: (f64, f64), rect: (i32, i32, u32, u32)) -> (f32, f32, bool) {
+    let (ox, oy, ow, oh) = rect;
+    let (px, py) = puntero;
+    if !px.is_finite() || !py.is_finite() || ow == 0 || oh == 0 {
+        return (0.0, 0.0, false);
+    }
+    let visible = px >= ox as f64 && px < (ox + ow as i32) as f64 && py >= oy as f64 && py < (oy + oh as i32) as f64;
+    let x = ((px - ox as f64) / ow as f64).clamp(0.0, 1.0) as f32;
+    let y = ((py - oy as f64) / oh as f64).clamp(0.0, 1.0) as f32;
+    (x, y, visible)
+}
+
+/// El hilo liviano que manda el puntero aparte (~60/s solo si cambió, más un
+/// reenvío cada ~1 s por si se perdió uno), para el celular que lo dibuja. Vive
+/// mientras dure la guardia en el hilo que comparte; al soltarla se acaba.
+fn guardia_puntero(device_id: String, monitor: &atic_capture::MonitorInfo) -> GuardiaPuntero {
+    let b = &monitor.bounds;
+    let estado = Arc::new(EstadoVigia {
+        rect: Mutex::new((b.x, b.y, b.width, b.height)),
+        parar: AtomicBool::new(false),
+    });
+    let hilo = estado.clone();
+    std::thread::Builder::new()
+        .name("atic-puntero-pc".into())
+        .spawn(move || {
+            let mut ultimo: Option<(f32, f32, bool)> = None;
+            let mut enviado_en = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
+            while !hilo.parar.load(Ordering::Relaxed) {
+                if let Some(puntero) = crate::platform::control::cursor_position() {
+                    let rect = *hilo.rect.lock().unwrap_or_else(|e| e.into_inner());
+                    let ahora = normalizar_puntero(puntero, rect);
+                    let repite = enviado_en.elapsed() >= Duration::from_secs(1);
+                    if ultimo != Some(ahora) || repite {
+                        if crate::phone::phone_cursor(&device_id, ahora.0, ahora.1, ahora.2) {
+                            ultimo = Some(ahora);
+                            enviado_en = Instant::now();
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        })
+        .ok();
+    GuardiaPuntero(estado)
 }
 
 /// Quien comparte la pantalla del PC con el celular
@@ -1219,26 +1323,32 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
     let monitors = atic_capture::monitors::enumerate();
     let (index, monitor) = pick_screen(&monitors, request.monitor).ok_or("No se encontró la pantalla del PC.")?;
     let offered = (screen_list(&monitors), index as u32);
-    match share_live(&monitor, &request, offered.clone(), aim.clone()) {
+    // El puntero va aparte solo para el celular que lo dibuja; entre computadores
+    // va quemado en los cuadros, como siempre.
+    let puntero_aparte = matches!(aim, Aim::Phone) && !request.draw_cursor;
+    match share_live(&monitor, &request, offered.clone(), aim.clone(), puntero_aparte) {
         Ok(source) => return Ok(source),
         Err(error) => tracing::info!(%error, "pantalla del PC por software"),
     }
     // Una primera captura dice si hay permiso (en macOS, Grabación de pantalla).
-    if atic_capture::engine::capture_monitor_for_stream(&monitor).is_none() {
+    if atic_capture::engine::capture_monitor_for_stream(&monitor, request.draw_cursor).is_none() {
         return Err(t("pill.phoneScreen.noCapture").to_string());
     }
     let (frames_tx, frames) = tokio::sync::mpsc::channel(4);
     let (control, mut asked) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!(equipo = %request.device_id, ancho = request.max_width, pantalla = index, "compartiendo la pantalla del PC");
+    let draw_cursor = request.draw_cursor;
+    let guardia = puntero_aparte.then(|| guardia_puntero(&request.device_id, &monitor));
     let mut monitor = monitor;
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
+            let _guardia = guardia;
             let _aim = PointerAim::on(&aim, &monitor);
             let mut encoder = atic_capture::h264::ScreenEncoder::new(request.max_width, SHARE_BITRATE, SHARE_FPS);
             let started = std::time::Instant::now();
             let period = Duration::from_secs_f32(1. / SHARE_FPS);
-            let mut source = FrameSource::new(&monitor);
+            let mut source = FrameSource::new(&monitor, draw_cursor);
             loop {
                 let tick = std::time::Instant::now();
                 loop {
@@ -1249,8 +1359,11 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
                             if let Some((_, next)) = pick_screen(&atic_capture::monitors::enumerate(), Some(index)) {
                                 tracing::info!(pantalla = index, "se cambió de pantalla del PC");
                                 PointerAim::aim(&aim, &next);
+                                if let Some(guardia) = &_guardia {
+                                    guardia.aim(&next);
+                                }
                                 monitor = next;
-                                source = FrameSource::new(&monitor);
+                                source = FrameSource::new(&monitor, draw_cursor);
                                 // Si cambian las medidas, el codificador manda el FORMAT solo.
                                 encoder.request_keyframe();
                             }
@@ -1262,6 +1375,9 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     }
                 }
+                // El plazo del toque emulado vence aquí también (sin dedos en
+                // gesto, no hace nada).
+                crate::platform::control::tick_toque();
                 // La conexión va atrasada (su cola está llena): este cuadro no se captura.
                 // Así no se acumula y el video baja de cuadros por segundo sin atrasarse.
                 if frames_tx.capacity() == 0 {
@@ -1307,10 +1423,14 @@ struct FrameSource {
     duplicator: Option<atic_capture::engine::dxgi::Duplicator>,
     /// El último cuadro: con la pantalla quieta, un keyframe pedido sale de él.
     last: Option<atic_capture::Frame>,
+    /// Si el puntero va quemado en los cuadros: por BitBlt se respeta; DXGI no
+    /// trae el cursor en el cuadro (como hasta ahora) y la imagen nominal de
+    /// macOS tampoco.
+    draw_cursor: bool,
 }
 
 impl FrameSource {
-    fn new(monitor: &atic_capture::MonitorInfo) -> Self {
+    fn new(monitor: &atic_capture::MonitorInfo, draw_cursor: bool) -> Self {
         #[cfg(windows)]
         let duplicator = match atic_capture::engine::dxgi::Duplicator::new(monitor) {
             Ok(duplicator) => Some(duplicator),
@@ -1325,6 +1445,7 @@ impl FrameSource {
             #[cfg(windows)]
             duplicator,
             last: None,
+            draw_cursor,
         }
     }
 
@@ -1353,12 +1474,12 @@ impl FrameSource {
                 }
             }
         }
-        atic_capture::engine::capture_monitor_for_stream(monitor)
+        atic_capture::engine::capture_monitor_for_stream(monitor, self.draw_cursor)
     }
 
     #[cfg(not(windows))]
     fn capture(&mut self, monitor: &atic_capture::MonitorInfo, _wait: Duration) -> Option<atic_capture::Frame> {
-        atic_capture::engine::capture_monitor_for_stream(monitor)
+        atic_capture::engine::capture_monitor_for_stream(monitor, self.draw_cursor)
     }
 }
 
@@ -1370,17 +1491,21 @@ fn share_live(
     request: &atic_sync::video::ScreenRequest,
     offered: (Vec<atic_sync::video::ScreenInfo>, u32),
     aim: Aim,
+    puntero_aparte: bool,
 ) -> Result<atic_sync::video::ScreenSource, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
-    let (frames_tx, frames) = tokio::sync::mpsc::channel(4);
+    // 8 cuadros: a 60 fps es el mismo colchón en tiempo que 4 a 30.
+    let (frames_tx, frames) = tokio::sync::mpsc::channel(8);
     let (control, mut asked) = tokio::sync::mpsc::unbounded_channel();
     // Un cuadro que no cupo rompe la cadena: se descarta hasta un keyframe, que pide el
     // hilo de los pedidos.
     let need_key = Arc::new(AtomicBool::new(false));
     let started = std::time::Instant::now();
     // Se arma de nuevo con cada pantalla: cada `ScreenStream` toma su salida y su aviso.
+    // El `draw_cursor` del pedido vale en cada armado, también tras un `SetMonitor`.
+    let draw_cursor = request.draw_cursor;
     let start = {
         let frames_tx = frames_tx.clone();
         let need_key = need_key.clone();
@@ -1403,21 +1528,25 @@ fn share_live(
             // La conexión va atrasada (su cola está llena): ese cuadro ni se codifica.
             let room = frames_tx.clone();
             let ready = Box::new(move || room.capacity() > 0);
-            atic_capture::stream::ScreenStream::start(monitor, max_width, SHARE_BITRATE, SHARE_FPS as u32, output, ready)
+            atic_capture::stream::ScreenStream::start(monitor, max_width, LIVE_BITRATE, LIVE_FPS, draw_cursor, output, ready)
         }
     };
     let mut stream = start(monitor)?;
     tracing::info!(equipo = %request.device_id, medidas = ?stream.size(), "compartiendo la pantalla del PC (hardware)");
+    let guardia = puntero_aparte.then(|| guardia_puntero(&request.device_id, monitor));
     let aimed = monitor.clone();
     std::thread::Builder::new()
         .name("atic-compartir-pantalla".into())
         .spawn(move || {
+            let _guardia = guardia;
             let _aim = PointerAim::on(&aim, &aimed);
             // Los cuadros salen solos (desde el sistema); aquí solo se atienden los pedidos.
             let _frames = frames_tx;
             // Un solo pedido por cada cuadro perdido.
             let mut asked_for_loss = false;
             loop {
+                // El plazo del toque emulado vence en esta vuelta (~20 ms).
+                crate::platform::control::tick_toque();
                 let lost = need_key.load(Ordering::Relaxed);
                 if lost && !asked_for_loss {
                     stream.request_keyframe();
@@ -1433,6 +1562,9 @@ fn share_live(
                             Ok(new) => {
                                 tracing::info!(pantalla = index, medidas = ?new.size(), "se cambió de pantalla del PC");
                                 PointerAim::aim(&aim, &next);
+                                if let Some(guardia) = &_guardia {
+                                    guardia.aim(&next);
+                                }
                                 stream = new;
                             }
                             Err(error) => tracing::warn!(%error, pantalla = index, "no se pudo cambiar de pantalla"),
@@ -1447,5 +1579,5 @@ fn share_live(
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: SHARE_BITRATE, monitors: offered.0, monitor: offered.1 })
+    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: LIVE_BITRATE, monitors: offered.0, monitor: offered.1 })
 }

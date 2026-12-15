@@ -118,13 +118,15 @@ pub struct ScreenStream {
 
 impl ScreenStream {
     /// Empieza a capturar `monitor` a `max_width` de ancho como mucho (con su
-    /// proporción), a `fps` como mucho y a `bitrate` (también el tope). `Err` si el
-    /// sistema no lo permite (sin permiso, sin codificador de hardware, otro sistema).
+    /// proporción), a `fps` como mucho y a `bitrate` (también el tope). Con
+    /// `draw_cursor: false` los cuadros salen sin el puntero quemado (va aparte por
+    /// otro canal y quien mira lo dibuja). `Err` si el sistema no lo permite (sin
+    /// permiso, sin codificador de hardware, otro sistema).
     #[allow(unused_variables)]
-    pub fn start(monitor: &crate::MonitorInfo, max_width: u32, bitrate: u32, fps: u32, output: Output, ready: Ready) -> Result<Self, String> {
+    pub fn start(monitor: &crate::MonitorInfo, max_width: u32, bitrate: u32, fps: u32, draw_cursor: bool, output: Output, ready: Ready) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
-            macos::Stream::start(monitor, max_width, bitrate, fps, output, ready).map(|inner| Self { inner })
+            macos::Stream::start(monitor, max_width, bitrate, fps, draw_cursor, output, ready).map(|inner| Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -197,6 +199,7 @@ mod tests {
             1600,
             4_000_000,
             30,
+            true,
             Box::new(move |flags, data| sink.lock().unwrap().push((flags, data, Instant::now()))),
             Box::new(|| true),
         )
