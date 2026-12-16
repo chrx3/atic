@@ -84,6 +84,10 @@ fn title_for(permission: &Permission, agent: &str) -> String {
         }
         "WebSearch" => tf("pill.code.permissions.titleWebSearch", &[("agent", &agent)]),
         super::delegate::OUTSIDE_TOOL => tf("pill.code.permissions.titleDelegateOutside", &[("agent", &agent), ("folder", &field("cwd"))]),
+        super::delegate::MODEL_TOOL => {
+            let model = permission.input.get("model").and_then(Value::as_str).unwrap_or_default();
+            tf("pill.code.permissions.titleModelSpend", &[("agent", &agent), ("model", &model)])
+        }
         _ => tf("pill.code.permissions.titleUse", &[("agent", &agent), ("tool", &permission.display_name.clone().unwrap_or_else(|| permission.tool.clone()))]),
     }
 }
@@ -564,7 +568,7 @@ impl CodeView {
             .iter()
             .filter(|c| c.key == key && c.acp.is_some())
             .flat_map(|c| c.permissions.iter())
-            .filter(|p| !matches!(p.tool.as_str(), "AskUserQuestion" | "ExitPlanMode"))
+            .filter(|p| !matches!(p.tool.as_str(), "AskUserQuestion" | "ExitPlanMode" | super::delegate::MODEL_TOOL))
             .map(|p| p.request_id.clone())
             .collect();
         for request in pending {
@@ -602,6 +606,8 @@ impl CodeView {
         // La pregunta de Atic por una carpeta fuera del proyecto no es del agente: la contesta el hub.
         if permission.tool == super::delegate::OUTSIDE_TOOL {
             self.answer_outside(request_id, &result, cx);
+        } else if permission.tool == super::delegate::MODEL_TOOL {
+            self.answer_model(request_id, &result, cx);
         } else {
             self.fire("permission", json!({ "key": key, "requestId": request_id, "result": result }), cx);
         }
@@ -794,6 +800,8 @@ impl CodeView {
             })
         };
         let id = |name: &str| SharedString::from(format!("perm-{name}-{request}"));
+        // «Permitir todo» es del modo de permisos del agente: no decide qué modelos gastan.
+        let offers_all = permission.tool != super::delegate::MODEL_TOOL;
         // Con `defaultToNo`, lo destacado es rechazar y Enter no permite.
         let no_first = permission.default_to_no;
         // Formal y Glass: el botón destacado toma el foco como en Expressive.
@@ -814,7 +822,7 @@ impl CodeView {
                 .when(rules.is_some(), |el| {
                     el.child(action(id("always"), tr("pill.code.permissions.allowAlways"), Weight::Tonal, false, false, rules_tip, None, always))
                 })
-                .child(action(id("all"), tr("pill.code.permissions.allowAll"), Weight::Tonal, false, false, Some(tr("pill.code.permissions.allowAllTip").into()), None, all))
+                .when(offers_all, |el| el.child(action(id("all"), tr("pill.code.permissions.allowAll"), Weight::Tonal, false, false, Some(tr("pill.code.permissions.allowAllTip").into()), None, all)))
                 .child(action(id("deny"), deny_label, if no_first { Weight::Filled } else { Weight::Outlined }, false, autofocus && no_first, None, deny_focus, deny))
                 .when_some(rules, |el, rules| {
                     // Sobre la tarjeta terciaria, el texto secundario sale de su color de contenido
@@ -831,7 +839,9 @@ impl CodeView {
                 let short = permission.suggestions.as_ref().map(|s| describe_suggestions_short(s, RULE_MENU_CHARS)).unwrap_or_default();
                 menu.push(MenuItem::new(id("always"), tr("pill.code.permissions.allowAlways")).sublabel(short).on_click(always));
             }
-            menu.push(MenuItem::new(id("all"), tr("pill.code.permissions.allowAll")).sublabel(tr("pill.code.permissions.allowAllTip")).on_click(all));
+            if offers_all {
+                menu.push(MenuItem::new(id("all"), tr("pill.code.permissions.allowAll")).sublabel(tr("pill.code.permissions.allowAllTip")).on_click(all));
+            }
             let toggle = {
                 let request = request.clone();
                 cx.listener(move |view, _: &ClickEvent, _, cx| {

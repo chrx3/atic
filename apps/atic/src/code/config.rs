@@ -431,6 +431,16 @@ pub struct ModelPrefs {
 }
 
 impl ModelPrefs {
+    /// ¿Es uno de los modelos que el usuario dejó como predeterminado en el modo vigente?
+    pub fn chosen_by_user(&self, backend: &str, model: &str) -> bool {
+        let same = |pref: &ModelRef| !pref.model.trim().is_empty() && pref.model.trim() == model && (pref.backend.trim().is_empty() || pref.backend.trim() == backend);
+        match self.mode {
+            ModelMode::Orchestrator => false,
+            ModelMode::Single => same(&self.single),
+            ModelMode::Configured => self.by_role.values().chain(self.by_kind.values()).any(same),
+        }
+    }
+
     /// Resuelve qué modelo usar al delegar, campo por campo (`backend`/`model`/`effort`
     /// se rellenan independientemente). Pura, sin I/O: lo que el pedido ya trae (no
     /// vacío, como una mención `@modelo`) siempre gana; un `backend` desconocido no se
@@ -770,6 +780,13 @@ pub struct Configs {
     /// (`OutsideFolders`): una configuración de antes no trae el campo y pregunta, como siempre.
     #[serde(default)]
     pub outside_folders: OutsideFolders,
+    /// Qué hacer cuando un subagente pide un modelo que gasta cuota o saldo y el usuario no lo
+    /// eligió (`ModelSpend`). Vale para todos los proyectos y agentes.
+    #[serde(default)]
+    pub model_spend: ModelSpend,
+    /// Los modelos que gastan y el usuario permitió siempre (`model_spend::spend_key`).
+    #[serde(default)]
+    pub model_spend_allowed: Vec<String>,
     /// Las cuentas extra por proveedor (`AgentAccount`). La de siempre es
     /// implícita y no sale en la lista.
     #[serde(default)]
@@ -839,6 +856,33 @@ pub enum OutsideFolders {
 
 impl OutsideFolders {
     pub const ALL: [OutsideFolders; 3] = [OutsideFolders::Ask, OutsideFolders::Allow, OutsideFolders::Deny];
+}
+
+/// Qué hacer cuando un subagente pide un modelo que gasta y el usuario no eligió. Lo de
+/// fábrica es permitirlo, como siempre.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSpend {
+    /// Usar el modelo que pida.
+    #[default]
+    Allow,
+    /// Preguntarle al usuario, con la tarjeta de permiso.
+    Ask,
+    /// Rechazarlo con un error claro para el agente.
+    Deny,
+}
+
+impl ModelSpend {
+    pub const ALL: [ModelSpend; 3] = [ModelSpend::Ask, ModelSpend::Allow, ModelSpend::Deny];
+
+    /// Como lo lee un agente en `selection.spend`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            ModelSpend::Allow => "allow",
+            ModelSpend::Ask => "ask",
+            ModelSpend::Deny => "deny",
+        }
+    }
 }
 
 /// Lo que se hace con una carpeta fuera del proyecto, ya decidido.
@@ -1522,6 +1566,9 @@ mod tests {
         let viejo: Configs = serde_json::from_str(r#"{ "by_workspace": {} }"#).unwrap();
         assert_eq!(viejo.outside_folders, OutsideFolders::Ask);
         assert_eq!(Configs::default().outside_folders, OutsideFolders::Ask);
+        // El filtro de gasto tampoco viene en una configuración de antes: todo sigue igual.
+        assert_eq!(viejo.model_spend, ModelSpend::Allow);
+        assert!(viejo.model_spend_allowed.is_empty());
         // Los tres valores van y vuelven del JSON con su nombre de siempre.
         for (valor, nombre) in [(OutsideFolders::Ask, "ask"), (OutsideFolders::Allow, "allow"), (OutsideFolders::Deny, "deny")] {
             let saved = serde_json::to_value(valor).unwrap();

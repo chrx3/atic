@@ -65,7 +65,7 @@ const fn setting(tab: usize, section: &'static str, title: &'static str, desc: &
 }
 
 /// Los ajustes de las pestañas «Agentes», «General», «Apariencia» y «Teléfono».
-pub const SETTINGS: [Setting; 39] = [
+pub const SETTINGS: [Setting; 40] = [
     setting(AGENTS_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
@@ -102,6 +102,7 @@ pub const SETTINGS: [Setting; 39] = [
     setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.orchestratorDecides", "pill.code.settingsM3.orchestratorDecidesDesc", "orquestador decide pregunta permiso subagente orchestrator decides ask permission subagent", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.subagentLimit", "pill.code.settingsM3.subagentLimitDesc", "limite concurrencia cola subagentes a la vez limit concurrency queue", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.chatTitle", "pill.code.settingsM3.modelPrefs.mode", "pill.code.settingsM3.modelPrefs.modeDesc", "subagente subagentes subagent delegado delegate delegacion orquestador orchestrator modelo model modelos", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.modelSpend.title", "pill.code.modelSpend.desc", "gasto gastar cuota saldo pago gratis permiso modelo modelos cost quota spend paid free", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.modelPrefs.title", "pill.code.settingsM3.modelPrefs.byRole", "pill.code.settingsM3.modelPrefs.byRoleDesc", "subagente subagentes tarea tareas rol roles implementation research review design test general", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.modelPrefs.title", "pill.code.settingsM3.modelPrefs.singleRow", "pill.code.settingsM3.modelPrefs.singleDesc", "subagente subagentes unico solo single todo modelo model", false),
     setting(PHONE_TAB, "pill.code.settingsM3.tabPhone", "pill.code.settingsM3.tabPhone", "pill.code.settingsM3.phoneDesc", "telefono celular movil android vincular dispositivo phone mobile pair device", false),

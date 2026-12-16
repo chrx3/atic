@@ -333,6 +333,32 @@ impl CodeView {
         cx.notify();
     }
 
+    /// Qué hacer cuando un subagente pide un modelo que gasta: a `model_spend` y a disco. Lo
+    /// cambian Ajustes y el panel «Subagentes».
+    pub(super) fn set_model_spend(&mut self, valor: super::config::ModelSpend, cx: &mut Context<Self>) {
+        self.configs.model_spend = valor;
+        self.configs.save();
+        cx.notify();
+    }
+
+    /// Los modelos que gastan y quedaron permitidos siempre, cada uno con su botón de quitar.
+    /// `None` si no hay ninguno.
+    fn model_spend_allowed_chips(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.configs.model_spend_allowed.is_empty() {
+            return None;
+        }
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.)).text_color(t().muted).child(tr("pill.code.modelSpend.allowedTitle")));
+        for key in &self.configs.model_spend_allowed {
+            let removed = key.clone();
+            chips = chips.child(gpui_m3::Chip::input(SharedString::from(format!("model-spend-{key}")), key.clone()).on_remove(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.configs.model_spend_allowed.retain(|key| *key != removed);
+                view.configs.save();
+                cx.notify();
+            })));
+        }
+        Some(chips)
+    }
+
     /// El modo de modelos de los subagentes (Ajustes → General): a `model_prefs` y a disco.
     pub(super) fn set_model_mode(&mut self, mode: super::config::ModelMode, cx: &mut Context<Self>) {
         self.configs.model_prefs.mode = mode;
@@ -616,6 +642,15 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_outside_folders(outside_values[index], cx));
             })
         };
+        let spend_values = super::config::ModelSpend::ALL;
+        let current_spend = spend_values.iter().position(|v| *v == self.configs.model_spend).unwrap_or(0);
+        let model_spend = {
+            let view = view.clone();
+            let labels = [tr("pill.code.modelSpend.ask"), tr("pill.code.modelSpend.allow"), tr("pill.code.modelSpend.deny")];
+            SegmentedButtons::new("model-spend-settings", labels.iter().map(|l| Segment::label(*l)).collect::<Vec<_>>(), current_spend).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_model_spend(spend_values[index], cx));
+            })
+        };
         let delegation = ListGroup::new()
             .title(tr("pill.code.settingsM3.delegationTitle"))
             .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
@@ -623,6 +658,10 @@ impl CodeView {
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("model-mode-row", tr("pill.code.settingsM3.modelPrefs.mode")).description(tr("pill.code.settingsM3.modelPrefs.modeDesc")),
                 model_mode,
+            ))
+            .custom_row(stacked(
+                gpui_m3::SettingRow::new("model-spend-row", tr("pill.code.modelSpend.title")).description(tr("pill.code.modelSpend.desc")),
+                div().flex().flex_col().gap(px(8.)).child(model_spend).children(self.model_spend_allowed_chips(cx)),
             ))
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("outside-folders-row", tr("pill.code.subagents.outsideTitle")).description(tr("pill.code.subagents.outsideDesc")),
@@ -642,6 +681,8 @@ impl CodeView {
         if self.configs.model_prefs.mode == ModelMode::Orchestrator {
             return group.custom_row(div().pb(px(4.)).text_size(px(12.5)).text_color(t.muted).child(tr("pill.code.settingsM3.modelPrefs.offNote")));
         }
+        // Las insignias «gratis» y «gasta cuota» salen de los precios.
+        super::model_spend::refresh_if_stale();
         let (options, unread, probing) = self.model_pref_options();
         if options.is_empty() {
             if probing {
@@ -837,6 +878,7 @@ impl CodeView {
         chip = match model_badge(option) {
             Some(ModelBadge::Free) => chip.sublabel(tr("pill.code.settingsM3.modelPrefs.badgeFree")),
             Some(ModelBadge::Zen) => chip.sublabel(tr("pill.code.settingsM3.modelPrefs.badgeZen")),
+            Some(ModelBadge::Quota) => chip.sublabel(tr("pill.code.modelSpend.badgeQuota")),
             None => chip,
         };
         chip.filter(on).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
@@ -1331,20 +1373,25 @@ pub(super) fn dedupe_model_options<'a>(options: &[&'a ModelOption], saved: &supe
     options.iter().enumerate().filter(|(index, option)| option.agent != "OpenCode" || kept.contains(index)).map(|(_, option)| *option).collect()
 }
 
-/// La insignia del chip: los gratis (`-free`) van como «gratis» y los que solo
-/// están en Zen y cobran del saldo, como «Zen». Los de la suscripción
-/// (`opencode-go/…` sin `-free`) no llevan. Pura (el texto lo pone la fila).
+/// La insignia del chip: los gratis (`model_spend::is_free`) van como «gratis», los que
+/// solo están en Zen y cobran del saldo, como «Zen», y los de la suscripción
+/// (`opencode-go/…`), como «gasta cuota».
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ModelBadge {
     Free,
     Zen,
+    Quota,
 }
 
 pub(super) fn model_badge(option: &ModelOption) -> Option<ModelBadge> {
-    if option.model.ends_with("-free") {
+    if option.agent != "OpenCode" {
+        None
+    } else if super::model_spend::is_free(&option.model) {
         Some(ModelBadge::Free)
     } else if option.model.starts_with("opencode/") {
         Some(ModelBadge::Zen)
+    } else if option.model.starts_with("opencode-go/") {
+        Some(ModelBadge::Quota)
     } else {
         None
     }
@@ -1675,7 +1722,8 @@ mod tests {
     fn la_insignia_marca_gratis_y_zen() {
         assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode-go/beam-free", "Beam")), Some(ModelBadge::Free));
         assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode/big-pickle", "Big Pickle")), Some(ModelBadge::Zen));
-        assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode-go/deepseek-v4-pro", "DeepSeek V4 Pro")), None);
+        assert_eq!(model_badge(&pref_option("opencode", "OpenCode", "opencode-go/deepseek-v4-pro", "DeepSeek V4 Pro")), Some(ModelBadge::Quota));
+        assert_eq!(model_badge(&pref_option("claude", "Claude", "opus", "Opus")), None);
     }
 
     #[test]

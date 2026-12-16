@@ -2733,10 +2733,10 @@ impl Chat {
     }
 
     /// Suelta las solicitudes que esperaba el agente (su turno o su proceso
-    /// terminó). Las de delegar fuera del proyecto las contesta Atic, no el agente,
+    /// terminó). Las que hace Atic (`asked_by_atic`) no las contesta el agente,
     /// y se le pidió terminar el turno mientras tanto: esas siguen.
     pub fn drop_agent_permissions(&mut self) {
-        self.permissions.retain(|p| p.tool == super::delegate::OUTSIDE_TOOL);
+        self.permissions.retain(|p| super::delegate::asked_by_atic(&p.tool));
     }
 
     fn result(&mut self, data: &Value) {

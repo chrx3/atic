@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight};
 use gpui_m3::{Button, ButtonSize, Icon, IconButton, Segment, SegmentedButtons, Switch};
 
-use super::config::{ModelMode, OutsideFolders, MAX_SUBAGENT_LIMIT};
+use super::config::{ModelMode, ModelSpend, OutsideFolders, MAX_SUBAGENT_LIMIT};
 use super::CodeView;
 use crate::i18n::{t as tr, tf};
 
@@ -208,6 +208,28 @@ impl CodeView {
                         .child(div().text_size(px(12.)).line_height(px(16.)).text_color(scheme.on_surface_variant).child(tr("pill.code.settingsM3.orchestratorDecidesDesc"))),
                 )
                 .child(decides)
+                .into_any_element(),
+        );
+
+        // --- Modelos que gastan ---
+        menu = menu.section(tr("pill.code.modelSpend.title"));
+        let current_spend = ModelSpend::ALL.iter().position(|v| *v == self.configs.model_spend).unwrap_or(0);
+        let spend_control = {
+            let view = view.clone();
+            let labels = [tr("pill.code.modelSpend.ask"), tr("pill.code.modelSpend.allow"), tr("pill.code.modelSpend.deny")];
+            SegmentedButtons::new("subagents-model-spend", labels.iter().map(|l| Segment::label(*l)).collect::<Vec<_>>(), current_spend).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_model_spend(ModelSpend::ALL[index], cx));
+            })
+        };
+        menu = menu.item(
+            div()
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(scheme.on_surface_variant).child(tr("pill.code.modelSpend.desc")))
+                .child(spend_control)
                 .into_any_element(),
         );
 

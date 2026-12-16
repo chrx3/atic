@@ -83,6 +83,7 @@ mod stash;
 pub(crate) mod style;
 mod subagents;
 mod subagents_panel;
+mod model_spend;
 mod subscriptions;
 mod swap;
 mod term_find;
@@ -1184,6 +1185,12 @@ pub struct CodeView {
     outside_asks: HashMap<String, delegate::OutsideAsk>,
     /// Carpetas fuera del proyecto que el usuario dejó usar a una conversación (su clave).
     outside_grants: Vec<(String, PathBuf)>,
+    /// Delegaciones con un modelo que gasta, a la espera del usuario (`delegate::ModelAsk`),
+    /// por el id de su tarjeta de permiso.
+    model_asks: HashMap<String, delegate::ModelAsk>,
+    /// Modelos que gastan y el usuario dejó usar en una conversación (la raíz de la cadena y
+    /// `model_spend::spend_key`).
+    model_grants: Vec<(String, String)>,
     /// Lo que ocupan los worktrees de subagentes, para el panel «Subagentes»: se
     /// calcula en segundo plano al abrirlo y se cachea aquí.
     sub_stats: Option<child_worktree::ManagedStats>,
@@ -1957,6 +1964,8 @@ impl CodeView {
             queued_children: Vec::new(),
             outside_asks: HashMap::new(),
             outside_grants: Vec::new(),
+            model_asks: HashMap::new(),
+            model_grants: Vec::new(),
             sub_stats: None,
             sub_stats_loading: false,
             sub_cleaning: false,
