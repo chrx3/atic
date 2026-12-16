@@ -6,20 +6,22 @@
 //! memoria.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REQUEST_FILE: &str = "dictation-request";
-const PHASE_FILE: &str = "dictation-phase";
+const LIVE_FILE: &str = "dictation-live.json";
+/// Con el micrófono abierto, el nivel se cuenta a lo más cada tanto.
+const LEVEL_EVERY: Duration = Duration::from_millis(40);
 /// Un pedido más viejo que esto no se atiende: nadie espera ya ese dictado.
 const REQUEST_MAX_AGE: Duration = Duration::from_secs(3);
 /// Lo que se espera a que la pill tome el pedido antes de darla por cerrada.
 pub const CLAIM_WAIT: Duration = Duration::from_millis(1500);
 
 /// En qué va el dictado, para el botón.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MicPhase {
     #[default]
     Idle,
@@ -27,59 +29,54 @@ pub enum MicPhase {
     Transcribing,
 }
 
-impl MicPhase {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Listening => "listening",
-            Self::Transcribing => "transcribing",
-        }
-    }
-
-    fn parse(text: &str) -> Self {
-        match text.trim() {
-            "listening" => Self::Listening,
-            "transcribing" => Self::Transcribing,
-            _ => Self::Idle,
-        }
-    }
+/// Lo que la pill cuenta del dictado en curso. En reposo va vacío: lo dicho no queda
+/// en el disco.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Live {
+    pub phase: MicPhase,
+    /// El nivel del micrófono, de 0 a 1.
+    pub level: f32,
+    /// Lo reconocido en vivo: lo que ya no cambia y lo provisorio.
+    pub confirmed: String,
+    pub volatile: String,
 }
 
 /// La pill corre en este proceso.
 static PILL_HERE: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicBool = AtomicBool::new(false);
-static PHASE: AtomicU8 = AtomicU8::new(0);
-static PUBLISHED: Mutex<Option<MicPhase>> = Mutex::new(None);
+static PUBLISHED: Mutex<Option<(Live, Instant)>> = Mutex::new(None);
 
 /// La pill arrancó: los pedidos de este proceso le llegan en memoria.
 pub fn register_pill() {
     PILL_HERE.store(true, Ordering::Relaxed);
-    publish(MicPhase::Idle);
+    publish(Live::default());
 }
 
 /// La pill cuenta en qué va el dictado. Solo escribe si cambió.
-pub fn publish(phase: MicPhase) {
+pub fn publish(live: Live) {
     let Ok(mut last) = PUBLISHED.lock() else { return };
-    if *last == Some(phase) {
-        return;
+    if let Some((previous, at)) = last.as_ref() {
+        let only_level = previous.phase == live.phase && previous.confirmed == live.confirmed && previous.volatile == live.volatile;
+        if *previous == live || (only_level && at.elapsed() < LEVEL_EVERY) {
+            return;
+        }
     }
-    *last = Some(phase);
-    PHASE.store(phase as u8, Ordering::Relaxed);
-    if let Some(path) = crate::paths::file(PHASE_FILE) {
-        let _ = std::fs::write(path, phase.name());
+    if let (Some(path), Ok(body)) = (crate::paths::file(LIVE_FILE), serde_json::to_vec(&live)) {
+        // Aparte y renombrado: quien lee nunca lo ve a medias.
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
+    *last = Some((live, Instant::now()));
 }
 
 /// En qué va el dictado de la pill.
-pub fn phase() -> MicPhase {
+pub fn live() -> Live {
     if PILL_HERE.load(Ordering::Relaxed) {
-        return match PHASE.load(Ordering::Relaxed) {
-            1 => MicPhase::Listening,
-            2 => MicPhase::Transcribing,
-            _ => MicPhase::Idle,
-        };
+        return PUBLISHED.lock().ok().and_then(|last| last.as_ref().map(|(live, _)| live.clone())).unwrap_or_default();
     }
-    crate::paths::file(PHASE_FILE).and_then(|path| std::fs::read_to_string(path).ok()).map(|text| MicPhase::parse(&text)).unwrap_or_default()
+    crate::paths::file(LIVE_FILE).and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 /// Pide empezar o terminar el dictado. Devuelve el archivo del pedido si va a otro
@@ -101,8 +98,8 @@ pub fn request() -> Option<PathBuf> {
 pub fn unclaimed(path: &Path) -> bool {
     let left = std::fs::remove_file(path).is_ok();
     if left {
-        if let Some(phase) = crate::paths::file(PHASE_FILE) {
-            let _ = std::fs::remove_file(phase);
+        if let Some(live) = crate::paths::file(LIVE_FILE) {
+            let _ = std::fs::remove_file(live);
         }
     }
     left
@@ -127,11 +124,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn la_fase_se_lee_como_se_escribe() {
-        for phase in [MicPhase::Idle, MicPhase::Listening, MicPhase::Transcribing] {
-            assert_eq!(MicPhase::parse(phase.name()), phase);
-        }
-        assert_eq!(MicPhase::parse(""), MicPhase::Idle);
+    fn lo_publicado_se_lee_igual_desde_el_otro_proceso() {
+        let live = Live { phase: MicPhase::Listening, level: 0.5, confirmed: "¿Qué".into(), volatile: " tal".into() };
+        let text = serde_json::to_string(&live).unwrap();
+        assert!(text.contains("\"listening\""));
+        assert_eq!(serde_json::from_str::<Live>(&text).unwrap(), live);
     }
 
     #[test]

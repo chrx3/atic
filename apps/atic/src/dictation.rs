@@ -915,7 +915,7 @@ impl Pill {
     /// El micrófono de Atic Code: empieza o termina el dictado como el atajo en
     /// modo alternar. Sin un motor listo, abre Ajustes → Dictado.
     pub(crate) fn take_dictation_request(&mut self, cx: &mut Context<Self>) {
-        use crate::dictation_link::{self, MicPhase};
+        use crate::dictation_link::{self, Live, MicPhase};
         if dictation_link::take_request() {
             if self.dictation.recording() {
                 self.dictation.stop();
@@ -926,10 +926,16 @@ impl Pill {
                 self.dictation.start(crate::paste::dictation_target());
             }
         }
-        dictation_link::publish(match self.dictation.phase().0 {
+        let phase = match self.dictation.phase().0 {
             Phase::Starting | Phase::Listening => MicPhase::Listening,
             Phase::Transcribing => MicPhase::Transcribing,
             _ => MicPhase::Idle,
+        };
+        dictation_link::publish(if phase == MicPhase::Idle {
+            Live::default()
+        } else {
+            let text = self.dictation.live_text();
+            Live { phase, level: self.dictation.level(), confirmed: text.confirmed, volatile: text.volatile }
         });
     }
 

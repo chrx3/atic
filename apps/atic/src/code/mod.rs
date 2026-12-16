@@ -54,6 +54,7 @@ pub(crate) mod integrate;
 pub(crate) mod link;
 mod marks;
 mod mention;
+mod mic;
 mod migrate;
 mod migrate_ui;
 mod model_mention;
@@ -1170,8 +1171,8 @@ pub struct CodeView {
     sends: u64,
     /// La caja de texto tiene el foco (en Expressive cambia de fondo).
     composer_focused: bool,
-    /// En qué va el dictado de la pill, para el micrófono de la caja.
-    mic_phase: crate::dictation_link::MicPhase,
+    /// El dictado de la pill, para el micrófono de la caja.
+    mic: mic::Mic,
     /// Se está escribiendo en un campo de una tarjeta de permiso («Otra…», la
     /// indicación al rechazar): ninguna tarjeta le quita el foco.
     perm_typing: bool,
@@ -1961,7 +1962,7 @@ impl CodeView {
             ask_other_focused: HashSet::new(),
             ask_files: HashMap::new(),
             composer_focused: false,
-            mic_phase: Default::default(),
+            mic: Default::default(),
             perm_typing: false,
             perm_split: None,
             subagent_hint_closed: false,
@@ -3732,38 +3733,6 @@ impl CodeView {
     pub(crate) fn attach_from_pill(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.take_files(paths, cx);
         self.focus_composer(window, cx);
-    }
-
-    /// Sigue la fase del dictado de la pill; solo redibuja cuando cambia.
-    fn watch_mic(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(200)).await;
-            let phase = crate::dictation_link::phase();
-            let alive = this.update(cx, |view, cx| {
-                if view.mic_phase != phase {
-                    view.mic_phase = phase;
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
-        })
-        .detach();
-    }
-
-    /// El micrófono de la caja: empieza o termina el dictado en la pill, que pega lo
-    /// dicho donde está el foco (la caja). Si falta configurarlo, la pill abre Ajustes.
-    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_composer(window, cx);
-        let Some(request) = crate::dictation_link::request() else { return };
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(crate::dictation_link::CLAIM_WAIT).await;
-            if crate::dictation_link::unclaimed(&request) {
-                let _ = this.update(cx, |view, cx| view.show_toast(crate::i18n::t("pill.code.view.dictateNoPill"), cx));
-            }
-        })
-        .detach();
     }
 
     fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6286,6 +6255,7 @@ impl CodeView {
     fn composer_changed(&mut self, area: Entity<TextArea>, _: &crate::text_input::Changed, cx: &mut Context<Self>) {
         // Escribir saca del historial de mensajes (recuperar uno no avisa `Changed`).
         self.prompt_nav = None;
+        self.mic.text_changed();
         self.save_drafts_soon(cx);
         if let Some(rest) = slash_opens_menu(area.read(cx).text()) {
             let rest = rest.to_string();

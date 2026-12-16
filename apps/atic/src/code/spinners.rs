@@ -16,8 +16,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, px, AnyElement, Bounds, ContentMask, Context, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowId,
+    canvas, div, px, AnyElement, Bounds, ContentMask, Context, Div, Hsla, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowId,
 };
+
+/// Lo que se dibuja en un hueco.
+#[derive(Clone, Copy)]
+enum Figure {
+    Loading(f32),
+    /// La onda del dictado (`mic.rs`), con su color.
+    Wave(Hsla),
+}
 
 /// Un hueco anotado en el cuadro en curso.
 #[derive(Clone)]
@@ -25,7 +33,7 @@ pub(super) struct Spot {
     window: WindowId,
     bounds: Bounds<Pixels>,
     mask: ContentMask<Pixels>,
-    size: f32,
+    figure: Figure,
     /// La opacidad con que se pintó el hueco: se sabe al pintar, después de que la capa
     /// arma sus figuras, y se comparte con la copia que guarda una sección cacheada.
     opacity: Rc<Cell<f32>>,
@@ -39,9 +47,18 @@ thread_local! {
 /// El lugar de un indicador de `size` px: mide lo mismo que el `LoadingIndicator` y lo
 /// dibuja `SpinnerLayer`.
 pub(super) fn slot(size: f32) -> impl IntoElement {
+    hole(div().flex_none().size(px(size)), Figure::Loading(size))
+}
+
+/// El lugar de la onda del dictado: todo el ancho que quede.
+pub(super) fn wave_slot(color: Hsla) -> impl IntoElement {
+    hole(div().flex_1().min_w(px(0.)).h(px(22.)), Figure::Wave(color))
+}
+
+fn hole(place: Div, figure: Figure) -> impl IntoElement {
     let opacity = Rc::new(Cell::new(1.));
     let painted = opacity.clone();
-    div().relative().flex_none().size(px(size)).child(
+    place.relative().child(
         canvas(
             move |bounds, window, _| {
                 let mask = window.content_mask();
@@ -49,7 +66,7 @@ pub(super) fn slot(size: f32) -> impl IntoElement {
                 let visible = bounds.intersect(&mask.bounds).size;
                 if visible.width > px(0.) && visible.height > px(0.) {
                     let window = window.window_handle().window_id();
-                    FRAME.with(|frame| frame.borrow_mut().push(Spot { window, bounds, mask, size, opacity }));
+                    FRAME.with(|frame| frame.borrow_mut().push(Spot { window, bounds, mask, figure, opacity }));
                 }
             },
             move |_, _, window, _| painted.set(window.element_opacity()),
@@ -96,7 +113,13 @@ impl Render for SpinnerLayer {
                 spots
                     .into_iter()
                     .map(|spot| {
-                        let mut figure: AnyElement = gpui_m3::LoadingIndicator::new().size(px(spot.size)).into_any_element();
+                        let mut figure: AnyElement = match spot.figure {
+                            Figure::Loading(size) => gpui_m3::LoadingIndicator::new().size(px(size)).into_any_element(),
+                            Figure::Wave(color) => {
+                                let still = gpui_m3::MotionSettings::get(cx).reduced;
+                                canvas(|_, _, _| (), move |bounds, _, window, _| super::mic::paint_wave(bounds, color, still, window)).size_full().into_any_element()
+                            }
+                        };
                         window.with_content_mask(Some(spot.mask.clone()), |window| {
                             figure.prepaint_as_root(spot.bounds.origin, spot.bounds.size.into(), window, cx);
                         });

@@ -4064,7 +4064,18 @@ impl CodeView {
         // vaciarse cuando se envía): solo se mueve cuando cambia el número de líneas. El
         // id lleva el panel: el inicio y el chat (o dos paneles divididos) no se
         // pelean el mismo resorte con objetivos distintos.
-        let input_h = self.composer.read(cx).content_height(2).min(px(240.));
+        // Dictando, lo que se va diciendo ocupa el lugar donde quedará escrito: en vez del
+        // texto de ayuda si la caja está vacía, o debajo de lo ya escrito. El alto lo lleva
+        // el mismo resorte, así que al pegarse el texto la caja no salta. Solo con la caja
+        // en uso: si no, lo dictado va a otra parte.
+        let dictating = (self.composer_focused && window.is_window_active()) || super::mic::demo();
+        let speech = dictating && self.mic.shows_text();
+        let empty = self.composer.read(cx).text().is_empty();
+        let max_h = super::mic::MAX_H;
+        let speech_h = if speech { self.mic.height().min(max_h) } else { 0. };
+        let typed_h = self.composer.read(cx).content_height(if speech && !empty { 1 } else { 2 });
+        let typed_h = if speech && !empty { typed_h.min(px((max_h - speech_h).max(40.))) } else { typed_h.min(px(max_h)) };
+        let input_h = if speech && empty { px(speech_h.max(40.)) } else { (typed_h + px(speech_h)).min(px(max_h)) };
         let input_h = gpui_m3::motion::animate_px(("composer-input-h", pane), gpui_m3::Spring::SPATIAL, input_h, window, cx);
         let model_open = menu_open(Menu::Model);
         // Sin `truncate`: GPUI 0.2 mide en cero un texto que se puede cortar y el botón
@@ -4103,7 +4114,7 @@ impl CodeView {
                     view.send(&super::Send, window, cx);
                 }
             }));
-        let mic_phase = self.mic_phase;
+        let mic_phase = self.mic.phase;
         let mic = IconButton::new("composer-mic", "icons/mic.svg")
             .size(px(32.))
             .selected(mic_phase == MicPhase::Listening)
@@ -4118,6 +4129,8 @@ impl CodeView {
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.toggle_dictation(window, cx)));
         // La línea de estado va en la caja, en el espacio entre el modelo y el anillo: abajo,
         // junto a los chips, no cabía y se cortaba.
+        // Dictando, ese espacio es de la onda.
+        let wave = dictating && self.mic.active();
         let status = self.status_text().filter(|_| self.configs.status_line);
         let bar = div()
             .flex()
@@ -4141,7 +4154,18 @@ impl CodeView {
                     .on_click(cx.listener(|view, event: &ClickEvent, _, cx| view.toggle_menu(Menu::Actions, event.position(), cx))),
             )
             .child(crate::coach::anchor("code.agent", model_button))
-            .child(
+            .when(wave, |el| {
+                el.child(div().flex_1().min_w(px(0.)).flex().px(px(12.)).child(super::spinners::wave_slot(scheme.primary))).child(
+                    div()
+                        .flex_none()
+                        .mr(px(4.))
+                        .font_family(gpui_m3::theme::MONO_FONT_FAMILY)
+                        .text_size(px(11.))
+                        .text_color(t.muted)
+                        .child(self.mic.clock()),
+                )
+            })
+            .when(!wave, |el| el.child(
                 div().flex_1().min_w(px(0.)).flex().justify_end().px(px(8.)).when_some(status.filter(|_| fit != Fit::Tight), |el, line| {
                     el.child(
                         div()
@@ -4155,8 +4179,8 @@ impl CodeView {
                             .child(line),
                     )
                 }),
-            )
-            .when(starting && fit != Fit::Tight, |el| el.child(div().flex_none().mr(px(6.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.view.connecting"))))
+            ))
+            .when(starting && !wave && fit != Fit::Tight, |el| el.child(div().flex_none().mr(px(6.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.view.connecting"))))
             .when(self.shows_context_ring(), |el| el.child(self.context_ring(cx)))
             .child(mic)
             .child(div().ml(px(2.)).child(action));
@@ -4176,7 +4200,28 @@ impl CodeView {
                     .pb(px(2.))
                     .text_size(px(13.5))
                     .line_height(px(20.))
-                    .child(div().h(input_h).child(self.composer.clone())),
+                    .child(if speech {
+                        div()
+                            .relative()
+                            .h(input_h)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            // Si no cabe, se ve lo último.
+                            .when(self.mic.height() > max_h, |el| el.justify_end())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(typed_h)
+                                    .flex_none()
+                                    // Sigue en su lugar, sin verse: conserva el foco para recibir lo dictado.
+                                    .when(empty, |el| el.absolute().top_0().left_0().opacity(0.))
+                                    .child(self.composer.clone()),
+                            )
+                            .child(self.mic.text(t.text, t.muted))
+                    } else {
+                        div().h(input_h).child(self.composer.clone())
+                    }),
             )
             .child(bar);
 
