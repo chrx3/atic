@@ -27,7 +27,7 @@ use crate::i18n::{t, tf};
 use crate::kit::chrome;
 use crate::meetings::settings::{card, key_row, save_config, segmented, shown_key, ConfigPane};
 use crate::pill_tools::{self, Layout};
-use crate::settings::{hsla, text_button, AMBER, FILL, INK, MUTED, TEXT};
+use crate::settings::{hsla, switch_row, text_button, AMBER, FILL, INK, MUTED, TEXT};
 use gpui_m3::interaction::{focus_ring, focusable, keyboard_focus, use_focus};
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 #[cfg(target_os = "macos")]
@@ -1776,6 +1776,9 @@ impl Onboarding {
     /// que ya faltaba aquí.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_config(cx, |cfg| cfg.onboarding_done = true);
+        if self.step == Step::Listo {
+            crate::headcount::shown();
+        }
         #[cfg(target_os = "macos")]
         crate::permission_setup::remember_missing();
         set_ghost(None);
@@ -3297,7 +3300,7 @@ impl Onboarding {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(16.))
+            .gap(px(12.))
             .child(title(t("pill.onboarding.finish.title")))
             .child(gain(t("pill.onboarding.gain.done")))
             .child(lead(t("pill.onboarding.finish.lead")))
@@ -3357,6 +3360,16 @@ impl Onboarding {
             )
             .child(capture_card())
             .child(code_card(cfg))
+            .child(div().px(px(14.)).py(px(8.)).rounded(gpui_m3::corner::M).bg(box_bg()).child(switch_row(
+                "onb-headcount",
+                t("pill.settings.headcount"),
+                t("pill.onboarding.finish.headcountHint"),
+                crate::headcount::on(),
+                cx.listener(|_, _: &ClickEvent, _, cx| {
+                    crate::headcount::answer(!crate::headcount::on());
+                    cx.notify();
+                }),
+            )))
             .child(div().flex_1())
             .child(footer(
                 Some(self.back_button(cx)),

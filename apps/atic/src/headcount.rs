@@ -6,7 +6,8 @@
 //! de ese archivo es la cuenta de usuarios. No se manda ningún dato ni identificador;
 //! GitHub ve lo mismo que al buscar actualizaciones. Sin respuesta o con un no, nada.
 //!
-//! Se cambia en Ajustes → Acerca de. Los números se leen con `scripts/uso.sh`. Las
+//! También está, apagado, en el último paso de la bienvenida (`onboarding.rs`): verlo ahí
+//! cuenta como la primera pregunta. Se cambia en Ajustes → Acerca de. Los números se leen con `scripts/uso.sh`. Las
 //! compilaciones de desarrollo preguntan, pero no suman. `PILL_HEADCOUNT=1` muestra la
 //! pregunta al arrancar, para revisarla.
 
@@ -57,6 +58,16 @@ impl State {
         (true, true)
     }
 
+    /// Lo vio en la bienvenida y no lo prendió: vale como una pregunta sin contestar.
+    fn shown(&mut self, now: i64) -> bool {
+        if self.answer.is_some() || self.asks > 0 {
+            return false;
+        }
+        self.asks = 1;
+        self.next_at = now + ASK_AGAIN;
+        true
+    }
+
     /// Los archivos que toca bajar ahora.
     fn pending(&self, now: i64) -> Vec<&'static str> {
         if self.answer != Some(true) {
@@ -103,6 +114,11 @@ pub fn take_due(now: i64) -> bool {
         return first;
     }
     edit(|state| state.ask(now)).unwrap_or(false)
+}
+
+/// Terminó la bienvenida con el interruptor a la vista.
+pub fn shown() {
+    edit(|state| ((), state.shown(crate::agents::now_secs())));
 }
 
 /// Si se está contando a esta persona.
@@ -181,6 +197,19 @@ mod tests {
         state.answer = Some(false);
         state.answer = Some(true);
         assert!(state.pending(now).is_empty());
+    }
+
+    #[test]
+    fn verlo_en_la_bienvenida_vale_como_la_primera_pregunta() {
+        let now = 20_000 * DAY;
+        let mut state = State::default();
+        assert!(state.shown(now));
+        assert!(state.pending(now).is_empty(), "verlo no es un sí");
+        assert_eq!(state.ask(now + FIRST_WAIT), (false, false), "no se repite al día siguiente");
+        assert_eq!(state.ask(now + ASK_AGAIN), (true, true));
+        assert!(!state.shown(now + ASK_AGAIN), "repetir la bienvenida no corre el plazo");
+        let mut yes = State { answer: Some(true), ..Default::default() };
+        assert!(!yes.shown(now));
     }
 
     #[test]
