@@ -144,6 +144,10 @@ pub struct GrabExit {
 /// borde, y sin enfriamiento rebotaría entrando y saliendo sin parar.
 const YIELD_COOLDOWN: Duration = Duration::from_millis(1500);
 
+/// Lo mismo tras volver por una sacudida: la mano sigue sacudiendo un momento
+/// y el cursor quedó junto al borde, así que volvería a cruzar al instante.
+const SHAKE_COOLDOWN: Duration = Duration::from_millis(800);
+
 /// A menos de esto (unidades del cursor del sistema) del borde de cruce, el
 /// otro equipo ya puede saber que el cursor se acerca (ver [`approach_near`]).
 pub(crate) const APPROACH_ZONE: f64 = 80.0;
@@ -340,7 +344,8 @@ struct State {
     /// Por qué volvió la última vez que el cursor regresó sin venir por el
     /// borde; lo recoge quien avisa a la app (`take_return_reason`).
     pending_reason: Option<ReturnReason>,
-    /// Hasta cuándo no se cruza por el borde (tras un `Yield` del otro).
+    /// Hasta cuándo no se cruza por el borde (tras un `Yield` del otro o una
+    /// sacudida).
     cooldown_until: Option<Instant>,
     /// Cuándo salió el último aviso de cercanía (el ritmo lo manda
     /// [`APPROACH_INTERVAL`]) y a qué fracción del borde fue.
@@ -616,6 +621,7 @@ impl Grab {
                 // cuenta vaivenes horizontales (ver `Shake`).
                 if s.shake.feed(dx, Instant::now()) {
                     let to = self.leave_with(&mut s, ReturnReason::Shake);
+                    s.cooldown_until = Some(Instant::now() + SHAKE_COOLDOWN);
                     drop(s);
                     release(to);
                     break 'salida Verdict::Swallow;
@@ -637,7 +643,7 @@ impl Grab {
             // (un arrastre no se parte entre dos equipos), pero lo que se arrastra puede ir.
             let dragging = s.local_buttons.len() == 1 && s.local_buttons.contains(&Button::Left);
             let now = Instant::now();
-            // Enfriamiento tras un `Yield`: empujar el borde no reentra al tiro.
+            // Enfriamiento tras un `Yield` o una sacudida: empujar el borde no reentra al tiro.
             let cooling = s.cooldown_until.is_some_and(|hasta| now < hasta);
             // La salida que contiene este punto empujando hacia fuera, dentro de
             // su solape; con varias, la de menor hueco (como `layout::cross`).
@@ -886,6 +892,7 @@ impl Grab {
 
     /// Avisa al otro que el cursor se fue, anota por qué, y lo deja de vuelta aquí.
     fn leave_with(&self, s: &mut State, reason: ReturnReason) -> Option<(f64, f64)> {
+        tracing::info!(?reason, "kvm: el cursor vuelve a este equipo");
         s.pending_reason = Some(reason);
         let _ = self.tx.send((s.remote_peer, Msg::Leave));
         let along = s.exit_along;
@@ -1122,6 +1129,13 @@ mod tests {
         assert!(drain(&mut rx).contains(&Msg::Leave));
         assert_eq!(g.take_return_reason(), Some(ReturnReason::Shake));
         assert_eq!(g.take_return_reason(), None, "el motivo se lee una vez");
+        // La mano sigue sacudiendo contra el borde: no vuelve a cruzar al tiro.
+        assert_eq!(g.on_move(1919., 540., 40., 0., true), Verdict::Pass);
+        assert!(!g.is_remote());
+        // Pasado el enfriamiento, cruza como siempre.
+        g.lock().cooldown_until = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
+        assert!(g.is_remote());
     }
 
     #[test]
