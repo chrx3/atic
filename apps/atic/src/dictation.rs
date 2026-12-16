@@ -211,20 +211,8 @@ impl Dictation {
     /// Valida la configuración y abre el micrófono.
     fn open(&self) -> Result<Active, String> {
         let (cfg, dirs) = config()?;
-        let engine = pick_engine(&cfg.dictation_backend, apple_ready())?;
-        // Solo con la llave ya leída se puede decir que falta: si el llavero
-        // sigue respondiendo, el atajo no espera (la llave se lee al transcribir,
-        // en otro hilo).
-        if engine == Engine::Groq
-            && atic_core::secrets::peek_secret(atic_core::SecretKind::GroqApiKey)
-                .is_some_and(|key| key.is_none_or(|k| k.trim().is_empty()))
-        {
-            return Err(crate::i18n::t("pill.dictation.errNoGroqKey").into());
-        }
+        let engine = usable_engine(&cfg)?;
         if engine == Engine::Parakeet {
-            if !crate::local_stt::ready() {
-                return Err(crate::i18n::t("pill.localStt.missing").into());
-            }
             crate::local_stt::preload();
         }
         let dir = dirs
@@ -452,6 +440,24 @@ fn pick_engine(backend: &str, apple: bool) -> Result<Engine, String> {
         "apple" if cfg!(target_os = "macos") => Err(crate::i18n::t("pill.dictation.errNoHelper").into()),
         _ => Err(crate::i18n::t("pill.dictation.errPickEngine").into()),
     }
+}
+
+/// El motor elegido, si ya se puede dictar con él; si no, qué falta.
+fn usable_engine(cfg: &atic_core::Config) -> Result<Engine, String> {
+    let engine = pick_engine(&cfg.dictation_backend, apple_ready())?;
+    // Solo con la llave ya leída se puede decir que falta: si el llavero
+    // sigue respondiendo, el atajo no espera (la llave se lee al transcribir,
+    // en otro hilo).
+    if engine == Engine::Groq
+        && atic_core::secrets::peek_secret(atic_core::SecretKind::GroqApiKey)
+            .is_some_and(|key| key.is_none_or(|k| k.trim().is_empty()))
+    {
+        return Err(crate::i18n::t("pill.dictation.errNoGroqKey").into());
+    }
+    if engine == Engine::Parakeet && !crate::local_stt::ready() {
+        return Err(crate::i18n::t("pill.localStt.missing").into());
+    }
+    Ok(engine)
 }
 
 #[cfg(target_os = "macos")]
@@ -906,6 +912,27 @@ impl NoWindow for std::process::Command {
 }
 
 impl Pill {
+    /// El micrófono de Atic Code: empieza o termina el dictado como el atajo en
+    /// modo alternar. Sin un motor listo, abre Ajustes → Dictado.
+    pub(crate) fn take_dictation_request(&mut self, cx: &mut Context<Self>) {
+        use crate::dictation_link::{self, MicPhase};
+        if dictation_link::take_request() {
+            if self.dictation.recording() {
+                self.dictation.stop();
+            } else if let Err(missing) = config().and_then(|(cfg, _)| usable_engine(&cfg)) {
+                tracing::info!(%missing, "dictado desde Atic Code: falta configurarlo, se abren los Ajustes");
+                cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Dictation, cx));
+            } else {
+                self.dictation.start(crate::paste::dictation_target());
+            }
+        }
+        dictation_link::publish(match self.dictation.phase().0 {
+            Phase::Starting | Phase::Listening => MicPhase::Listening,
+            Phase::Transcribing => MicPhase::Transcribing,
+            _ => MicPhase::Idle,
+        });
+    }
+
     /// Lee el atajo y empieza o termina el dictado; pega lo transcrito.
     pub(crate) fn update_dictation(&mut self, now: Instant, cx: &mut Context<Self>) {
         let shortcut = self.dict_watch.shortcut();

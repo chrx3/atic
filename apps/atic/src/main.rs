@@ -66,6 +66,7 @@ mod glide;
 mod glass_pieces;
 mod native_controls;
 mod dictation;
+mod dictation_link;
 mod dictation_settings;
 mod hang;
 mod history;
@@ -1597,6 +1598,7 @@ impl Pill {
 
         let glass = glass::enabled().then(glass::Glass::new).flatten();
         let tab_size = tab_size::load();
+        dictation_link::register_pill();
         let mut pill = Self {
             overlay,
             glass,
@@ -5451,6 +5453,7 @@ impl Pill {
         self.ticks += 1;
         // Antes de cualquier salida temprana: con la Pizarra abierta también.
         crate::release::drain(cx);
+        self.take_dictation_request(cx);
         // El Pomodoro corre aunque haya una herramienta abierta.
         self.sync_pomodoro(now, cx);
         crate::freeze_watch::beat();

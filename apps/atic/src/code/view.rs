@@ -4053,6 +4053,7 @@ impl CodeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        use crate::dictation_link::MicPhase;
         use gpui_m3::{Chip, IconButton};
         let t = t();
         let scheme = *gpui_m3::Theme::of(cx);
@@ -4102,6 +4103,17 @@ impl CodeView {
                     view.send(&super::Send, window, cx);
                 }
             }));
+        let mic_phase = self.mic_phase;
+        let mic = IconButton::new("composer-mic", "icons/mic.svg")
+            .size(px(32.))
+            .selected(mic_phase == MicPhase::Listening)
+            .disabled(mic_phase == MicPhase::Transcribing)
+            .tooltip(crate::i18n::t(match mic_phase {
+                MicPhase::Idle => "pill.code.view.dictate",
+                MicPhase::Listening => "pill.code.view.dictateStop",
+                MicPhase::Transcribing => "pill.dictation.phaseTranscribing",
+            }))
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.toggle_dictation(window, cx)));
         // La línea de estado va en la caja, en el espacio entre el modelo y el anillo: abajo,
         // junto a los chips, no cabía y se cortaba.
         let status = self.status_text().filter(|_| self.configs.status_line);
@@ -4144,6 +4156,7 @@ impl CodeView {
             )
             .when(starting && fit != Fit::Tight, |el| el.child(div().flex_none().mr(px(6.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.view.connecting"))))
             .when(self.shows_context_ring(), |el| el.child(self.context_ring(cx)))
+            .child(mic)
             .child(div().ml(px(2.)).child(action));
         let bounds = self.composer_bounds.clone();
         let card = div()
