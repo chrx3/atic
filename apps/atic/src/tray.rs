@@ -67,6 +67,8 @@ pub enum Kind {
     Update,
     /// «Dale una estrella a Atic» (`star.rs`).
     Star,
+    /// Pregunta si quiere sumarse al contador anónimo (`headcount.rs`).
+    Headcount,
     /// Un aviso del celular (`phone.rs`).
     Notice,
     /// Un mensaje del celular que se puede contestar desde aquí.
@@ -91,6 +93,7 @@ pub enum Origin {
     /// La actualización a esta versión.
     Update(String),
     Star,
+    Headcount,
     /// Los avisos de una conversación del celular `device` (la app y el título).
     PhoneNotice { device: String, group: String },
     /// La llamada del celular `device`.
@@ -176,8 +179,8 @@ const REVIEW_EXPIRE_SECS: i64 = 45;
 const MAX_ITEMS: usize = 12;
 /// Lo que la actualización se esconde con «Luego» antes de volver.
 const SNOOZE_UPDATE_SECS: i64 = 2 * 3600;
-/// Lo que la fila de la estrella espera en la bandeja si nadie la toca.
-const STAR_EXPIRE_SECS: i64 = 3600;
+/// Lo que la estrella o el contador esperan en la bandeja si nadie los toca.
+const ASK_EXPIRE_SECS: i64 = 3600;
 /// Cuánto late un aviso que se queda (la actualización pendiente, el punto de
 /// Sin molestar) antes de quedar fijo: llamar la atención por horas gastaba
 /// cuadros y batería.
@@ -540,22 +543,30 @@ impl Inbox {
         self.accept(id);
     }
 
-    /// La estrella: una fila cuando toca pedirla. Si nadie la contesta, se va al rato.
-    pub fn sync_star(&mut self, due: bool, now: i64) {
-        self.items.retain(|item| item.kind != Kind::Star || now - item.at < STAR_EXPIRE_SECS);
-        if due && !self.items.iter().any(|item| item.kind == Kind::Star) {
-            self.push(Item {
-                id: 0,
-                kind: Kind::Star,
-                agent: 0,
-                title: t("pill.tray.starTitle").into(),
-                detail: t("pill.tray.starDetail").into(),
-                mono: false,
-                at: now,
-                origin: Origin::Star,
-                phone: None,
-            });
+    /// Lo que Atic pide de vez en cuando: la estrella o sumarse al contador. Una sola fila
+    /// a la vez; si nadie la contesta, se va al rato. `due` dice qué toca, y no se le
+    /// pregunta mientras ya hay una.
+    pub fn sync_asks(&mut self, now: i64, due: impl FnOnce() -> Option<Kind>) {
+        self.items.retain(|item| !is_ask(item.kind) || now - item.at < ASK_EXPIRE_SECS);
+        if self.items.iter().any(|item| is_ask(item.kind)) {
+            return;
         }
+        let Some(kind) = due() else { return };
+        let (title, detail, origin) = match kind {
+            Kind::Headcount => ("pill.tray.countTitle", "pill.tray.countDetail", Origin::Headcount),
+            _ => ("pill.tray.starTitle", "pill.tray.starDetail", Origin::Star),
+        };
+        self.push(Item {
+            id: 0,
+            kind,
+            agent: 0,
+            title: t(title).into(),
+            detail: t(detail).into(),
+            mono: false,
+            at: now,
+            origin,
+            phone: None,
+        });
     }
 
     /// «Aceptar»: la fila se descarta sin abrir nada.
@@ -989,12 +1000,14 @@ pub fn button_widths(kind: Kind) -> (f32, f32) {
         Kind::Update => (56.0, 72.0),
         // Luego · Dar estrella (y la × al final)
         Kind::Star => (56.0, 92.0),
+        // No · Sí, súmame
+        Kind::Headcount => (44.0, 92.0),
     }
 }
 
 pub fn row_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Review | Kind::Update | Kind::Star | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
         // La llamada mide lo mismo sonando que en curso: al contestar el notch no
         // cambia de alto (moverse lo deja «ocupado» y cerraba el vistazo).
         Kind::Decision | Kind::Ringing | Kind::OnCall | Kind::Access => ROW_DECIDE,
@@ -1006,6 +1019,7 @@ pub fn left_label(kind: Kind) -> &'static str {
         Kind::Review => t("pill.tray.view"),
         Kind::Decision | Kind::Access => t("pill.tray.deny"),
         Kind::Update | Kind::Star => t("pill.tray.later"),
+        Kind::Headcount => t("pill.tray.countNo"),
         Kind::Notice | Kind::Message | Kind::Code => t("page.meetings.discard"),
         Kind::Ringing => t("pill.tray.hangUp"),
         Kind::OnCall => t("pill.tray.hide"),
@@ -1148,12 +1162,18 @@ pub fn right_label(kind: Kind) -> &'static str {
         Kind::Decision | Kind::Access => t("permissions.allow"),
         Kind::Update => t("pill.tray.install"),
         Kind::Star => t("pill.tray.starGive"),
+        Kind::Headcount => t("pill.tray.countYes"),
         Kind::Notice => t("pill.tray.done"),
         Kind::Message => t("pill.tray.reply"),
         Kind::Code => t("pill.tray.copyCode"),
         Kind::Ringing => t("pill.tray.answer"),
         Kind::OnCall => t("pill.tray.hangUp"),
     }
+}
+
+/// Si la fila es algo que pide Atic (la estrella, el contador) y no un aviso de trabajo.
+fn is_ask(kind: Kind) -> bool {
+    matches!(kind, Kind::Star | Kind::Headcount)
 }
 
 /// Si la fila lleva al final una × para no verla más.
@@ -1187,7 +1207,7 @@ pub fn logo(agent: usize, size: f32, color: Hsla) -> impl IntoElement {
 
 fn kind_glyph(kind: Kind) -> Glyph {
     match kind {
-        Kind::Review | Kind::Update | Kind::Star | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
         Kind::Decision | Kind::Ringing | Kind::Access => Glyph::Decision,
     }
 }
@@ -1221,6 +1241,8 @@ pub fn row_body(item: &Item, now: i64) -> Div {
     // agentes, un celular chico con la app (no se confunde con un agente).
     let lead = if item.kind == Kind::Update {
         svg().path("icons/arrow-up.svg").size(px(16.)).flex_none().text_color(hsla(READY)).into_any_element()
+    } else if item.kind == Kind::Headcount {
+        svg().path("icons/users.svg").size(px(17.)).flex_none().text_color(hsla(READY)).into_any_element()
     } else if item.kind == Kind::Star {
         svg().path("icons/star.svg").size(px(17.)).flex_none().text_color(hsla(crate::theme::AMBER)).into_any_element()
     } else if call {
@@ -1295,7 +1317,7 @@ pub fn row_body(item: &Item, now: i64) -> Div {
                         .items_center()
                         .gap(px(6.))
                         // Agentes: el glifo antes del título. Celular: «celular · app» al final.
-                        .map(|el| if from_phone || item.kind == Kind::Star { el } else { el.child(mark) })
+                        .map(|el| if from_phone || is_ask(item.kind) { el } else { el.child(mark) })
                         .child(
                             div()
                                 .min_w_0()
@@ -1538,8 +1560,8 @@ pub fn banner_element(
 
 /// Un turno terminado se recoge solo.
 const REVIEW_FOR: Duration = Duration::from_secs(5);
-/// La estrella trae tres opciones: se le da tiempo para leerlas.
-const STAR_FOR: Duration = Duration::from_secs(12);
+/// La estrella y el contador preguntan algo: se les da tiempo para leerlos.
+const ASK_FOR: Duration = Duration::from_secs(12);
 /// Una decisión se queda más, pero no para siempre: el contador sigue ahí.
 const DECISION_FOR: Duration = Duration::from_secs(20);
 /// Una llamada que suena: lo que suele sonar antes del buzón.
@@ -1809,8 +1831,8 @@ impl Banner {
                 Some(RINGING_FOR)
             } else if decision {
                 Some(DECISION_FOR)
-            } else if fresh.iter().any(|i| i.kind == Kind::Star) {
-                Some(STAR_FOR)
+            } else if fresh.iter().any(|i| is_ask(i.kind)) {
+                Some(ASK_FOR)
             } else {
                 Some(REVIEW_FOR)
             };
@@ -2123,7 +2145,7 @@ impl Pill {
         // Sin molestar, nada baja solo: queda el aviso que parpadea en el tab
         // y el punto en la herramienta.
         let pending = (
-            items.iter().any(|item| !is_phone(item.kind) && !matches!(item.kind, Kind::Update | Kind::Star)),
+            items.iter().any(|item| !is_phone(item.kind) && item.kind != Kind::Update && !is_ask(item.kind)),
             items.iter().any(|item| is_phone(item.kind)),
         );
         // El punto late desde que aparece (o cambia lo que avisa) y un rato.
@@ -2218,6 +2240,7 @@ impl Pill {
                     (Kind::Decision, left) => self.agents.update(cx, |panel, cx| panel.tray_decide(id, !left, cx)),
                     (Kind::Update, true) => self.agents.update(cx, |panel, cx| panel.tray_skip_update(id, cx)),
                     (Kind::Update, false) => self.agents.update(cx, |panel, cx| panel.tray_install(cx)),
+                    (Kind::Headcount, no) => self.agents.update(cx, |panel, cx| panel.tray_headcount(id, !no, cx)),
                     (Kind::Star, later) => {
                         let answer = if later { agents::StarAnswer::Later } else { agents::StarAnswer::Give };
                         self.agents.update(cx, |panel, cx| panel.tray_star(id, answer, cx))
@@ -2590,8 +2613,9 @@ mod tests {
     #[test]
     fn la_estrella_lleva_luego_dar_y_la_equis() {
         let mut inbox = Inbox::default();
-        inbox.sync_star(true, 1_000);
-        inbox.sync_star(true, 1_001);
+        inbox.sync_asks(1_000, || Some(Kind::Star));
+        // Con una a la vista no se pregunta otra (ni se gasta su turno).
+        inbox.sync_asks(1_001, || panic!("ya hay una"));
         assert_eq!(inbox.ordered().len(), 1);
         assert_eq!(inbox.counts().waiting(), 0, "no cuenta como pendiente");
         for (area, narrow) in [(Rect::new(0.0, 0.0, PANEL_W, 200.0), false), (Rect::new(40.0, 300.0, 300.0, 200.0), true)] {
@@ -2601,7 +2625,7 @@ mod tests {
             let hit = |r: &Rect| hit_test(area, &[Kind::Star], false, narrow, r.center());
             assert_eq!((hit(&row.left), hit(&row.right), hit(&row.close)), (Some(Hit::Left(0)), Some(Hit::Right(0)), Some(Hit::Close(0))));
         }
-        inbox.sync_star(false, 1_000 + STAR_EXPIRE_SECS);
+        inbox.sync_asks(1_000 + ASK_EXPIRE_SECS, || None);
         assert!(inbox.is_empty());
     }
 

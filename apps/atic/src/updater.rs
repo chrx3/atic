@@ -152,6 +152,11 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Pide `url` y descarta lo que llegue (el contador de usuarios, `headcount.rs`).
+pub fn touch(url: &str) -> Result<(), String> {
+    client()?.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()).map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn fetch() -> Result<String, String> {
     client()?
         .get(ENDPOINT)

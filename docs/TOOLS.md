@@ -428,4 +428,4 @@ Opens with a click on the pill's little face, from the tray, or from the launche
 Recordings, transcripts, history and agent conversations live on your disk. Keys (Groq, Claude, OpenAI…) and
 the SMTP password go to the system keychain. The local model (Parakeet) and the macOS voice transcribe on your
 computer; Groq and the summary providers receive only what you choose to use (the audio, if you transcribe
-with Groq; the text, when summarizing). There is no Atic account and no product telemetry.
+with Groq; the text, when summarizing). There is no Atic account and no product telemetry; if you want, you can join an anonymous user count (off by default; Settings → About).

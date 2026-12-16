@@ -37,7 +37,8 @@
       <h2>Local primero, y se nota</h2>
       <p>
         Atic no autentica agentes: usa el CLI que ya instalaste y logueaste. No hay
-        cuenta Atic ni telemetría de producto.
+        cuenta Atic ni telemetría de producto. Si quieres, te sumas a un contador
+        anónimo de usuarios: viene apagado y no manda datos tuyos.
       </p>
     </header>
 

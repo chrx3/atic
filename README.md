@@ -152,7 +152,10 @@ aprieta el botón.
   Atic. Usa iroh con la red pública de n0: sirve para que los equipos se
   encuentren y, si no hay camino directo, el tráfico pasa por un relay de n0,
   que solo lo ve cifrado.
-- No hay cuenta Atic ni telemetría de producto.
+- No hay cuenta Atic ni telemetría de producto. Si quieres, puedes
+  sumarte a un contador anónimo de usuarios: viene apagado, Atic te pregunta
+  y se cambia en Ajustes → Acerca de. Con el sí, baja una vez al día un
+  archivo mínimo de GitHub; no manda datos tuyos ni un identificador.
 
 ## Desarrollo
 

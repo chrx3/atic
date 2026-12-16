@@ -1897,7 +1897,13 @@ impl AgentsPanel {
                     // Una versión nueva de Atic también avisa en la bandeja.
                     panel.inbox.sync_update(crate::updater::available().map(|u| u.version).as_deref(), now_secs());
                     let now = now_secs();
-                    panel.inbox.sync_star(crate::star::take_due(now), now);
+                    panel.inbox.sync_asks(now, || {
+                        if crate::headcount::take_due(now) {
+                            Some(tray::Kind::Headcount)
+                        } else {
+                            crate::star::take_due(now).then_some(tray::Kind::Star)
+                        }
+                    });
                     crate::phone::set_agents(&sessions, &waiting, &links);
                     // Lo que el celular mira y no deja archivo (los agentes ACP).
                     crate::code::link::publish_watched(cx);
@@ -2626,6 +2632,13 @@ impl AgentsPanel {
     /// avisando.
     pub fn tray_skip_update(&mut self, id: u64, cx: &mut Context<Self>) {
         self.inbox.skip_update(id, now_secs());
+        cx.notify();
+    }
+
+    /// La fila del contador anónimo: solo suma con el sí (`headcount.rs`).
+    pub fn tray_headcount(&mut self, id: u64, yes: bool, cx: &mut Context<Self>) {
+        self.inbox.accept(id);
+        crate::headcount::answer(yes);
         cx.notify();
     }
 
@@ -3454,6 +3467,7 @@ impl AgentsPanel {
                     tray::Kind::Decision => panel.tray_decide(id, false, cx),
                     tray::Kind::Update => panel.tray_skip_update(id, cx),
                     tray::Kind::Star => panel.tray_star(id, StarAnswer::Later, cx),
+                    tray::Kind::Headcount => panel.tray_headcount(id, false, cx),
                     tray::Kind::Notice | tray::Kind::Message | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, true, cx)
                     }
@@ -3474,6 +3488,7 @@ impl AgentsPanel {
                     tray::Kind::Decision => panel.tray_decide(id, true, cx),
                     tray::Kind::Update => panel.tray_install(cx),
                     tray::Kind::Star => panel.tray_star(id, StarAnswer::Give, cx),
+                    tray::Kind::Headcount => panel.tray_headcount(id, true, cx),
                     tray::Kind::Message => panel.start_reply(id, cx),
                     tray::Kind::Notice | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, false, cx)

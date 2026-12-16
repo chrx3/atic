@@ -69,6 +69,7 @@ mod native_controls;
 mod dictation;
 mod dictation_link;
 mod dictation_settings;
+mod headcount;
 mod hang;
 mod history;
 mod housekeeping;
@@ -8863,6 +8864,7 @@ fn main() {
     tweak::spawn();
     if !dev::on() && !alone {
         updater::spawn();
+        headcount::spawn();
     }
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         cx.on_app_quit(|_| {

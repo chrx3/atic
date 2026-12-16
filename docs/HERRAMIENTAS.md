@@ -435,4 +435,4 @@ Se abre con un clic en la carita de la pill, desde la bandeja o el launcher.
 Las grabaciones, transcripciones, el historial y las conversaciones de agentes viven en tu disco. Las llaves
 (Groq, Claude, OpenAI…) y la contraseña SMTP van al llavero del sistema. El modelo local (Parakeet) y la voz
 de macOS transcriben en tu equipo; Groq y los proveedores de resumen reciben solo lo que eliges usar (el
-audio, si transcribes con Groq; el texto, al resumir). No hay cuenta de Atic ni telemetría de producto.
+audio, si transcribes con Groq; el texto, al resumir). No hay cuenta de Atic ni telemetría de producto; si quieres, te sumas a un contador anónimo de usuarios (viene apagado; Ajustes → Acerca de).

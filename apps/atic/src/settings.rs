@@ -953,6 +953,16 @@ fn about(cx: &mut Context<SettingsView>) -> impl IntoElement {
         ))
         // La pill de desarrollo de macOS no se actualiza desde el release.
         .when(crate::updater::supported(), |el| el.child(updates(cx)))
+        .child(switch_row(
+            "settings-headcount",
+            crate::i18n::t("pill.settings.headcount"),
+            crate::i18n::t("pill.settings.headcountHint"),
+            crate::headcount::on(),
+            cx.listener(|_, _: &ClickEvent, _, cx| {
+                crate::headcount::answer(!crate::headcount::on());
+                cx.notify();
+            }),
+        ))
         .child(trailing_row(
             crate::i18n::t("settings.data.folder"),
             folder,

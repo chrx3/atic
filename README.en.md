@@ -152,7 +152,10 @@ not press the button.
   It uses iroh with n0's public network: it helps the devices find each other
   and, when there is no direct path, traffic goes through an n0 relay, which
   only sees it encrypted.
-- There is no Atic account and no product telemetry.
+- There is no Atic account and no product telemetry. If you want, you can
+  join an anonymous user count: it is off by default, Atic asks you, and you can
+  change it in Settings → About. If you say yes, it downloads a tiny file from
+  GitHub once a day; it sends none of your data and no identifier.
 
 ## Development
 
