@@ -4054,7 +4054,7 @@ impl CodeView {
         cx: &mut Context<Self>,
     ) -> Div {
         use crate::dictation_link::MicPhase;
-        use gpui_m3::{Chip, IconButton};
+        use gpui_m3::{Chip, IconButton, IconButtonVariant};
         let t = t();
         let scheme = *gpui_m3::Theme::of(cx);
         let starting = self.active_chat().is_some_and(|c| c.starting);
@@ -4108,6 +4108,8 @@ impl CodeView {
             .size(px(32.))
             .selected(mic_phase == MicPhase::Listening)
             .disabled(mic_phase == MicPhase::Transcribing)
+            // Con contenedor mientras escucha: el micrófono abierto tiene que notarse.
+            .variant(if mic_phase == MicPhase::Listening { IconButtonVariant::Tonal } else { IconButtonVariant::Standard })
             .tooltip(crate::i18n::t(match mic_phase {
                 MicPhase::Idle => "pill.code.view.dictate",
                 MicPhase::Listening => "pill.code.view.dictateStop",
