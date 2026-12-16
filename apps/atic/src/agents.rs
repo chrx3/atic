@@ -2646,7 +2646,7 @@ impl AgentsPanel {
     pub fn tray_star(&mut self, id: u64, answer: StarAnswer, cx: &mut Context<Self>) {
         self.inbox.accept(id);
         if answer != StarAnswer::Later {
-            crate::star::done();
+            crate::star::done(answer == StarAnswer::Give);
         }
         if answer == StarAnswer::Give {
             crate::star::open(cx);
