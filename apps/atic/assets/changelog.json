@@ -1,6 +1,47 @@
 {
   "versions": [
     {
+      "version": "0.9.0",
+      "date": "2026-12-16",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Con «Mis equipos» puedes ver y controlar la pantalla de otro computador vinculado, si la persona lo permite",
+          "en": "With My devices you can view and control the screen of another linked computer, if its user allows it"
+        },
+        {
+          "kind": "new",
+          "es": "Dicta en Atic Code con el micrófono de la caja: ves la onda de tu voz y el texto mientras hablas",
+          "en": "Dictate in Atic Code with the microphone in the message box: see your voice wave and the text as you speak"
+        },
+        {
+          "kind": "improved",
+          "es": "«Mis equipos» tiene nuevo diseño: ordena las pantallas arrastrándolas, ve si la conexión es directa y pausa todo con un botón",
+          "en": "My devices has a new design: drag screens to arrange them, see if the connection is direct and pause everything with one button"
+        },
+        {
+          "kind": "improved",
+          "es": "Los archivos entre computadores muestran su avance, se pueden cancelar y siguen solos si se corta la conexión",
+          "en": "Files sent between computers show progress, can be canceled and resume on their own if the connection drops"
+        },
+        {
+          "kind": "improved",
+          "es": "Sacude el mouse para traer el cursor de vuelta; si alguien usa el otro computador, vuelve solo",
+          "en": "Shake the mouse to bring the cursor back; if someone is using the other computer, it returns on its own"
+        },
+        {
+          "kind": "improved",
+          "es": "Atic Code puede preguntarte antes de que un subagente use un modelo de pago: actívalo en Ajustes",
+          "en": "Atic Code can ask you before a subagent uses a paid model: turn it on in Settings"
+        },
+        {
+          "kind": "new",
+          "es": "Si quieres, súmate como usuario anónimo para saber cuánta gente usa Atic: viene apagado y no manda datos tuyos",
+          "en": "If you like, count yourself as an anonymous user so we know how many people use Atic: it is off by default and sends none of your data"
+        }
+      ]
+    },
+    {
       "version": "0.8.3",
       "date": "2026-12-14",
       "items": [
