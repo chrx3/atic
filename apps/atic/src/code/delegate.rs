@@ -1283,6 +1283,10 @@ fn opencode_model(model: &str, ids: &[&str], subs: &[super::subscriptions::Sub])
     if super::subscriptions::model_usable(&model, subs) {
         return Some(model);
     }
+    // Lo desactivó el usuario: no se cuela por otra cuenta.
+    if super::subscriptions::is_disabled(&model) {
+        return None;
+    }
     let name = model.split_once('/').map_or(model.as_str(), |(_, m)| m);
     ids.iter()
         .filter(|id| id.split_once('/').is_some_and(|(_, m)| m == name) && super::subscriptions::model_usable(id, subs))
@@ -2120,7 +2124,12 @@ impl CodeView {
                 // Sin modelo parte con el que OpenCode tenga puesto: ese también puede gastar.
                 model = match model.is_empty() {
                     true => current.unwrap_or_default().to_string(),
-                    false => opencode_model(&model, &ids, &super::subscriptions::opencode()).unwrap_or(model),
+                    false => match opencode_model(&model, &ids, &super::subscriptions::opencode()) {
+                        Some(found) => found,
+                        None if from_pref => return Err(gone(&model)),
+                        // Igual va a fallar: no se le pregunta al usuario, lo explica `create_child`.
+                        None => return Ok(None),
+                    },
                 };
             }
             let named = self.acp_drafts.get(cli).into_iter().flat_map(|d| d.options.iter()).filter(|o| o.category == "model").flat_map(|o| o.choices.iter()).any(|c| c.name.eq_ignore_ascii_case(&model));
@@ -2542,6 +2551,11 @@ impl CodeView {
                                     None
                                 }
                                 None => {
+                                    if super::subscriptions::is_disabled(&prefer_subscription(&model, &ids)) {
+                                        return Err(bad_request(format!(
+                                            "el usuario desactivó «{model}» en su consola de OpenCode; elige un modelo con available=true en atic_list_models"
+                                        )));
+                                    }
                                     let mut fault = bad_request(format!(
                                         "la cuenta de «{model}» no responde ahora; elige un modelo con available=true en atic_list_models"
                                     ));

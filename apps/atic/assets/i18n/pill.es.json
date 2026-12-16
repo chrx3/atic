@@ -621,6 +621,7 @@
  "pill.code.acp.free": "Gratis",
  "pill.code.acp.goExpired": "Tu suscripción de OpenCode Go no está activa, así que sus modelos no responden. Elige un modelo gratis de Zen o renueva la suscripción.",
  "pill.code.acp.zenNoFunds": "Tu cuenta de OpenCode Zen no tiene saldo, así que sus modelos de pago no responden. Usa uno de OpenCode Go (opencode-go/…) o uno gratis de Zen.",
+ "pill.code.acp.modelDisabled": "Modelo desactivado en OpenCode: {model}. Tu sesión está bien. Actívalo en {url} o elige otro modelo.",
  "pill.code.acp.loadFailed": "No se pudo cargar la conversación anterior de {name}: sigue en una nueva, sin lo que se habló antes.",
  "pill.code.acp.maxTokens": "La respuesta se cortó porque llegó a su largo máximo.",
  "pill.code.acp.maxTurns": "Se alcanzó el máximo de pasos del turno.",

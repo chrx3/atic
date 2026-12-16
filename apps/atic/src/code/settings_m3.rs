@@ -750,6 +750,7 @@ impl CodeView {
                 .text()
                 .size(ButtonSize::Small)
                 .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                    super::subscriptions::forget_disabled();
                     for cli in view.acp_installed.clone() {
                         view.probe_agent(cli, cx);
                     }

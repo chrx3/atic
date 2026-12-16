@@ -65,6 +65,28 @@ struct GoCheck {
 static GO: Mutex<Option<GoCheck>> = Mutex::new(None);
 static ASKING: Mutex<bool> = Mutex::new(false);
 
+/// Cuánto se recuerda que un modelo está desactivado: después se vuelve a intentar, por si el
+/// usuario lo activó en la consola.
+const DISABLED_FOR: Duration = Duration::from_secs(60 * 60);
+static DISABLED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// OpenCode rechazó `id` porque el usuario lo desactivó en su consola. Su lista de modelos lo
+/// sigue trayendo, así que solo se sabe al intentarlo.
+pub fn note_disabled(id: &str) {
+    let mut disabled = DISABLED.lock().unwrap();
+    disabled.retain(|(known, at)| known != id && at.elapsed() < DISABLED_FOR);
+    disabled.push((id.to_string(), Instant::now()));
+}
+
+pub fn is_disabled(id: &str) -> bool {
+    DISABLED.lock().unwrap().iter().any(|(known, at)| known == id && at.elapsed() < DISABLED_FOR)
+}
+
+/// «Volver a comprobar»: se olvida lo desactivado.
+pub fn forget_disabled() {
+    DISABLED.lock().unwrap().clear();
+}
+
 /// Las credenciales de OpenCode con su estado. Lee el disco (rápido); el cupo de Go sale de
 /// lo guardado y, si está viejo, se renueva en otro hilo para la próxima vez.
 pub fn opencode() -> Vec<Sub> {
@@ -132,6 +154,9 @@ pub fn model_usable(id: &str, subs: &[Sub]) -> bool {
     let Some((provider, _)) = id.split_once('/') else {
         return true;
     };
+    if is_disabled(id) {
+        return false;
+    }
     if provider == "opencode" && id.ends_with("-free") {
         return true;
     }
@@ -177,5 +202,16 @@ mod tests {
         assert_eq!(status, Status::Exhausted);
         assert!(detail.unwrap().contains("weekly"));
         assert_eq!(go_status(&[("rolling".into(), 40., None)]).0, Status::Active);
+    }
+
+    #[test]
+    fn un_modelo_desactivado_no_se_ofrece_hasta_volver_a_comprobar() {
+        let subs = [sub("opencode-go", Status::Active)];
+        assert!(model_usable("opencode-go/prueba-desactivado", &subs));
+        note_disabled("opencode-go/prueba-desactivado");
+        assert!(!model_usable("opencode-go/prueba-desactivado", &subs));
+        assert!(model_usable("opencode-go/prueba-otro", &subs));
+        forget_disabled();
+        assert!(model_usable("opencode-go/prueba-desactivado", &subs));
     }
 }

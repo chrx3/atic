@@ -621,6 +621,7 @@
  "pill.code.acp.free": "Free",
  "pill.code.acp.goExpired": "Your OpenCode Go subscription isn't active, so its models don't respond. Pick a free Zen model or renew the subscription.",
  "pill.code.acp.zenNoFunds": "Your OpenCode Zen account has no balance, so its paid models don't respond. Use an OpenCode Go model (opencode-go/…) or a free Zen one.",
+ "pill.code.acp.modelDisabled": "Model disabled in OpenCode: {model}. Your session is fine. Turn it on at {url} or choose another model.",
  "pill.code.acp.loadFailed": "Couldn't load the previous {name} conversation: continuing in a new one, without what was said before.",
  "pill.code.acp.maxTokens": "The reply was cut off because it reached its maximum length.",
  "pill.code.acp.maxTurns": "The maximum number of steps for the turn was reached.",

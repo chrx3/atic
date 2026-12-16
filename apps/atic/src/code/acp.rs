@@ -759,14 +759,14 @@ impl Session {
 
     /// Un error de JSON-RPC para el aviso; si es de sesión, cómo iniciarla.
     fn error_text(&self, error: &Value) -> String {
-        self.error_parts(error).0
+        self.error_parts(error, false).0
     }
 
     /// Un error que corta el arranque o un turno: el de `error_text` con lo último que
     /// escribió el proceso debajo. Si el log de OpenCode ya dio el motivo real, va solo:
     /// su stderr repetiría el mismo error sin traducir.
     fn failure_text(&self, error: &Value) -> String {
-        let (text, from_log) = self.error_parts(error);
+        let (text, from_log) = self.error_parts(error, true);
         if from_log {
             text
         } else {
@@ -774,8 +774,9 @@ impl Session {
         }
     }
 
-    /// El texto de un error de JSON-RPC, y si salió del log de OpenCode.
-    fn error_parts(&self, error: &Value) -> (String, bool) {
+    /// El texto de un error de JSON-RPC, y si salió del log de OpenCode. Con `wait` le da un
+    /// momento a ese log: OpenCode contesta antes de escribir la causa.
+    fn error_parts(&self, error: &Value, wait: bool) -> (String, bool) {
         let message = error.get("message").and_then(Value::as_str).unwrap_or(tr("pill.code.acp.agentError"));
         // Algunas CLI contestan un error genérico y dicen que falta la sesión solo en su stderr.
         let auth = error.get("code").and_then(Value::as_i64) == Some(-32000)
@@ -785,7 +786,8 @@ impl Session {
         // OpenCode responde «Authentication required» también cuando la cuenta está bien
         // pero el modelo pide una suscripción vencida: el motivo real queda en su log.
         if auth && self.agent.cli == "opencode" {
-            if let Some(reason) = opencode_reason() {
+            let fresh = if wait { opencode_fresh_reason() } else { None };
+            if let Some(reason) = fresh.or_else(opencode_reason) {
                 return (reason, true);
             }
         }
@@ -2261,6 +2263,49 @@ pub fn mode_text(id: &str, name: &str, description: &str) -> (String, String) {
 /// El motivo del último error que OpenCode escribió en su log (si lo escribió hace
 /// menos de un minuto), en palabras del chat.
 pub(super) fn opencode_reason() -> Option<String> {
+    opencode_cause(&opencode_error_line()?)
+}
+
+/// La causa del error que acaba de pasar: espera a que su línea aparezca en el log. Si es un
+/// modelo que el usuario desactivó, además lo anota (`subscriptions::note_disabled`). Bloquea
+/// hasta 1,5 s: no llamar desde el hilo de la interfaz.
+fn opencode_fresh_reason() -> Option<String> {
+    let since = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        let line = opencode_error_line().filter(|line| line_time(line).is_some_and(|at| at >= since));
+        if let Some(line) = line {
+            if let Some((id, _)) = disabled_model(&line) {
+                super::subscriptions::note_disabled(&id);
+            }
+            return opencode_cause(&line);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// La hora de una línea del log de OpenCode (`timestamp=2026-12-16T17:38:56.477Z …`).
+fn line_time(line: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = line.split_once("timestamp=")?.1.split_whitespace().next()?;
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(|at| at.with_timezone(&chrono::Utc))
+}
+
+/// El modelo que el usuario desactivó en la consola de OpenCode (con su proveedor) y la
+/// dirección para activarlo, si la línea habla de eso.
+fn disabled_model(line: &str) -> Option<(String, String)> {
+    let rest = line.split_once("Model access is disabled for ")?.1;
+    let model = rest.split_whitespace().next()?;
+    let url = rest.split_once("https://").and_then(|(_, url)| url.split(|c: char| c.is_whitespace() || matches!(c, '\\' | '"')).next()).unwrap_or_default();
+    let url = format!("https://{}", url.trim_end_matches('.'));
+    let provider = if url.contains("/go") { "opencode-go" } else { "opencode" };
+    Some((format!("{provider}/{model}"), url))
+}
+
+/// La última línea de error con causa del log de OpenCode, si se escribió hace poco.
+fn opencode_error_line() -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let home = crate::paths::home().map(std::ffi::OsString::from).or_else(|| std::env::var_os("HOME"))?;
     let path = PathBuf::from(home).join(".local/share/opencode/log/opencode.log");
@@ -2275,12 +2320,14 @@ pub(super) fn opencode_reason() -> Option<String> {
     let mut tail = Vec::new();
     file.read_to_end(&mut tail).ok()?;
     let tail = String::from_utf8_lossy(&tail);
-    let line = tail.lines().rev().find(|line| line.contains("level=ERROR") && line.contains("cause="))?;
-    opencode_cause(line)
+    tail.lines().rev().find(|line| line.contains("level=ERROR") && line.contains("cause=")).map(str::to_string)
 }
 
 /// La causa de una línea de error del log de OpenCode, traducida si se conoce.
 fn opencode_cause(line: &str) -> Option<String> {
+    if let Some((model, url)) = disabled_model(line) {
+        return Some(tf("pill.code.acp.modelDisabled", &[("model", &model), ("url", &url)]));
+    }
     let cause = line.split_once("cause=\"")?.1;
     let cause = cause.split_once("Upstream request failed: ").map_or(cause, |(_, rest)| rest);
     let cause = cause.split(['"', '\n']).next()?.trim();
@@ -2948,6 +2995,14 @@ mod tests {
         let other = r#"level=ERROR message="x" cause="Rate limit exceeded" more=1"#;
         assert_eq!(opencode_cause(other).unwrap(), "OpenCode: Rate limit exceeded");
         assert_eq!(opencode_cause("level=ERROR message=\"x\""), None);
+        // Un modelo desactivado en la consola: dice cuál y dónde activarlo, no que falte la sesión.
+        let off = r#"timestamp=2026-12-16T17:38:56.477Z level=ERROR run=75144890 message="Failed to drain Session" cause="AI.Error: Model access is disabled for glm-5.4 in this workspace. Change model access at https://opencode.ai/console/org_401/go?models=1.\n    at kRe (/$bunfs/root/chunk.js:3:5943)""#;
+        assert_eq!(disabled_model(off), Some(("opencode-go/glm-5.4".into(), "https://opencode.ai/console/org_401/go?models=1".into())));
+        let text = opencode_cause(off).unwrap();
+        assert!(text.contains("opencode-go/glm-5.4") && text.contains("go?models=1") && !text.contains("at kRe"), "{text}");
+        assert_eq!(super::super::provider_error::classify_provider_error(Some("opencode"), &text), super::super::provider_error::ProviderFailure::Other);
+        assert_eq!(line_time(off).map(|at| at.timestamp_millis()), Some(1797442736477));
+        assert_eq!(disabled_model(line), None);
     }
 
     #[test]

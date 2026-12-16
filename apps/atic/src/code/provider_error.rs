@@ -233,6 +233,11 @@ pub fn failover_options(states: &[ProviderState], failed: Provider, last_used: O
 pub fn classify_provider_error(_agent: Option<&'static str>, raw: &str) -> ProviderFailure {
     let lower = raw.to_lowercase();
     let has = |hints: &[&str]| hints.iter().any(|hint| lower.contains(hint));
+    // Un modelo desactivado en OpenCode (`acp.modelDisabled`): la sesión está bien. Va primero
+    // porque trae una dirección, que puede calzar con cualquier pista de abajo.
+    if has(&["modelo desactivado", "model disabled", "model access is disabled"]) {
+        return ProviderFailure::Other;
+    }
     // Sin sesión o con la clave vencida (en inglés o español, el original va en detalles).
     if has(&[
         "authentication required",
