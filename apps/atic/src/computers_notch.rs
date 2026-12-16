@@ -415,8 +415,8 @@ impl ComputersNotch {
         }
     }
 
-    /// El encabezado de la sección: «Mis equipos», cuántos hay conectados (o
-    /// que está en pausa) y a la derecha el botón tonal «Pausar»/`Reanudar`.
+    /// El encabezado de la sección: cuántos hay conectados (o que está en
+    /// pausa; el nombre ya lo pone el notch) y a la derecha el botón tonal «Pausar»/`Reanudar`.
     fn devices_header(&self, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
         let paused = self.status.paused;
         let connected = self.status.peers.iter().filter(|peer| peer.connected).count();
@@ -434,14 +434,6 @@ impl ComputersNotch {
             .items_center()
             .gap(px(8.))
             .px(px(SIDE_PAD + 8.))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text)
-                    .child(t("pill.devices.panel.title")),
-            )
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(count_color).child(count))
             .child(chip(
                 "kvm-notch-paused",

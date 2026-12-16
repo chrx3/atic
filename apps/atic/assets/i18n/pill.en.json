@@ -4196,7 +4196,6 @@
  "pill.kvm.pairLocked": "Linking blocked for {minutes} min",
  "pill.kvm.pairLockedHint": "There were several failed attempts with the code. You can allow it again afterwards.",
  "pill.kvm.typeCodeHintMinute": "It's 6 digits and lasts one minute.",
-  "pill.devices.panel.title": "My computers",
   "pill.devices.panel.connectedOne": "{n} connected",
   "pill.devices.panel.connectedMany": "{n} connected",
   "pill.devices.panel.paused": "Paused",

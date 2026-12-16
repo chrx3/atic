@@ -4196,7 +4196,6 @@
  "pill.kvm.pairLocked": "Vínculos bloqueados por {minutes} min",
  "pill.kvm.pairLockedHint": "Hubo varios intentos fallidos con el código. Después podrás permitirlo de nuevo.",
  "pill.kvm.typeCodeHintMinute": "Son 6 dígitos y valen por un minuto.",
-  "pill.devices.panel.title": "Mis equipos",
   "pill.devices.panel.connectedOne": "{n} conectado",
   "pill.devices.panel.connectedMany": "{n} conectados",
   "pill.devices.panel.paused": "En pausa",

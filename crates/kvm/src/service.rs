@@ -301,6 +301,10 @@ const XFER_REPLIES: usize = 16;
 /// cuánto sin oír nada antes de devolverle el mouse y el teclado a este.
 const PING_EVERY: Duration = Duration::from_secs(1);
 const PING_LOST: Duration = Duration::from_secs(3);
+/// Sin el cursor allá, cada cuántas vueltas de [`PING_EVERY`] se pregunta, y
+/// cuántas preguntas seguidas sin oír nada dan la sesión por muerta.
+const IDLE_PING_ROUNDS: u32 = 10;
+const IDLE_PING_MISSED: u32 = 3;
 /// Cada cuánto el vigilante mira si el cursor que está en el otro sigue bien allá.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// Hueco máximo, en unidades del documento, entre dos rectángulos para que
@@ -3450,13 +3454,48 @@ async fn watchdog(shared: Arc<Shared>) {
     }
 }
 
+/// Cuenta las preguntas sin respuesta de una sesión sin el cursor allá. Son
+/// vueltas y no tiempo transcurrido: al despertar de una suspensión el reloj
+/// ya avanzó, y el otro todavía no tuvo cómo contestar.
+#[derive(Default)]
+struct IdleProbe {
+    rounds: u32,
+    missed: u32,
+    /// Cuándo se había oído al otro por última vez al hacer la pregunta anterior.
+    asked: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Wait,
+    Ask,
+    Dead,
+}
+
+impl IdleProbe {
+    /// Una vuelta más; `heard`: la última vez que llegó algo del otro.
+    fn round(&mut self, heard: Instant) -> Probe {
+        self.rounds += 1;
+        if self.rounds < IDLE_PING_ROUNDS {
+            return Probe::Wait;
+        }
+        self.rounds = 0;
+        self.missed = if self.asked == Some(heard) { self.missed + 1 } else { 0 };
+        self.asked = Some(heard);
+        if self.missed >= IDLE_PING_MISSED { Probe::Dead } else { Probe::Ask }
+    }
+}
+
 /// Con el cursor de este equipo en `peer`, le pregunta cada segundo si sigue
 /// ahí. Si deja de contestar (se colgó, se durmió o se cortó la red), se
 /// cierra la sesión: el mouse y el teclado vuelven a este equipo enseguida en
 /// vez de quedar tragados hasta que QUIC note el corte, y `connect_loop`
-/// vuelve a conectar.
+/// vuelve a conectar. Sin el cursor allá pregunta más lento ([`IdleProbe`]):
+/// tras un corte largo QUIC puede dejar la sesión abierta sin ninguna ruta, y
+/// mientras figure conectada nadie la reabre.
 async fn keep_alive(shared: Arc<Shared>, peer: EndpointId, link_id: u64, tx: UnboundedSender<Msg>, heard: Arc<Mutex<Instant>>, conn: Connection) {
     let mut asking = false;
+    let mut idle = IdleProbe::default();
     loop {
         tokio::time::sleep(PING_EVERY).await;
         let away = shared.grab.get().is_some_and(|g| {
@@ -3467,8 +3506,21 @@ async fn keep_alive(shared: Arc<Shared>, peer: EndpointId, link_id: u64, tx: Unb
         }) && lock(&shared.links).get(&peer).is_some_and(|l| l.id == link_id);
         if !away {
             asking = false;
+            let last = *lock(&heard);
+            match idle.round(last) {
+                Probe::Wait => {}
+                Probe::Ask => {
+                    let _ = tx.send(Msg::Ping);
+                }
+                Probe::Dead => {
+                    tracing::info!("{} no contesta: se cierra la sesión", peer.fmt_short());
+                    conn.close(CLOSE_SILENT.into(), b"sin respuesta");
+                    return;
+                }
+            }
             continue;
         }
+        idle = IdleProbe::default();
         if !asking {
             // Se cuenta desde que se empieza a preguntar.
             asking = true;
@@ -6128,6 +6180,30 @@ pub(crate) mod tests {
         assert!(cross_lost(&cross_at(7, t0, Some(later(3))), Some((7, true)), later(7)).is_some());
         // Un equipo de una versión sin `Held` no confirma nunca: no se le exige.
         assert_eq!(cross_lost(&cross_at(7, t0, None), Some((7, false)), later(60)), None);
+    }
+
+    /// Tras un corte largo, QUIC dejó una sesión «conectada» sin ninguna ruta: nadie la
+    /// cerraba, no se reabría y el envío en pausa se perdía.
+    #[test]
+    fn una_sesion_callada_se_da_por_muerta_sin_el_cursor_alla() {
+        let t0 = Instant::now();
+        let ask = |probe: &mut IdleProbe, heard| {
+            for _ in 1..IDLE_PING_ROUNDS {
+                assert_eq!(probe.round(heard), Probe::Wait);
+            }
+            probe.round(heard)
+        };
+        let mut probe = IdleProbe::default();
+        // La primera pregunta nunca la da por muerta, aunque lo último que se oyó sea viejo.
+        for _ in 0..IDLE_PING_MISSED {
+            assert_eq!(ask(&mut probe, t0), Probe::Ask);
+        }
+        assert_eq!(ask(&mut probe, t0), Probe::Dead);
+        // Si contesta a tiempo, la cuenta parte de cero.
+        let mut probe = IdleProbe::default();
+        for n in 0..10 {
+            assert_eq!(ask(&mut probe, t0 + Duration::from_secs(n)), Probe::Ask);
+        }
     }
 
     /// Los dos con el cursor cruzado de verdad: el otro confirma con `Held` y el vigilante no

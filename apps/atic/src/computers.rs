@@ -1479,6 +1479,14 @@ fn with_service<T>(apply: impl FnOnce(&Arc<Service>) -> T) -> Option<T> {
     Some(apply(&running.service))
 }
 
+/// Al partir otro envío, el error del anterior ya no dice nada útil. El aviso
+/// de permisos se queda: sigue faltando.
+fn clear_error(notice: &mut Option<Notice>) {
+    if matches!(notice, Some(Notice::Error(_))) {
+        *notice = None;
+    }
+}
+
 fn set_notice(notice: Option<Notice>) {
     STATE.lock_or_recover().notice = notice;
 }
@@ -1590,10 +1598,12 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             Event::FilesSending { xfer, id, name, count, bytes, .. } => {
                 let mut state = STATE.lock_or_recover();
                 transfer_start(&mut state.transfers, xfer, &id.to_string(), &name, true, count, bytes, now);
+                clear_error(&mut state.notice);
             }
             Event::FilesIncoming { xfer, id, name, count, bytes, .. } => {
                 let mut state = STATE.lock_or_recover();
                 transfer_start(&mut state.transfers, xfer, &id.to_string(), &name, false, count, bytes, now);
+                clear_error(&mut state.notice);
             }
             Event::FilesProgress { xfer, outgoing, have, total, bps } => {
                 let mut state = STATE.lock_or_recover();
@@ -3067,6 +3077,16 @@ mod tests {
         // Un error se dice aunque no se sepa de quién.
         live.event(&Event::FilesFailed { xfer: None, reason: "x".into() }, back);
         assert!(live.showing(back).is_some_and(|said| said.kind == NoteKind::FilesFailed));
+    }
+
+    #[test]
+    fn otro_envio_borra_el_error_anterior_y_no_el_aviso_de_permisos() {
+        let mut notice = Some(Notice::Error("venció el plazo".into()));
+        clear_error(&mut notice);
+        assert!(notice.is_none());
+        let mut notice = Some(Notice::Permission);
+        clear_error(&mut notice);
+        assert!(matches!(notice, Some(Notice::Permission)));
     }
 
     #[test]
