@@ -59,6 +59,7 @@ mod keymap;
 mod mac_smoke;
 mod general_settings;
 mod geometry;
+mod star;
 mod strip_geometry;
 #[cfg(all(test, target_os = "macos"))]
 mod frames;

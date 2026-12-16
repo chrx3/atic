@@ -65,6 +65,8 @@ pub enum Kind {
     Review,
     /// Hay una versión nueva de Atic para instalar (`updater.rs`).
     Update,
+    /// «Dale una estrella a Atic» (`star.rs`).
+    Star,
     /// Un aviso del celular (`phone.rs`).
     Notice,
     /// Un mensaje del celular que se puede contestar desde aquí.
@@ -88,6 +90,7 @@ pub enum Origin {
     Prompt { session: String, id: String },
     /// La actualización a esta versión.
     Update(String),
+    Star,
     /// Los avisos de una conversación del celular `device` (la app y el título).
     PhoneNotice { device: String, group: String },
     /// La llamada del celular `device`.
@@ -173,6 +176,8 @@ const REVIEW_EXPIRE_SECS: i64 = 45;
 const MAX_ITEMS: usize = 12;
 /// Lo que la actualización se esconde con «Luego» antes de volver.
 const SNOOZE_UPDATE_SECS: i64 = 2 * 3600;
+/// Lo que la fila de la estrella espera en la bandeja si nadie la toca.
+const STAR_EXPIRE_SECS: i64 = 3600;
 /// Cuánto late un aviso que se queda (la actualización pendiente, el punto de
 /// Sin molestar) antes de quedar fijo: llamar la atención por horas gastaba
 /// cuadros y batería.
@@ -533,6 +538,24 @@ impl Inbox {
             self.snoozed_update = Some((version, now + SNOOZE_UPDATE_SECS));
         }
         self.accept(id);
+    }
+
+    /// La estrella: una fila cuando toca pedirla. Si nadie la contesta, se va al rato.
+    pub fn sync_star(&mut self, due: bool, now: i64) {
+        self.items.retain(|item| item.kind != Kind::Star || now - item.at < STAR_EXPIRE_SECS);
+        if due && !self.items.iter().any(|item| item.kind == Kind::Star) {
+            self.push(Item {
+                id: 0,
+                kind: Kind::Star,
+                agent: 0,
+                title: t("pill.tray.starTitle").into(),
+                detail: t("pill.tray.starDetail").into(),
+                mono: false,
+                at: now,
+                origin: Origin::Star,
+                phone: None,
+            });
+        }
     }
 
     /// «Aceptar»: la fila se descarta sin abrir nada.
@@ -943,6 +966,7 @@ const ROW_MX: f32 = 8.0;
 const ROW_PX: f32 = 8.0;
 const BTN_H: f32 = 26.0;
 const BTN_GAP: f32 = 6.0;
+const CLOSE: f32 = 24.0;
 /// Los dos huecos de botones de las filas del celular (ver `button_widths`).
 const PHONE_BUTTONS: (f32, f32) = (86.0, 104.0);
 /// Filas que cabe mostrar en el vistazo; el resto queda tras «Abrir bandeja».
@@ -963,12 +987,14 @@ pub fn button_widths(kind: Kind) -> (f32, f32) {
         Kind::Decision => (58.0, 76.0),
         // Luego · Instalar
         Kind::Update => (56.0, 72.0),
+        // Luego · Dar estrella (y la × al final)
+        Kind::Star => (56.0, 92.0),
     }
 }
 
 pub fn row_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Review | Kind::Update | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
         // La llamada mide lo mismo sonando que en curso: al contestar el notch no
         // cambia de alto (moverse lo deja «ocupado» y cerraba el vistazo).
         Kind::Decision | Kind::Ringing | Kind::OnCall | Kind::Access => ROW_DECIDE,
@@ -979,7 +1005,7 @@ pub fn left_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Review => t("pill.tray.view"),
         Kind::Decision | Kind::Access => t("pill.tray.deny"),
-        Kind::Update => t("pill.tray.later"),
+        Kind::Update | Kind::Star => t("pill.tray.later"),
         Kind::Notice | Kind::Message | Kind::Code => t("page.meetings.discard"),
         Kind::Ringing => t("pill.tray.hangUp"),
         Kind::OnCall => t("pill.tray.hide"),
@@ -1121,12 +1147,31 @@ pub fn right_label(kind: Kind) -> &'static str {
         Kind::Review => t("pill.tray.accept"),
         Kind::Decision | Kind::Access => t("permissions.allow"),
         Kind::Update => t("pill.tray.install"),
+        Kind::Star => t("pill.tray.starGive"),
         Kind::Notice => t("pill.tray.done"),
         Kind::Message => t("pill.tray.reply"),
         Kind::Code => t("pill.tray.copyCode"),
         Kind::Ringing => t("pill.tray.answer"),
         Kind::OnCall => t("pill.tray.hangUp"),
     }
+}
+
+/// Si la fila lleva al final una × para no verla más.
+pub fn has_close(kind: Kind) -> bool {
+    kind == Kind::Star
+}
+
+/// La × de la fila, solo dibujo.
+pub fn close_button(hovered: bool) -> Div {
+    div()
+        .size(px(CLOSE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .when(hovered, |el| el.bg(hsla(TEXT).opacity(0.14)))
+        .child(svg().path("icons/x.svg").size(px(12.)).text_color(hsla(if hovered { TEXT } else { MUTED })))
 }
 
 /// Qué botón es el principal de la fila (el de color crema).
@@ -1142,7 +1187,7 @@ pub fn logo(agent: usize, size: f32, color: Hsla) -> impl IntoElement {
 
 fn kind_glyph(kind: Kind) -> Glyph {
     match kind {
-        Kind::Review | Kind::Update | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
         Kind::Decision | Kind::Ringing | Kind::Access => Glyph::Decision,
     }
 }
@@ -1176,6 +1221,8 @@ pub fn row_body(item: &Item, now: i64) -> Div {
     // agentes, un celular chico con la app (no se confunde con un agente).
     let lead = if item.kind == Kind::Update {
         svg().path("icons/arrow-up.svg").size(px(16.)).flex_none().text_color(hsla(READY)).into_any_element()
+    } else if item.kind == Kind::Star {
+        svg().path("icons/star.svg").size(px(17.)).flex_none().text_color(hsla(crate::theme::AMBER)).into_any_element()
     } else if call {
         div()
             .size(px(26.))
@@ -1248,7 +1295,7 @@ pub fn row_body(item: &Item, now: i64) -> Div {
                         .items_center()
                         .gap(px(6.))
                         // Agentes: el glifo antes del título. Celular: «celular · app» al final.
-                        .map(|el| if from_phone { el } else { el.child(mark) })
+                        .map(|el| if from_phone || item.kind == Kind::Star { el } else { el.child(mark) })
                         .child(
                             div()
                                 .min_w_0()
@@ -1290,6 +1337,8 @@ pub enum Hit {
     Row(usize),
     Left(usize),
     Right(usize),
+    /// La × de una fila que se puede no ver más.
+    Close(usize),
     /// «Abrir bandeja», cuando hay más filas de las que caben.
     Footer,
 }
@@ -1298,6 +1347,8 @@ pub struct RowRect {
     pub row: Rect,
     pub left: Rect,
     pub right: Rect,
+    /// La × (sin ancho si la fila no la lleva).
+    pub close: Rect,
 }
 
 /// Lo que crece una fila angosta: los botones van en su propio renglón.
@@ -1321,13 +1372,17 @@ pub fn layout(area: Rect, kinds: &[Kind], more: bool, narrow: bool) -> (Vec<RowR
         let by = if narrow { row.bottom() - 8.0 - BTN_H } else { row.y + (h - BTN_H) / 2.0 };
         // Sin botón derecho (un aviso que no se contesta), el izquierdo —«Descartar»—
         // va al borde y el hueco derecho no existe.
+        let end = row.right() - ROW_PX;
+        let close_w = if has_close(kind) { CLOSE } else { 0.0 };
+        let close = Rect::new(end - close_w, by + (BTN_H - CLOSE) / 2.0, close_w, CLOSE);
         let (left, right) = if has_right(kind) {
-            let right = Rect::new(row.right() - ROW_PX - wr, by, wr, BTN_H);
+            let end = if has_close(kind) { close.x - BTN_GAP * 1.6 } else { end };
+            let right = Rect::new(end - wr, by, wr, BTN_H);
             (Rect::new(right.x - BTN_GAP - wl, by, wl, BTN_H), right)
         } else {
             (Rect::new(row.right() - ROW_PX - wl, by, wl, BTN_H), Rect::new(row.right() - ROW_PX, by, 0.0, BTN_H))
         };
-        rows.push(RowRect { row, left, right });
+        rows.push(RowRect { row, left, right, close });
         y += h;
     }
     let footer = more.then(|| Rect::new(area.x + 6.0, y, area.w - 12.0, FOOTER));
@@ -1350,6 +1405,9 @@ pub fn hit_test(area: Rect, kinds: &[Kind], more: bool, narrow: bool, p: (f32, f
         }
         if has_right(kinds[index]) && rect.right.contains(p, 0.0) {
             return Some(Hit::Right(index));
+        }
+        if has_close(kinds[index]) && rect.close.contains(p, 0.0) {
+            return Some(Hit::Close(index));
         }
         if rect.row.contains(p, 0.0) {
             return Some(Hit::Row(index));
@@ -1396,6 +1454,7 @@ pub fn banner_element(
         let left = button(left_label_of(item), wl, left_is_primary(item.kind), hovered == Some(Hit::Left(index)));
         let right = has_right(item.kind)
             .then(|| button(right_label(item.kind), wr, !left_is_primary(item.kind), hovered == Some(Hit::Right(index))));
+        let close = has_close(item.kind).then(|| close_button(hovered == Some(Hit::Close(index))));
         if narrow {
             // Angosta: el texto arriba, a todo el ancho, y los botones abajo
             // a la derecha, justo donde los pone `layout` (el clic los busca
@@ -1421,7 +1480,11 @@ pub fn banner_element(
                             .child(row_body(item, now)),
                     )
                     .child(left.absolute().left(lx).top(ly))
-                    .when_some(right, |el, right| el.child(right.absolute().left(rx).top(ry))),
+                    .when_some(right, |el, right| el.child(right.absolute().left(rx).top(ry)))
+                    .when_some(close, |el, close| {
+                        let (x, y) = at(&rect.close);
+                        el.child(close.absolute().left(x).top(y))
+                    }),
             );
             continue;
         }
@@ -1440,7 +1503,8 @@ pub fn banner_element(
                 .when_some(fill, |el, fill| el.bg(fill))
                 .child(row_body(item, now))
                 .child(left)
-                .when_some(right, |el, right| el.child(right)),
+                .when_some(right, |el, right| el.child(right))
+                .when_some(close, |el, close| el.child(close)),
         );
     }
     if let Some(rect) = footer {
@@ -1474,6 +1538,8 @@ pub fn banner_element(
 
 /// Un turno terminado se recoge solo.
 const REVIEW_FOR: Duration = Duration::from_secs(5);
+/// La estrella trae tres opciones: se le da tiempo para leerlas.
+const STAR_FOR: Duration = Duration::from_secs(12);
 /// Una decisión se queda más, pero no para siempre: el contador sigue ahí.
 const DECISION_FOR: Duration = Duration::from_secs(20);
 /// Una llamada que suena: lo que suele sonar antes del buzón.
@@ -1743,6 +1809,8 @@ impl Banner {
                 Some(RINGING_FOR)
             } else if decision {
                 Some(DECISION_FOR)
+            } else if fresh.iter().any(|i| i.kind == Kind::Star) {
+                Some(STAR_FOR)
             } else {
                 Some(REVIEW_FOR)
             };
@@ -2055,7 +2123,7 @@ impl Pill {
         // Sin molestar, nada baja solo: queda el aviso que parpadea en el tab
         // y el punto en la herramienta.
         let pending = (
-            items.iter().any(|item| !is_phone(item.kind) && item.kind != Kind::Update),
+            items.iter().any(|item| !is_phone(item.kind) && !matches!(item.kind, Kind::Update | Kind::Star)),
             items.iter().any(|item| is_phone(item.kind)),
         );
         // El punto late desde que aparece (o cambia lo que avisa) y un rato.
@@ -2124,6 +2192,13 @@ impl Pill {
                 self.open_notch(NotchTool::Celular, window, cx)
             }
             Hit::Row(_) | Hit::Footer => self.open_notch(NotchTool::Agentes, window, cx),
+            Hit::Close(row) => {
+                if let Some(&id) = ids.get(row) {
+                    self.agents.update(cx, |panel, cx| panel.tray_star(id, agents::StarAnswer::Never, cx));
+                }
+                self.tray.hovered = None;
+                cx.notify();
+            }
             Hit::Left(row) | Hit::Right(row) => {
                 let (Some(&id), Some(&kind)) = (ids.get(row), kinds.get(row)) else {
                     return;
@@ -2143,6 +2218,10 @@ impl Pill {
                     (Kind::Decision, left) => self.agents.update(cx, |panel, cx| panel.tray_decide(id, !left, cx)),
                     (Kind::Update, true) => self.agents.update(cx, |panel, cx| panel.tray_skip_update(id, cx)),
                     (Kind::Update, false) => self.agents.update(cx, |panel, cx| panel.tray_install(cx)),
+                    (Kind::Star, later) => {
+                        let answer = if later { agents::StarAnswer::Later } else { agents::StarAnswer::Give };
+                        self.agents.update(cx, |panel, cx| panel.tray_star(id, answer, cx))
+                    }
                     // «Responder»: «Celular» con el mensaje y donde escribir. Con
                     // un código, en una conversación, va a la izquierda.
                     (Kind::Code, true) if self.agents.read(cx).can_reply(id) => {
@@ -2506,6 +2585,24 @@ mod tests {
         assert_eq!(hit_test(area, &kinds, true, false, (rows[1].row.x + 20.0, rows[1].row.y + 4.0)), Some(Hit::Row(1)));
         assert_eq!(hit_test(area, &kinds, true, false, center(&footer.unwrap())), Some(Hit::Footer));
         assert_eq!(hit_test(area, &kinds, false, false, (area.x + 2.0, area.y + 1.0)), None);
+    }
+
+    #[test]
+    fn la_estrella_lleva_luego_dar_y_la_equis() {
+        let mut inbox = Inbox::default();
+        inbox.sync_star(true, 1_000);
+        inbox.sync_star(true, 1_001);
+        assert_eq!(inbox.ordered().len(), 1);
+        assert_eq!(inbox.counts().waiting(), 0, "no cuenta como pendiente");
+        for (area, narrow) in [(Rect::new(0.0, 0.0, PANEL_W, 200.0), false), (Rect::new(40.0, 300.0, 300.0, 200.0), true)] {
+            let (rows, _) = layout(area, &[Kind::Star], false, narrow);
+            let row = &rows[0];
+            assert!(row.left.right() < row.right.x && row.right.right() < row.close.x && row.close.right() <= row.row.right());
+            let hit = |r: &Rect| hit_test(area, &[Kind::Star], false, narrow, r.center());
+            assert_eq!((hit(&row.left), hit(&row.right), hit(&row.close)), (Some(Hit::Left(0)), Some(Hit::Right(0)), Some(Hit::Close(0))));
+        }
+        inbox.sync_star(false, 1_000 + STAR_EXPIRE_SECS);
+        assert!(inbox.is_empty());
     }
 
     #[test]

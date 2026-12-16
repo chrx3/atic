@@ -501,6 +501,14 @@ pub(crate) fn codex_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Lo que se contesta a «dale una estrella a Atic».
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StarAnswer {
+    Give,
+    Later,
+    Never,
+}
+
 pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1888,6 +1896,8 @@ impl AgentsPanel {
                     }
                     // Una versión nueva de Atic también avisa en la bandeja.
                     panel.inbox.sync_update(crate::updater::available().map(|u| u.version).as_deref(), now_secs());
+                    let now = now_secs();
+                    panel.inbox.sync_star(crate::star::take_due(now), now);
                     crate::phone::set_agents(&sessions, &waiting, &links);
                     // Lo que el celular mira y no deja archivo (los agentes ACP).
                     crate::code::link::publish_watched(cx);
@@ -2616,6 +2626,18 @@ impl AgentsPanel {
     /// avisando.
     pub fn tray_skip_update(&mut self, id: u64, cx: &mut Context<Self>) {
         self.inbox.skip_update(id, now_secs());
+        cx.notify();
+    }
+
+    /// La fila de la estrella: «Luego» ya quedó agendada al mostrarla (`star.rs`).
+    pub fn tray_star(&mut self, id: u64, answer: StarAnswer, cx: &mut Context<Self>) {
+        self.inbox.accept(id);
+        if answer != StarAnswer::Later {
+            crate::star::done();
+        }
+        if answer == StarAnswer::Give {
+            crate::star::open(cx);
+        }
         cx.notify();
     }
 
@@ -3431,6 +3453,7 @@ impl AgentsPanel {
                     }
                     tray::Kind::Decision => panel.tray_decide(id, false, cx),
                     tray::Kind::Update => panel.tray_skip_update(id, cx),
+                    tray::Kind::Star => panel.tray_star(id, StarAnswer::Later, cx),
                     tray::Kind::Notice | tray::Kind::Message | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, true, cx)
                     }
@@ -3450,6 +3473,7 @@ impl AgentsPanel {
                     tray::Kind::Review => panel.tray_accept(id, cx),
                     tray::Kind::Decision => panel.tray_decide(id, true, cx),
                     tray::Kind::Update => panel.tray_install(cx),
+                    tray::Kind::Star => panel.tray_star(id, StarAnswer::Give, cx),
                     tray::Kind::Message => panel.start_reply(id, cx),
                     tray::Kind::Notice | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, false, cx)
@@ -3481,6 +3505,18 @@ impl AgentsPanel {
             // Un aviso que no se contesta solo se descarta: sin hueco, el texto
             // usa ese ancho y «Descartar» queda al borde, donde van las acciones.
             .when(has_right, |el| el.child(right))
+            .when(tray::has_close(kind), |el| {
+                el.child(
+                    tray::close_button(false)
+                        .id(("tray-close", index))
+                        .cursor_pointer()
+                        .tooltip(crate::hover::tip(crate::i18n::t("pill.tray.starNever")))
+                        .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            panel.tray_star(id, StarAnswer::Never, cx);
+                        })),
+                )
+            })
             .fx(("tray-item-fx", index), move |el, h| match m3 {
                 // En M3, cada aviso en su contenedor: lo que se revisa (también
                 // los avisos del celular, que solo informan) en la superficie de
