@@ -578,8 +578,13 @@ impl PauseTracker {
     }
 
     /// Anota un corte con `have` bytes confirmados hasta aquí. Devuelve
-    /// `true` si hay que avisar `FilesPaused` ahora.
-    fn al_cortarse(&mut self, have: u64, now: Instant) -> bool {
+    /// `true` si hay que avisar `FilesPaused` ahora. `resumed`: el intento alcanzó a
+    /// retomar el envío (ya se mostró avanzando), así que este corte se avisa aunque no
+    /// haya pasado de donde iba; el plazo, en cambio, solo se reinicia si avanzó.
+    fn al_cortarse(&mut self, have: u64, resumed: bool, now: Instant) -> bool {
+        if resumed {
+            self.announced = false;
+        }
         if have > self.last_have {
             self.last_have = have;
             self.since = None;
@@ -3754,7 +3759,7 @@ async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
                 // aparezca con este equipo (la que se cortó no sirve). La
                 // espera no pasa de `XFER_RESUME_WAIT` desde el corte; si el
                 // intento avanzó, la pausa vuelve a partir de cero.
-                if pause.al_cortarse(have, Instant::now()) {
+                if pause.al_cortarse(have, attempt_link.is_some() && have > 0, Instant::now()) {
                     let _ = shared.events.send(Event::FilesPaused { xfer: job.local, outgoing: true });
                 }
                 tracing::info!("el envío {} a «{}» quedó pausado: {e:#}", job.local, job.name);
@@ -5307,12 +5312,13 @@ pub(crate) mod tests {
     fn el_reloj_de_pausa_se_reinicia_cuando_el_intento_avanza() {
         let t0 = Instant::now();
         let mut pause = PauseTracker::new();
-        assert!(pause.al_cortarse(100, t0), "el primer corte avisa");
-        assert!(!pause.al_cortarse(100, t0 + Duration::from_secs(60)), "el mismo corte no reavisa");
+        assert!(pause.al_cortarse(100, true, t0), "el primer corte avisa");
+        assert!(!pause.al_cortarse(100, false, t0 + Duration::from_secs(60)), "el mismo corte no reavisa");
+        assert!(pause.al_cortarse(90, true, t0 + Duration::from_secs(70)), "retomó y se cortó antes de avanzar: avisa");
         assert!(pause.vencio(t0 + Duration::from_secs(121), XFER_RESUME_WAIT));
         // El intento reanudó y avanzó hasta 250: la pausa es nueva.
         let t1 = t0 + Duration::from_secs(130);
-        assert!(pause.al_cortarse(250, t1), "al avanzar, el corte siguiente vuelve a avisar");
+        assert!(pause.al_cortarse(250, true, t1), "al avanzar, el corte siguiente vuelve a avisar");
         assert!(!pause.vencio(t1 + Duration::from_secs(60), XFER_RESUME_WAIT), "no vence con la cuenta vieja");
         assert!(pause.vencio(t1 + XFER_RESUME_WAIT + Duration::from_secs(1), XFER_RESUME_WAIT));
     }
@@ -5486,7 +5492,8 @@ pub(crate) mod tests {
         next(&mut mac_rx, |e| matches!(e, Event::FilesCancelled { xfer: x, outgoing: false, by_peer: false } if *x == rx_local)).await;
         // Al reintentar, el emisor se entera de la cancelación (vuelva el
         // vínculo con el `pc.connect` de abajo o con el reintento propio).
-        mac.connect(pc.id()).await.unwrap();
+        // Si ya volvió solo, este `connect` sobra y se cierra por repetido: da igual.
+        let _ = mac.connect(pc.id()).await;
         let _ = pc.connect(mac.id()).await;
         next(&mut pc_rx, |e| matches!(e, Event::FilesCancelled { xfer: x, outgoing: true, by_peer: true } if *x == xfer)).await;
         assert!(!downloads.join("grande.bin").exists(), "nada parcial quedó");
