@@ -156,13 +156,28 @@ pub enum Msg {
     PointerAt { x: f64, y: f64 },
     /// Quien comparte le dice a quien mira si puede controlar ahora.
     Control { state: ControlState },
-    /// Quien mira (o está por mirar) pide controlar, a quien anunció [`CAP_ASK_CONTROL`].
-    AskControl,
+    /// Pide un permiso, a quien anunció [`CAP_ASK`]: controlar su pantalla (quien la mira o
+    /// está por mirarla) o compartir el portapapeles.
+    Ask { what: Access },
+    /// Si quien lo manda comparte el portapapeles con este equipo, a quien anunció
+    /// [`CAP_ASK`]: al conectarse y cada vez que cambia.
+    Grants { clipboard: bool },
     /// Antes de lo copiado, a quien anunció [`CAP_CLIP2`]: qué es y su número
     /// (`ts`: milisegundos desde 1970 de la copia).
     ClipMeta { seq: u64, kind: crate::clip::ClipItemKind, size: u64, ts: u64 },
     /// Quien recibe ya dejó en su portapapeles lo copiado con ese número.
     ClipAck { seq: u64 },
+}
+
+/// Lo que se le puede pedir a otro equipo ([`Msg::Ask`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Control,
+    Clipboard,
+    /// De una versión más nueva: no se entiende y no se contesta.
+    #[serde(other)]
+    Other,
 }
 
 /// Si quien mira una pantalla ajena puede controlarla ahora.
@@ -224,8 +239,8 @@ pub const CAP_YIELD: &str = "yield";
 pub const CAP_SCREEN: &str = "screen";
 /// Quien mira la pantalla de otro puede controlarla ([`Msg::PointerAt`] y [`Msg::Control`]).
 pub const CAP_SCREEN_CONTROL: &str = "screen_control";
-/// Entiende [`Msg::AskControl`]: se le puede pedir el control sin que lo haya dado antes.
-pub const CAP_ASK_CONTROL: &str = "ask_control";
+/// Entiende [`Msg::Ask`] y [`Msg::Grants`]: se le puede pedir un permiso en el momento.
+pub const CAP_ASK: &str = "ask";
 /// Entiende Msg::Approach.
 pub const CAP_APPROACH: &str = "approach";
 /// Manda y entiende el protocolo de archivos `xfer2`: corriente bidi con
@@ -237,7 +252,7 @@ pub const CAP_LAYOUT3: &str = "layout3";
 pub const CAP_CLIP2: &str = "clip2";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_ASK_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_ASK.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -371,7 +386,9 @@ mod tests {
             Msg::Control { state: ControlState::On },
             Msg::Control { state: ControlState::Paused },
             Msg::Control { state: ControlState::Off },
-            Msg::AskControl,
+            Msg::Ask { what: Access::Control },
+            Msg::Ask { what: Access::Clipboard },
+            Msg::Grants { clipboard: true },
             Msg::ClipMeta { seq: 42, kind: crate::clip::ClipItemKind::Text, size: 5, ts: 1_763_000_000_000 },
             Msg::ClipAck { seq: 42 },
         ];

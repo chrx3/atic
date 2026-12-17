@@ -370,6 +370,12 @@ pub struct PhoneScreen {
     want_control: bool,
     /// La ventana está al frente (con un computador).
     active: bool,
+    /// El portapapeles con el computador: si lo comparte este equipo y si lo comparte él.
+    clipboard: (bool, bool),
+    /// Se le pidió compartirlo y desde cuándo.
+    clipboard_asked: Option<Instant>,
+    /// No se le puede pedir un permiso (su Atic es de antes): se dice en la barra.
+    cannot_ask: bool,
     /// Todo el teclado se está yendo al computador, también los atajos del sistema
     /// (`computers::window_control`). Si no se puede, van las teclas que reciba la ventana.
     keys_sent: bool,
@@ -541,6 +547,14 @@ impl PhoneScreen {
                             }
                             cx.notify();
                         }
+                        let clipboard = crate::computers::clipboard_with(&id);
+                        if clipboard != view.clipboard {
+                            view.clipboard = clipboard;
+                            if clipboard.1 {
+                                view.clipboard_asked = None;
+                            }
+                            cx.notify();
+                        }
                         // Ctrl+Alt+Esc devuelve el teclado: deja de controlar.
                         if view.keys_sent && !crate::computers::keys_going_to(&id) {
                             view.keys_sent = false;
@@ -577,7 +591,7 @@ impl PhoneScreen {
         }).detach();
         Self { origin, monitors: Vec::new(), monitor_now: 0, device_id, focus: cx.focus_handle(), video_rect: None, pressed: false, pointer: None,
             pending_move: false, text: String::new(), text_at: Instant::now(), scroll: (0., 0.),
-            scroll_at: Instant::now(), allowed: false, control_on: false, want_control: false, active: true, keys_sent: false, window_control: (false, false), control_state: ControlState::Off,
+            scroll_at: Instant::now(), allowed: false, control_on: false, want_control: false, active: true, clipboard: (false, false), clipboard_asked: None, cannot_ask: false, keys_sent: false, window_control: (false, false), control_state: ControlState::Off,
             held_buttons: Vec::new(), held_keys: Vec::new(), mods_now: gpui::Modifiers::default(),
             pending_pointer: None, pointer_sent_at: None,
             control_asked: None, control_failed: false, image: None, retired: Vec::new(), control, status: None, shape: None, reshape: false, ended: false }
@@ -612,6 +626,30 @@ impl PhoneScreen {
         }
         self.want_control = true;
         self.control_asked = crate::computers::ask_control(id).then(Instant::now);
+        self.cannot_ask = self.control_asked.is_none();
+    }
+
+    /// Prende o apaga el portapapeles compartido con el computador; si él no lo comparte, se
+    /// lo pide.
+    fn toggle_computer_clipboard(&mut self) {
+        let Origin::Computer { id, .. } = &self.origin else { return };
+        if self.clipboard == (true, true) {
+            crate::computers::share_clipboard_with(id, false);
+        } else if crate::computers::ask_clipboard(id) {
+            self.clipboard_asked = (!self.clipboard.1).then(Instant::now);
+        } else {
+            self.cannot_ask = true;
+        }
+        self.clipboard = crate::computers::clipboard_with(id);
+    }
+
+    /// Pasado el plazo sin respuesta a un pedido, su botón vuelve.
+    fn refresh_after_ask(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONTROL_ASK_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     /// Con «Controlar» prendido el cursor no cruza por el borde, y con la ventana al frente el
@@ -853,6 +891,9 @@ impl Drop for PhoneScreen {
         self.control_on = false;
         self.sync_window_control();
         self.release_all_computer();
+        if let Origin::Computer { id, .. } = &self.origin {
+            crate::computers::reset_clipboard_with(id);
+        }
         // Cerrar la ventana: el de allá deja de mandar (el celular, o el
         // computador en el puente de `computers::watch_screen`).
         let _ = self.control.send(VideoControl::Stop);
@@ -1001,6 +1042,37 @@ fn bar_button(
         })
 }
 
+/// Un permiso en la barra: con ícono, lleno si está dado y con un fondo leve si no, para que
+/// se note que se puede tocar (y pedir).
+fn grant_button(
+    id: &'static str,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    use crate::hover::HoverExt;
+    let label: SharedString = label.into();
+    let white: gpui::Hsla = gpui::white();
+    let ink: gpui::Hsla = gpui::rgb(0x1a1a18).into();
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.))
+        .mx(px(3.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .cursor_pointer()
+        .on_click(on_click)
+        .fx(id, move |el, h| {
+            let (fg, bg) = if on { (ink, white.opacity(0.88 + 0.12 * h.t - 0.1 * h.press)) } else { (white, white.opacity(0.14 + 0.08 * h.t + 0.08 * h.press)) };
+            el.text_color(fg).bg(bg).child(gpui::svg().path(icon).size(px(13.)).flex_none().text_color(fg)).child(label)
+        })
+}
+
 impl Render for PhoneScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for old in self.retired.drain(..) {
@@ -1052,28 +1124,47 @@ impl Render for PhoneScreen {
                 let key = if cfg!(target_os = "macos") { "pill.screen.controlEscapeMac" } else { "pill.screen.controlEscape" };
                 bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(t(key)));
             }
-            let (control_label, control_strong) = match (asked, off) {
-                (true, _) => (t("pill.screen.controlAsked"), false),
-                (false, true) => (t("pill.screen.controlAsk"), true),
-                _ if self.control_on => (t("pill.screen.controlStop"), true),
-                _ => (t("pill.screen.control"), false),
-            };
-            bar = bar.child(bar_button(("computer-control", 0), control_label, control_strong, cx.listener(|view, _, _, cx| {
+            if self.cannot_ask {
+                if let Origin::Computer { name, .. } = &self.origin {
+                    bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(tf("pill.screen.controlUpdate", &[("name", name)])));
+                }
+            }
+            // Un botón por permiso: prendido si está dado; si no, al tocarlo se pide.
+            let label = if asked { "pill.screen.asked" } else { "pill.screen.control" };
+            bar = bar.child(grant_button("computer-control", "icons/mouse-pointer-2.svg", t(label), self.control_on, cx.listener(move |view, _, _, cx| {
                 if view.control_on {
                     view.control_on = false;
                     view.release_all_computer();
-                } else if !view.control_asked.is_some_and(|at| at.elapsed() < CONTROL_ASK_FOR) {
+                } else if !asked {
                     view.ask_computer_control();
-                    // Pasado el plazo sin respuesta, el botón vuelve.
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(CONTROL_ASK_FOR).await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
-                    })
-                    .detach();
+                    Self::refresh_after_ask(cx);
                 }
                 view.sync_window_control();
                 cx.notify();
             })));
+            let asked = self.clipboard_asked.is_some_and(|at| at.elapsed() < CONTROL_ASK_FOR);
+            let label = if asked { "pill.screen.asked" } else { "pill.screen.clipboard" };
+            bar = bar.child(grant_button("computer-clipboard", "icons/clipboard.svg", t(label), self.clipboard == (true, true), cx.listener(move |view, _, _, cx| {
+                if !asked {
+                    view.toggle_computer_clipboard();
+                    Self::refresh_after_ask(cx);
+                }
+                cx.notify();
+            })));
+            bar = bar.child(grant_button("computer-send", "icons/arrow-up.svg", t("pill.screen.sendFile"), false, cx.listener(|view, _, _, cx| {
+                let Origin::Computer { id, name, .. } = &view.origin else { return };
+                let (id, prompt) = (id.clone(), tf("pill.devices.panel.sendPrompt", &[("name", name)]));
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(prompt.into()) });
+                cx.spawn(async move |_, _| {
+                    if let Ok(Ok(Some(paths))) = picked.await {
+                        if !paths.is_empty() {
+                            crate::computers::send_files(&id, paths);
+                        }
+                    }
+                })
+                .detach();
+            })));
+            bar = bar.child(div().w(px(6.)).flex_none());
         } else if self.allowed {
             for (id, label, key) in [("back", "pill.phoneScreen.back", PcKey::Escape), ("home", "pill.phoneScreen.home", PcKey::Home), ("recents", "pill.phoneScreen.recents", PcKey::Recents)] {
                 bar = bar.child(bar_button((id, 0), t(label), false, cx.listener(move |view, _, _, _| { view.flush_text(); view.send(InputEvent::Key { key }); })));
@@ -1130,6 +1221,12 @@ impl Render for PhoneScreen {
                     // (o sin controlar), el cursor normal del sistema.
                     .cursor(if self.computer_sending() { gpui::CursorStyle::Crosshair } else { gpui::CursorStyle::Arrow })
                     .children(shown)
+                    // Soltar archivos sobre su pantalla se los manda.
+                    .on_drop(cx.listener(|view, paths: &gpui::ExternalPaths, _, _| {
+                        if let Origin::Computer { id, .. } = &view.origin {
+                            crate::computers::send_files(id, paths.paths().to_vec());
+                        }
+                    }))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                         window.focus(&view.focus, cx);
                         if matches!(view.origin, Origin::Computer { .. }) {

@@ -812,13 +812,10 @@ impl ComputersPane {
     /// pero con la ropa de Ajustes: «Aceptar» llena, las otras tonales.
     fn screen_ask(&self, ask: &ScreenAsk, cx: &mut Context<Self>) -> impl IntoElement {
         let ask_id = ask.ask;
+        let (title, hint) = ask.texts();
         card().child(stacked(
-            if ask.control {
-                tf("pill.screen.askTitleControl", &[("name", &ask.name)])
-            } else {
-                tf("pill.screen.askTitle", &[("name", &ask.name)])
-            },
-            if ask.control { t("pill.screen.askHintControl") } else { t("pill.screen.askHint") },
+            title,
+            hint,
             div()
                 .flex()
                 .flex_wrap()
@@ -832,7 +829,7 @@ impl ComputersPane {
                         pane.refresh(cx);
                     }),
                 ))
-                .children(ask.control.then(|| {
+                .children(ask.can_view_only().then(|| {
                     button(
                         SharedString::from(format!("kvm-screen-view-{ask_id}")),
                         t("pill.screen.viewOnly"),

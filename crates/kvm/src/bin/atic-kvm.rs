@@ -207,7 +207,7 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::ScreenAsked { name, .. } => println!("«{name}» pide ver esta pantalla (este ejecutable de prueba no la comparte)"),
             Event::ScreenAskGone { .. } => {}
             Event::ScreenWatched { name, on, .. } => println!("{}", if on { format!("→ «{name}» está viendo esta pantalla") } else { format!("← «{name}» dejó de ver esta pantalla") }),
-            Event::ScreenControlAsked { name, .. } => println!("«{name}» pide controlar esta pantalla"),
+            Event::AccessAsked { name, what, .. } => println!("«{name}» pide permiso: {what:?}"),
             Event::ScreenControl { id, state } => println!("«{}» dice que puedes controlar su pantalla: {state:?}", name_of(&id)),
             Event::ScreenControlledBy { name, state, .. } => println!("«{name}» controla esta pantalla: {state:?}"),
             Event::Approach { id, side, along, near } => println!("«{}» se acerca a este equipo ({} a {:.2}): cerca {:.2}", name_of(&id), side_name(side), along, near),

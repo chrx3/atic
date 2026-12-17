@@ -39,7 +39,7 @@ use crate::clip::{clip_record, files_preview, find_clip_seq, image_preview, path
 use crate::files::{self, Purpose, XferMsg, XFER_CANCELLED, XFER_FAILED};
 use crate::layout::{DeviceRect, Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_ASK_CONTROL, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
+use crate::proto::{Access, caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_ASK, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
 use crate::source::{DragEdge, Grab, GrabExit};
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
@@ -185,9 +185,10 @@ pub enum Event {
     ScreenAskGone { ask: u64 },
     /// `id` empezó (`on: true`) o dejó de ver esta pantalla. `ask` es el mismo del pedido.
     ScreenWatched { ask: u64, id: EndpointId, name: String, on: bool },
-    /// `id` pide controlar esta pantalla (la está mirando, o el pedido de verla viene junto):
-    /// se le da con [`Service::set_screen_control`].
-    ScreenControlAsked { id: EndpointId, name: String },
+    /// `id` pide un permiso: controlar esta pantalla (la está mirando, o el pedido de verla
+    /// viene junto; se da con [`Service::set_screen_control`]) o compartir el portapapeles
+    /// ([`Service::set_clipboard_with`]).
+    AccessAsked { id: EndpointId, name: String, what: Access },
     /// Lado que mira: lo que `id` dice de si puedo controlar su pantalla.
     ScreenControl { id: EndpointId, state: ControlState },
     /// Lado que comparte: cambió lo que `id` puede hacer con esta pantalla (On: la controla; Paused: en pausa por uso local; Off: ya no).
@@ -376,6 +377,8 @@ struct Shared {
     /// Si quien mira la pantalla de cada equipo la puede controlar (el
     /// permiso lo pone la app, por equipo; nunca se hereda del de ver).
     screen_control_allowed: Mutex<HashMap<EndpointId, bool>>,
+    /// Con quién se comparte el portapapeles, si es distinto de lo que vale para todos (`clipboard`).
+    clipboard_with: Mutex<HashMap<EndpointId, bool>>,
     /// El monitor que se le comparte a cada equipo que mira esta pantalla.
     screen_areas: Mutex<HashMap<EndpointId, Rect>>,
     /// El último estado de control que se le mandó a cada equipo que mira
@@ -712,8 +715,11 @@ struct Link {
     screen: bool,
     /// El otro mira y controla pantallas ajenas ([`Msg::PointerAt`], [`Msg::Control`]).
     screen_control: bool,
-    /// Entiende [`Msg::AskControl`] ([`CAP_ASK_CONTROL`]).
-    ask_control: bool,
+    /// Entiende [`Msg::Ask`] y [`Msg::Grants`].
+    ask: bool,
+    /// El otro comparte su portapapeles con este (lo dice con [`Msg::Grants`]; uno de antes no
+    /// lo dice y se supone que sí).
+    shares_clipboard: bool,
     /// El otro entiende [`Msg::Approach`]: se le avisa cuando este cursor se acerca a su borde.
     approach: bool,
     /// El otro manda y entiende el protocolo de archivos `xfer2`.
@@ -1368,6 +1374,7 @@ impl Service {
             screen_asks: Mutex::new(HashMap::new()),
             watching: Mutex::new(HashMap::new()),
             screen_control_allowed: Mutex::new(HashMap::new()),
+            clipboard_with: Mutex::new(HashMap::new()),
             screen_areas: Mutex::new(HashMap::new()),
             control_sent: Mutex::new(HashMap::new()),
             control_received: Mutex::new(HashMap::new()),
@@ -1409,7 +1416,7 @@ impl Service {
             let shared = shared.clone();
             tokio::spawn(async move {
                 while let Some(noticed) = clip_rx.recv().await {
-                    if !shared.clipboard.load(Ordering::Relaxed) {
+                    if !shares_clipboard(&shared) {
                         continue;
                     }
                     match noticed {
@@ -1541,6 +1548,7 @@ impl Service {
             let _ = self.shared.events.send(Event::ScreenControl { id: *id, state: ControlState::Off });
         }
         lock(&self.shared.screen_control_allowed).remove(id);
+        lock(&self.shared.clipboard_with).remove(id);
         lock(&self.shared.screen_areas).remove(id);
         lock(&self.shared.control_sent).remove(id);
         // Los envíos con este equipo terminan: los activos se cancelan por su
@@ -1646,9 +1654,12 @@ impl Service {
         }
     }
 
-    /// Compartir el portapapeles con los equipos conectados (prendido por defecto).
+    /// Compartir el portapapeles con los equipos conectados (prendido por defecto). Vale para
+    /// todos: borra lo que se haya elegido para alguno ([`Service::set_clipboard_with`]).
     pub fn set_clipboard(&self, on: bool) {
+        lock(&self.shared.clipboard_with).clear();
         self.shared.clipboard.store(on, Ordering::Relaxed);
+        tell_grants(&self.shared, None);
     }
 
     /// Los últimos copiados (a lo más 5, lo más nuevo primero): los de este
@@ -1666,7 +1677,7 @@ impl Service {
         let entry = &record.entry;
         // Con el portapapeles compartido apagado, recopyar solo copia aquí:
         // nada va a los otros equipos.
-        let compartir = self.shared.clipboard.load(Ordering::Relaxed);
+        let compartir = shares_clipboard(&self.shared);
         match &content {
             ClipContent::Text(text) => {
                 let msg = Msg::ClipText { text: text.clone() };
@@ -2020,6 +2031,11 @@ impl Service {
         refresh_control(&self.shared, peer);
     }
 
+    /// Si `peer` tiene permiso ahora para controlar esta pantalla mientras la mira.
+    pub fn screen_control_allowed(&self, peer: &EndpointId) -> bool {
+        lock(&self.shared.screen_control_allowed).get(peer).copied().unwrap_or(false)
+    }
+
     /// El monitor que se le comparte a `peer` cuando mira esta pantalla
     /// (`None` al terminar): con él se traduce su puntero a este equipo.
     pub fn set_screen_area(&self, peer: EndpointId, area: Option<Rect>) {
@@ -2059,10 +2075,26 @@ impl Service {
         link.tx.send(msg).is_ok()
     }
 
-    /// Lado que mira: le pide a `peer` controlar su pantalla. `false` si no hay vínculo o su
-    /// versión no lo entiende (ahí el permiso se da desde sus Ajustes).
-    pub fn ask_screen_control(&self, peer: &EndpointId) -> bool {
-        lock(&self.shared.links).get(peer).filter(|l| l.ask_control).is_some_and(|l| l.tx.send(Msg::AskControl).is_ok())
+    /// Le pide un permiso a `peer`. `false` si no hay vínculo o su versión no lo entiende (ahí
+    /// se da desde sus Ajustes).
+    pub fn ask_access(&self, peer: &EndpointId, what: Access) -> bool {
+        lock(&self.shared.links).get(peer).filter(|l| l.ask).is_some_and(|l| l.tx.send(Msg::Ask { what }).is_ok())
+    }
+
+    /// Comparte (o no) el portapapeles con `peer`, aparte de lo que valga para todos
+    /// ([`Service::set_clipboard`]); `None` vuelve a lo de todos.
+    pub fn set_clipboard_with(&self, peer: EndpointId, on: Option<bool>) {
+        match on {
+            Some(on) => lock(&self.shared.clipboard_with).insert(peer, on),
+            None => lock(&self.shared.clipboard_with).remove(&peer),
+        };
+        tell_grants(&self.shared, Some(peer));
+    }
+
+    /// Si este equipo comparte el portapapeles con `peer`, y si `peer` lo comparte con este
+    /// (lo copiado pasa solo si los dos).
+    pub fn clipboard_with(&self, peer: &EndpointId) -> (bool, bool) {
+        (shares_clipboard_with(&self.shared, peer), lock(&self.shared.links).get(peer).is_some_and(|l| l.shares_clipboard))
     }
 
     /// Mientras se controla otra pantalla desde una ventana, el cursor no cruza por los bordes.
@@ -2619,6 +2651,26 @@ fn watch_local(shared: &Arc<Shared>, on: bool) {
     }
 }
 
+/// Si este equipo comparte el portapapeles con `peer`: lo que se le dijo a él o, si no, lo
+/// que vale para todos.
+fn shares_clipboard_with(shared: &Shared, peer: &EndpointId) -> bool {
+    lock(&shared.clipboard_with).get(peer).copied().unwrap_or_else(|| shared.clipboard.load(Ordering::Relaxed))
+}
+
+/// Si lo copiado puede ir a alguien: para todos, o para alguno.
+fn shares_clipboard(shared: &Shared) -> bool {
+    shared.clipboard.load(Ordering::Relaxed) || lock(&shared.clipboard_with).values().any(|on| *on)
+}
+
+/// Le dice a `peer` (o a todos) si este equipo comparte el portapapeles con él.
+fn tell_grants(shared: &Shared, peer: Option<EndpointId>) {
+    for (id, link) in lock(&shared.links).iter() {
+        if link.ask && peer.is_none_or(|p| p == *id) {
+            let _ = link.tx.send(Msg::Grants { clipboard: shares_clipboard_with(shared, id) });
+        }
+    }
+}
+
 /// Lo que `peer` puede hacer con esta pantalla ahora: `On` si está mirando,
 /// tiene permiso, se le comparte un monitor y su vínculo anunció la
 /// capacidad; `Paused` si se cumple todo eso pero hubo uso local físico
@@ -3006,7 +3058,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let clip2 = caps.iter().any(|c| c == CAP_CLIP2);
     let screen = caps.iter().any(|c| c == CAP_SCREEN);
     let screen_control = caps.iter().any(|c| c == CAP_SCREEN_CONTROL);
-    let ask_control = caps.iter().any(|c| c == CAP_ASK_CONTROL);
+    let ask_cap = caps.iter().any(|c| c == CAP_ASK);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
     let approach_cap = caps.iter().any(|c| c == CAP_APPROACH);
@@ -3014,7 +3066,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let xfer2_cap = caps.iter().any(|c| c == CAP_XFER2);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, ask_control, approach: approach_cap, xfer2: xfer2_cap };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, ask: ask_cap, shares_clipboard: true, approach: approach_cap, xfer2: xfer2_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -3040,6 +3092,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             update_connected(&shared);
         }
     }
+    tell_grants(&shared, Some(peer));
     // Con el vínculo arriba, el control de pantalla de `peer` se recalca
     // (quizá el permiso y el área ya estaban puestos).
     refresh_control(&shared, peer);
@@ -3193,8 +3246,15 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 lock(&shared.control_received).insert(peer, state);
                 let _ = shared.events.send(Event::ScreenControl { id: peer, state });
             }
-            Msg::AskControl => {
-                let _ = shared.events.send(Event::ScreenControlAsked { id: peer, name: name.clone() });
+            Msg::Ask { what } => {
+                if what != Access::Other {
+                    let _ = shared.events.send(Event::AccessAsked { id: peer, name: name.clone(), what });
+                }
+            }
+            Msg::Grants { clipboard } => {
+                if let Some(link) = lock(&shared.links).get_mut(&peer) {
+                    link.shares_clipboard = clipboard;
+                }
             }
             Msg::Approach { side, along, near } => {
                 let along = along.clamp(0.0, 1.0);
@@ -3274,7 +3334,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             }
             Msg::ClipText { .. } | Msg::ClipImage { .. } => {
                 let pending = lock(&shared.clip_pending).remove(&peer);
-                if shared.clipboard.load(Ordering::Relaxed) {
+                if shares_clipboard_with(&shared, &peer) {
                     let image = matches!(msg, Msg::ClipImage { .. });
                     let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image });
                     let shared2 = shared.clone();
@@ -4302,7 +4362,11 @@ fn send_local_clip(shared: &Arc<Shared>, msg: &Msg) {
 /// entiende (con el `ClipMeta` como primer frame); todo lo demás, por el
 /// canal de mensajes.
 fn send_clip_to_links(shared: &Shared, msg: &Msg, seq: u64, kind: ClipItemKind, size: u64) {
-    let targets: Vec<(UnboundedSender<Msg>, Connection, bool, bool)> = lock(&shared.links).values().map(|l| (l.tx.clone(), l.conn.clone(), l.clip_stream, l.clip2)).collect();
+    let targets: Vec<(UnboundedSender<Msg>, Connection, bool, bool)> = lock(&shared.links)
+        .iter()
+        .filter(|(peer, l)| l.shares_clipboard && shares_clipboard_with(shared, peer))
+        .map(|(_, l)| (l.tx.clone(), l.conn.clone(), l.clip_stream, l.clip2))
+        .collect();
     let ts = now_ms();
     for (tx, conn, clip_stream, clip2) in targets {
         let meta = clip2.then(|| Msg::ClipMeta { seq, kind, size, ts });
@@ -4362,7 +4426,8 @@ async fn send_local_clip_files(shared: &Arc<Shared>, paths: &[PathBuf]) {
 /// envío (no un `ClipMeta` aparte): así un archivo que no se manda por
 /// pasar del tope no deja un aviso huérfano pegado al envío siguiente.
 fn send_clip_files_to_links(shared: &Arc<Shared>, paths: &[PathBuf], seq: u64, _size: u64) {
-    let targets: Vec<EndpointId> = lock(&shared.links).keys().copied().collect();
+    let targets: Vec<EndpointId> =
+        lock(&shared.links).iter().filter(|(peer, l)| l.shares_clipboard && shares_clipboard_with(shared, peer)).map(|(peer, _)| *peer).collect();
     for peer in targets {
         tokio::spawn(send_files(shared.clone(), peer, paths.to_vec(), Purpose::Clipboard, Some(seq)));
     }
@@ -4425,7 +4490,7 @@ async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, co
                     Ok(msg) => msg,
                     Err(e) => return fail(&shared, None, format!("imagen ilegible: {e:#}")),
                 };
-                if shared.clipboard.load(Ordering::Relaxed) {
+                if shares_clipboard_with(&shared, &peer) {
                     let pending = lock(&shared.clip_pending).remove(&peer);
                     let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image: true });
                     let ack_tx = lock(&shared.links).get(&peer).map(|l| l.tx.clone());
@@ -4455,7 +4520,7 @@ async fn receive_streams(shared: Arc<Shared>, peer: EndpointId, name: String, co
                     Ok(msg) => msg,
                     Err(e) => return fail(&shared, None, format!("imagen ilegible: {e:#}")),
                 };
-                if shared.clipboard.load(Ordering::Relaxed) {
+                if shares_clipboard_with(&shared, &peer) {
                     // El de esta corriente manda; lo que hubiera quedado esperando por mensajes ya no vale.
                     lock(&shared.clip_pending).remove(&peer);
                     let _ = shared.events.send(Event::Clipboard { id: peer, name: name.clone(), image: true });
@@ -4809,7 +4874,7 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
             if let Some(k) = key {
                 done_remember(&shared, k, DoneIncoming { entries: offer.entries.clone(), purpose: offer.purpose, expires: Instant::now() + XFER_KEEP_DONE });
             }
-            if offer.purpose == Purpose::Clipboard && shared.clipboard.load(Ordering::Relaxed) {
+            if offer.purpose == Purpose::Clipboard && shares_clipboard_with(&shared, &peer) {
                 let clip = shared.clip.clone();
                 let clip_roots = roots.clone();
                 let _ = tokio::task::spawn_blocking(move || clip.set_files(&clip_roots)).await;
@@ -5943,6 +6008,48 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(mac.clip_history().len(), before, "con el portapapeles apagado no va a los equipos");
         assert!(!pc.clip_history()[0].delivered_to.contains(&mac.id()));
+
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// El portapapeles se puede permitir con un solo equipo, pidiéndolo: lo copiado pasa
+    /// recién cuando los dos lo comparten, y deja de pasar al quitarlo.
+    #[tokio::test]
+    async fn el_portapapeles_se_pide_y_se_da_por_equipo() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-clip-ask-{}", std::process::id()));
+        let (pc, _pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        mac.set_clipboard(false);
+        pc.connect(mac.id()).await.unwrap();
+        let until = |pc: &Service, id: EndpointId, want: (bool, bool)| {
+            let pc = pc.shared.clone();
+            async move {
+                for _ in 0..100 {
+                    let now = (shares_clipboard_with(&pc, &id), lock(&pc.links).get(&id).is_some_and(|l| l.shares_clipboard));
+                    if now == want {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("no llegó a {want:?}");
+            }
+        };
+        until(&pc, mac.id(), (true, false)).await;
+        send_local_clip(&pc.shared, &Msg::ClipText { text: "no pasa".into() });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(mac.clip_history().is_empty());
+
+        assert!(pc.ask_access(&mac.id(), Access::Clipboard));
+        let Event::AccessAsked { id, what, .. } = next(&mut mac_rx, |e| matches!(e, Event::AccessAsked { .. })).await else { unreachable!() };
+        assert_eq!((id, what), (pc.id(), Access::Clipboard));
+        mac.set_clipboard_with(pc.id(), Some(true));
+        until(&pc, mac.id(), (true, true)).await;
+        send_local_clip(&pc.shared, &Msg::ClipText { text: "pasa".into() });
+        next(&mut mac_rx, |e| matches!(e, Event::Clipboard { .. })).await;
+
+        mac.set_clipboard_with(pc.id(), None);
+        until(&pc, mac.id(), (true, false)).await;
 
         pc.stop();
         mac.stop();

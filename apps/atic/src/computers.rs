@@ -31,7 +31,7 @@ use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
 use atic_kvm::invite::InviteCode;
 use atic_kvm::layout::{to_side, DeviceRect, Layout3};
-use atic_kvm::{ControlState, EndpointId, Event, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Side};
+use atic_kvm::{Access, ControlState, EndpointId, Event, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Side};
 use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -100,6 +100,8 @@ struct Prefs {
     /// Los equipos (por su id) que pueden controlar esta pantalla mientras
     /// la miran. Apagado por defecto y nunca heredado de `screen`.
     screen_control: BTreeSet<String>,
+    /// Con quién se comparte el portapapeles (por su id), si es distinto de `clipboard`.
+    clipboard_with: BTreeMap<String, bool>,
     /// La última vez que cada equipo (por su id) estuvo conectado, en ms
     /// desde 1970. Los `share.json` de antes no lo traen: se lee vacío.
     last_seen: BTreeMap<String, u64>,
@@ -127,6 +129,7 @@ impl Default for Prefs {
             cross_fx: true,
             screen: BTreeMap::new(),
             screen_control: BTreeSet::new(),
+            clipboard_with: BTreeMap::new(),
             last_seen: BTreeMap::new(),
             layout3: Layout3::default(),
             phone_rects: BTreeMap::new(),
@@ -156,6 +159,8 @@ struct PrefsSaved {
     #[serde(default)]
     screen_control: BTreeSet<String>,
     #[serde(default)]
+    clipboard_with: BTreeMap<String, bool>,
+    #[serde(default)]
     last_seen: BTreeMap<String, u64>,
     #[serde(default)]
     layout3: Layout3,
@@ -176,6 +181,7 @@ impl Default for PrefsSaved {
             clipboard: true,
             screen: BTreeMap::new(),
             screen_control: BTreeSet::new(),
+            clipboard_with: BTreeMap::new(),
             last_seen: BTreeMap::new(),
             layout3: Layout3::default(),
             phone_rects: BTreeMap::new(),
@@ -195,6 +201,7 @@ impl From<Prefs> for PrefsSaved {
             clipboard: prefs.clipboard,
             screen: prefs.screen,
             screen_control: prefs.screen_control,
+            clipboard_with: prefs.clipboard_with,
             last_seen: prefs.last_seen,
             layout3: prefs.layout3,
             phone_rects: prefs.phone_rects,
@@ -218,6 +225,7 @@ impl From<PrefsSaved> for Prefs {
             clipboard: saved.clipboard,
             screen: saved.screen,
             screen_control: saved.screen_control,
+            clipboard_with: saved.clipboard_with,
             last_seen: saved.last_seen,
             layout3: saved.layout3,
             phone_rects: saved.phone_rects,
@@ -514,6 +522,36 @@ pub struct ScreenAsk {
     pub name: String,
     /// Si pide controlarla (o ya tiene permiso): el pedido dice «ver y controlar».
     pub control: bool,
+    /// Pide compartir el portapapeles, y nada de la pantalla.
+    pub clipboard: bool,
+}
+
+impl ScreenAsk {
+    /// «Solo ver» sirve si todavía no mira: a quien ya está mirando se le rechaza y sigue igual.
+    pub fn can_view_only(&self) -> bool {
+        self.control && self.ask < OWN_ASKS
+    }
+
+    /// El título y la explicación del pedido.
+    pub fn texts(&self) -> (String, &'static str) {
+        let (title, hint) = if self.clipboard {
+            ("pill.screen.askTitleClipboard", "pill.screen.askHintClipboard")
+        } else if self.control {
+            ("pill.screen.askTitleControl", "pill.screen.askHintControl")
+        } else {
+            ("pill.screen.askTitle", "pill.screen.askHint")
+        };
+        (tf(title, &[("name", &self.name)]), t(hint))
+    }
+}
+
+/// Alguien que mira esta pantalla ahora y lo que tiene permitido, para dárselo o quitárselo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watcher {
+    pub id: String,
+    pub name: String,
+    pub control: bool,
+    pub clipboard: bool,
 }
 
 /// Lo que se le contesta a un [`ScreenAsk`].
@@ -598,6 +636,8 @@ pub struct Status {
     pub received_fly: Option<FlyEvent>,
     /// Pedidos de ver esta pantalla que esperan respuesta, el más viejo primero.
     pub screen_asks: Vec<ScreenAsk>,
+    /// Quiénes miran esta pantalla y qué tienen permitido.
+    pub watchers: Vec<Watcher>,
     /// Quiénes están viendo esta pantalla ahora (sus nombres, sin repetir).
     pub watched_by: Vec<String>,
     /// Quién controla esta pantalla ahora: su nombre y si está en pausa
@@ -1428,6 +1468,12 @@ fn open() -> Result<(), String> {
     }
     // Otro computador puede pedir ver esta pantalla (y controlarla si tiene permiso).
     service.set_screen_handler(Some(Arc::new(crate::phone_screen::share_with_computer)));
+    // Con quién se comparte el portapapeles aparte de lo que vale para todos.
+    for (id, on) in &prefs.clipboard_with {
+        if let Ok(peer) = id.parse::<EndpointId>() {
+            service.set_clipboard_with(peer, Some(*on));
+        }
+    }
     // El permiso de controlar que quedó guardado, equipo por equipo.
     for id in &prefs.screen_control {
         if let Ok(peer) = id.parse::<EndpointId>() {
@@ -1794,7 +1840,7 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                         tracing::info!("computadores: «{name}» ve tu pantalla (siempre permitido)");
                         service.answer_screen(ask, true);
                         if wanted && !permitted {
-                            ask_for_control(id, name);
+                            ask_for(id, name, Access::Control);
                         }
                     }
                     ScreenAccess::Never => {
@@ -1805,7 +1851,7 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                         let control = permitted || wanted;
                         let mut state = STATE.lock_or_recover();
                         state.screen_asks.retain(|(pending, _)| pending.ask != ask);
-                        state.screen_asks.push((ScreenAsk { ask, id: id.to_string(), name, control }, Instant::now()));
+                        state.screen_asks.push((ScreenAsk { ask, id: id.to_string(), name, control, clipboard: false }, Instant::now()));
                         SCREEN_ASK_NEW.store(true, Ordering::SeqCst);
                     }
                 }
@@ -1813,18 +1859,24 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             // Pide controlar: si ya está permitido no hay nada que contestar; si su pedido de
             // ver está esperando, es el mismo pedido; si ya mira, va aparte; y si no, se
             // recuerda para cuando llegue el de ver.
-            Event::ScreenControlAsked { id, name } => {
+            Event::AccessAsked { id, name, what } => {
                 let prefs = load_prefs();
                 let key = id.to_string();
+                if what != Access::Control {
+                    if what == Access::Clipboard && !service.clipboard_with(&id).0 {
+                        ask_for(id, name, what);
+                    }
+                    continue;
+                }
                 if prefs.screen_access(&key) == ScreenAccess::Never || prefs.screen_control.contains(&key) {
                     continue;
                 }
                 let mut state = STATE.lock_or_recover();
-                if let Some((pending, _)) = state.screen_asks.iter_mut().find(|(pending, _)| pending.id == key) {
+                if let Some((pending, _)) = state.screen_asks.iter_mut().find(|(pending, _)| pending.id == key && !pending.clipboard) {
                     pending.control = true;
                 } else if state.watching.values().any(|(watcher, _)| *watcher == id) {
                     drop(state);
-                    ask_for_control(id, name);
+                    ask_for(id, name, Access::Control);
                 } else {
                     state.control_wanted.insert(id, Instant::now());
                 }
@@ -1851,9 +1903,11 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                         state.watching.remove(&ask);
                         state.watching.values().any(|(watcher, _)| *watcher == id)
                     };
-                    // El control que se dio por una vez se va con la vista.
+                    // Lo que se dio por una vez se va con la vista.
                     if !still {
-                        service.set_screen_control(id, load_prefs().screen_control.contains(&id.to_string()));
+                        let (prefs, key) = (load_prefs(), id.to_string());
+                        service.set_screen_control(id, prefs.screen_control.contains(&key));
+                        service.set_clipboard_with(id, prefs.clipboard_with.get(&key).copied());
                     }
                 }
             }
@@ -1931,15 +1985,20 @@ pub fn take_screen_ask() -> bool {
     SCREEN_ASK_NEW.swap(false, Ordering::SeqCst)
 }
 
-/// Los pedidos de solo controlar (de quien ya mira) no tienen número del servicio: van desde
-/// aquí para arriba, donde los del servicio nunca llegan.
-const CONTROL_ASKS: u64 = 1 << 63;
+/// Los pedidos que no son de ver (controlar de quien ya mira, el portapapeles) no tienen número
+/// del servicio: van desde aquí para arriba, donde los del servicio nunca llegan.
+const OWN_ASKS: u64 = 1 << 63;
 
-/// Muestra el pedido de controlar de alguien que ya mira esta pantalla.
-fn ask_for_control(id: EndpointId, name: String) {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CONTROL_ASKS);
+/// Muestra un pedido que no es de ver: controlar (de alguien que ya mira) o el portapapeles.
+fn ask_for(id: EndpointId, name: String, what: Access) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(OWN_ASKS);
     let ask = NEXT.fetch_add(1, Ordering::Relaxed);
-    STATE.lock_or_recover().screen_asks.push((ScreenAsk { ask, id: id.to_string(), name, control: true }, Instant::now()));
+    let ask = ScreenAsk { ask, id: id.to_string(), name, control: what == Access::Control, clipboard: what == Access::Clipboard };
+    let mut state = STATE.lock_or_recover();
+    // Pedirlo de nuevo no suma otra tarjeta.
+    state.screen_asks.retain(|(pending, _)| pending.id != ask.id || (pending.control, pending.clipboard) != (ask.control, ask.clipboard));
+    state.screen_asks.push((ask, Instant::now()));
+    drop(state);
     SCREEN_ASK_NEW.store(true, Ordering::SeqCst);
 }
 
@@ -1950,6 +2009,17 @@ pub fn answer_screen(ask: u64, answer: ScreenAnswer) {
         state.screen_asks.iter().position(|(pending, _)| pending.ask == ask).map(|index| state.screen_asks.remove(index).0)
     };
     let Some(pending) = pending else { return };
+    if pending.clipboard {
+        if answer == ScreenAnswer::Always {
+            edit_prefs(|prefs| {
+                prefs.clipboard_with.insert(pending.id.clone(), true);
+            });
+        }
+        if answer != ScreenAnswer::Refuse {
+            share_clipboard_with(&pending.id, true);
+        }
+        return;
+    }
     if answer == ScreenAnswer::Always {
         edit_prefs(|prefs| {
             prefs.screen.insert(pending.id.clone(), ScreenAccess::Always);
@@ -1963,7 +2033,7 @@ pub fn answer_screen(ask: u64, answer: ScreenAnswer) {
         if let (true, Ok(peer)) = (pending.control && answer != ScreenAnswer::Refuse, pending.id.parse::<EndpointId>()) {
             service.set_screen_control(peer, answer != ScreenAnswer::ViewOnly);
         }
-        if ask < CONTROL_ASKS {
+        if ask < OWN_ASKS {
             service.answer_screen(ask, answer != ScreenAnswer::Refuse);
         }
     });
@@ -1994,7 +2064,40 @@ pub fn set_screen_control(id: &str, on: bool) {
 /// Atic es de antes: ahí se da desde sus Ajustes).
 pub fn ask_control(id: &str) -> bool {
     let Ok(peer) = id.parse::<EndpointId>() else { return false };
-    with_service(|service| service.ask_screen_control(&peer)).unwrap_or(false)
+    with_service(|service| service.ask_access(&peer, Access::Control)).unwrap_or(false)
+}
+
+/// Comparte (o deja de compartir) el portapapeles con `id`, por ahora: no queda guardado.
+pub fn share_clipboard_with(id: &str, on: bool) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    with_service(|service| service.set_clipboard_with(peer, Some(on)));
+}
+
+/// El portapapeles con `id` vuelve a como está en Ajustes.
+pub fn reset_clipboard_with(id: &str) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    let saved = load_prefs().clipboard_with.get(id).copied();
+    with_service(|service| service.set_clipboard_with(peer, saved));
+}
+
+/// Si este equipo comparte el portapapeles con `id`, y si `id` lo comparte con este.
+pub fn clipboard_with(id: &str) -> (bool, bool) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return (false, false) };
+    with_service(|service| service.clipboard_with(&peer)).unwrap_or((false, false))
+}
+
+/// Comparte el portapapeles con `id` y, si él no lo comparte, se lo pide. `false` si su Atic
+/// es de antes y no se le puede pedir.
+pub fn ask_clipboard(id: &str) -> bool {
+    share_clipboard_with(id, true);
+    let Ok(peer) = id.parse::<EndpointId>() else { return false };
+    clipboard_with(id).1 || with_service(|service| service.ask_access(&peer, Access::Clipboard)).unwrap_or(false)
+}
+
+/// Da o quita, por ahora, el control a alguien que mira esta pantalla (no queda guardado).
+pub fn allow_control_now(id: &str, on: bool) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    with_service(|service| service.set_screen_control(peer, on));
 }
 
 /// Los equipos cuya pantalla se está controlando desde su ventana.
@@ -2249,6 +2352,27 @@ pub fn tab_status() -> Option<(String, u32)> {
     state.live.tab(Instant::now())
 }
 
+/// Quiénes miran esta pantalla, con lo que tiene permitido cada uno. Los candados van de a
+/// uno: primero quiénes son, después el servicio.
+fn watchers() -> Vec<Watcher> {
+    let mut watching: Vec<(EndpointId, String)> = Vec::new();
+    for (id, name) in STATE.lock_or_recover().watching.values() {
+        if !watching.iter().any(|(known, _)| known == id) {
+            watching.push((*id, name.clone()));
+        }
+    }
+    if watching.is_empty() {
+        return Vec::new();
+    }
+    with_service(|service| {
+        watching
+            .into_iter()
+            .map(|(id, name)| Watcher { control: service.screen_control_allowed(&id), clipboard: service.clipboard_with(&id).0, id: id.to_string(), name })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 pub fn status() -> Status {
     let prefs = load_prefs();
     let starting = STARTING.load(Ordering::SeqCst);
@@ -2304,6 +2428,7 @@ pub fn status() -> Status {
             None => (false, String::new(), own_name(), Vec::new(), PairWindow::Closed, None),
         }
     };
+    let watchers = watchers();
     let mut state = STATE.lock_or_recover();
     // Los pedidos que pasaron el plazo ya no se muestran.
     state.screen_asks.retain(|(_, at)| at.elapsed() < atic_kvm::service::SCREEN_ASK_TIMEOUT);
@@ -2351,6 +2476,7 @@ pub fn status() -> Status {
         received_fly: state.fly.clone(),
         crossed,
         screen_asks,
+        watchers,
         watched_by,
         controlled_by: state.controlled_by.as_ref().map(|(_, name, paused)| (name.clone(), *paused)),
         transfers: state.transfers.clone(),
@@ -2770,6 +2896,7 @@ pub fn forget(id: &str) {
     }
     edit_prefs(|prefs| {
         prefs.sides.remove(id);
+        prefs.clipboard_with.remove(id);
         prefs.shares.retain(|s| s != id);
         prefs.layout3.devices.retain(|d| d.id != id);
         prefs.phone_rects.remove(id);
@@ -2777,7 +2904,10 @@ pub fn forget(id: &str) {
 }
 
 pub fn set_clipboard(on: bool) {
-    edit_prefs(|prefs| prefs.clipboard = on);
+    edit_prefs(|prefs| {
+        prefs.clipboard = on;
+        prefs.clipboard_with.clear();
+    });
     with_service(|service| service.set_clipboard(on));
 }
 

@@ -67,6 +67,8 @@ const CODE_H: f32 = 112.0;
 const SCREEN_ASK_H: f32 = 132.0;
 /// La franja «te están viendo» con el botón de dejar de compartir.
 const WATCHING_H: f32 = 40.0;
+/// La fila con los permisos de cada uno que mira, dentro de esa franja.
+const GRANTS_H: f32 = 32.0;
 /// Cada lado del dibujo.
 const SLOT_W: f32 = 50.0;
 const SLOT_H: f32 = 24.0;
@@ -154,7 +156,7 @@ impl ComputersNotch {
     fn height_of(s: &Status) -> f32 {
         let mut h = PANEL_HEADER_H;
         if !s.watched_by.is_empty() || s.controlled_by.is_some() {
-            h += WATCHING_H - CARD_MT;
+            h += WATCHING_H - CARD_MT + s.watchers.len() as f32 * GRANTS_H;
         }
         h += s.screen_asks.len() as f32 * (SCREEN_ASK_H - CARD_MT);
         if s.pair_code.is_some() {
@@ -243,7 +245,8 @@ impl ComputersNotch {
 
     /// La franja de que otro equipo está viendo esta pantalla, arriba de todo,
     /// con el botón para dejar de compartir.
-    fn screen_watching(&self, names: &[String], controlled_by: Option<&(String, bool)>, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+    fn screen_watching(&self, status: &Status, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
+        let (names, controlled_by, watchers) = (&status.watched_by, status.controlled_by.as_ref(), &status.watchers);
         let text = match controlled_by {
             Some((name, true)) => tf("pill.screen.watchingControlPaused", &[("name", name)]),
             Some((name, false)) => tf("pill.screen.watchingControl", &[("name", name)]),
@@ -255,17 +258,48 @@ impl ComputersNotch {
             Some(s) => (s.error_container, s.on_error_container),
             None => (c.danger.opacity(0.18), c.text),
         };
-        div()
+        // Un botón por permiso, prendido si lo tiene: se da o se quita en el momento.
+        let grants = watchers.iter().enumerate().map(|(index, watcher)| {
+            let (control_id, control) = (watcher.id.clone(), watcher.control);
+            let (clip_id, clipboard) = (watcher.id.clone(), watcher.clipboard);
+            div()
+                .h(px(GRANTS_H))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                // Con uno solo, su nombre ya está arriba.
+                .children((watchers.len() > 1).then(|| div().max_w(px(110.)).truncate().text_size(px(11.)).text_color(fg).child(watcher.name.clone())))
+                .child(chip(
+                    format!("kvm-notch-grant-control-{index}"),
+                    Some("icons/mouse-pointer-2.svg"),
+                    t("pill.screen.grantControl"),
+                    control,
+                    false,
+                    c,
+                    cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        computers::allow_control_now(&control_id, !control);
+                        view.refresh(cx);
+                    }),
+                ))
+                .child(chip(
+                    format!("kvm-notch-grant-clipboard-{index}"),
+                    Some("icons/clipboard.svg"),
+                    t("pill.screen.clipboard"),
+                    clipboard,
+                    false,
+                    c,
+                    cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        computers::share_clipboard_with(&clip_id, !clipboard);
+                        view.refresh(cx);
+                    }),
+                ))
+        }).collect::<Vec<_>>();
+        let head = div()
             .h(px(WATCHING_H - 2.0 * CARD_MT))
             .flex_none()
-            .mx(px(SIDE_PAD))
-            .mt(px(CARD_MT))
-            .px(px(10.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .rounded(px(12.))
-            .bg(bg)
             .child(
                 div()
                     .flex_1()
@@ -289,7 +323,19 @@ impl ComputersNotch {
                     computers::stop_screen_share();
                     view.refresh(cx);
                 }),
-            ))
+            ));
+        div()
+            .h(px(WATCHING_H - 2.0 * CARD_MT + watchers.len() as f32 * GRANTS_H))
+            .flex_none()
+            .mx(px(SIDE_PAD))
+            .mt(px(CARD_MT))
+            .px(px(10.))
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(bg)
+            .child(head)
+            .children(grants)
     }
 
     /// Un pedido de pantalla: quién, el aviso de que es mirar (o ver y
@@ -297,6 +343,7 @@ impl ComputersNotch {
     /// llena, como la acción principal.
     fn screen_ask(&self, ask: &ScreenAsk, c: Ink, cx: &mut Context<Self>) -> impl IntoElement {
         let ask_id = ask.ask;
+        let (title, hint) = ask.texts();
         div()
             .h(px(SCREEN_ASK_H - 2.0 * CARD_MT))
             .flex_none()
@@ -310,12 +357,8 @@ impl ComputersNotch {
             .gap(px(6.))
             .rounded(px(14.))
             .bg(c.text.opacity(0.08))
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(if ask.control {
-                tf("pill.screen.askTitleControl", &[("name", &ask.name)])
-            } else {
-                tf("pill.screen.askTitle", &[("name", &ask.name)])
-            }))
-            .child(div().text_size(px(11.)).text_color(c.muted).child(if ask.control { t("pill.screen.askHintControl") } else { t("pill.screen.askHint") }))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().text_size(px(11.)).text_color(c.muted).child(hint))
             .child(
                 div()
                     .flex()
@@ -334,7 +377,7 @@ impl ComputersNotch {
                             view.refresh(cx);
                         }),
                     ))
-                    .children(ask.control.then(|| {
+                    .children(ask.can_view_only().then(|| {
                         chip(
                             format!("kvm-notch-screen-view-{ask_id}"),
                             None,
@@ -1535,7 +1578,7 @@ impl Render for ComputersNotch {
         let mut body = div().flex().flex_col().pb(px(6.)).child(self.devices_header(c, cx));
 
         if !status.watched_by.is_empty() || status.controlled_by.is_some() {
-            body = body.child(self.screen_watching(&status.watched_by, status.controlled_by.as_ref(), c, cx));
+            body = body.child(self.screen_watching(&status, c, cx));
         }
         for ask in &status.screen_asks {
             body = body.child(self.screen_ask(ask, c, cx));
@@ -1721,7 +1764,7 @@ mod tests {
         let mut s = Status::default();
         s.watched_by = vec!["Mac".into()];
         s.pair_code = Some(("Mac".into(), "123456".into()));
-        s.screen_asks = vec![ScreenAsk { ask: 1, id: "a".into(), name: "Mac".into(), control: false }];
+        s.screen_asks = vec![ScreenAsk { ask: 1, id: "a".into(), name: "Mac".into(), control: false, clipboard: false }];
         // Cada una va con `mt` de 3 y alto `H - 2*3`: aporta `H - 3`.
         let extra =
             (WATCHING_H - CARD_MT) + (CODE_H - CARD_MT) + (SCREEN_ASK_H - CARD_MT);
