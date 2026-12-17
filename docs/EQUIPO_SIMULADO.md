@@ -68,6 +68,7 @@ cada pocos segundos mientras no haya sesión.
 | La pill ve esta pantalla | En la pill pide ver la pantalla del simulado (o parte con `--aceptar siempre`) | Te pregunta en la terminal: `aceptar` / `rechazar`. Si aceptas, ves el patrón animado con contador, el cursor virtual moviéndose encima, y dos monitores para probar el selector |
 | Tú ves la pantalla de la pill | `ver`, y `dejar` para terminar | Cada 2 segundos: cuadros/s, kbps, resolución y última marca de tiempo. No guarda ningún cuadro a disco |
 | Control sobre la pantalla sintética | `control si` (viene apagado) | Mientras la pill mira esta pantalla, su puntero sobre el video mueve el cursor virtual que se ve dibujado en el cuadro. `control no` lo apaga |
+| Pedir permisos | `pedir control` y después `ver`, o `pedir portapapeles` | En el notch de la pill aparece el pedido con sus respuestas |
 | Texto en ambos sentidos | `copiar texto hola` y `pegar`; al revés, copia algo en la pill | El texto llega al portapapeles virtual y sale por el camino normal; `pegar` te lo muestra acá (recortado a 60 caracteres) |
 | Imagen | `copiar imagen` | Llega una imagen sintética 96×64 a la pill; `pegar` acá dice «una imagen de 96×64» |
 | Archivos | `enviar "mi archivo.png" otra-carpeta` (comillas si hay espacios); o `copiar archivo <ruta>` | Quedan en las Descargas del otro. Lo que te manden a ti queda en `<tu carpeta>/descargas` y la terminal te muestra la ruta |

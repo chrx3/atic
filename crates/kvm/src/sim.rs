@@ -505,6 +505,20 @@ impl Interprete {
                 self.ver()?;
                 Ok(false)
             }
+            "pedir" => {
+                let what = match resto.to_ascii_lowercase().as_str() {
+                    "control" => crate::Access::Control,
+                    "portapapeles" => crate::Access::Clipboard,
+                    _ => bail!("di «pedir control» o «pedir portapapeles»"),
+                };
+                let peer = self.service.connected().into_iter().next().context("no hay nadie conectado")?;
+                if self.service.ask_access(&peer, what) {
+                    println!("Se lo pedí a «{}».", nombre_de(&self.service, &peer));
+                } else {
+                    println!("Su versión no entiende el pedido.");
+                }
+                Ok(false)
+            }
             "dejar" => {
                 let mut estado = self.estado.lock().unwrap_or_else(|e| e.into_inner());
                 if estado.vista.take().is_some() {
@@ -943,6 +957,7 @@ const AYUDA: &str = "Comandos:
   estado                       Vinculados, conectados, ruta y latencia, cursor virtual, quién mira y ajustes
   ver                          Pedir ver la pantalla del otro (solo cuento los cuadros, cada 2 s)
   dejar                        Dejar de ver su pantalla
+  pedir control|portapapeles   Pedirle a la pill controlar su pantalla (antes de «ver») o el portapapeles
   control si | control no      Si la pill puede controlar mi pantalla sintética cuando la mira (apagado por defecto)
   aceptar / rechazar           Contestar un pedido de ver mi pantalla (solo si --aceptar preguntar)
   usar [segundos]              Simular que el dueño usa este equipo (por defecto 3 s): el cursor vuelve al otro
