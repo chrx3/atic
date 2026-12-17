@@ -166,13 +166,16 @@ enum Origin {
 }
 
 /// Trae al frente la ventana que ya mira la pantalla de `id`, si está abierta.
-fn raise_computer(id: &str, cx: &mut App) -> bool {
+fn raise_computer(id: &str, control: bool, cx: &mut App) -> bool {
     let handles: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<PhoneScreen>()).collect();
     let mut found = false;
     for handle in &handles {
         let _ = handle.update(cx, |view, window, _| {
             if matches!(&view.origin, Origin::Computer { id: other, .. } if other.as_str() == id) {
                 found = true;
+                if control && !view.control_on {
+                    view.ask_computer_control();
+                }
                 if crate::win::FOCUS_ON_OPEN {
                     window.activate_window();
                 }
@@ -183,14 +186,15 @@ fn raise_computer(id: &str, cx: &mut App) -> bool {
     found
 }
 
-/// Abre la ventana que mira la pantalla del computador `id` (solo ver por
-/// defecto; el botón «Controlar» manda entrada si él lo permite). Si ya hay una ventana para ese equipo, la
+/// Abre la ventana que mira la pantalla del computador `id`. Con `control` pide controlarla
+/// al tiro; si no, solo mira y se puede pedir desde la barra. Si ya hay una ventana para ese equipo, la
 /// trae al frente. La parte de red vive en `computers::watch_screen`: aquí
 /// solo se arma el canal de cuadros y de control que consume la ventana.
-pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<()> {
-    if raise_computer(&id, cx) {
+pub fn open_computer(id: String, name: String, control: bool, cx: &mut App) -> anyhow::Result<()> {
+    if raise_computer(&id, control, cx) {
         return Ok(());
     }
+    let max_width = computer_width(&atic_capture::monitors::enumerate());
     let monitors: Arc<Mutex<Option<(Vec<ScreenInfo>, u32)>>> = Arc::default();
     let end: Arc<Mutex<Option<Option<String>>>> = Arc::default();
     let (frames_tx, frames) = tokio::sync::mpsc::channel(4);
@@ -234,14 +238,14 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
             drop(frames_tx);
         })
     };
-    if crate::computers::watch_screen(&id, 1920, None, on_ready, on_frame, on_end, control_rx).is_none() {
+    if crate::computers::watch_screen(&id, max_width, None, on_ready, on_frame, on_end, control_rx).is_none() {
         anyhow::bail!("no se pudo pedir la pantalla de «{name}»");
     }
     let hello = VideoHello {
         source: atic_sync::video::VideoSource::Screen,
         direction: atic_sync::video::VideoDirection::Receive,
         codec: "h264".into(),
-        width: 1920,
+        width: max_width,
         height: 0,
         rotation: 0,
         monitor: None,
@@ -250,7 +254,10 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
     let origin = Origin::Computer { id, name: name.clone(), monitors, end };
     // Parte horizontal y grande; con el primer cuadro la ventana toma la
     // forma real (`show` marca el primer reshape para un computador).
-    let shape = size(px(1600.), px(1000.));
+    let shape = match cx.primary_display() {
+        Some(display) => computer_window_size(max_width, max_width * 10 / 16, display.bounds().size, 1.),
+        None => size(px(1600.), px(1000.)),
+    };
     let options = gpui::WindowOptions {
         titlebar: Some(chrome::titlebar(&tf("pill.screen.viewTitle", &[("name", &name)]), TOP_H)),
         window_min_size: Some(size(px(200.), px(300.))),
@@ -264,16 +271,21 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
     let handle = cx.open_window_sync(options, |window, cx| {
         chrome::setup(window);
         cx.new(|cx| {
-            let view = PhoneScreen::new(link, origin, cx);
+            let mut view = PhoneScreen::new(link, origin, cx);
+            if control {
+                view.ask_computer_control();
+            }
             window.focus(&view.focus, cx);
             // Al perder el foco se suelta todo lo apretado hacia el otro
             // computador, como con el celular.
             cx.observe_window_activation(window, |view, window, cx| {
-                if !window.is_window_active() {
+                view.active = window.is_window_active();
+                view.sync_window_control();
+                if !view.active {
                     view.release_all_computer();
                     view.pending_pointer = None;
-                    cx.notify();
                 }
+                cx.notify();
             })
             .detach();
             view
@@ -281,6 +293,23 @@ pub fn open_computer(id: String, name: String, cx: &mut App) -> anyhow::Result<(
     })?;
     let _ = handle.update(cx, |_, window, _| crate::win::bring_to_front(window));
     Ok(())
+}
+
+/// El ancho que se le pide a otro computador: los píxeles de la pantalla más ancha de aquí
+/// (más no se alcanza a ver), entre Full HD y 4K.
+fn computer_width(monitors: &[atic_capture::MonitorInfo]) -> u32 {
+    // En macOS las medidas van en puntos (Retina: el doble de píxeles); en Windows, en píxeles.
+    let scale = |m: &atic_capture::MonitorInfo| if cfg!(target_os = "macos") { m.scale.max(1.) } else { 1. };
+    monitors.iter().map(|m| (f64::from(m.bounds.width) * f64::from(scale(m))) as u32).max().unwrap_or(1920).clamp(1920, 3840)
+}
+
+/// El tamaño de la ventana para la pantalla de un computador de `w × h` píxeles: la mayor
+/// parte de la pantalla de aquí (`room`), con su proporción, para que el texto se lea. Sin
+/// agrandarla más allá de sus píxeles (`scale`: los de aquí por punto).
+fn computer_window_size(w: u32, h: u32, room: gpui::Size<gpui::Pixels>, scale: f32) -> gpui::Size<gpui::Pixels> {
+    let (w, h) = (w.max(1) as f32 / scale.max(1.), h.max(1) as f32 / scale.max(1.));
+    let fit = (f32::from(room.width) * 0.88 / w).min((f32::from(room.height) * 0.86 - TOP_H) / h).min(1.).max(0.1);
+    size(px(w * fit), px(h * fit + TOP_H))
 }
 
 /// El tamaño de la ventana para un cuadro de `w × h`: vertical, del alto de un celular
@@ -337,6 +366,15 @@ pub struct PhoneScreen {
     /// Con un computador: el botón «Controlar» está prendido y desde acá se
     /// manda entrada (si el estado lo permite).
     control_on: bool,
+    /// Se pidió controlar el computador: apenas él lo permita, se prende solo.
+    want_control: bool,
+    /// La ventana está al frente (con un computador).
+    active: bool,
+    /// Todo el teclado se está yendo al computador, también los atajos del sistema
+    /// (`computers::window_control`). Si no se puede, van las teclas que reciba la ventana.
+    keys_sent: bool,
+    /// Lo último que se le pidió a `computers::window_control`.
+    window_control: (bool, bool),
     /// Lo que el crate avisó para este computador (`screen_control_state`,
     /// por el sondeo): encendido, en pausa o apagado.
     control_state: ControlState,
@@ -485,9 +523,12 @@ impl PhoneScreen {
                         let state = crate::computers::screen_control_state(&id);
                         if state != view.control_state {
                             view.control_state = state;
-                            if state == ControlState::Off {
+                            if matches!(state, ControlState::Off | ControlState::Other) {
                                 view.control_on = false;
+                            } else if std::mem::take(&mut view.want_control) {
+                                view.control_on = true;
                             }
+                            view.control_asked = None;
                             if state != ControlState::On {
                                 view.release_all_computer();
                             } else if view.control_on {
@@ -500,6 +541,15 @@ impl PhoneScreen {
                             }
                             cx.notify();
                         }
+                        // Ctrl+Alt+Esc devuelve el teclado: deja de controlar.
+                        if view.keys_sent && !crate::computers::keys_going_to(&id) {
+                            view.keys_sent = false;
+                            view.window_control.1 = false;
+                            view.control_on = false;
+                            view.release_all_computer();
+                            cx.notify();
+                        }
+                        view.sync_window_control();
                         if view.computer_sending() {
                             view.flush_pointer(false);
                         }
@@ -527,7 +577,7 @@ impl PhoneScreen {
         }).detach();
         Self { origin, monitors: Vec::new(), monitor_now: 0, device_id, focus: cx.focus_handle(), video_rect: None, pressed: false, pointer: None,
             pending_move: false, text: String::new(), text_at: Instant::now(), scroll: (0., 0.),
-            scroll_at: Instant::now(), allowed: false, control_on: false, control_state: ControlState::Off,
+            scroll_at: Instant::now(), allowed: false, control_on: false, want_control: false, active: true, keys_sent: false, window_control: (false, false), control_state: ControlState::Off,
             held_buttons: Vec::new(), held_keys: Vec::new(), mods_now: gpui::Modifiers::default(),
             pending_pointer: None, pointer_sent_at: None,
             control_asked: None, control_failed: false, image: None, retired: Vec::new(), control, status: None, shape: None, reshape: false, ended: false }
@@ -550,6 +600,29 @@ impl PhoneScreen {
 
     fn computer_sending(&self) -> bool {
         matches!(self.origin, Origin::Computer { .. }) && self.control_on && self.control_state == ControlState::On
+    }
+
+    /// Pide controlar el computador (o, si ya lo permite, empieza a controlarlo). Si su Atic no
+    /// entiende el pedido, se prende solo cuando él lo permita en sus Ajustes.
+    fn ask_computer_control(&mut self) {
+        let Origin::Computer { id, .. } = &self.origin else { return };
+        if matches!(self.control_state, ControlState::On | ControlState::Paused) {
+            self.control_on = true;
+            return;
+        }
+        self.want_control = true;
+        self.control_asked = crate::computers::ask_control(id).then(Instant::now);
+    }
+
+    /// Con «Controlar» prendido el cursor no cruza por el borde, y con la ventana al frente el
+    /// teclado entero va al otro. Solo avisa cuando cambia.
+    fn sync_window_control(&mut self) {
+        let Origin::Computer { id, .. } = &self.origin else { return };
+        let wanted = (self.control_on, self.computer_sending() && self.active);
+        if wanted != self.window_control {
+            self.window_control = wanted;
+            self.keys_sent = crate::computers::window_control(id, wanted.0, wanted.1);
+        }
     }
 
     /// Manda una entrada a la pantalla del computador que se está mirando.
@@ -776,7 +849,9 @@ impl PhoneScreen {
 impl Drop for PhoneScreen {
     fn drop(&mut self) {
         if self.pressed { self.send(InputEvent::Button { button: PhoneButton::Left, down: false }); }
-        // Lo apretado hacia el computador también se suelta al cerrar.
+        // Lo apretado hacia el computador también se suelta al cerrar, y el teclado vuelve.
+        self.control_on = false;
+        self.sync_window_control();
         self.release_all_computer();
         // Cerrar la ventana: el de allá deja de mandar (el celular, o el
         // computador en el puente de `computers::watch_screen`).
@@ -940,7 +1015,11 @@ impl Render for PhoneScreen {
         // El celular giró: la ventana toma la forma del cuadro (vertical, del alto de un
         // celular; horizontal, más ancha que alta).
         if let (true, Some((w, h))) = (std::mem::take(&mut self.reshape), self.shape) {
-            window.resize(window_size(w, h));
+            let shape = match (&self.origin, window.display(cx)) {
+                (Origin::Computer { .. }, Some(display)) => computer_window_size(w, h, display.bounds().size, window.scale_factor()),
+                _ => window_size(w, h),
+            };
+            window.resize(shape);
         }
         let viewport = window.viewport_size();
         self.video_rect = self.shape.and_then(|(w, h)| video_rect(viewport, w, h));
@@ -959,25 +1038,40 @@ impl Render for PhoneScreen {
                     })));
                 }
             }
-            // «Controlar»: prendido solo si el otro lo permite ahora (o está
-            // en pausa, mientras su dueño usa su equipo). Apagado, su texto
-            // dice que el otro no lo permite y no hace nada.
+            // «Controlar»: si el otro todavía no lo permite, se lo pide; en pausa, su dueño
+            // está usando su equipo.
             if self.control_state == ControlState::Paused {
                 if let Origin::Computer { name, .. } = &self.origin {
                     bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(tf("pill.screen.controlPaused", &[("name", name)])));
                 }
             }
-            let (control_label, control_strong) = if self.control_state == ControlState::Off {
-                (t("pill.screen.controlOff"), false)
-            } else {
-                (t("pill.screen.control"), self.control_on)
+            let off = matches!(self.control_state, ControlState::Off | ControlState::Other);
+            let asked = off && self.control_asked.is_some_and(|at| at.elapsed() < CONTROL_ASK_FOR);
+            // Con el teclado yéndose entero, cómo volver: el ⌘Tab de aquí no responde.
+            if self.keys_sent && f32::from(viewport.width) > 640. {
+                let key = if cfg!(target_os = "macos") { "pill.screen.controlEscapeMac" } else { "pill.screen.controlEscape" };
+                bar = bar.child(div().px(px(8.)).text_color(gpui::rgb(0xaaaaaa)).child(t(key)));
+            }
+            let (control_label, control_strong) = match (asked, off) {
+                (true, _) => (t("pill.screen.controlAsked"), false),
+                (false, true) => (t("pill.screen.controlAsk"), true),
+                _ if self.control_on => (t("pill.screen.controlStop"), true),
+                _ => (t("pill.screen.control"), false),
             };
             bar = bar.child(bar_button(("computer-control", 0), control_label, control_strong, cx.listener(|view, _, _, cx| {
-                if view.control_state == ControlState::Off { return; }
-                view.control_on = !view.control_on;
-                if !view.control_on {
+                if view.control_on {
+                    view.control_on = false;
                     view.release_all_computer();
+                } else if !view.control_asked.is_some_and(|at| at.elapsed() < CONTROL_ASK_FOR) {
+                    view.ask_computer_control();
+                    // Pasado el plazo sin respuesta, el botón vuelve.
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(CONTROL_ASK_FOR).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
                 }
+                view.sync_window_control();
                 cx.notify();
             })));
         } else if self.allowed {
@@ -1181,6 +1275,15 @@ const SHARE_BITRATE: u32 = 4_000_000;
 /// muestran a 60 sin esfuerzo extra.
 const LIVE_FPS: u32 = 60;
 const LIVE_BITRATE: u32 = 8_000_000;
+/// Hacia otro computador se pide más: se mira en una pantalla grande y casi siempre por la
+/// misma red. Por software, y por el camino del sistema.
+const COMPUTER_BITRATE: u32 = 8_000_000;
+const COMPUTER_LIVE_BITRATE: u32 = 20_000_000;
+/// OpenH264 (Windows) no alcanza a codificar más ancho que esto a un ritmo usable.
+const SOFTWARE_WIDTH: u32 = 1920;
+/// Las pasadas que se le dan al último cuadro al quedar quieta la pantalla, para que termine
+/// nítido (el de un cambio grande sale borroso).
+const REFINE_TIMES: u8 = 10;
 
 /// Las pantallas del PC, tal como se las ofrece al celular (`ScreenInfo::index` es su lugar
 /// en la lista).
@@ -1356,6 +1459,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
     let (control, mut asked) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!(equipo = %request.device_id, ancho = request.max_width, pantalla = index, "compartiendo la pantalla del PC");
     let draw_cursor = request.draw_cursor;
+    let bitrate = if matches!(aim, Aim::Computer(_)) { COMPUTER_BITRATE } else { SHARE_BITRATE };
     let guardia = puntero_aparte.then(|| guardia_puntero(request.device_id.clone(), &monitor));
     let mut monitor = monitor;
     std::thread::Builder::new()
@@ -1363,7 +1467,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
         .spawn(move || {
             let _guardia = guardia;
             let _aim = PointerAim::on(&aim, &monitor);
-            let mut encoder = atic_capture::h264::ScreenEncoder::new(request.max_width, SHARE_BITRATE, SHARE_FPS);
+            let mut encoder = atic_capture::h264::ScreenEncoder::new(request.max_width.min(SOFTWARE_WIDTH), bitrate, SHARE_FPS);
             let started = std::time::Instant::now();
             let period = Duration::from_secs_f32(1. / SHARE_FPS);
             let mut source = FrameSource::new(&monitor, draw_cursor);
@@ -1432,7 +1536,7 @@ fn share_screen(request: atic_sync::video::ScreenRequest, aim: Aim) -> Result<at
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: SHARE_BITRATE, monitors: offered.0, monitor: offered.1 })
+    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: bitrate, monitors: offered.0, monitor: offered.1 })
 }
 
 /// De dónde salen los cuadros por software. En Windows, DXGI Desktop Duplication
@@ -1443,6 +1547,8 @@ struct FrameSource {
     duplicator: Option<atic_capture::engine::dxgi::Duplicator>,
     /// El último cuadro: con la pantalla quieta, un keyframe pedido sale de él.
     last: Option<atic_capture::Frame>,
+    /// Las pasadas que le faltan a `last`.
+    refine: u8,
     /// Si el puntero va quemado en los cuadros: por BitBlt se respeta; DXGI no
     /// trae el cursor en el cuadro (como hasta ahora) y la imagen nominal de
     /// macOS tampoco.
@@ -1465,16 +1571,21 @@ impl FrameSource {
             #[cfg(windows)]
             duplicator,
             last: None,
+            refine: 0,
             draw_cursor,
         }
     }
 
     /// El cuadro a codificar: uno nuevo, o el último si no cambió nada pero hace falta
-    /// un keyframe. `None`: nada que mandar.
+    /// un keyframe o todavía se está repasando. `None`: nada que mandar.
     fn next(&mut self, monitor: &atic_capture::MonitorInfo, wait: Duration, need_key: bool) -> Option<&atic_capture::Frame> {
         match self.capture(monitor, wait) {
-            Some(frame) => self.last = Some(frame),
+            Some(frame) => {
+                self.last = Some(frame);
+                self.refine = REFINE_TIMES;
+            }
             None if need_key => {}
+            None if self.refine > 0 => self.refine -= 1,
             None => return None,
         }
         self.last.as_ref()
@@ -1526,6 +1637,7 @@ fn share_live(
     // Se arma de nuevo con cada pantalla: cada `ScreenStream` toma su salida y su aviso.
     // El `draw_cursor` del pedido vale en cada armado, también tras un `SetMonitor`.
     let draw_cursor = request.draw_cursor;
+    let bitrate = if matches!(aim, Aim::Computer(_)) { COMPUTER_LIVE_BITRATE } else { LIVE_BITRATE };
     let start = {
         let frames_tx = frames_tx.clone();
         let need_key = need_key.clone();
@@ -1548,7 +1660,7 @@ fn share_live(
             // La conexión va atrasada (su cola está llena): ese cuadro ni se codifica.
             let room = frames_tx.clone();
             let ready = Box::new(move || room.capacity() > 0);
-            atic_capture::stream::ScreenStream::start(monitor, max_width, LIVE_BITRATE, LIVE_FPS, draw_cursor, output, ready)
+            atic_capture::stream::ScreenStream::start(monitor, max_width, bitrate, LIVE_FPS, draw_cursor, output, ready)
         }
     };
     let mut stream = start(monitor)?;
@@ -1601,5 +1713,5 @@ fn share_live(
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: LIVE_BITRATE, monitors: offered.0, monitor: offered.1 })
+    Ok(atic_sync::video::ScreenSource { frames, control, max_bitrate: bitrate, monitors: offered.0, monitor: offered.1 })
 }

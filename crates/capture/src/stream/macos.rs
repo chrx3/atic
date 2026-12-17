@@ -119,6 +119,13 @@ const KEYFRAME_SECS: i32 = 10;
 /// cuadro si no llega otro en este rato.
 const KEY_FROM_LAST: Duration = Duration::from_millis(100);
 
+/// Al quedarse quieta la pantalla, el último cuadro se vuelve a codificar estas veces: el
+/// que salió a mitad de un cambio va borroso (tenía que caber en su turno) y cada pasada
+/// le suma detalle. También manda el último si se saltó por venir la conexión atrasada.
+const REFINE_TIMES: u32 = 10;
+/// Cuánto sin cuadros nuevos se toma como quieta.
+const STILL: Duration = Duration::from_millis(100);
+
 /// Un `CVPixelBuffer` retenido.
 struct Pixels(*const c_void);
 // SAFETY: un CVPixelBuffer retenido se puede soltar y leer desde cualquier hilo; aquí
@@ -146,6 +153,9 @@ struct Shared {
     force_key: AtomicBool,
     /// Cuándo se pidió el keyframe que todavía no sale (ms desde `started`; 0: ninguno).
     key_asked_ms: AtomicU32,
+    /// Cuándo llegó el último cuadro nuevo (ms desde `started`) y cuántas pasadas le faltan.
+    fresh_ms: AtomicU32,
+    refine: AtomicU32,
     started: Instant,
     output: Output,
     ready: Ready,
@@ -309,6 +319,8 @@ define_class!(
             // SAFETY: se retiene para guardarlo más allá del callback.
             let kept = Pixels(unsafe { CFRetain(pixels) });
             *shared.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+            shared.fresh_ms.store(shared.now_ms(), Ordering::Relaxed);
+            shared.refine.store(REFINE_TIMES, Ordering::Relaxed);
             // Quien recibe va atrasado: este no se codifica (salvo un keyframe pedido).
             if !(shared.ready)() && !shared.force_key.load(Ordering::Relaxed) {
                 return;
@@ -376,6 +388,8 @@ impl Stream {
             last: Mutex::new(None),
             force_key: AtomicBool::new(true),
             key_asked_ms: AtomicU32::new(0),
+            fresh_ms: AtomicU32::new(0),
+            refine: AtomicU32::new(0),
             started: Instant::now(),
             output,
             ready,
@@ -479,19 +493,27 @@ impl Drop for Stream {
 }
 
 /// Con la pantalla quieta SCK no entrega cuadros: un keyframe pedido sale con el
-/// último que hubo.
+/// último que hubo, y ese mismo se repasa unas veces para que quede nítido.
 fn keep_keyframes(shared: std::sync::Weak<Shared>, stop: mpsc::Receiver<()>) {
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(50)) {
         let Some(shared) = shared.upgrade() else { return };
         let asked = shared.key_asked_ms.load(Ordering::Relaxed);
-        if asked == 0 || shared.now_ms().saturating_sub(asked) < KEY_FROM_LAST.as_millis() as u32 {
+        let key = asked != 0 && shared.now_ms().saturating_sub(asked) >= KEY_FROM_LAST.as_millis() as u32;
+        let still = shared.now_ms().saturating_sub(shared.fresh_ms.load(Ordering::Relaxed)) >= STILL.as_millis() as u32;
+        let refine = still && shared.refine.load(Ordering::Relaxed) > 0 && (shared.ready)();
+        if !key && !refine {
             continue;
         }
         // Se retiene con el candado tomado: SCK puede reemplazar (soltar) el último.
         // SAFETY: el búfer guardado está retenido mientras está en `last`.
         let last = shared.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| Pixels(unsafe { CFRetain(p.0) }));
         if let Some(kept) = last {
-            shared.force_key.store(true, Ordering::Relaxed);
+            if key {
+                shared.force_key.store(true, Ordering::Relaxed);
+            } else {
+                // Un cuadro nuevo justo ahora lo vuelve a llenar: da lo mismo una pasada más o menos.
+                let _ = shared.refine.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
+            }
             shared.encode(kept.0);
         }
     }

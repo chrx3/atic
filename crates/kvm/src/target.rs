@@ -360,6 +360,7 @@ impl Target {
             | Msg::Pong
             | Msg::Held
             | Msg::Control { .. }
+            | Msg::AskControl
             | Msg::Blocked { .. } => {}
         }
         None

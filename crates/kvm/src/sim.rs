@@ -1304,6 +1304,7 @@ async fn tarea_eventos(service: Arc<Service>, mut rx: tmpsc::UnboundedReceiver<E
                 }
                 println!("{}", if on { format!("→ «{name}» está viendo mi pantalla sintética") } else { format!("← «{name}» dejó de ver mi pantalla") });
             }
+            Event::ScreenControlAsked { name, .. } => println!("«{name}» pide controlar esta pantalla."),
             Event::ScreenControl { id, state } => println!("«{}» dice que su pantalla se puede controlar: {}.", nombre_de(&service, &id), estado_control_nombre(state)),
             Event::ScreenControlledBy { name, state, .. } => println!("«{name}» controla mi pantalla sintética: {}.", estado_control_nombre(state)),
             Event::Approach { id, side, along, near } => {

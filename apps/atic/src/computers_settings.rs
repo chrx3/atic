@@ -635,23 +635,27 @@ impl ComputersPane {
             let fade = self.acc_fade(open, cx);
             let mut body = div().flex().flex_col().pb(px(10.));
             if peer.connected {
-                body = body.child(self.layout_editor(index, peer, window, cx));
-                // Con pantalla compatible, el visor de su pantalla.
+                // Dos formas de usar el otro equipo: su pantalla en una ventana, o este mouse
+                // cruzando hacia su pantalla.
                 if peer.screen {
-                    let view_id = peer.id.clone();
-                    let view_name = peer.name.clone();
-                    let view_entity = cx.entity().downgrade();
+                    let open = |control: bool| {
+                        let (id, name, pane) = (peer.id.clone(), peer.name.clone(), cx.entity().downgrade());
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            computers::view_screen(&id, &name, control, cx);
+                            let _ = pane.update(cx, |pane, cx| pane.refresh(cx));
+                        }
+                    };
+                    let view_btn = button(SharedString::from(format!("kvm-view-screen-{index}")), t("pill.screen.viewOnly"), open(false));
+                    let control_btn = peer.can_control.then(|| {
+                        gpui_m3::Button::new(SharedString::from(format!("kvm-control-screen-{index}")), t("pill.screen.control"))
+                            .filled()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .on_click(open(true))
+                    });
                     body = body.child(row(
-                        t("pill.screen.view"),
-                        tf("pill.devices.settings.viewPeer", &[("name", &peer.name)]),
-                        button(
-                            SharedString::from(format!("kvm-view-screen-{index}")),
-                            t("pill.screen.view"),
-                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                computers::view_screen(&view_id, &view_name, cx);
-                                let _ = view_entity.update(cx, |pane, cx| pane.refresh(cx));
-                            },
-                        ),
+                        t("pill.devices.settings.windowTitle"),
+                        tf("pill.devices.settings.controlPeer", &[("name", &peer.name)]),
+                        div().flex().items_center().gap(px(8.)).child(view_btn).children(control_btn),
                     ));
                 }
                 let sharing = peer.sharing;
@@ -687,6 +691,7 @@ impl ComputersPane {
                             }),
                         ),
                     ))
+                    .child(self.layout_editor(index, peer, window, cx))
                     // Quién puede ver la pantalla de este equipo.
                     .child(stacked(
                         t("pill.devices.settings.screenAccessTitle").to_string(),
@@ -823,15 +828,25 @@ impl ComputersPane {
                     SharedString::from(format!("kvm-screen-refuse-{ask_id}")),
                     t("pill.screen.refuse"),
                     cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::answer_screen(ask_id, false, false);
+                        computers::answer_screen(ask_id, computers::ScreenAnswer::Refuse);
                         pane.refresh(cx);
                     }),
                 ))
+                .children(ask.control.then(|| {
+                    button(
+                        SharedString::from(format!("kvm-screen-view-{ask_id}")),
+                        t("pill.screen.viewOnly"),
+                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                            computers::answer_screen(ask_id, computers::ScreenAnswer::ViewOnly);
+                            pane.refresh(cx);
+                        }),
+                    )
+                }))
                 .child(button(
                     SharedString::from(format!("kvm-screen-always-{ask_id}")),
                     t("pill.screen.always"),
                     cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                        computers::answer_screen(ask_id, true, true);
+                        computers::answer_screen(ask_id, computers::ScreenAnswer::Always);
                         pane.refresh(cx);
                     }),
                 ))
@@ -840,7 +855,7 @@ impl ComputersPane {
                         .filled()
                         .size(gpui_m3::ButtonSize::Small)
                         .on_click(cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            computers::answer_screen(ask_id, true, false);
+                            computers::answer_screen(ask_id, computers::ScreenAnswer::Allow);
                             pane.refresh(cx);
                         })),
                 ),

@@ -156,6 +156,8 @@ pub enum Msg {
     PointerAt { x: f64, y: f64 },
     /// Quien comparte le dice a quien mira si puede controlar ahora.
     Control { state: ControlState },
+    /// Quien mira (o está por mirar) pide controlar, a quien anunció [`CAP_ASK_CONTROL`].
+    AskControl,
     /// Antes de lo copiado, a quien anunció [`CAP_CLIP2`]: qué es y su número
     /// (`ts`: milisegundos desde 1970 de la copia).
     ClipMeta { seq: u64, kind: crate::clip::ClipItemKind, size: u64, ts: u64 },
@@ -222,6 +224,8 @@ pub const CAP_YIELD: &str = "yield";
 pub const CAP_SCREEN: &str = "screen";
 /// Quien mira la pantalla de otro puede controlarla ([`Msg::PointerAt`] y [`Msg::Control`]).
 pub const CAP_SCREEN_CONTROL: &str = "screen_control";
+/// Entiende [`Msg::AskControl`]: se le puede pedir el control sin que lo haya dado antes.
+pub const CAP_ASK_CONTROL: &str = "ask_control";
 /// Entiende Msg::Approach.
 pub const CAP_APPROACH: &str = "approach";
 /// Manda y entiende el protocolo de archivos `xfer2`: corriente bidi con
@@ -233,7 +237,7 @@ pub const CAP_LAYOUT3: &str = "layout3";
 pub const CAP_CLIP2: &str = "clip2";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_ASK_CONTROL.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -367,6 +371,7 @@ mod tests {
             Msg::Control { state: ControlState::On },
             Msg::Control { state: ControlState::Paused },
             Msg::Control { state: ControlState::Off },
+            Msg::AskControl,
             Msg::ClipMeta { seq: 42, kind: crate::clip::ClipItemKind::Text, size: 5, ts: 1_763_000_000_000 },
             Msg::ClipAck { seq: 42 },
         ];

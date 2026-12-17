@@ -39,7 +39,7 @@ use crate::clip::{clip_record, files_preview, find_clip_seq, image_preview, path
 use crate::files::{self, Purpose, XferMsg, XFER_CANCELLED, XFER_FAILED};
 use crate::layout::{DeviceRect, Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
+use crate::proto::{caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_ASK_CONTROL, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
 use crate::source::{DragEdge, Grab, GrabExit};
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
@@ -185,6 +185,9 @@ pub enum Event {
     ScreenAskGone { ask: u64 },
     /// `id` empezó (`on: true`) o dejó de ver esta pantalla. `ask` es el mismo del pedido.
     ScreenWatched { ask: u64, id: EndpointId, name: String, on: bool },
+    /// `id` pide controlar esta pantalla (la está mirando, o el pedido de verla viene junto):
+    /// se le da con [`Service::set_screen_control`].
+    ScreenControlAsked { id: EndpointId, name: String },
     /// Lado que mira: lo que `id` dice de si puedo controlar su pantalla.
     ScreenControl { id: EndpointId, state: ControlState },
     /// Lado que comparte: cambió lo que `id` puede hacer con esta pantalla (On: la controla; Paused: en pausa por uso local; Off: ya no).
@@ -709,6 +712,8 @@ struct Link {
     screen: bool,
     /// El otro mira y controla pantallas ajenas ([`Msg::PointerAt`], [`Msg::Control`]).
     screen_control: bool,
+    /// Entiende [`Msg::AskControl`] ([`CAP_ASK_CONTROL`]).
+    ask_control: bool,
     /// El otro entiende [`Msg::Approach`]: se le avisa cuando este cursor se acerca a su borde.
     approach: bool,
     /// El otro manda y entiende el protocolo de archivos `xfer2`.
@@ -2054,6 +2059,46 @@ impl Service {
         link.tx.send(msg).is_ok()
     }
 
+    /// Lado que mira: le pide a `peer` controlar su pantalla. `false` si no hay vínculo o su
+    /// versión no lo entiende (ahí el permiso se da desde sus Ajustes).
+    pub fn ask_screen_control(&self, peer: &EndpointId) -> bool {
+        lock(&self.shared.links).get(peer).filter(|l| l.ask_control).is_some_and(|l| l.tx.send(Msg::AskControl).is_ok())
+    }
+
+    /// Mientras se controla otra pantalla desde una ventana, el cursor no cruza por los bordes.
+    pub fn pause_crossing(&self, paused: bool) {
+        if let Some(grab) = self.shared.grab.get() {
+            grab.pause_crossing(paused);
+        }
+    }
+
+    /// Manda todo el teclado de este equipo a `peer`, que se controla desde una ventana, o lo
+    /// devuelve (`None`). `false` si no se puede escuchar el teclado (falta el permiso) o no hay
+    /// vínculo. Hace falta estar dentro de un runtime de tokio.
+    pub fn send_keys_to(&self, peer: Option<EndpointId>) -> bool {
+        let Some(peer) = peer else {
+            if let Some(grab) = self.shared.grab.get() {
+                grab.send_keys_to(None);
+            }
+            return true;
+        };
+        if !self.screen_control_capable(&peer) {
+            return false;
+        }
+        match ensure_grab(&self.shared) {
+            Ok(grab) => {
+                grab.send_keys_to(Some(peer));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A quién va el teclado ahora (Ctrl+Alt+Esc lo suelta sin avisar aparte).
+    pub fn keys_to(&self) -> Option<EndpointId> {
+        self.shared.grab.get().and_then(|grab| grab.keys_to())
+    }
+
     /// Contesta un pedido de ver esta pantalla ([`Event::ScreenAsked`]): `true`
     /// lo acepta y `false` lo rechaza. Si el pedido ya no está pendiente (venció
     /// o el otro se fue), no hace nada.
@@ -2274,6 +2319,9 @@ fn ensure_grab(shared: &Arc<Shared>) -> Result<Arc<Grab>> {
                 if link.approach || !matches!(msg, Msg::Approach { .. }) {
                     let _ = link.tx.send(msg);
                 }
+            } else if let Some(grab) = pump.grab.get().filter(|g| g.keys_to() == Some(peer)) {
+                // Se cayó el vínculo: el teclado no puede quedar yéndose a ninguna parte.
+                grab.send_keys_to(None);
             }
         }
     });
@@ -2958,6 +3006,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let clip2 = caps.iter().any(|c| c == CAP_CLIP2);
     let screen = caps.iter().any(|c| c == CAP_SCREEN);
     let screen_control = caps.iter().any(|c| c == CAP_SCREEN_CONTROL);
+    let ask_control = caps.iter().any(|c| c == CAP_ASK_CONTROL);
     let blocked_cap = caps.iter().any(|c| c == CAP_BLOCKED);
     let yield_cap = caps.iter().any(|c| c == CAP_YIELD);
     let approach_cap = caps.iter().any(|c| c == CAP_APPROACH);
@@ -2965,7 +3014,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let xfer2_cap = caps.iter().any(|c| c == CAP_XFER2);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, approach: approach_cap, xfer2: xfer2_cap };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, ask_control, approach: approach_cap, xfer2: xfer2_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -3143,6 +3192,9 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 // Lado que mira: el otro dice si puedo controlar su pantalla.
                 lock(&shared.control_received).insert(peer, state);
                 let _ = shared.events.send(Event::ScreenControl { id: peer, state });
+            }
+            Msg::AskControl => {
+                let _ = shared.events.send(Event::ScreenControlAsked { id: peer, name: name.clone() });
             }
             Msg::Approach { side, along, near } => {
                 let along = along.clamp(0.0, 1.0);

@@ -330,19 +330,33 @@ impl ComputersNotch {
                         false,
                         c,
                         cx.listener(move |view, _: &ClickEvent, _, cx| {
-                            computers::answer_screen(ask_id, false, false);
+                            computers::answer_screen(ask_id, computers::ScreenAnswer::Refuse);
                             view.refresh(cx);
                         }),
                     ))
+                    .children(ask.control.then(|| {
+                        chip(
+                            format!("kvm-notch-screen-view-{ask_id}"),
+                            None,
+                            t("pill.screen.viewOnly"),
+                            false,
+                            false,
+                            c,
+                            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                computers::answer_screen(ask_id, computers::ScreenAnswer::ViewOnly);
+                                view.refresh(cx);
+                            }),
+                        )
+                    }))
                     .child(chip(
                         format!("kvm-notch-screen-always-{ask_id}"),
                         None,
-                        t("pill.screen.always"),
+                        t(if ask.control { "pill.screen.alwaysShort" } else { "pill.screen.always" }),
                         false,
                         false,
                         c,
                         cx.listener(move |view, _: &ClickEvent, _, cx| {
-                            computers::answer_screen(ask_id, true, true);
+                            computers::answer_screen(ask_id, computers::ScreenAnswer::Always);
                             view.refresh(cx);
                         }),
                     ))
@@ -354,7 +368,7 @@ impl ComputersNotch {
                         false,
                         c,
                         cx.listener(move |view, _: &ClickEvent, _, cx| {
-                            computers::answer_screen(ask_id, true, false);
+                            computers::answer_screen(ask_id, computers::ScreenAnswer::Allow);
                             view.refresh(cx);
                         }),
                     )),
@@ -593,18 +607,20 @@ impl ComputersNotch {
         let view_id = peer.id.clone();
         let view_name = peer.name.clone();
         let view = cx.entity().downgrade();
+        // «Controlar» pide el permiso al otro; si su Atic no lo entiende, queda en mirar.
+        let control = peer.can_control;
         let view_btn = if peer.screen {
             Self::action_btn(
                 SharedString::from(format!("kvm-notch-view-{index}")),
                 "icons/monitor.svg",
-                t("pill.screen.view").into(),
+                t(if control { "pill.screen.control" } else { "pill.screen.view" }).into(),
                 tonal_rest,
                 tonal_fg,
                 true,
-                None,
+                control.then(|| tf("pill.devices.settings.controlPeer", &[("name", &peer.name)]).into()),
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
-                    computers::view_screen(&view_id, &view_name, cx);
+                    computers::view_screen(&view_id, &view_name, control, cx);
                     let _ = view.update(cx, |view, cx| view.refresh(cx));
                 },
             )

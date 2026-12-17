@@ -339,6 +339,11 @@ struct State {
     /// ([`LocalUse`]) sin cambiar los veredictos.
     watch_local: bool,
     local_use: LocalUse,
+    /// Se controla la pantalla de otro desde una ventana: el cursor no cruza por el borde.
+    crossing_paused: bool,
+    /// El equipo que se controla desde esa ventana, mientras la ventana tiene el foco: todo
+    /// el teclado va para allá, también los atajos que se queda el sistema (⌘Tab).
+    keys_to: Option<EndpointId>,
     /// Vaivenes del mouse mientras el cursor está afuera (ver [`Shake`]).
     shake: Shake,
     /// Por qué volvió la última vez que el cursor regresó sin venir por el
@@ -362,7 +367,9 @@ struct State {
 
 impl State {
     fn exit_count(&self) -> usize {
-        if self.exits_set {
+        if self.crossing_paused {
+            0
+        } else if self.exits_set {
             self.exits.len()
         } else if self.side.is_some() {
             1
@@ -416,6 +423,8 @@ impl Grab {
                 remote_keys: HashSet::new(),
                 watch_local: false,
                 local_use: LocalUse::default(),
+                crossing_paused: false,
+                keys_to: None,
                 shake: Shake::default(),
                 pending_reason: None,
                 cooldown_until: None,
@@ -484,6 +493,37 @@ impl Grab {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deja de cruzar (o vuelve a cruzar) por los bordes, sin tocar cómo están configurados:
+    /// mientras se controla otra pantalla desde una ventana, el cursor se queda aquí.
+    pub fn pause_crossing(&self, paused: bool) {
+        self.lock().crossing_paused = paused;
+    }
+
+    /// Manda todo el teclado a `peer` (`None`: vuelve a este equipo). Al soltarlo se suelta
+    /// allá lo que quedó apretado; Ctrl+Alt+Esc también lo suelta.
+    pub fn send_keys_to(&self, peer: Option<EndpointId>) {
+        let mut s = self.lock();
+        if s.keys_to != peer {
+            self.release_window_keys(&mut s);
+            s.keys_to = peer;
+        }
+    }
+
+    /// A quién va el teclado ahora por [`send_keys_to`](Grab::send_keys_to).
+    pub fn keys_to(&self) -> Option<EndpointId> {
+        self.lock().keys_to
+    }
+
+    /// Suelta allá lo apretado desde la ventana. Sigue anotado en `remote_keys`: cuando esas
+    /// teclas suban de verdad, este equipo no debe ver una subida sin su bajada.
+    fn release_window_keys(&self, s: &mut State) {
+        if let Some(peer) = s.keys_to.take() {
+            for &hid in &s.remote_keys {
+                let _ = self.tx.send((Some(peer), Msg::Key { hid, down: false }));
+            }
+        }
     }
 
     pub fn is_remote(&self) -> bool {
@@ -851,6 +891,25 @@ impl Grab {
                 s.remote_keys.remove(&hid);
             }
             let _ = self.tx.send((s.remote_peer, Msg::Key { hid, down }));
+            return Verdict::Swallow;
+        }
+        if let Some(peer) = s.keys_to {
+            // Apretada aquí antes de controlar: se suelta aquí.
+            if !down && s.local_keys.remove(&hid) {
+                return Verdict::Pass;
+            }
+            let held = |a: u16, b: u16| s.remote_keys.contains(&a) || s.remote_keys.contains(&b);
+            if down && hid == keys::ESCAPE && held(keys::LEFT_CTRL, keys::RIGHT_CTRL) && held(keys::LEFT_ALT, keys::RIGHT_ALT) {
+                self.release_window_keys(&mut s);
+                s.remote_keys.insert(hid);
+                return Verdict::Swallow;
+            }
+            if down {
+                s.remote_keys.insert(hid);
+            } else {
+                s.remote_keys.remove(&hid);
+            }
+            let _ = self.tx.send((Some(peer), Msg::Key { hid, down }));
             return Verdict::Swallow;
         }
         // Se apretó en el otro: aquí nunca bajó, así que tampoco sube (y no
@@ -1487,5 +1546,48 @@ mod tests {
         // Sin arrastrar, el cursor cruza al virtual con su destino marcado.
         assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow);
         assert_eq!(g.remote_peer(), Some(v));
+    }
+
+    /// Controlando desde una ventana, el teclado entero va al otro y el cursor no cruza;
+    /// Ctrl+Alt+Esc lo devuelve y suelta allá lo apretado.
+    #[test]
+    fn con_la_ventana_el_teclado_va_al_otro_y_el_cursor_no_cruza() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let g = Grab::new(Some(Side::Right), Screens(vec![Rect { x: 0., y: 0., w: 1920., h: 1080. }]), tx);
+        g.set_connected(true);
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        // ⌘ ya estaba apretada aquí: su subida es de aquí.
+        assert_eq!(g.on_key(keys::LEFT_META, true), Verdict::Pass);
+        g.pause_crossing(true);
+        g.send_keys_to(Some(peer));
+        assert_eq!(g.on_key(keys::LEFT_META, false), Verdict::Pass);
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Pass, "no cruza");
+        assert_eq!(g.on_key(keys::LEFT_META, true), Verdict::Swallow);
+        assert_eq!(g.on_key(0x2B, true), Verdict::Swallow, "⌘Tab no llega a este equipo");
+        assert_eq!(rx.try_recv().unwrap(), (Some(peer), Msg::Key { hid: keys::LEFT_META, down: true }));
+        assert_eq!(rx.try_recv().unwrap(), (Some(peer), Msg::Key { hid: 0x2B, down: true }));
+
+        g.on_key(keys::LEFT_CTRL, true);
+        g.on_key(keys::LEFT_ALT, true);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(g.on_key(keys::ESCAPE, true), Verdict::Swallow);
+        assert_eq!(g.keys_to(), None);
+        let mut up: Vec<u16> = std::iter::from_fn(|| rx.try_recv().ok()).map(|(_, msg)| match msg {
+            Msg::Key { hid, down: false } => hid,
+            other => panic!("{other:?}"),
+        }).collect();
+        up.sort();
+        let mut held = vec![keys::LEFT_META, 0x2B, keys::LEFT_CTRL, keys::LEFT_ALT];
+        held.sort();
+        assert_eq!(up, held);
+        // Sus subidas no se ven aquí, y después el teclado es de este equipo.
+        for hid in held.into_iter().chain([keys::ESCAPE]) {
+            assert_eq!(g.on_key(hid, false), Verdict::Swallow);
+        }
+        assert_eq!(g.on_key(0x04, true), Verdict::Pass);
+        g.pause_crossing(false);
+        assert_eq!(g.on_move(1919., 540., 5., 0., true), Verdict::Swallow, "vuelve a cruzar");
     }
 }

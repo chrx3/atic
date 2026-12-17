@@ -512,9 +512,20 @@ pub struct ScreenAsk {
     pub ask: u64,
     pub id: String,
     pub name: String,
-    /// Si ese equipo tiene permiso de controlar esta pantalla: el pedido
-    /// dice «ver y controlar».
+    /// Si pide controlarla (o ya tiene permiso): el pedido dice «ver y controlar».
     pub control: bool,
+}
+
+/// Lo que se le contesta a un [`ScreenAsk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenAnswer {
+    Refuse,
+    /// Que mire, sin controlar.
+    ViewOnly,
+    /// Lo que pide, solo por esta vez.
+    Allow,
+    /// Lo que pide, ahora y sin volver a preguntar.
+    Always,
 }
 
 /// Si este equipo atiende a otro que pida vincularse, como lo muestra Ajustes.
@@ -709,6 +720,9 @@ struct State {
     /// Pedidos de ver esta pantalla en espera, con cuándo llegaron (vencen a
     /// los `SCREEN_ASK_TIMEOUT`).
     screen_asks: Vec<(ScreenAsk, Instant)>,
+    /// Quiénes pidieron controlar y todavía no llega su pedido de ver (van por conexiones
+    /// distintas, en cualquier orden).
+    control_wanted: BTreeMap<EndpointId, Instant>,
     /// Quiénes miran esta pantalla ahora, por pedido: pregunta → (equipo, nombre).
     watching: BTreeMap<u64, (EndpointId, String)>,
     /// Quién controla esta pantalla ahora: equipo, nombre y si está en pausa.
@@ -1773,22 +1787,46 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             // haya elegido para él se acepta, se rechaza o se pregunta.
             Event::ScreenAsked { ask, id, name } => {
                 let prefs = load_prefs();
+                let permitted = prefs.screen_control.contains(&id.to_string());
+                let wanted = STATE.lock_or_recover().control_wanted.remove(&id).is_some_and(|at| at.elapsed() < atic_kvm::service::SCREEN_ASK_TIMEOUT);
                 match prefs.screen_access(&id.to_string()) {
                     ScreenAccess::Always => {
                         tracing::info!("computadores: «{name}» ve tu pantalla (siempre permitido)");
                         service.answer_screen(ask, true);
+                        if wanted && !permitted {
+                            ask_for_control(id, name);
+                        }
                     }
                     ScreenAccess::Never => {
                         tracing::info!("computadores: «{name}» pidió ver tu pantalla y no tiene permiso");
                         service.answer_screen(ask, false);
                     }
                     ScreenAccess::Ask => {
-                        let control = prefs.screen_control.contains(&id.to_string());
+                        let control = permitted || wanted;
                         let mut state = STATE.lock_or_recover();
                         state.screen_asks.retain(|(pending, _)| pending.ask != ask);
                         state.screen_asks.push((ScreenAsk { ask, id: id.to_string(), name, control }, Instant::now()));
                         SCREEN_ASK_NEW.store(true, Ordering::SeqCst);
                     }
+                }
+            }
+            // Pide controlar: si ya está permitido no hay nada que contestar; si su pedido de
+            // ver está esperando, es el mismo pedido; si ya mira, va aparte; y si no, se
+            // recuerda para cuando llegue el de ver.
+            Event::ScreenControlAsked { id, name } => {
+                let prefs = load_prefs();
+                let key = id.to_string();
+                if prefs.screen_access(&key) == ScreenAccess::Never || prefs.screen_control.contains(&key) {
+                    continue;
+                }
+                let mut state = STATE.lock_or_recover();
+                if let Some((pending, _)) = state.screen_asks.iter_mut().find(|(pending, _)| pending.id == key) {
+                    pending.control = true;
+                } else if state.watching.values().any(|(watcher, _)| *watcher == id) {
+                    drop(state);
+                    ask_for_control(id, name);
+                } else {
+                    state.control_wanted.insert(id, Instant::now());
                 }
             }
             // El pedido venció o el otro se fue sin respuesta.
@@ -1808,7 +1846,15 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                     state.watching.insert(ask, (id, name));
                 } else {
                     tracing::info!("computadores: «{name}» dejó de ver tu pantalla");
-                    STATE.lock_or_recover().watching.remove(&ask);
+                    let still = {
+                        let mut state = STATE.lock_or_recover();
+                        state.watching.remove(&ask);
+                        state.watching.values().any(|(watcher, _)| *watcher == id)
+                    };
+                    // El control que se dio por una vez se va con la vista.
+                    if !still {
+                        service.set_screen_control(id, load_prefs().screen_control.contains(&id.to_string()));
+                    }
                 }
             }
             // Este equipo mira la pantalla de `id`: si puede controlarla
@@ -1885,21 +1931,42 @@ pub fn take_screen_ask() -> bool {
     SCREEN_ASK_NEW.swap(false, Ordering::SeqCst)
 }
 
-/// Responde el pedido `ask` de ver esta pantalla. Con `always`, este equipo
-/// queda siempre permitido para verla.
-pub fn answer_screen(ask: u64, accept: bool, always: bool) {
+/// Los pedidos de solo controlar (de quien ya mira) no tienen número del servicio: van desde
+/// aquí para arriba, donde los del servicio nunca llegan.
+const CONTROL_ASKS: u64 = 1 << 63;
+
+/// Muestra el pedido de controlar de alguien que ya mira esta pantalla.
+fn ask_for_control(id: EndpointId, name: String) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(CONTROL_ASKS);
+    let ask = NEXT.fetch_add(1, Ordering::Relaxed);
+    STATE.lock_or_recover().screen_asks.push((ScreenAsk { ask, id: id.to_string(), name, control: true }, Instant::now()));
+    SCREEN_ASK_NEW.store(true, Ordering::SeqCst);
+}
+
+/// Responde el pedido `ask` de ver (y quizá controlar) esta pantalla.
+pub fn answer_screen(ask: u64, answer: ScreenAnswer) {
     let pending = {
         let mut state = STATE.lock_or_recover();
         state.screen_asks.iter().position(|(pending, _)| pending.ask == ask).map(|index| state.screen_asks.remove(index).0)
     };
-    if accept && always {
-        if let Some(pending) = &pending {
-            edit_prefs(|prefs| {
-                prefs.screen.insert(pending.id.clone(), ScreenAccess::Always);
-            });
-        }
+    let Some(pending) = pending else { return };
+    if answer == ScreenAnswer::Always {
+        edit_prefs(|prefs| {
+            prefs.screen.insert(pending.id.clone(), ScreenAccess::Always);
+            if pending.control {
+                prefs.screen_control.insert(pending.id.clone());
+            }
+        });
     }
-    with_service(|service| service.answer_screen(ask, accept));
+    with_service(|service| {
+        // El control antes que la vista: así empieza controlando.
+        if let (true, Ok(peer)) = (pending.control && answer != ScreenAnswer::Refuse, pending.id.parse::<EndpointId>()) {
+            service.set_screen_control(peer, answer != ScreenAnswer::ViewOnly);
+        }
+        if ask < CONTROL_ASKS {
+            service.answer_screen(ask, answer != ScreenAnswer::Refuse);
+        }
+    });
 }
 
 /// Si este equipo puede controlar la pantalla de `id` ahora: encendido, en
@@ -1921,6 +1988,46 @@ pub fn set_screen_control(id: &str, on: bool) {
     });
     let Ok(peer) = id.parse::<EndpointId>() else { return };
     with_service(|service| service.set_screen_control(peer, on));
+}
+
+/// Le pide a `id` controlar su pantalla. `false` si no se puede pedir (sin conexión, o su
+/// Atic es de antes: ahí se da desde sus Ajustes).
+pub fn ask_control(id: &str) -> bool {
+    let Ok(peer) = id.parse::<EndpointId>() else { return false };
+    with_service(|service| service.ask_screen_control(&peer)).unwrap_or(false)
+}
+
+/// Los equipos cuya pantalla se está controlando desde su ventana.
+static CONTROLLING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Se controla (`on`) la pantalla de `id` desde su ventana: mientras haya alguna, el cursor no
+/// cruza por el borde. Con `keys` (la ventana al frente) todo el teclado va para allá; sin
+/// él, vuelve si iba a `id`. Devuelve si quedó yéndose (hace falta el permiso para escucharlo).
+pub fn window_control(id: &str, on: bool, keys: bool) -> bool {
+    let Ok(peer) = id.parse::<EndpointId>() else { return false };
+    let paused = {
+        let mut controlling = CONTROLLING.lock_or_recover();
+        if on {
+            controlling.insert(id.to_string());
+        } else {
+            controlling.remove(id);
+        }
+        !controlling.is_empty()
+    };
+    with_service(|service| {
+        let sending = keys && service.send_keys_to(Some(peer));
+        if !keys && service.keys_to() == Some(peer) {
+            service.send_keys_to(None);
+        }
+        service.pause_crossing(paused);
+        sending
+    })
+    .unwrap_or(false)
+}
+
+/// Si el teclado sigue yéndose a `id` ([`window_control`]): Ctrl+Alt+Esc lo suelta.
+pub fn keys_going_to(id: &str) -> bool {
+    with_service(|service| service.keys_to()).flatten().is_some_and(|peer| peer.to_string() == id)
 }
 
 /// Manda una entrada del visor (puntero, botón, rueda, tecla) a la pantalla
@@ -1976,9 +2083,10 @@ pub fn stop_screen_share() {
     with_service(|service| service.stop_screen(None));
 }
 
-/// Abre el visor de la pantalla de `id` (o trae al frente el que ya está abierto).
-pub fn view_screen(id: &str, name: &str, cx: &mut gpui::App) {
-    if let Err(error) = crate::phone_screen::open_computer(id.to_string(), name.to_string(), cx) {
+/// Abre el visor de la pantalla de `id` (o trae al frente el que ya está abierto). Con
+/// `control`, además pide controlarla.
+pub fn view_screen(id: &str, name: &str, control: bool, cx: &mut gpui::App) {
+    if let Err(error) = crate::phone_screen::open_computer(id.to_string(), name.to_string(), control, cx) {
         tracing::warn!(%error, "computadores: no se pudo ver la pantalla de «{name}»");
     }
 }
