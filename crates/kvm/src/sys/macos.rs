@@ -245,7 +245,9 @@ pub fn button(button: Button, down: bool) {
     } else {
         HELD.fetch_and(!bit, Ordering::Relaxed);
     }
-    let at = cursor();
+    // Donde se mandó el cursor, aunque el sistema todavía no lo aplique: si no, el clic
+    // caía más atrás.
+    let at = super::aim();
     // Los clics seguidos, en el mismo lugar y con el mismo botón, son un doble clic.
     let clicks = {
         let mut last = LAST_CLICK.lock().unwrap_or_else(|e| e.into_inner());

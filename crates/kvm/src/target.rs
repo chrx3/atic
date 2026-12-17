@@ -234,7 +234,7 @@ impl Target {
                 self.screens = (self.read_screens)();
                 self.screens_at = Some(Instant::now());
                 if let Some((x, y)) = self.screens.entry(side, along) {
-                    crate::sys::move_to(x, y, 0.0, 0.0);
+                    crate::sys::aim_to(x, y, 0.0, 0.0);
                 }
                 self.entered = Some(side);
                 self.entered_along = along;
@@ -252,7 +252,7 @@ impl Target {
                 if self.exit_sent.is_some_and(|s| s.outward(dx, dy) <= 0.0) {
                     self.exit_sent = None;
                 }
-                let (x, y) = crate::sys::cursor();
+                let (x, y) = crate::sys::aim();
                 // Por el borde de entrada primero: es el de vuelta de siempre.
                 for side in [entered_side, Side::Left, Side::Right, Side::Top, Side::Bottom] {
                     if !self.layout3_capable && side != entered_side {
@@ -287,7 +287,7 @@ impl Target {
                     return Some(Msg::Back { along });
                 }
                 let (nx, ny) = self.screens.clamp(x + dx, y + dy);
-                crate::sys::move_to(nx, ny, dx, dy);
+                crate::sys::aim_to(nx, ny, dx, dy);
                 if trace_top() && ny < 60.0 {
                     // Para investigar el cursor que se traba contra el borde de arriba: dónde estaba,
                     // cuánto se pidió moverlo, adónde se lo mandó y dónde quedó de verdad.
@@ -300,7 +300,7 @@ impl Target {
                 // entonces): sin área, el puntero de quien mira no hace nada.
                 let Some(area) = self.screen_area else { return None };
                 let (x, y) = area_point(&area, x, y);
-                crate::sys::move_to(x, y, 0.0, 0.0);
+                crate::sys::aim_to(x, y, 0.0, 0.0);
             }
             // Botones, rueda y teclas solo con el cursor aquí, igual que el
             // movimiento, o con el control de pantalla ajena en `On` (hay
@@ -781,10 +781,9 @@ mod tests {
         assert_eq!(t.handle(Msg::Move { dx: -5, dy: 0 }), None);
         // Hacia dentro se rearma, y el próximo empujón avisa de nuevo.
         assert_eq!(t.handle(Msg::Move { dx: 2, dy: 0 }), None);
-        // Con el backend simulado el cursor se movió de verdad a (2, 0): se
-        // lo devuelve a la esquina, como si el usuario empujara hasta el borde.
-        // (En el backend `none` de los tests esto no hace nada.)
-        crate::sys::move_to(0.0, 0.0, 0.0, 0.0);
+        // El cursor quedó en (2, 0): se lo devuelve a la esquina, como si el
+        // usuario empujara hasta el borde.
+        crate::sys::aim_to(0.0, 0.0, 0.0, 0.0);
         assert!(matches!(t.handle(Msg::Move { dx: -5, dy: 0 }), Some(Msg::Exit { side: Side::Left, .. })));
         // Por cualquier otro borde expuesto (arriba), también.
         assert!(matches!(t.handle(Msg::Move { dx: 0, dy: -5 }), Some(Msg::Exit { side: Side::Top, .. })));

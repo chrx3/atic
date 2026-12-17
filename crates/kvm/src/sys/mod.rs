@@ -73,6 +73,9 @@ mod none {
 #[cfg(all(any(test, not(any(target_os = "macos", windows))), not(feature = "simulado")))]
 pub use none::*;
 
+mod trail;
+pub use trail::{aim, aim_to};
+
 /// La coordenada normalizada (0 a 65535) con que `SendInput` absoluto cae justo en el píxel
 /// `p` de un escritorio de `size` píxeles que empieza en `origin`.
 ///
