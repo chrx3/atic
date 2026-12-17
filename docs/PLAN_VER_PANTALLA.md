@@ -116,6 +116,16 @@ Hecho en la pill (el resto lo decide el crate `atic-kvm`):
   mismo «Dejar de compartir». El pedido de pantalla dice «ver y controlar» si
   ese equipo tiene el permiso.
 
+Desde la 0.9.2, controlar y compartir el mouse son dos modos aparte:
+
+- «Controlar» pide el permiso en el momento (`Msg::AskControl`, capacidad `ask_control`):
+  el otro contesta Rechazar, Solo ver, Siempre o Aceptar. «Aceptar» vale mientras dure la
+  vista; «Siempre» queda guardado. El switch de Ajustes sigue sirviendo.
+- Con la ventana al frente, el gancho de `atic-kvm` manda todo el teclado al otro
+  (`Grab::send_keys_to`), también ⌘Tab; Ctrl+Alt+Esc lo devuelve. Sin el permiso para
+  escuchar el teclado, van las teclas que reciba la ventana, con los límites de abajo.
+- Mientras se controla, el cursor no cruza por el borde (`Grab::pause_crossing`).
+
 Límites del teclado (`apps/atic/src/screen_keys.rs`): se manda la posición
 física de la tecla según la distribución US, así que con distribuciones
 distintas en cada equipo un signo puede salir otro; las letras con tilde y la
