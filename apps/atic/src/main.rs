@@ -9023,16 +9023,16 @@ fn main() {
         if matches!(std::env::var("PILL_OPEN").as_deref(), Ok("settings" | "appearance")) {
             settings::open(cx);
         }
-        // `PILL_OPEN=equipos`: «Mis equipos» con el primero abierto; `equipos:controlar` además
-        // abre la ventana que controla al primero que se conecte.
+        // `PILL_OPEN=equipos`: «Mis equipos» con el primero abierto; `equipos:ver` además
+        // abre la pantalla del equipo simulado (nunca la de uno de verdad).
         if let Some(what) = std::env::var("PILL_OPEN").ok().filter(|v| v.starts_with("equipos")) {
             settings::open_at(settings::Section::Computers, cx);
-            if what.ends_with(":controlar") {
+            if what.ends_with(":ver") {
                 cx.spawn(async move |cx| {
                     for _ in 0..60 {
                         cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                        if let Some(peer) = computers::status().peers.into_iter().find(|p| p.connected && p.can_control) {
-                            cx.update(|cx| computers::view_screen(&peer.id, &peer.name, true, cx));
+                        if let Some(peer) = computers::status().peers.into_iter().find(|p| p.connected && p.name == "Equipo simulado") {
+                            cx.update(|cx| computers::view_screen(&peer.id, &peer.name, false, cx));
                             break;
                         }
                     }

@@ -2828,17 +2828,28 @@ fn desktop_name() -> String {
     computer_name().map(|n| format!("Atic en {n}")).unwrap_or_else(|| "Atic".into())
 }
 
-/// El nombre del equipo: `COMPUTERNAME` en Windows; en macOS, el de Compartir
-/// (`scutil --get ComputerName`), que es el que el usuario reconoce.
+/// El nombre del equipo: `COMPUTERNAME` en Windows; en macOS, el de Compartir,
+/// que es el que el usuario reconoce.
 pub(crate) fn computer_name() -> Option<String> {
     if let Some(name) = std::env::var("COMPUTERNAME").ok().filter(|n| !n.trim().is_empty()) {
         return Some(name);
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok()?;
-        let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if out.status.success() && !name.is_empty() {
+        // Directo al sistema y no con `scutil`: si otro hilo lanzaba un proceso justo al mismo
+        // tiempo, ese heredaba la salida y la espera no terminaba nunca («Encendiendo…»).
+        use core_foundation::base::TCFType;
+        use core_foundation::string::{CFString, CFStringRef};
+        #[link(name = "SystemConfiguration", kind = "framework")]
+        extern "C" {
+            fn SCDynamicStoreCopyComputerName(store: *const std::ffi::c_void, encoding: *mut u32) -> CFStringRef;
+        }
+        // SAFETY: sin sesión propia ni codificación pedida; lo que devuelve es nuestro (Copy).
+        let name = unsafe {
+            let name = SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut());
+            (!name.is_null()).then(|| CFString::wrap_under_create_rule(name).to_string())
+        };
+        if let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
             return Some(name);
         }
     }
