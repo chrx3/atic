@@ -241,3 +241,69 @@ async fn red_mala() {
     let back = &report[2];
     assert!(back.last().unwrap().0 >= 2_000_000, "no volvió a subir: {} b/s", back.last().unwrap().0);
 }
+
+/// Una pantalla de computador por una red buena: casi siempre quieta (cuadros chicos) y
+/// de a ratos cambia entera. Los keyframes pesan mucho más que el promedio. El bitrate no
+/// puede hundirse: no hay nada malo en la red.
+///
+/// A mano (~20 s): `cargo test -p atic-sync pantalla_por_red_buena -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pantalla_por_red_buena() {
+    const FPS: u64 = 60;
+    const MAX: u32 = 8_000_000;
+    let b = endpoint("[::1]:0", vec![VIDEO_ALPN_2.to_vec()]).await;
+    let a = endpoint("127.0.0.1:0", vec![]).await;
+    let (_proxy, via) = Proxy::start(b.bound_sockets()[0], Net { kbps: 40_000, delay_ms: 4, loss_permil: 2 }).await;
+    let b2 = b.clone();
+    tokio::spawn(async move {
+        let conn = b2.accept().await.unwrap().accept().unwrap().await.unwrap();
+        let (_send, recv) = conn.accept_bi().await.unwrap();
+        let mut incoming = spawn_reader(Wire::V2, conn.clone(), recv, "pantalla");
+        while let Some(Ok(_)) = incoming.recv().await {}
+    });
+    let conn = connect(&a, EndpointAddr::new(b.id()).with_ip_addr(via)).await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"hola").await.unwrap();
+    let target = Arc::new(AtomicU32::new(MAX));
+    let keys = Arc::new(AtomicU32::new(0));
+    let want_key = Arc::new(AtomicBool::new(true));
+    let (frames_tx, mut frames) = mpsc::channel(8);
+    let (t, k, n) = (target.clone(), want_key.clone(), keys.clone());
+    let on_control = move |c: VideoControl| match c {
+        VideoControl::RequestKeyframe => {
+            n.fetch_add(1, Ordering::Relaxed);
+            k.store(true, Ordering::Relaxed)
+        }
+        VideoControl::SetBitrate { bps } => t.store(bps, Ordering::Relaxed),
+        _ => {}
+    };
+    let pump_conn = conn.clone();
+    let pumping = tokio::spawn(async move { pump(Wire::V2, &pump_conn, &mut send, &mut frames, &on_control, MAX, "pantalla").await });
+    let (t, k) = (target.clone(), want_key.clone());
+    let encoder = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_micros(1_000_000 / FPS));
+        for i in 0u64.. {
+            tick.tick().await;
+            let full = t.load(Ordering::Relaxed) as u64 / 8 / FPS;
+            // 1 s de cada 4 la pantalla cambia entera; lo demás, un cursor que parpadea.
+            let size = if i % (4 * FPS) < FPS { full } else { 800 };
+            let key = k.load(Ordering::Relaxed);
+            let frame = VideoFrame { flags: if key { flags::KEY } else { 0 }, pts_us: 0, data: vec![0u8; if key { 350_000 } else { size as usize }] };
+            if frames_tx.try_send(frame).is_ok() && key {
+                k.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+    let mut lowest = MAX;
+    for second in 0..20 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = target.load(Ordering::Relaxed);
+        lowest = lowest.min(now);
+        println!("{second:>2}s  objetivo {:>4} kb/s  keyframes pedidos {}", now / 1000, keys.load(Ordering::Relaxed));
+    }
+    encoder.abort();
+    pumping.abort();
+    assert!(lowest >= MAX / 2, "se hundió a {} kb/s con la red buena", lowest / 1000);
+    assert!(keys.load(Ordering::Relaxed) <= 2, "pidió {} keyframes de más", keys.load(Ordering::Relaxed));
+}

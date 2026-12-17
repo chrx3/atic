@@ -38,7 +38,6 @@ use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, QuicTransportC
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use noq_proto::congestion::Bbr3Config;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::proto::{read_frame_max, write_frame};
@@ -263,19 +262,19 @@ impl Wire {
     }
 }
 
-/// BBR en vez de Cubic para lo que se manda: con pérdida (Wi-Fi malo, datos móviles)
-/// Cubic se frena solo y BBR no (en la red mala simulada, con 2 % de pérdida, ~2 Mb/s
-/// contra ~3,7). El control de congestión es de cada lado: el celular lo pone en la
-/// conexión de video que abre; el PC, que no sabe el ALPN antes de aceptar, en todo su
-/// endpoint (también el de `atic-kvm`, que sirve la pantalla a otros computadores).
-pub fn bbr_transport() -> QuicTransportConfig {
-    QuicTransportConfig::builder().congestion_controller_factory(Arc::new(Bbr3Config::default())).build()
+/// El control de congestión de lo que se manda: BBR y Cubic a la par (`congestion.rs`).
+/// Con pérdida (Wi-Fi malo, datos móviles) Cubic solo se frena; con la pantalla quieta, BBR
+/// solo se hunde. Es de cada lado: el celular lo pone en la conexión de video que abre; el
+/// PC, que no sabe el ALPN antes de aceptar, en todo su endpoint (también el de `atic-kvm`,
+/// que sirve la pantalla a otros computadores).
+pub fn video_transport() -> QuicTransportConfig {
+    QuicTransportConfig::builder().congestion_controller_factory(Arc::new(crate::congestion::VideoCongestionConfig)).build()
 }
 
 /// El celular abre la conexión de video ofreciendo v2 y v1 (un PC viejo elige v1), con
-/// [`bbr_transport`].
+/// [`video_transport`].
 async fn connect(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
-    let options = ConnectOptions::new().with_additional_alpns(vec![VIDEO_ALPN.to_vec()]).with_transport_config(bbr_transport());
+    let options = ConnectOptions::new().with_additional_alpns(vec![VIDEO_ALPN.to_vec()]).with_transport_config(video_transport());
     let connecting = endpoint.connect_with_opts(addr, VIDEO_ALPN_2, options).await.map_err(|e| anyhow::anyhow!("No se pudo llegar al PC: {e:#}"))?;
     connecting.await.map_err(|e| anyhow::anyhow!("No se pudo llegar al PC: {e:#}"))
 }
@@ -548,7 +547,8 @@ async fn send_one(mut stream: SendStream, frame: VideoFrame, cancelled: oneshot:
 ///
 /// La demora más baja que se vio hace poco es el viaje sin cola (RTT más la demora de los
 /// acks); lo que pase de ahí es cola en la red. Con cola se baja ×0,7 (como mucho cada
-/// 0,8 s); sin cola y usando al menos la mitad del bitrate se sube ×1,15 (cada 1 s).
+/// 0,8 s); sin cola y usando al menos la mitad del bitrate se sube ×1,15 (cada 1 s), o ×1,4
+/// mientras falte para lo que andaba antes de la última bajada.
 /// Un cuadro abandonado lo baja a la mitad. Los keyframes no cuentan: tardan por grandes;
 /// tampoco los que salieron antes de la última bajada: su demora es la cola de antes.
 struct RateControl {
@@ -565,6 +565,8 @@ struct RateControl {
     last_down: Instant,
     /// La cola promedio del último rato, para el log.
     last_queue: Duration,
+    /// El bitrate que andaba antes de la última bajada: hasta cerca de ahí se vuelve rápido.
+    good: u32,
 }
 
 impl RateControl {
@@ -581,6 +583,7 @@ impl RateControl {
             last_up: now,
             last_down: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             last_queue: Duration::ZERO,
+            good: 0,
         }
     }
 
@@ -614,6 +617,7 @@ impl RateControl {
     /// También olvida la demora de base: tras un corte así, lo más probable es que haya
     /// cambiado la red (otro camino, otro RTT).
     fn on_stale(&mut self, now: Instant) {
+        self.good = self.target;
         self.target = (self.target / 2).max(MIN_BITRATE);
         self.last_down = now;
         self.base = (None, None);
@@ -638,6 +642,7 @@ impl RateControl {
         let congested = queue > Duration::from_millis(150) || oldest_in_flight > Duration::from_millis(350);
         if congested {
             if now - self.last_down > Duration::from_millis(800) {
+                self.good = self.target;
                 self.target = scaled(self.target, 0.7).max(MIN_BITRATE);
                 self.last_down = now;
             }
@@ -647,7 +652,10 @@ impl RateControl {
             && now - self.last_up > Duration::from_secs(1)
             && now - self.last_down > Duration::from_secs(2)
         {
-            self.target = scaled(self.target, 1.15).min(self.max);
+            // Tras un tropiezo suelto se vuelve rápido a cerca de lo que andaba; más allá, de a
+            // poco.
+            let near_good = scaled(self.good, 0.85);
+            self.target = if self.target < near_good { scaled(self.target, 1.4).min(near_good) } else { scaled(self.target, 1.15) }.min(self.max);
             self.last_up = now;
         }
         (self.target != before).then_some(self.target)
@@ -1249,7 +1257,8 @@ mod tests {
             delivered(&mut rate, now, Duration::from_millis(300), 16_000);
         }
         assert_eq!(rate.update(now, Duration::ZERO), Some(2_800_000));
-        // Sin cola de nuevo y usando el bitrate: pasados 2 s de la bajada, sube ×1,15.
+        // Sin cola de nuevo y usando el bitrate: pasados 2 s de la bajada, vuelve de
+        // una a cerca de lo que andaba (85 % de 4 Mb/s) y sigue de a poco.
         let mut ups = Vec::new();
         for _ in 0..12 {
             for _ in 0..16 {
@@ -1258,7 +1267,7 @@ mod tests {
             }
             ups.extend(rate.update(now, Duration::ZERO));
         }
-        assert_eq!(ups.first(), Some(&3_220_000));
+        assert_eq!(ups.first(), Some(&3_400_000));
         // Nunca pasa del tope.
         assert_eq!(rate.target, 4_000_000);
     }

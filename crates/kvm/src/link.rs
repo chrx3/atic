@@ -214,7 +214,7 @@ impl Node {
             // BBR para el video: el ALPN no se sabe antes de aceptar, así que va
             // en todo el endpoint (como en `crates/sync/src/desktop.rs`); las
             // sesiones de mouse y teclado no pierden nada con esto.
-            .transport_config(atic_sync::video::bbr_transport())
+            .transport_config(atic_sync::video::video_transport())
             .bind()
             .await
             .map_err(|e| anyhow!("no se pudo abrir la conexión: {e:#}"))?;

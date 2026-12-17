@@ -22,7 +22,7 @@ Se reutiliza lo que ya hace el celular:
   ver; `share = Err(motivo)` rechaza y el motivo le llega al otro) y
   `video::watch_screen(endpoint, remote, …) -> ScreenView` (el lado que mira, el
   mismo `start_watcher` del celular). No cambia el protocolo ni el flujo del
-  celular. `bbr_transport` pasa a público.
+  celular. `video_transport` pasa a público.
 - `atic-kvm` depende de `atic-sync` (no hay ciclo: `atic-sync` no conoce kvm).
   Así todo lo de red queda en kvm y la pill solo pone quién comparte
   (`Service::set_screen_handler`) y contesta pedidos.

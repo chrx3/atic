@@ -14,6 +14,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod audio;
+mod congestion;
 pub mod desktop;
 pub mod files;
 mod lock;
