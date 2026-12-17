@@ -1,13 +1,38 @@
 {
   "versions": [
     {
-      "version": "0.9.1",
+      "version": "0.9.2",
       "date": "2026-12-17",
       "items": [
         {
+          "kind": "new",
+          "es": "Al ver la pantalla de otro computador tienes un botón para controlarla, compartir el portapapeles o enviar archivos; si falta permiso, se lo pide al otro",
+          "en": "When viewing another computer’s screen you get a button to control it, share the clipboard or send files; if permission is missing, it asks the other side"
+        },
+        {
+          "kind": "new",
+          "es": "Quien comparte su pantalla elige desde el notch qué permite, y lo puede quitar al instante",
+          "en": "Whoever shares their screen chooses what to allow from the notch, and can revoke it instantly"
+        },
+        {
+          "kind": "improved",
+          "es": "Al controlar desde la ventana, todo el teclado va al otro computador, también ⌘Tab y Alt+Tab, y el cursor no cruza por el borde",
+          "en": "When controlling from the window, the whole keyboard goes to the other computer, ⌘Tab and Alt+Tab included, and the cursor doesn’t cross the edge"
+        },
+        {
           "kind": "fixed",
-          "es": "El mouse ya no se siente lento en otro computador cuando ese equipo está muy cargado, y los clics caen donde apuntas",
-          "en": "The mouse no longer feels slow on another computer when that computer is under heavy load, and clicks land where you point"
+          "es": "La pantalla del otro computador se ve nítida: la calidad ya no se hunde con una red buena, y la ventana se abre más grande",
+          "en": "The other computer’s screen looks sharp: quality no longer collapses on a good network, and the window opens larger"
+        },
+        {
+          "kind": "fixed",
+          "es": "El mouse ya no se siente lento en otro computador cuando está muy cargado, y los clics caen donde apuntas",
+          "en": "The mouse no longer feels slow on another computer under heavy load, and clicks land where you point"
+        },
+        {
+          "kind": "fixed",
+          "es": "«Mis equipos» ya no se queda pegado en «Encendiendo…»",
+          "en": "My devices no longer gets stuck on “Turning on…”"
         }
       ]
     },
