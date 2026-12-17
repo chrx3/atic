@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.9.1",
+      "date": "2026-12-17",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "El mouse ya no se siente lento en otro computador cuando ese equipo está muy cargado, y los clics caen donde apuntas",
+          "en": "The mouse no longer feels slow on another computer when that computer is under heavy load, and clicks land where you point"
+        }
+      ]
+    },
+    {
       "version": "0.9.0",
       "date": "2026-12-16",
       "items": [
