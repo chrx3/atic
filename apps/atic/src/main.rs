@@ -8032,6 +8032,12 @@ impl Render for Pill {
             _ => 0.0,
         };
         self.media_panel.update(cx, |panel, cx| panel.set_lift(lift, cx));
+        // Flotando (sin notch o lejos de la orilla), la tarjeta es redonda arriba.
+        let round = match &panel_content {
+            Some((_, _, false, _)) => PANEL_CORNER,
+            _ => 0.0,
+        };
+        self.media_panel.update(cx, |panel, cx| panel.set_round(round, cx));
         let music_fade = match self.media_peek_morph() {
             Some((fade, _)) => fade,
             None if self.panel_visible() => 0.0,

@@ -2805,6 +2805,9 @@ pub struct MediaPanel {
     /// Cuánto sube el fondo sobre el panel: fundida con el notch, la franja
     /// de la cámara hasta la orilla (`set_lift`).
     lift: f32,
+    /// El radio de las esquinas de arriba: en una tarjeta que flota, las del
+    /// panel; pegado a la orilla, ninguno (`set_round`).
+    round: f32,
     /// La ola de la letra: el frente del verso que se canta, que no vuelve
     /// atrás mientras canta (`lyric_wave::Fill`).
     wave_fill: lyric_wave::Fill,
@@ -2946,6 +2949,7 @@ impl MediaPanel {
             seen: 0,
             handoff: (1.0, 1.0),
             lift: 0.0,
+            round: 0.0,
             wave_fill: lyric_wave::Fill::default(),
             wave_source: None,
             wave_ticking: false,
@@ -2966,6 +2970,15 @@ impl MediaPanel {
     pub fn set_lift(&mut self, lift: f32, cx: &mut Context<Self>) {
         if lift != self.lift {
             self.lift = lift;
+            cx.notify();
+        }
+    }
+
+    /// GPUI no recorta en redondo: el fondo y la portada llevan sus propias
+    /// esquinas para no asomar sobre las del panel.
+    pub fn set_round(&mut self, round: f32, cx: &mut Context<Self>) {
+        if round != self.round {
+            self.round = round;
             cx.notify();
         }
     }
@@ -4148,6 +4161,7 @@ impl Render for MediaPanel {
         // abajo) y encima la portada nítida, que se funde en ella. Un velo
         // suave arriba deja leer la franja sobre carátulas claras.
         let lift = self.lift;
+        let round = self.round;
         let backdrop = track.as_ref().map(|t| {
             div()
                 .absolute()
@@ -4156,7 +4170,15 @@ impl Render for MediaPanel {
                 .right_0()
                 .h(px(BACKDROP_H + lift))
                 .overflow_hidden()
-                .children(t.backdrop.clone().map(backdrop_image))
+                .children(t.backdrop.clone().map(|image| {
+                    // Con esquinas, a la medida justa: el borde de más que se
+                    // corre afuera dejaba las esquinas rectas.
+                    if round > 0.0 {
+                        img(image).absolute().inset_0().object_fit(ObjectFit::Fill).rounded_t(px(round))
+                    } else {
+                        backdrop_image(image)
+                    }
+                }))
                 .children(t.hero.clone().map(|image| {
                     img(image)
                         .absolute()
@@ -4165,6 +4187,7 @@ impl Render for MediaPanel {
                         .w_full()
                         .h(px(HERO_H))
                         .object_fit(ObjectFit::Fill)
+                        .rounded_t(px(round))
                 }))
                 .child(
                     div()
@@ -4173,6 +4196,7 @@ impl Render for MediaPanel {
                         .left_0()
                         .right_0()
                         .h(px(110.))
+                        .rounded_t(px(round))
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(gpui::black().opacity(0.72), 0.0),
