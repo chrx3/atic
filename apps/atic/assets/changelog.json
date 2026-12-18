@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.9.5",
+      "date": "2026-12-18",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "Con el panel flotando, la carátula de Ahora suena respeta las esquinas redondas de arriba",
+          "en": "With a floating panel, the Now playing cover follows the panel's rounded top corners"
+        }
+      ]
+    },
+    {
       "version": "0.9.4",
       "date": "2026-12-18",
       "items": [
