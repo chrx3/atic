@@ -10,6 +10,10 @@
 //! herramienta es lo mismo que tocar su ficha en la tira: el panel solo avisa
 //! qué se eligió (`HomeEvent::Open`) y la pill lo ejecuta.
 //!
+//! Sin notch (`menu_mode.rs`) es el panel del ícono de la barra de menús: arriba
+//! van grabar una reunión y lo que espera respuesta (`MenuStatus`), y en «Atic»
+//! también Novedades y salir.
+//!
 //! No anima nada propio: el notch crece con su resorte de siempre y lo único
 //! que se funde es el hover de cada ficha (`hover.rs`).
 
@@ -24,7 +28,8 @@ use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use crate::clipboard::MarkGapExt;
 use crate::clipboard::{fold, BAND_H};
 use crate::hover::HoverExt;
-use crate::i18n::t;
+use crate::i18n::{t, tf};
+use crate::meetings::Stage;
 use crate::pill_tools::{self, Layout};
 use crate::text_input::{self, TextInput};
 
@@ -52,6 +57,9 @@ const BODY_TOP: f32 = 2.0;
 const FOOT_H: f32 = 34.0;
 const FOOT_GAP: f32 = 8.0;
 const PAD_BOTTOM: f32 = 12.0;
+/// Sin notch: la ficha de grabar y cada aviso bajo ella.
+const RECORD_H: f32 = 64.0;
+const NOTICE_H: f32 = 44.0;
 
 actions!(home_panel, [SelectPrev, SelectNext, Confirm, Dismiss]);
 
@@ -73,6 +81,38 @@ pub(crate) enum Entry {
     /// Una herramienta del catálogo (`pill_tools::CATALOG`).
     Tool(usize),
     Settings,
+    /// Solo sin notch: lo que con él está en el menú del ícono.
+    WhatsNew,
+    Quit,
+}
+
+/// Lo que el panel muestra sobre las herramientas cuando no hay notch.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MenuStatus {
+    pub can_record: bool,
+    pub stage: Stage,
+    /// El cronómetro y el título de la grabación en curso.
+    pub clock: String,
+    pub title: String,
+    /// Por qué no se pudo grabar la última vez.
+    pub error: Option<String>,
+    /// La versión nueva de Atic, si hay.
+    pub update: Option<String>,
+    /// Cuántos agentes y pedidos del celular esperan respuesta.
+    pub agents: usize,
+    pub phone: usize,
+}
+
+impl MenuStatus {
+    fn notices(&self) -> usize {
+        usize::from(self.agents > 0) + usize::from(self.phone > 0) + usize::from(self.update.is_some())
+    }
+
+    /// Lo que ocupa arriba de las herramientas.
+    fn height(&self) -> f32 {
+        let record = if self.can_record { RECORD_H + GAP } else { 0.0 };
+        record + self.notices() as f32 * (NOTICE_H + GAP)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +130,10 @@ pub(crate) type Sections = Vec<(Group, Vec<Entry>)>;
 pub enum HomeEvent {
     Close,
     Open(Entry),
+    /// Empezar a grabar una reunión o detenerla.
+    Record,
+    /// Instalar la versión nueva.
+    Install,
 }
 
 // --- La lógica, sin pantalla ---------------------------------------------------
@@ -176,6 +220,8 @@ pub(crate) fn shortcut_field(config: &atic_core::Config, tool: usize) -> Option<
 
 fn entry_name(entry: Entry) -> String {
     match entry {
+        Entry::WhatsNew => t("pill.tray.whatsNew").to_string(),
+        Entry::Quit => t("pill.tray.quit").to_string(),
         Entry::Tool(tool) => pill_tools::name(tool).to_string(),
         Entry::Settings => t("pill.home.settings").to_string(),
     }
@@ -185,11 +231,15 @@ fn entry_icon(entry: Entry) -> &'static str {
     match entry {
         Entry::Tool(tool) => pill_tools::icon(tool),
         Entry::Settings => "icons/settings-2.svg",
+        Entry::WhatsNew => "icons/sparkles.svg",
+        Entry::Quit => "icons/power.svg",
     }
 }
 
-fn group_title(group: Group) -> &'static str {
+fn group_title(group: Group, menu: bool) -> &'static str {
     match group {
+        // Sin notch no hay tira.
+        Group::Strip if menu => t("pill.home.groupTools"),
         Group::Strip => t("pill.home.groupStrip"),
         Group::More => t("pill.home.groupMore"),
         Group::App => t("pill.home.groupApp"),
@@ -251,6 +301,8 @@ pub struct HomePanel {
     selected: Option<usize>,
     /// Hay que traer la selección a la vista (se movió con el teclado).
     reveal: bool,
+    /// Sin notch, lo que va arriba; con él, `None`.
+    menu: Option<MenuStatus>,
     scroll: ScrollHandle,
     pub width: f32,
     pub max_height: Option<f32>,
@@ -283,6 +335,7 @@ impl HomePanel {
             shortcuts: HashMap::new(),
             selected: None,
             reveal: false,
+            menu: None,
             scroll: ScrollHandle::new(),
             width: crate::CUSTOMIZE_W,
             max_height: None,
@@ -302,8 +355,28 @@ impl HomePanel {
         cx.notify();
     }
 
+    /// Lo que cambia arriba sin notch. La primera vez suma Novedades y salir.
+    pub(crate) fn set_menu(&mut self, menu: Option<MenuStatus>, cx: &mut Context<Self>) {
+        if let Some((_, entries)) = self.sections.iter_mut().find(|(group, _)| *group == Group::App) {
+            *entries = match menu {
+                Some(_) => vec![Entry::Settings, Entry::WhatsNew, Entry::Quit],
+                None => vec![Entry::Settings],
+            };
+        }
+        if self.menu != menu {
+            self.menu = menu;
+            cx.notify();
+        }
+    }
+
     pub fn desired_height(&self) -> f32 {
-        content_height(&self.sections, columns(self.width)).min(self.max_height.unwrap_or(f32::MAX))
+        let tools = content_height(&self.sections, columns(self.width));
+        let height = match &self.menu {
+            // El pie habla del notch: sin él no va.
+            Some(menu) => tools + menu.height() - FOOT_H - FOOT_GAP,
+            None => tools,
+        };
+        height.min(self.max_height.unwrap_or(f32::MAX))
     }
 
     fn query(&self, cx: &App) -> String {
@@ -370,7 +443,7 @@ impl HomePanel {
         let (base, on) = (if selected { colors.tile_selected } else { colors.tile }, colors.text);
         let shortcut = match entry {
             Entry::Tool(tool) => self.shortcuts.get(&tool).cloned(),
-            Entry::Settings => None,
+            Entry::Settings | Entry::WhatsNew | Entry::Quit => None,
         };
         let id: ElementId = ("home-tile", index).into();
         div()
@@ -443,7 +516,7 @@ impl HomePanel {
                     .px(px(TILE_PAD_L))
                     .type_emphasized(type_scale::LABEL_MEDIUM)
                     .text_color(colors.muted)
-                    .child(group_title(*group))
+                    .child(group_title(*group, self.menu.is_some()))
                     .into_any_element(),
             );
             for row in entries.chunks(cols) {
@@ -462,6 +535,110 @@ impl HomePanel {
             }
         }
         (children, selected_child)
+    }
+
+    /// Grabar una reunión o, grabando, su reloj y detenerla.
+    fn record_tile(&self, menu: &MenuStatus, colors: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let live = matches!(menu.stage, Stage::Recording | Stage::Stopping);
+        let busy = matches!(menu.stage, Stage::Starting | Stage::Stopping);
+        let (bg, text, muted) = match (live, colors.m3) {
+            (true, Some(s)) => (s.error_container, s.on_error_container, s.on_error_container),
+            _ => (colors.tile_selected, colors.text, colors.muted),
+        };
+        let title = if live { menu.clock.clone() } else { t("pill.home.record").to_string() };
+        let hint = match (live, &menu.error) {
+            (true, _) => menu.title.clone(),
+            (false, Some(error)) => error.clone(),
+            (false, None) => t("pill.home.recordHint").to_string(),
+        };
+        let label = match menu.stage {
+            Stage::Starting => t("pill.meetings.recorder.preparing"),
+            Stage::Stopping => t("pill.meetings.pill.saving"),
+            Stage::Recording => t("pill.home.stop"),
+            Stage::Idle | Stage::Confirm => t("pill.meetings.pill.record"),
+        };
+        let button = gpui_m3::Button::new("home-record", label)
+            .icon(if live { "icons/square.svg" } else { "icons/mic.svg" })
+            .busy(busy);
+        div()
+            .h(px(RECORD_H))
+            .flex_none()
+            .mb(px(GAP))
+            .pl(px(16.))
+            .pr(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(20.))
+            .bg(bg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(crate::peeks::tabular(div()).truncate().type_emphasized(type_scale::TITLE_MEDIUM).text_color(text).child(title))
+                    .child(div().truncate().type_style(type_scale::BODY_SMALL).text_color(muted).child(hint)),
+            )
+            .child(if busy { button } else { button.on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Record))) })
+            .into_any_element()
+    }
+
+    /// Un aviso de una línea con su acción.
+    fn notice(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        text: String,
+        action: &'static str,
+        event: fn() -> HomeEvent,
+        colors: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .h(px(NOTICE_H))
+            .flex_none()
+            .mb(px(GAP))
+            .pl(px(16.))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(16.))
+            .bg(colors.tile)
+            .child(svg().path(crate::icons::themed(icon)).size(px(18.)).flex_none().text_color(colors.text))
+            .child(div().flex_1().min_w_0().truncate().type_style(type_scale::BODY_MEDIUM).text_color(colors.text).child(text))
+            .child(
+                gpui_m3::Button::new(id, action)
+                    .tonal()
+                    .size(gpui_m3::ButtonSize::Small)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event()))),
+            )
+            .into_any_element()
+    }
+
+    /// Lo de arriba sin notch: grabar y lo que espera.
+    fn menu_rows(&self, menu: &MenuStatus, colors: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if menu.can_record {
+            rows.push(self.record_tile(menu, colors, cx));
+        }
+        if menu.agents > 0 {
+            let text = match menu.agents {
+                1 => t("pill.home.agentWaiting").to_string(),
+                count => tf("pill.home.agentsWaiting", &[("count", &count)]),
+            };
+            rows.push(self.notice("home-agents", "icons/bot.svg", text, t("pill.tray.view"), || HomeEvent::Open(Entry::Tool(crate::AGENTES_TOOL)), colors, cx));
+        }
+        if menu.phone > 0 {
+            let text = t("pill.home.phoneWaiting").to_string();
+            rows.push(self.notice("home-phone", "icons/smartphone.svg", text, t("pill.tray.view"), || HomeEvent::Open(Entry::Tool(crate::CELULAR_TOOL)), colors, cx));
+        }
+        if let Some(version) = &menu.update {
+            let text = tf("pill.tray.updateTitle", &[("version", version)]);
+            rows.push(self.notice("home-update", "icons/download.svg", text, t("pill.tray.install"), || HomeEvent::Install, colors, cx));
+        }
+        rows
     }
 }
 
@@ -510,6 +687,11 @@ impl Render for HomePanel {
             div().flex().flex_col().children(children).into_any_element()
         };
 
+        // Buscando, solo los resultados.
+        let menu_rows = match &self.menu {
+            Some(menu) if self.query(cx).trim().is_empty() => self.menu_rows(&menu.clone(), &colors, cx),
+            _ => Vec::new(),
+        };
         div()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::select_prev))
@@ -522,6 +704,9 @@ impl Render for HomePanel {
             .font_family(crate::fonts::UI)
             .text_color(colors.text)
             .child(self.band(&colors, cx))
+            .when(!menu_rows.is_empty(), |el| {
+                el.child(div().flex_none().flex().flex_col().mt(px(BODY_TOP)).px(px(SIDE)).children(menu_rows))
+            })
             .child(
                 div()
                     .id("home-scroll")
@@ -533,7 +718,10 @@ impl Render for HomePanel {
                     .track_scroll(&self.scroll)
                     .child(body),
             )
-            .child(
+            // El pie habla del notch: sin él, solo el aire de abajo.
+            .child(if self.menu.is_some() {
+                div().flex_none().h(px(PAD_BOTTOM))
+            } else {
                 div()
                     .flex_none()
                     .h(px(FOOT_H))
@@ -554,8 +742,8 @@ impl Render for HomePanel {
                             .type_style(type_scale::BODY_SMALL)
                             .text_color(colors.muted)
                             .child(t("pill.home.hintHover")),
-                    ),
-            )
+                    )
+            })
     }
 }
 
@@ -582,6 +770,8 @@ fn name_room(tile_w: f32) -> f32 {
             Entry::Tool(9) => "Música".into(),
             Entry::Tool(other) => format!("Herramienta {other}"),
             Entry::Settings => "Ajustes".into(),
+            Entry::WhatsNew => "Novedades".into(),
+            Entry::Quit => "Salir".into(),
         }
     }
 
@@ -667,6 +857,25 @@ fn name_room(tile_w: f32) -> f32 {
         assert!(three_rows > two_rows);
         // Con «Más» hay un rótulo y una fila más.
         assert!(content_height(&sections_for(&[0], &[1]), 3) > content_height(&sections_for(&[0], &[]), 3));
+    }
+
+    #[test]
+    fn without_the_notch_the_top_grows_with_what_waits() {
+        let idle = MenuStatus {
+            can_record: true,
+            stage: Stage::Idle,
+            clock: String::new(),
+            title: String::new(),
+            error: None,
+            update: None,
+            agents: 0,
+            phone: 0,
+        };
+        assert_eq!(idle.height(), RECORD_H + GAP);
+        // Tres agentes son un solo aviso; la versión nueva, otro.
+        let waiting = MenuStatus { agents: 3, update: Some("1.0.0".into()), ..idle.clone() };
+        assert_eq!(waiting.height(), idle.height() + 2.0 * (NOTICE_H + GAP));
+        assert_eq!(MenuStatus { can_record: false, ..idle }.height(), 0.0);
     }
 
     #[test]

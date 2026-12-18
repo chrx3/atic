@@ -410,6 +410,9 @@ pub struct Config {
     /// siempre es compacta. Un campo que falta en `config.json` cuenta como
     /// encendido.
     pub pill_strip_large: bool,
+    /// Sin notch (macOS): la pill se esconde y sus herramientas se abren en un
+    /// panel bajo el ícono de la barra de menús. Apagado si falta.
+    pub menu_bar_mode: bool,
     /// La pill es la app nativa (GPUI): Atic no crea su overlay ni registra
     /// atajos globales, y deja esas herramientas a la pill. Se aplica al
     /// reiniciar Atic.
@@ -528,6 +531,7 @@ impl Default for Config {
             pill_lyrics: true,
             pill_agent_text: true,
             pill_strip_large: true,
+            menu_bar_mode: false,
             native_pill: false,
             ssh_hosts: Vec::new(),
             coach_seen: Vec::new(),
@@ -635,6 +639,7 @@ struct ConfigFile {
     pill_lyrics: Option<bool>,
     pill_agent_text: Option<bool>,
     pill_strip_large: Option<bool>,
+    menu_bar_mode: Option<bool>,
     native_pill: Option<bool>,
     ssh_hosts: Option<Vec<SshHost>>,
     coach_seen: Option<Vec<String>>,
@@ -767,6 +772,7 @@ impl Default for ConfigFile {
             pill_lyrics: None,
             pill_agent_text: None,
             pill_strip_large: None,
+            menu_bar_mode: None,
             native_pill: None,
             ssh_hosts: None,
             coach_seen: None,
@@ -1059,6 +1065,7 @@ impl From<ConfigFile> for Config {
             pill_lyrics: f.pill_lyrics.unwrap_or(true),
             pill_agent_text: f.pill_agent_text.unwrap_or(true),
             pill_strip_large: f.pill_strip_large.unwrap_or(true),
+            menu_bar_mode: f.menu_bar_mode.unwrap_or(false),
             native_pill: f.native_pill.unwrap_or(false),
             ssh_hosts: f.ssh_hosts.unwrap_or_default(),
             coach_seen: f.coach_seen.unwrap_or_default(),
@@ -1196,6 +1203,16 @@ mod tests {
         let json = r#"{ "pill_strip_large": false }"#;
         let cfg: Config = serde_json::from_str::<ConfigFile>(json).unwrap().into();
         assert!(!cfg.pill_strip_large);
+    }
+
+    #[test]
+    fn the_notch_stays_unless_menu_bar_mode_is_turned_on() {
+        assert!(!Config::default().menu_bar_mode);
+        let missing: Config = serde_json::from_str::<ConfigFile>("{}").unwrap().into();
+        assert!(!missing.menu_bar_mode);
+        let json = r#"{ "menu_bar_mode": true }"#;
+        let cfg: Config = serde_json::from_str::<ConfigFile>(json).unwrap().into();
+        assert!(cfg.menu_bar_mode);
     }
 
     #[test]

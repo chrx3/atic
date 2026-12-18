@@ -51,8 +51,16 @@ impl Render for PillPane {
         let Some(handle) = pill(cx) else {
             return no_pill().into_any_element();
         };
-        let Ok((lyrics, quiet, resizing, (width, height), customized, large)) = handle.read(cx).map(|pill| {
-            (pill.media.show_lyrics(), pill.quiet_on(), pill.resizing_tab(), pill.tab_scale(), pill.tab_customized(), pill.strip_large)
+        let Ok((lyrics, quiet, resizing, (width, height), customized, large, no_notch)) = handle.read(cx).map(|pill| {
+            (
+                pill.media.show_lyrics(),
+                pill.quiet_on(),
+                pill.resizing_tab(),
+                pill.tab_scale(),
+                pill.tab_customized(),
+                pill.strip_large,
+                pill.menu_mode,
+            )
         })
         else {
             return no_pill().into_any_element();
@@ -69,6 +77,18 @@ impl Render for PillPane {
                         if let Some((path, cfg)) = pane.config.as_mut() {
                             *cfg = save_config(path, |cfg| cfg.native_pill = !native);
                         }
+                        cx.notify();
+                    }),
+                ))
+            })
+            .when(cfg!(target_os = "macos"), |card| {
+                card.child(switch_row(
+                    "pill-no-notch",
+                    t("pill.settings.noNotch"),
+                    t("pill.settings.noNotchHint"),
+                    no_notch,
+                    cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let _ = handle.update(cx, |pill, _, cx| pill.save_menu_mode(!no_notch, cx));
                         cx.notify();
                     }),
                 ))

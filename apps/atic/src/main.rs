@@ -100,6 +100,7 @@ mod wheel_m3;
 mod launcher;
 mod local_stt;
 mod meetings;
+mod menu_mode;
 mod meter;
 mod notch_chat;
 mod convert;
@@ -658,6 +659,8 @@ impl AssetSource for Assets {
             "icons/columns-2.svg" => include_bytes!("../assets/icons/columns-2.svg"),
             "icons/rows-2.svg" => include_bytes!("../assets/icons/rows-2.svg"),
             "icons/panel-left.svg" => include_bytes!("../assets/icons/panel-left.svg"),
+            "icons/panel-top.svg" => include_bytes!("../assets/icons/panel-top.svg"),
+            "icons/panel-notch.svg" => include_bytes!("../assets/icons/panel-notch.svg"),
             "icons/panel-right.svg" => include_bytes!("../assets/icons/panel-right.svg"),
             "icons/layout-grid.svg" => include_bytes!("../assets/icons/layout-grid.svg"),
             "icons/copy.svg" => include_bytes!("../assets/icons/copy.svg"),
@@ -1017,6 +1020,15 @@ struct Pill {
     face_right: bool,
     /// La tira en grande (`pill_strip_large`): dos filas con nombres.
     strip_large: bool,
+    /// Sin notch (`menu_mode.rs`): todo se abre bajo el ícono de la barra de
+    /// menús.
+    menu_mode: bool,
+    /// El centro del ícono y el borde de abajo de la barra, en la ventana.
+    menu_spot: (f32, f32),
+    /// Se pidió el inicio en otro monitor: se abre al llegar la ventana.
+    menu_pending: bool,
+    /// Lo último puesto junto al ícono.
+    menu_title: Option<String>,
     /// Lo que había crecido la franja de la tira al abrirse un panel
     /// (`strip_extra`).
     notch_from_extra: f32,
@@ -1299,6 +1311,8 @@ struct Frame {
     outline: Option<Vec<(f32, f32)>>,
     /// La pill es de vidrio: tinte translúcido sobre el blur de `glass.rs`.
     glass: bool,
+    /// Sin notch: la piel, la cara y lo del tab no se pintan (`menu_mode.rs`).
+    hidden: bool,
     /// Cuánto tapa ese tinte: más con contenido (`content_amount`), parejo
     /// en todo el tab para que no se vea un corte bajo la franja.
     tint: f32,
@@ -1504,6 +1518,8 @@ impl Pill {
             cx.subscribe_in(&home_panel, window, |pill, _, event: &home_panel::HomeEvent, window, cx| match event {
                 home_panel::HomeEvent::Close => pill.close_panel(true, cx),
                 home_panel::HomeEvent::Open(entry) => pill.open_home_entry(*entry, window, cx),
+                home_panel::HomeEvent::Record => pill.studio.update(cx, |studio, cx| studio.toggle_recording(cx)),
+                home_panel::HomeEvent::Install => pill.agents.update(cx, |panel, cx| panel.tray_install(cx)),
             }),
             cx.subscribe(&customize, |pill, _, event: &customize::CustomizeEvent, cx| match event {
                 customize::CustomizeEvent::Close => pill.close_panel(true, cx),
@@ -1740,6 +1756,10 @@ impl Pill {
             strip_large: atic_core::AppDirs::new()
                 .ok()
                 .map_or(true, |dirs| atic_core::Config::load(&dirs.config_path()).pill_strip_large),
+            menu_mode: menu_mode::load(),
+            menu_spot: (0.0, 0.0),
+            menu_pending: false,
+            menu_title: None,
             notch_from_extra: 0.0,
             pomo_clock: None,
             kvm_tab: None,
@@ -1809,6 +1829,9 @@ impl Pill {
             _subscriptions: subscriptions,
         };
         pill.sync_work();
+        #[cfg(target_os = "macos")]
+        tray_icon::set_panel_mode(pill.menu_mode);
+        pill.sync_menu_spot();
         pill.schedule_blink(now);
 
         // `PILL_OPEN=clipboard` abre el panel al arrancar: para revisar el
@@ -2223,6 +2246,40 @@ impl Pill {
 
     /// Hasta dónde llega la franja desde el borde, para el cursor: con el
     /// tab agrandado, más que la de siempre.
+    /// `PILL_PEEK=reposo` o el número de una herramienta (`pill_tools::CATALOG`):
+    /// como si el cursor estuviera quieto ahí en la tira, para revisar los
+    /// vistazos con una captura sin mover el mouse. `reposo` es sobre «Más» o
+    /// «Personalizar».
+    fn demo_cursor(&self, now: Instant) -> Option<(f32, f32)> {
+        static WANTED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let wanted = WANTED.get_or_init(|| std::env::var("PILL_PEEK").ok()).as_deref()?;
+        if self.strip.target() != 1.0 {
+            return Some(self.mark_center(now));
+        }
+        let slots = self.strip_slots();
+        let tool = wanted.parse::<usize>().ok();
+        let index = slots.iter().position(|slot| match tool {
+            Some(_) => slot.tool() == tool,
+            None => slot.tool().is_none(),
+        })?;
+        let PillShape::Tab { edge, thick, .. } = self.shape(now) else {
+            return None;
+        };
+        let along = self.strip_tool_along(index, now);
+        Some(if self.strip_big() {
+            self.strip_tile(index, slots.len(), thick, along, self.strip.value(now)).icon
+        } else {
+            edge.point(&self.work, along, TAB_THICK / 2.0)
+        })
+    }
+
+    /// Sobre la franja de la tira abierta, no en lo que cuelga de ella.
+    pub(crate) fn over_strip_band(&self, p: (f32, f32), now: Instant) -> bool {
+        self.strip.target() == 1.0
+            && self.over_pill(p, now, 0.0)
+            && matches!(self.shape(now), PillShape::Tab { edge, .. } if edge.depth_of(&self.work, p) <= self.band_reach(now))
+    }
+
     fn band_reach(&self, now: Instant) -> f32 {
         self.rest_band(now).max(TAB_THICK + self.strip_extra(now))
     }
@@ -2598,6 +2655,7 @@ impl Pill {
     /// él; si no, la del monitor desde la orilla.
     fn work_for(&self, home: Home) -> Rect {
         match home {
+            _ if self.menu_mode => self.work_full,
             Home::Docked { edge, along } => geometry::fused_notch(edge, along, self.notch.as_ref())
                 .map_or(self.work_full, |notch| geometry::below_notch(&self.work_full, &notch)),
             Home::Floating { .. } => self.work_full,
@@ -2624,7 +2682,7 @@ impl Pill {
     /// su extensión negra: sube hasta la orilla de la pantalla y en reposo
     /// pone la marca y los indicadores en las alas.
     fn fused(&self) -> Option<Rect> {
-        if self.flight.is_some() {
+        if self.flight.is_some() || self.menu_mode {
             return None;
         }
         match self.home {
@@ -2892,6 +2950,9 @@ impl Pill {
     }
 
     fn mark_center(&self, now: Instant) -> (f32, f32) {
+        if let Some(center) = self.menu_mark(now) {
+            return center;
+        }
         match self.shape(now) {
             PillShape::Tab {
                 edge,
@@ -3181,6 +3242,9 @@ impl Pill {
     }
 
     fn over_pill(&self, p: (f32, f32), now: Instant, margin: f32) -> bool {
+        if self.menu_mode {
+            return false;
+        }
         match self.shape(now) {
             PillShape::Tab { rect, block, .. } => {
                 self.skin_rect(rect).contains(p, margin) || block.is_some_and(|block| block.contains(p, margin))
@@ -3652,6 +3716,17 @@ impl Pill {
                 near: ((rect.x, rect.y), 1.0),
             });
         }
+        // Sin notch: una tarjeta bajo el ícono de la barra de menús.
+        if let Some(rect) = self.menu_card(now) {
+            return Some(PanelShape {
+                rect,
+                content: self.panel_content_amount(),
+                notch: false,
+                edge: Edge::Top,
+                anchor: ((rect.x, rect.y - 1000.0), 1.0),
+                near: ((rect.x, rect.y), 1.0),
+            });
+        }
         // El notch: el contenido va donde termina, no donde va pasando; se
         // muestra recién cuando el cuerpo ya casi llegó. Mientras la gota
         // vuela todavía no hay notch.
@@ -3834,6 +3909,10 @@ impl Pill {
                 self.notch_origin = origin;
             }
         }
+        self.sync_menu_spot();
+        if self.menu_mode && !self.panel_open {
+            self.load_quick();
+        }
         self.close_wheel();
         self.peek.set(0.0, Instant::now());
         self.tray.close(Instant::now());
@@ -3857,6 +3936,7 @@ impl Pill {
         }
         let pairable = |t: NotchTool| !matches!(t, NotchTool::Apps | NotchTool::Personalizar | NotchTool::Drop | NotchTool::Inicio);
         let pairs = self.panel_open
+            && !self.menu_mode
             && self.pair.is_none()
             && pairable(tool)
             && pairable(self.notch_tool)
@@ -3895,6 +3975,7 @@ impl Pill {
             NotchTool::Inicio => {
                 let layout = self.layout.clone();
                 self.home_panel.update(cx, |panel, cx| panel.reset(&layout, cx));
+                self.sync_menu_status(cx);
             }
             NotchTool::Reuniones => self.meetings_notch.update(cx, |panel, cx| panel.reset(cx)),
         }
@@ -3935,7 +4016,7 @@ impl Pill {
             Some(pair) => desired.max(self.tool_desired_height(pair, cx)),
             None => desired,
         };
-        desired.min(self.panel_max_height().unwrap_or(f32::MAX))
+        desired.min(self.panel_max_height().unwrap_or(f32::MAX)) + self.menu_quick_h()
     }
 
     fn tool_desired_height(&self, tool: NotchTool, cx: &Context<Self>) -> f32 {
@@ -4169,6 +4250,11 @@ impl Pill {
                 self.close_panel(false, cx);
                 cx.defer(|cx| settings::open(cx));
             }
+            home_panel::Entry::WhatsNew => {
+                self.close_panel(false, cx);
+                cx.defer(|cx| whats_new::open(cx));
+            }
+            home_panel::Entry::Quit => cx.quit(),
             home_panel::Entry::Tool(tool) => {
                 if !Self::tool_opens_in_notch(tool) {
                     self.close_panel(false, cx);
@@ -4253,6 +4339,7 @@ impl Pill {
             }
             Action::Record => self.studio.update(cx, |studio, cx| studio.toggle_recording(cx)),
             Action::StopRecording => {}
+            Action::Summon if self.menu_mode => self.toggle_menu_panel(window, cx),
             Action::Summon => self.summon_to_cursor(cx),
         }
     }
@@ -4274,6 +4361,10 @@ impl Pill {
                 }
             }
             Command::Capture => self.run_hotkey(hotkeys::Action::Capture, window, cx),
+            #[cfg(target_os = "macos")]
+            Command::Panel => self.toggle_menu_panel(window, cx),
+            #[cfg(target_os = "macos")]
+            Command::ToggleNotch => self.switch_menu_mode(window, cx),
             Command::Quit => cx.quit(),
         }
     }
@@ -4867,6 +4958,10 @@ impl Pill {
             // Los elementos del panel atienden sus propios clics.
             return;
         }
+        // Sin notch no hay tab que apretar ni arrastrar.
+        if self.menu_mode {
+            return;
+        }
         if self.resize_mouse_down(position, now, cx) {
             return;
         }
@@ -5028,7 +5123,7 @@ impl Pill {
     /// desde la franja de arriba. La inercia del trackpad sigue moviendo, y
     /// cuando para se acomoda hacia donde iba (`settle_scroll`).
     fn on_scroll(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flight.is_some() || self.press.is_some() {
+        if self.flight.is_some() || self.press.is_some() || self.menu_mode {
             return;
         }
         let now = Instant::now();
@@ -5338,7 +5433,7 @@ impl Pill {
 
     fn refresh_screen(&mut self, now: Instant, window: &Window) {
         let dragging = self.dragging();
-        if !dragging && self.span.is_none() && !self.summon_pending && now.duration_since(self.screen_checked) < SCREEN_POLL {
+        if !dragging && self.span.is_none() && !self.summon_pending && !self.menu_pending && now.duration_since(self.screen_checked) < SCREEN_POLL {
             return;
         }
         self.screen_checked = now;
@@ -5382,7 +5477,7 @@ impl Pill {
                 overlay.move_to(&target);
                 self.moving_to = Some(target);
             }
-        } else if self.moving_to.is_none() && !self.summon_pending && !self.panel_open && self.capture.is_none() {
+        } else if self.moving_to.is_none() && !self.summon_pending && !self.menu_mode && !self.panel_open && self.capture.is_none() {
             // Volvió a conectarse el monitor donde quedó la pill: vuelve a él.
             if let Some(saved) = saved_screen().filter(|saved| saved.monitor != current.monitor) {
                 overlay.move_to(&saved);
@@ -5446,6 +5541,14 @@ impl Pill {
             self.home = snap_home(self.home, self.notch.as_ref());
         }
         self.sync_work();
+        self.sync_menu_spot();
+    }
+
+    /// Donde el usuario dejó la pill en este monitor, o su lugar por defecto.
+    pub(crate) fn saved_home(&self) -> Home {
+        let home = load_home(&self.work_full, &self.dockable)
+            .unwrap_or_else(|| default_home(&self.work_full, self.notch.as_ref()));
+        snap_home(home, self.notch.as_ref())
     }
 
     // --- Sondeo -------------------------------------------------------------
@@ -5479,6 +5582,7 @@ impl Pill {
             .as_ref()
             .filter(|_| !self.capture_pending)
             .and_then(|overlay| overlay.cursor(self.scale_factor));
+        let cursor = self.demo_cursor(now).or(cursor);
         let moved = cursor != self.cursor;
         self.cursor = cursor;
         self.look_around(moved, now, cx);
@@ -5638,6 +5742,7 @@ impl Pill {
         while let Ok(command) = self.tray_icon.try_recv() {
             self.run_tray_command(command, window, cx);
         }
+        self.menu_tick(window, cx);
 
         // Con la mira, la pizarra o el flip abiertos la ventana recibe todo;
         // lo demás espera.
@@ -5683,7 +5788,9 @@ impl Pill {
         // Editando el notch cerrado, nada responde al pasar el cursor: ni la
         // tira, ni los vistazos, ni la carátula. Se hace clic o se arrastra.
         let edit_cursor = cursor;
-        let cursor = cursor.filter(|_| self.resizing.is_none());
+        let pointer = cursor.filter(|_| self.resizing.is_none());
+        // Sin notch nada del tab responde al cursor; el panel y el estante sí.
+        let cursor = pointer.filter(|_| !self.menu_mode);
         if let (Some((PeekHit::Row(row), origin)), Some(c)) = (self.peek_press, cursor) {
             if distance(c, origin) >= PEEK_DRAG {
                 self.peek_press = None;
@@ -5697,7 +5804,11 @@ impl Pill {
 
         let shortcut_down = self.dict_watch.wheel_down();
         if shortcut_down && !self.shortcut_was_down {
-            self.toggle_wheel(WheelOpener::Shortcut);
+            if self.menu_mode {
+                self.toggle_menu_panel(window, cx);
+            } else {
+                self.toggle_wheel(WheelOpener::Shortcut);
+            }
         }
         self.shortcut_was_down = shortcut_down;
 
@@ -5842,8 +5953,10 @@ impl Pill {
         // notch quedaba abierto. Un clic fuera de él lo cierra igual.
         let down = win::left_button_down();
         if down && !self.button_was_down && self.panel_open && !self.panel_pinned(cx) {
-            let inside = cursor.is_some_and(|c| {
-                self.over_pill(c, now, 0.0) || self.panel_shape(now).is_some_and(|shape| shape.rect.contains(c, 0.0))
+            let inside = pointer.is_some_and(|c| {
+                self.over_pill(c, now, 0.0)
+                    || self.panel_shape(now).is_some_and(|shape| shape.rect.contains(c, 0.0))
+                    || (self.menu_mode && self.over_menu_icon(c))
             });
             if !inside {
                 self.close_panel(false, cx);
@@ -5941,7 +6054,7 @@ impl Pill {
             }
         }
 
-        let over_shelf = self.shelf_tick(cursor, cx);
+        let over_shelf = self.shelf_tick(pointer, cx);
         let interactive = self.press.is_some()
             || over_shelf
             || self.edit_grabbing()
@@ -5953,7 +6066,9 @@ impl Pill {
                     // Arrastrando un archivo hacia la pill: la ventana tiene que recibirlo.
                     || (win::left_button_down() && self.over_pill(c, now, DROP_MARGIN))
                     || (self.wheel_target_open && self.wheel_near(c, now))
-                    || (self.panel_open && self.over_panel(c, now, 6.0))
+            })
+            || pointer.is_some_and(|c| {
+                (self.panel_open && self.over_panel(c, now, 6.0))
                     // El cartel del tour, para que su «Saltar tutorial» se pueda tocar.
                     || onboarding::over_coach(c)
             });
@@ -5995,7 +6110,7 @@ impl Pill {
             && !self.dragging();
         // Sin molestar, lo que suena no sale en el tab (al pasar el cursor, la
         // tira trae Ahora suena como siempre).
-        let shown = shown && !self.tab_size.quiet && self.rest_shows(tab_size::RestItem::Music);
+        let shown = shown && !self.menu_mode && !self.tab_size.quiet && self.rest_shows(tab_size::RestItem::Music);
         self.live.set(if (playing || paused) && shown { 1.0 } else { 0.0 }, now);
         // El reloj del tab (grabar, Pomodoro, Computadores): su presencia
         // anima el ancho de su ficha y el largo del tab a la par.
@@ -6624,7 +6739,8 @@ impl Pill {
                 )),
                 _ => None,
             },
-            glass: self.glass.is_some() && glass::backdrop_available() && look.glass && fused.is_none(),
+            glass: self.glass.is_some() && glass::backdrop_available() && look.glass && fused.is_none() && !self.menu_mode,
+            hidden: self.tab_hidden(now),
             tint: look.rest_tint + (look.read_tint - look.rest_tint) * self.content_amount(pill, now),
             live: self.live_shown(now),
             art: self.media.track().and_then(|t| t.art),
@@ -7125,7 +7241,7 @@ impl Frame {
         // vidrio no lleva: se vería por transparencia como una mancha.
         let shadow = self.tokens.shadow(1.0);
         match self.pill {
-            _ if self.glass => {}
+            _ if self.glass || self.hidden => {}
             PillShape::Tab { edge, rect, block, .. } => {
                 let rect = self.fused.map_or(rect, |notch| geometry::under_notch(&rect, &notch));
                 window.paint_drop_shadows(
@@ -7172,6 +7288,7 @@ impl Frame {
         let mut skin = liquid::Silhouette::new();
         let target = if self.glass { &mut pill_skin } else { &mut skin };
         match self.pill {
+            _ if self.hidden => {}
             PillShape::Tab { .. } if self.outline.is_some() => {
                 target.polygon(self.outline.as_deref().unwrap_or_default());
             }
@@ -7239,6 +7356,9 @@ impl Frame {
 
     /// Lo que va encima de la piel: la marca, lo que suena y los íconos.
     fn paint_top(&self, window: &mut Window, cx: &mut App) {
+        if self.hidden {
+            return;
+        }
         self.paint_mark(window);
         if self.pending_pulse > 0.01 {
             // Junto a los ojos, a la derecha.
@@ -7702,7 +7822,7 @@ impl Render for Pill {
             || self.flip.is_some();
         self.sync_work();
         self.sync_face_side(Instant::now());
-        self.update_glass(Instant::now(), !fullscreen);
+        self.update_glass(Instant::now(), !fullscreen && !self.menu_mode);
         // La mira tapa todo, notch incluido: es lo que se está capturando.
         if let Some(view) = self.capture.clone() {
             return div().size_full().child(view).into_any_element();
@@ -7785,6 +7905,18 @@ impl Render for Pill {
         }
         // Centrado no hay marca a su izquierda: va la lupa.
         let launcher_gap = mark_gap && !self.launcher_centered;
+        // Sin notch y sin nada abierto: solo el estante de capturas y lo que se
+        // esté arrastrando.
+        if self.menu_mode && !self.panel_visible() && self.tab_hidden(now) {
+            return div()
+                .size_full()
+                .relative()
+                .children(self.notch_drag_element(now))
+                .children(self.render_shelf(now, cx))
+                .children(crate::pill_look::scope_m3(cx))
+                .into_any_element();
+        }
+        let menu_alpha = self.menu_alpha(now);
         if self.launcher.read(cx).mark_gap != launcher_gap {
             self.launcher.update(cx, |panel, _| panel.mark_gap = launcher_gap);
         }
@@ -7842,7 +7974,7 @@ impl Render for Pill {
         let tray_content = self.tray_elements(now, cx);
         // El contenido se monta apenas se abre (para que el buscador reciba el
         // foco) y aparece cuando el panel ya tiene su tamaño.
-        let mark_on_top = self.panel_visible();
+        let mark_on_top = self.panel_visible() && !(self.menu_mode && self.centered_launcher());
         let mark = (
             (frame.mark, frame.mark_size, frame.eyes_only),
             frame.eyes,
@@ -7907,6 +8039,7 @@ impl Render for Pill {
             }
             _ => None,
         };
+        let mark_dot = mark_on_top || !frame.hidden;
         let frame = std::rc::Rc::new(frame);
         let base = frame.clone();
 
@@ -7927,11 +8060,13 @@ impl Render for Pill {
                 pill.on_scroll(event, window, cx)
             }))
             .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| base.paint_base(window),
-                )
-                .size_full(),
+                div().size_full().opacity(menu_alpha).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| base.paint_base(window),
+                    )
+                    .size_full(),
+                ),
             )
             .children(music_backdrop.map(|(rect, image, amount, [tl, tr, br, bl])| {
                 // La carátula difuminada sobre toda la forma, ya desvanecida
@@ -7958,11 +8093,13 @@ impl Render for Pill {
                     .child(div().absolute().inset_0().bg(veil))
             }))
             .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, cx| frame.paint_top(window, cx),
-                )
-                .size_full(),
+                div().size_full().opacity(menu_alpha).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, cx| frame.paint_top(window, cx),
+                    )
+                    .size_full(),
+                ),
             )
             .when_some(panel_content, |root, (rect, alpha, notch, edge)| {
                 // Cambiando de herramienta: la de antes se va primero y la
@@ -8052,6 +8189,19 @@ impl Render for Pill {
                     None => (None, (0.0, 0.0, rect.w, rect.h), 1.0),
                 };
                 let (main_x, main_y, main_w, main_h) = main_box;
+                // Sin notch, las acciones rápidas al pie de la tarjeta, con
+                // cualquier herramienta abierta.
+                let quick_h = self.menu_quick_h();
+                let main_h = (main_h - quick_h).max(0.0);
+                let quick = (quick_h > 0.0).then(|| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .w_full()
+                        .h(px(quick_h))
+                        .child(self.menu_quick(cx))
+                });
                 root.child(
                     div()
                         .absolute()
@@ -8095,25 +8245,29 @@ impl Render for Pill {
                                                 .opacity(switch_in)
                                                 .child(self.tool_view(self.notch_tool, cx)),
                                         ),
-                                ),
+                                )
+                                .children(quick),
                         ),
                 )
             })
             // La marca otra vez, encima del contenido del notch: un panel con
             // fondo (la portada de Ahora suena) la taparía.
+            // Sin notch se va con la tarjeta: si no, quedaba sola al cerrarla.
             .when(mark_on_top, |root| {
                 root.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |_, _, window, _| {
-                            if let Some((container, side)) = &mark_box {
-                                container.paint(window, mark.0 .0, *side, 1.0);
-                            }
-                            paint_mark_at(window, mark.0, mark.1, mark.2, mark.3, mark.4)
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
+                    div().absolute().inset_0().opacity(menu_alpha).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                if let Some((container, side)) = &mark_box {
+                                    container.paint(window, mark.0 .0, *side, 1.0);
+                                }
+                                paint_mark_at(window, mark.0, mark.1, mark.2, mark.3, mark.4)
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
                 )
             })
             .children(fake_notch.map(|notch| {
@@ -8154,7 +8308,7 @@ impl Render for Pill {
             .children(preview_content)
             .children(self.notch_drag_element(now))
             .children(self.render_shelf(now, cx))
-            .children(dev::on().then(|| {
+            .children((dev::on() && mark_dot).then(|| {
                 // La pill de desarrollo: un punto naranjo en la esquina de la cara.
                 let (x, y) = self.mark_center(now);
                 let dot = 6.0;

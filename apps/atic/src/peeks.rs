@@ -48,6 +48,10 @@ const SHOW_DELAY: Duration = Duration::from_millis(450);
 const ART_DELAY: Duration = Duration::from_millis(280);
 /// Con otro vistazo abierto: pasar a la herramienta vecina.
 pub(crate) const SWITCH_DELAY: Duration = Duration::from_millis(120);
+/// Con la tira abierta y el cursor fuera de las herramientas, lo que esperan las
+/// acciones rápidas: más que el relevo, para que pasar entre dos fichas no las
+/// muestre.
+const REST_DELAY: Duration = Duration::from_millis(280);
 const GRACE: Duration = Duration::from_millis(400);
 /// Tras copiar, el «Copiado» se ve un momento y el vistazo se va.
 const COPIED_FOR: Duration = Duration::from_millis(650);
@@ -220,17 +224,25 @@ const LIST_M3_GAP: f32 = 2.0;
 /// etiqueta debajo.
 const QUICK_M3_BUTTON: f32 = 48.0;
 const QUICK_M3_TILE_H: f32 = QUICK_M3_BUTTON + 6.0 + 16.0;
+/// Bajo el vistazo de una herramienta van igual, en una fila de solo íconos.
+const QUICK_ROW_H: f32 = 44.0;
+const QUICK_ROW_BUTTON: f32 = 32.0;
+/// Sin notch, al pie del inicio: las fichas con su aire.
+const QUICK_MENU_PAD: f32 = 12.0;
 
 /// La cara del notch no es una herramienta de la tira, pero también tiene
 /// vistazo: los ajustes rápidos.
 pub(crate) const FACE: usize = usize::MAX;
 
-/// Lo que más se hace con Atic, a un clic desde la cara: ver las novedades,
-/// buscar (e instalar) una versión nueva, cambiar el idioma, el tema de las
-/// ventanas y el color de la pill.
+/// Lo que más se hace con Atic, siempre a un clic con la tira abierta: pasar al
+/// modo sin notch, buscar (e instalar) una versión nueva, cambiar el idioma, el
+/// tema de las ventanas y el color de la pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceAction {
+    /// Donde no hay modo sin notch (Windows), en su lugar.
     WhatsNew,
+    /// Esconder el notch o traerlo de vuelta (`menu_mode.rs`).
+    Notch,
     Update,
     Language,
     Theme,
@@ -242,7 +254,7 @@ enum FaceAction {
 }
 
 const FACE_ACTIONS: [FaceAction; 7] = [
-    FaceAction::WhatsNew,
+    if cfg!(target_os = "macos") { FaceAction::Notch } else { FaceAction::WhatsNew },
     FaceAction::Update,
     FaceAction::Language,
     FaceAction::Theme,
@@ -251,9 +263,31 @@ const FACE_ACTIONS: [FaceAction; 7] = [
     FaceAction::EditNotch,
 ];
 
-/// Cuántas fichas van por fila: todas arriba; en un costado, de a dos.
-fn face_per_row(narrow: bool) -> usize {
-    if narrow { 2 } else { FACE_ACTIONS.len() }
+/// Sin notch, lo mismo menos lo que es del notch.
+const MENU_ACTIONS: [FaceAction; 5] =
+    [FaceAction::Notch, FaceAction::Update, FaceAction::Language, FaceAction::Theme, FaceAction::Color];
+
+/// Cuántas fichas de `actions` van por fila: todas arriba; en un costado, de a dos.
+fn face_per_row(narrow: bool, actions: usize) -> usize {
+    if narrow { 2 } else { actions }
+}
+
+/// Lo que ocupa la fila de acciones rápidas bajo el vistazo de `tool`: el de la
+/// cara ya son ellas.
+fn quick_row_h(tool: usize) -> f32 {
+    if tool == FACE { 0.0 } else { QUICK_ROW_H }
+}
+
+/// Una acción rápida como se ve ahora.
+struct QuickItem {
+    icon: &'static str,
+    /// Cómo está (el idioma, el tema, el color…).
+    label: gpui::SharedString,
+    /// Qué hace un clic (el globito).
+    about: &'static str,
+    on: bool,
+    chosen: bool,
+    attention: bool,
 }
 
 /// El tema de las ventanas como lo muestra la cara: los finos de Atic
@@ -910,7 +944,7 @@ impl ToolPeek {
                 rows * BOARD_BTN + (rows - 1.0) * BOARD_BTN_GAP + BOARD_GAP + BOARD_COLOR_H + shot
             }
             FACE => {
-                let rows = FACE_ACTIONS.len().div_ceil(face_per_row(narrow)) as f32;
+                let rows = FACE_ACTIONS.len().div_ceil(face_per_row(narrow, FACE_ACTIONS.len())) as f32;
                 let tile = if self.m3 { QUICK_M3_TILE_H } else { QUICK_TILE_H };
                 rows * tile + (rows - 1.0) * QUICK_GAP
             }
@@ -1138,10 +1172,16 @@ impl Pill {
                 && !self.panel_visible()
                 && !self.dictation_shown()
                 && (self.strip.target() == 1.0 || from_art || on_open_peek));
+        // En la tira pero sobre ninguna herramienta con vistazo: las acciones
+        // rápidas, que así están siempre a la vista con la tira abierta.
+        let resting = !on_face
+            && !strip_hovered.is_some_and(any_peek)
+            && cursor.is_some_and(|c| self.over_strip_band(c, now));
         let on_tool = strip_hovered
             .filter(|t| has_peek(*t))
             .or(on_face.then_some(FACE))
             .or(on_art.then_some(crate::MEDIA_TOOL))
+            .or(resting.then_some(FACE))
             .filter(|_| usable);
         let open = self.tool_peek.amount.target() == 1.0;
         let relay = open || self.other_peek_open(PeekKind::Tool);
@@ -1170,6 +1210,7 @@ impl Pill {
         // Mientras se despliega con el scroll, manda el gesto.
         if let Some((tool, since)) = self.tool_peek.hover.filter(|_| !self.scroll_scrub) {
             let wait = match (relay, on_art) {
+                _ if resting => REST_DELAY,
                 (true, _) => SWITCH_DELAY,
                 (_, true) => ART_DELAY,
                 _ => SHOW_DELAY,
@@ -1185,6 +1226,7 @@ impl Pill {
                         if self.peek_pages().contains(&crate::AGENTES_TOOL) {
                             self.usage.refresh();
                         }
+                        self.load_quick();
                     }
                     // Esas lecturas (disco frío la primera vez) pueden tardar cientos de ms. La
                     // animación cuenta desde ahora, no desde el cuadro que empezó antes: si no,
@@ -1313,14 +1355,15 @@ impl Pill {
         let width = if narrow { crate::SIDE_W } else { self.tool_peek_width() };
         if let Some(tool) = self.tool_peek.tool {
             let pages = self.peek_pages();
+            let row = quick_row_h(tool);
             let open = self.tool_peek.amount.target() == 1.0 && self.tool_peek.amount.value(now) > 0.01;
             let h = if pages.contains(&tool) {
-                let tallest = pages.iter().map(|&page| self.tool_peek.content_height(page, width, narrow)).fold(0.0, f32::max);
+                let tallest = pages.iter().map(|&page| self.tool_peek.content_height(page, width, narrow)).fold(0.0, f32::max) + row;
                 // Abierto, el carrusel no se achica: los controles quedan
                 // bajo el cursor aunque cambie lo de una página.
                 if open { tallest.max(self.tool_peek.height.target()) } else { tallest }
             } else {
-                self.tool_peek.content_height(tool, width, narrow)
+                self.tool_peek.content_height(tool, width, narrow) + row
             };
             // Si venía cerrado nace con su alto: partir del de la herramienta
             // anterior hacía que la franja subiera, bajara y volviera a subir.
@@ -1355,6 +1398,7 @@ impl Pill {
     pub(crate) fn media_peek_follow(&mut self, amount: f32, now: Instant) {
         if self.tool_peek.tool != Some(crate::MEDIA_TOOL) || self.tool_peek.amount.target() == 0.0 {
             self.tool_peek.load(crate::MEDIA_TOOL);
+            self.load_quick();
             // Si todavía se ve (abrir el notch a mitad del scroll lo manda a
             // cerrar y el gesto lo retoma), su entrada no vuelve a empezar:
             // los controles y la letra se apagaban y volvían, un parpadeo.
@@ -1388,7 +1432,7 @@ impl Pill {
         let area = self.drawers_area(now)?;
         let rest = area.y + self.drawer_top(crate::usage::Drawer::Lyrics, now);
         // En el vistazo, bajo el verso quedan su franja, el pie y el margen.
-        let below = MEDIA_LYRICS_H - 6.0 + FOOTER_H + BOTTOM;
+        let below = MEDIA_LYRICS_H - 6.0 + FOOTER_H + BOTTOM + QUICK_ROW_H;
         let there = area.y + self.drawers_stack(now) - below;
         Some((rest + (there - rest) * media).max(rest))
     }
@@ -1659,7 +1703,7 @@ impl Pill {
             return None;
         }
         let rect = self.tool_peek_rect(now)?;
-        Some(Rect::new(rect.x, rect.y, rect.w, self.tool_peek_height(now)))
+        Some(Rect::new(rect.x, rect.y, rect.w, self.tool_peek_height(now) - quick_row_h(page)))
     }
 
     /// La página `page` se ve (o se está yendo): su contenido no se reinicia.
@@ -1817,7 +1861,9 @@ impl Pill {
         let reveal = segment(amount, 0.55, 0.45);
         let since = now.duration_since(self.tool_peek.shown_at).as_secs_f32();
         // Todas las páginas del carrusel miden lo mismo: el pie queda abajo.
-        let column_h = self.tool_peek_height(now) - BOTTOM;
+        // Menos la fila de acciones rápidas, que va al pie y no se corre con ellas.
+        let full_h = self.tool_peek_height(now) - BOTTOM;
+        let column_h = full_h - quick_row_h(tool);
         let origin = (area.x, area.y);
         let column = self.peek_column(tool, self.tool_peek.shown_at, width, column_h, origin, narrow, &c, now, fade, slide, cx)?;
         // En el carrusel, la que se va y la que llega se corren juntas con el
@@ -1838,7 +1884,7 @@ impl Pill {
             .tool_peek
             .prev
             .filter(|(old, _)| *old != tool && (carousel.is_some() || since < 0.12) && morph.is_none())
-            .and_then(|(old, at)| self.peek_column(old, at, width, column_h, origin, narrow, &c, now, fade, None, cx))
+            .and_then(|(old, at)| self.peek_column(old, at, width, full_h - quick_row_h(old), origin, narrow, &c, now, fade, None, cx))
             .map(|column| {
                 let leaving = div().id("tool-peek-leaving").absolute().w_full();
                 match carousel {
@@ -1870,6 +1916,16 @@ impl Pill {
                     .items_center()
                     .child(nav)
             });
+        let quick = (tool != FACE).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top(px(column_h))
+                .w_full()
+                .h(px(QUICK_ROW_H))
+                .opacity(fade)
+                .child(self.quick_row(&FACE_ACTIONS, &c, cx))
+        });
         // En Expressive, lo copiado: encima del pie y de los puntos.
         let snack = c.m3.filter(|_| morph.is_none()).and_then(|s| self.snack_element(s, column_h, now, cx));
         Some(
@@ -1914,6 +1970,7 @@ impl Pill {
                 )
                 .children(leaving)
                 .children(nav)
+                .children(quick)
                 .children(snack)
                 .into_any_element(),
         )
@@ -2042,7 +2099,7 @@ impl Pill {
                 self.computers_body(narrow, &c, m, cx),
                 crate::i18n::t("pill.peeks.openComputers"),
             ),
-            FACE => (t("pill.peeks.quickTitle"), "icons/settings-2.svg", self.quick_body(narrow, &c, m, cx), t("pill.peeks.openSettings")),
+            FACE => (t("pill.peeks.quickTitle"), "icons/settings-2.svg", self.quick_body(&FACE_ACTIONS, narrow, &c, m, cx), t("pill.peeks.openSettings")),
             _ => return None,
         };
         // La cara dice qué versión de Atic corre: junto a «Actualizar».
@@ -3550,55 +3607,17 @@ impl Pill {
     /// abajo, cómo está (el idioma, el tema, el color…). La de Actualizar va
     /// clara cuando hay una versión nueva. En el bloque angosto de un costado
     /// van de a dos por fila.
-    fn quick_body(&self, narrow: bool, c: &Colors, m: Motion, cx: &mut Context<Self>) -> AnyElement {
-        use crate::updater::Status;
+    fn quick_body(&self, actions: &[FaceAction], narrow: bool, c: &Colors, m: Motion, cx: &mut Context<Self>) -> AnyElement {
         let (text, muted, m3) = (c.text, c.muted, c.m3);
         let fill: Hsla = rgb(0xe8e8e0).into();
         let ink: Hsla = rgb(0x1a1a18).into();
         let track = gpui::white().opacity(0.09);
-        let status = crate::updater::status();
-        let checking = self.tool_peek.data.update_asked || matches!(status, Status::Checking);
         let skin = crate::appearance::current().skin;
-        let theme = theme_side(&self.tool_peek.data.theme);
-        let tiles: Vec<AnyElement> = FACE_ACTIONS
+        let tiles: Vec<AnyElement> = actions
             .iter()
             .enumerate()
             .map(|(i, &action)| {
-                // El ícono, cómo está y qué hace un clic (el globito).
-                let (icon, label, about): (&'static str, gpui::SharedString, &'static str) = match action {
-                    FaceAction::WhatsNew => ("icons/sparkles.svg", t("pill.peeks.faceWhatsNew").into(), t("pill.peeks.faceWhatsNewHint")),
-                    FaceAction::Update => match &status {
-                        Status::Installing => ("icons/download.svg", t("pill.peeks.faceInstalling").into(), t("pill.peeks.faceInstallHint")),
-                        Status::Available(update) => (
-                            "icons/download.svg",
-                            crate::i18n::tf("pill.peeks.faceInstall", &[("version", &update.version)]).into(),
-                            t("pill.peeks.faceInstallHint"),
-                        ),
-                        _ if checking => ("icons/rotate-cw.svg", t("about.checking").into(), t("pill.peeks.faceCheckHint")),
-                        Status::UpToDate => ("icons/circle-check.svg", t("pill.peeks.faceUpToDate").into(), t("pill.peeks.faceCheckHint")),
-                        Status::Failed(_) => ("icons/rotate-cw.svg", t("pill.peeks.faceRetry").into(), t("pill.peeks.faceCheckHint")),
-                        _ => ("icons/rotate-cw.svg", t("pill.peeks.faceCheck").into(), t("pill.peeks.faceCheckHint")),
-                    },
-                    FaceAction::Language => (
-                        "icons/languages.svg",
-                        if crate::i18n::english() { t("settings.language.en") } else { t("settings.language.es") }.into(),
-                        t("pill.peeks.faceLanguageHint"),
-                    ),
-                    FaceAction::Theme => match theme {
-                        "light" => ("icons/sun.svg", t("pill.settings.themeLight").into(), t("pill.peeks.faceThemeHint")),
-                        "dark" => ("icons/moon.svg", t("pill.settings.themeDark").into(), t("pill.peeks.faceThemeHint")),
-                        _ => ("icons/monitor.svg", t("pill.peeks.faceThemeSystem").into(), t("pill.peeks.faceThemeHint")),
-                    },
-                    FaceAction::Color => ("", crate::appearance::skin_name(skin).into(), t("pill.peeks.faceColorHint")),
-                    FaceAction::Quiet => ("icons/eye-off.svg", t("pill.settings.quiet").into(), t("pill.peeks.faceQuietHint")),
-                    FaceAction::EditNotch => ("icons/ruler.svg", t("pill.peeks.faceEditNotch").into(), t("pill.peeks.faceEditNotchHint")),
-                };
-                let on = (action == FaceAction::Update && matches!(status, Status::Available(_)))
-                    || (action == FaceAction::Quiet && self.quiet_on());
-                // En Expressive el tema oscuro también se ve elegido, y la
-                // actualización disponible pide atención (contenedor terciario).
-                let chosen = on || (m3.is_some() && action == FaceAction::Theme && theme == "dark");
-                let attention = action == FaceAction::Update && on;
+                let QuickItem { icon, label, about, on, chosen, attention } = self.quick_item(action, m3.is_some());
                 let e = m.enter(i);
                 let click = cx.listener(move |pill, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -3745,7 +3764,7 @@ impl Pill {
                 .into_any_element()
             })
             .collect();
-        let per_row = face_per_row(narrow);
+        let per_row = face_per_row(narrow, actions.len());
         let mut tiles = tiles.into_iter().peekable();
         let mut rows = Vec::new();
         while tiles.peek().is_some() {
@@ -3765,10 +3784,142 @@ impl Pill {
             .into_any_element()
     }
 
-    fn face_action(&mut self, action: FaceAction, _: &mut Window, cx: &mut Context<Self>) {
+    /// Cómo se ve `action` ahora. `m3`: en Expressive.
+    fn quick_item(&self, action: FaceAction, m3: bool) -> QuickItem {
+        use crate::updater::Status;
+        let status = crate::updater::status();
+        let checking = self.tool_peek.data.update_asked || matches!(status, Status::Checking);
+        let skin = crate::appearance::current().skin;
+        let theme = theme_side(&self.tool_peek.data.theme);
+        let (icon, label, about): (&'static str, gpui::SharedString, &'static str) = match action {
+            FaceAction::Notch if self.menu_mode => ("icons/panel-notch.svg", t("pill.peeks.faceNotch").into(), t("pill.peeks.faceNotchHint")),
+            FaceAction::Notch => ("icons/panel-top.svg", t("pill.peeks.faceNoNotch").into(), t("pill.peeks.faceNoNotchHint")),
+            FaceAction::WhatsNew => ("icons/sparkles.svg", t("pill.peeks.faceWhatsNew").into(), t("pill.peeks.faceWhatsNewHint")),
+            FaceAction::Update => match &status {
+                Status::Installing => ("icons/download.svg", t("pill.peeks.faceInstalling").into(), t("pill.peeks.faceInstallHint")),
+                Status::Available(update) => (
+                    "icons/download.svg",
+                    crate::i18n::tf("pill.peeks.faceInstall", &[("version", &update.version)]).into(),
+                    t("pill.peeks.faceInstallHint"),
+                ),
+                _ if checking => ("icons/rotate-cw.svg", t("about.checking").into(), t("pill.peeks.faceCheckHint")),
+                Status::UpToDate => ("icons/circle-check.svg", t("pill.peeks.faceUpToDate").into(), t("pill.peeks.faceCheckHint")),
+                Status::Failed(_) => ("icons/rotate-cw.svg", t("pill.peeks.faceRetry").into(), t("pill.peeks.faceCheckHint")),
+                _ => ("icons/rotate-cw.svg", t("pill.peeks.faceCheck").into(), t("pill.peeks.faceCheckHint")),
+            },
+            FaceAction::Language => (
+                "icons/languages.svg",
+                if crate::i18n::english() { t("settings.language.en") } else { t("settings.language.es") }.into(),
+                t("pill.peeks.faceLanguageHint"),
+            ),
+            FaceAction::Theme => match theme {
+                "light" => ("icons/sun.svg", t("pill.settings.themeLight").into(), t("pill.peeks.faceThemeHint")),
+                "dark" => ("icons/moon.svg", t("pill.settings.themeDark").into(), t("pill.peeks.faceThemeHint")),
+                _ => ("icons/monitor.svg", t("pill.peeks.faceThemeSystem").into(), t("pill.peeks.faceThemeHint")),
+            },
+            FaceAction::Color => ("", crate::appearance::skin_name(skin).into(), t("pill.peeks.faceColorHint")),
+            FaceAction::Quiet => ("icons/eye-off.svg", t("pill.settings.quiet").into(), t("pill.peeks.faceQuietHint")),
+            FaceAction::EditNotch => ("icons/ruler.svg", t("pill.peeks.faceEditNotch").into(), t("pill.peeks.faceEditNotchHint")),
+        };
+        let on = (action == FaceAction::Update && matches!(status, Status::Available(_)))
+            || (action == FaceAction::Quiet && self.quiet_on());
+        QuickItem {
+            icon,
+            label,
+            about,
+            on,
+            // En Expressive el tema oscuro también se ve elegido, y la
+            // actualización disponible pide atención (contenedor terciario).
+            chosen: on || (m3 && action == FaceAction::Theme && theme == "dark"),
+            attention: action == FaceAction::Update && on,
+        }
+    }
+
+    /// Las acciones rápidas en una fila de solo íconos, en las mismas columnas
+    /// que sus fichas: lo que hace cada una lo dice el globito.
+    fn quick_row(&self, actions: &[FaceAction], c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let (text, m3) = (c.text, c.m3);
+        let skin = crate::appearance::current().skin;
+        let buttons: Vec<AnyElement> = actions
+            .iter()
+            .enumerate()
+            .map(|(i, &action)| {
+                let QuickItem { icon, label: _, about, on: _, chosen, attention } = self.quick_item(action, m3.is_some());
+                let click = cx.listener(move |pill, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    pill.face_action(action, window, cx);
+                });
+                let button = hover_fx_cx(("peek-quick-row-fx", i), move |h, window, cx| {
+                    let (bg, fg, border) = match m3 {
+                        Some(s) if attention => (s.tertiary_container, s.on_tertiary_container, s.outline),
+                        Some(s) if chosen => (s.secondary_container, s.on_secondary_container, s.outline),
+                        Some(s) => (s.surface_container_highest, s.on_surface, s.outline),
+                        None => (text.opacity(if chosen { 0.2 } else { 0.09 }), text, text.opacity(0.28)),
+                    };
+                    let rest = if chosen { 10.0 } else { QUICK_ROW_BUTTON / 2.0 };
+                    let radius = m3_press_radius(h, rest, 8.0, window, cx);
+                    div()
+                        .id(("peek-quick-row", i))
+                        .size(px(QUICK_ROW_BUTTON))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radius))
+                        .bg(m3_layer(bg, fg, h))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, click)
+                        .tooltip(crate::hover::tip(about))
+                        .child(if action == FaceAction::Color {
+                            div().size(px(18.)).rounded_full().bg(skin.background(1.0)).border_1().border_color(border).into_any_element()
+                        } else {
+                            svg().path(crate::icons::themed(icon)).size(px(18.)).text_color(fg).into_any_element()
+                        })
+                        .into_any_element()
+                });
+                div().flex_1().flex().justify_center().child(button).into_any_element()
+            })
+            .collect();
+        div().size_full().px(px(SIDE)).flex().items_center().gap(px(QUICK_GAP)).children(buttons).into_any_element()
+    }
+
+    /// Lo que muestran las acciones rápidas y se lee del disco (el tema).
+    pub(crate) fn load_quick(&mut self) {
+        self.tool_peek.load(FACE);
+    }
+
+    /// Sin notch, lo que ocupan al pie de la tarjeta: con su nombre en el
+    /// inicio, en una fila con una herramienta abierta.
+    pub(crate) fn menu_quick_h(&self) -> f32 {
+        if !self.menu_mode || self.centered_launcher() {
+            0.0
+        } else if self.notch_tool == crate::NotchTool::Inicio {
+            let tile = if crate::pill_look::content_scheme().is_some() { QUICK_M3_TILE_H } else { QUICK_TILE_H };
+            tile + QUICK_MENU_PAD
+        } else {
+            QUICK_ROW_H + BOTTOM
+        }
+    }
+
+    pub(crate) fn menu_quick(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Colors::current();
+        if self.notch_tool == crate::NotchTool::Inicio {
+            // Ya puestas: entran con el contenido de la tarjeta.
+            let still = Motion { t: 10.0, m3: c.m3.is_some() };
+            self.quick_body(&MENU_ACTIONS, false, &c, still, cx)
+        } else {
+            self.quick_row(&MENU_ACTIONS, &c, cx)
+        }
+    }
+
+    fn face_action(&mut self, action: FaceAction, window: &mut Window, cx: &mut Context<Self>) {
         use crate::updater::Status;
         let dirs = atic_core::AppDirs::new().ok();
         match action {
+            FaceAction::Notch => {
+                self.close_tool_peek(Instant::now(), cx);
+                self.tool_peek.amount.snap(0.0);
+                self.switch_menu_mode(window, cx);
+            }
             FaceAction::WhatsNew => {
                 self.close_tool_peek(Instant::now(), cx);
                 cx.defer(|cx| crate::whats_new::open(cx));
@@ -6390,6 +6541,17 @@ mod tests {
             TITLE_H + 4.0 * QUICK_TILE_H + 3.0 * QUICK_GAP + FOOTER_H + BOTTOM
         );
         assert!(!has_peek(FACE), "la cara no es una ficha de la tira");
+    }
+
+    #[test]
+    fn las_acciones_rapidas_van_con_cualquier_vistazo() {
+        // El de la cara ya son ellas: no se repiten al pie.
+        assert_eq!(quick_row_h(FACE), 0.0);
+        assert_eq!(quick_row_h(crate::REUNIONES_TOOL), QUICK_ROW_H);
+        // Sin notch está la vuelta, y nada que sea del notch.
+        assert!(MENU_ACTIONS.contains(&FaceAction::Notch));
+        assert!(!MENU_ACTIONS.contains(&FaceAction::Quiet) && !MENU_ACTIONS.contains(&FaceAction::EditNotch));
+        assert_eq!(FACE_ACTIONS.contains(&FaceAction::Notch), cfg!(target_os = "macos"));
     }
 
     #[test]

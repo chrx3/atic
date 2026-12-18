@@ -9,13 +9,14 @@
 //! despertar a la pill que ya corre (`wake_running`, por un socket Unix) y los
 //! avisos del sistema (`notify`, en `notify.rs`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, Bool, NSObject};
 use objc2::{class, define_class, msg_send, sel, AllocAnyThread};
-use objc2_foundation::{NSData, NSSize, NSString};
+use objc2_foundation::{NSData, NSRect, NSSize, NSString};
 
 /// Lo que se pidió desde el ícono (ver `win32/tray_icon.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,10 @@ pub enum Command {
     WhatsNew,
     Consoles,
     Capture,
+    /// Clic en el ícono sin notch: el panel de Atic (`menu_mode.rs`).
+    Panel,
+    /// Pasar al modo sin notch o volver.
+    ToggleNotch,
     Quit,
 }
 
@@ -34,6 +39,7 @@ const CAPTURE_ID: isize = 2;
 const MEETINGS_ID: isize = 3;
 const CONSOLES_ID: isize = 4;
 const WHATS_NEW_ID: isize = 5;
+const NOTCH_ID: isize = 6;
 const QUIT_ID: isize = 9;
 const ITEMS: &[(isize, Command)] = &[
     (SETTINGS_ID, Command::Settings),
@@ -41,10 +47,105 @@ const ITEMS: &[(isize, Command)] = &[
     (MEETINGS_ID, Command::OpenAtic),
     (CONSOLES_ID, Command::Consoles),
     (WHATS_NEW_ID, Command::WhatsNew),
+    (NOTCH_ID, Command::ToggleNotch),
     (QUIT_ID, Command::Quit),
 ];
 
 static SENDER: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
+
+/// Sin notch: el clic abre el panel y el menú queda en el clic derecho.
+static PANEL_MODE: AtomicBool = AtomicBool::new(false);
+
+/// El ícono, su menú y la entrada que cambia de modo: viven todo el proceso y
+/// solo se usan en el hilo principal.
+#[derive(Clone, Copy)]
+struct Installed {
+    item: usize,
+    menu: usize,
+    notch_entry: usize,
+}
+
+static INSTALLED: OnceLock<Installed> = OnceLock::new();
+
+impl Installed {
+    /// SAFETY: los punteros son de objetos soltados con `forget` en `install`:
+    /// no se liberan nunca.
+    unsafe fn item(&self) -> &AnyObject {
+        unsafe { &*(self.item as *const AnyObject) }
+    }
+
+    unsafe fn menu(&self) -> &AnyObject {
+        unsafe { &*(self.menu as *const AnyObject) }
+    }
+
+    unsafe fn button(&self) -> Option<Retained<AnyObject>> {
+        unsafe { msg_send![self.item(), button] }
+    }
+
+    /// Con notch, AppKit abre el menú solo; sin él, el clic llega a `clicked:`.
+    unsafe fn apply_mode(&self) {
+        let panel = PANEL_MODE.load(Ordering::Relaxed);
+        let menu: *const AnyObject = if panel { std::ptr::null() } else { self.menu as *const AnyObject };
+        let title = NSString::from_str(&label(NOTCH_ID, None));
+        unsafe {
+            let _: () = msg_send![self.item(), setMenu: menu];
+            let entry = &*(self.notch_entry as *const AnyObject);
+            let _: () = msg_send![entry, setTitle: &*title];
+        }
+    }
+
+    /// El menú de siempre, en el clic derecho del modo sin notch.
+    unsafe fn pop_menu(&self) {
+        let none: *const AnyObject = std::ptr::null();
+        unsafe {
+            let Some(button) = self.button() else {
+                return;
+            };
+            let _: () = msg_send![self.item(), setMenu: self.menu()];
+            let _: () = msg_send![&button, performClick: none];
+        }
+        // Elegir «Mostrar el notch» llega después, por el canal.
+        unsafe { self.apply_mode() };
+    }
+}
+
+/// Cambia lo que hace el clic en el ícono. En el hilo principal.
+pub fn set_panel_mode(on: bool) {
+    PANEL_MODE.store(on, Ordering::Relaxed);
+    if let Some(installed) = INSTALLED.get() {
+        // SAFETY: en el hilo principal.
+        unsafe { installed.apply_mode() };
+    }
+}
+
+/// Dónde está el ícono: (x, y, ancho, alto) en puntos, con el origen arriba a
+/// la izquierda de la pantalla principal. En el hilo principal.
+pub fn frame() -> Option<(f64, f64, f64, f64)> {
+    let installed = INSTALLED.get()?;
+    // SAFETY: en el hilo principal; solo se lee la ventana del botón.
+    let rect: NSRect = unsafe {
+        let button = installed.button()?;
+        let window: Option<Retained<AnyObject>> = msg_send![&button, window];
+        msg_send![&window?, frame]
+    };
+    let y = super::win::primary_height_points() - rect.origin.y - rect.size.height;
+    (rect.size.width > 0.0).then_some((rect.origin.x, y, rect.size.width, rect.size.height))
+}
+
+/// El texto junto al ícono (el reloj de la grabación, cuántos esperan), o nada.
+/// En el hilo principal.
+pub fn set_title(title: Option<&str>) {
+    let Some(installed) = INSTALLED.get() else {
+        return;
+    };
+    let text = NSString::from_str(&title.map(|title| format!(" {title}")).unwrap_or_default());
+    // SAFETY: en el hilo principal.
+    unsafe {
+        if let Some(button) = installed.button() {
+            let _: () = msg_send![&button, setTitle: &*text];
+        }
+    }
+}
 
 /// Manda una orden a la pill.
 pub(super) fn send(command: Command) {
@@ -68,6 +169,29 @@ define_class!(
                 // Desde el menú no se viene de un aviso: no se abre su conversación.
                 take_click_topic();
                 send(*command);
+            }
+        }
+
+        /// El clic en el ícono sin notch (con notch, AppKit abre el menú).
+        #[unsafe(method(clicked:))]
+        fn clicked(&self, _sender: &AnyObject) {
+            // `NSEventTypeRightMouseDown` y `NSEventModifierFlagControl`.
+            const RIGHT_DOWN: usize = 3;
+            const CONTROL: usize = 1 << 18;
+            // SAFETY: en el hilo principal; el evento es el clic en curso.
+            let secondary = unsafe {
+                let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                let event: Option<Retained<AnyObject>> = msg_send![&app, currentEvent];
+                event.is_some_and(|event| {
+                    let kind: usize = msg_send![&event, type];
+                    let flags: usize = msg_send![&event, modifierFlags];
+                    kind == RIGHT_DOWN || flags & CONTROL != 0
+                })
+            };
+            match INSTALLED.get() {
+                // SAFETY: en el hilo principal.
+                Some(installed) if secondary => unsafe { installed.pop_menu() },
+                _ => send(Command::Panel),
             }
         }
     }
@@ -118,6 +242,8 @@ fn label(id: isize, cfg: Option<&atic_core::Config>) -> String {
         MEETINGS_ID => crate::i18n::t("pill.tray.meetings").to_string(),
         CONSOLES_ID => with_keys(crate::i18n::t("tray.consoles"), cfg.map(|c| &c.code_shortcut)),
         WHATS_NEW_ID => crate::i18n::t("pill.tray.whatsNew").to_string(),
+        NOTCH_ID if PANEL_MODE.load(Ordering::Relaxed) => crate::i18n::t("pill.tray.showNotch").to_string(),
+        NOTCH_ID => crate::i18n::t("pill.tray.hideNotch").to_string(),
         _ => crate::i18n::t("pill.tray.quit").to_string(),
     }
 }
@@ -132,6 +258,7 @@ fn install() -> Result<(), String> {
         // `NSVariableStatusItemLength`.
         let item: Option<Retained<AnyObject>> = msg_send![&bar, statusItemWithLength: -1.0f64];
         let item = item.ok_or("sin NSStatusItem")?;
+        let target = MenuTarget::new();
         let button: Option<Retained<AnyObject>> = msg_send![&item, button];
         if let Some(button) = button {
             if let Some(image) = template_image() {
@@ -139,9 +266,17 @@ fn install() -> Result<(), String> {
             }
             let tip = NSString::from_str(&format!("Atic {}", env!("ATIC_VERSION")));
             let _: () = msg_send![&button, setToolTip: &*tip];
+            // `NSImageLeft`: el texto de `set_title` va a la derecha de la marca,
+            // con cifras de ancho fijo para que el reloj no la mueva.
+            let _: () = msg_send![&button, setImagePosition: 2usize];
+            let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedDigitSystemFontOfSize: 12.0f64, weight: 0.23f64];
+            let _: () = msg_send![&button, setFont: &*font];
+            let _: () = msg_send![&button, setTarget: &*target];
+            let _: () = msg_send![&button, setAction: sel!(clicked:)];
+            // `NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown`.
+            let _: isize = msg_send![&button, sendActionOn: (1u64 << 1) | (1u64 << 3)];
         }
 
-        let target = MenuTarget::new();
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
         let _: () = msg_send![&menu, setAutoenablesItems: Bool::NO];
         let version = menu_item(&format!("Atic {}", env!("ATIC_VERSION")), 0, None);
@@ -161,12 +296,21 @@ fn install() -> Result<(), String> {
         add_separator(&menu);
         let whats_new = menu_item(&title(WHATS_NEW_ID), WHATS_NEW_ID, Some(&target));
         let _: () = msg_send![&menu, addItem: &*whats_new];
+        let notch_entry = menu_item(&title(NOTCH_ID), NOTCH_ID, Some(&target));
+        let _: () = msg_send![&menu, addItem: &*notch_entry];
         let quit = menu_item(&title(QUIT_ID), QUIT_ID, Some(&target));
         let _: () = msg_send![&menu, addItem: &*quit];
-        let _: () = msg_send![&item, setMenu: &*menu];
+        let installed = Installed {
+            item: Retained::as_ptr(&item) as usize,
+            menu: Retained::as_ptr(&menu) as usize,
+            notch_entry: Retained::as_ptr(&notch_entry) as usize,
+        };
+        let _ = INSTALLED.set(installed);
+        installed.apply_mode();
 
         std::mem::forget(target);
         std::mem::forget(menu);
+        std::mem::forget(notch_entry);
         std::mem::forget(item);
     }
     Ok(())

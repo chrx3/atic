@@ -92,6 +92,8 @@ material_symbols! {
     "sun" => "light_mode",
     "moon" => "dark_mode",
     "eye-off" => "visibility_off",
+    "panel-top" => "web_asset",
+    "panel-notch" => "notch",
     "ruler" => "straighten",
     "mic" => "mic",
     "mic-off" => "mic_off",

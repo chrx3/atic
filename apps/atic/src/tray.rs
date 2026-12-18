@@ -2129,6 +2129,7 @@ impl Pill {
             (inbox.ordered(), inbox.counts())
         };
         let busy = !self.docked_still()
+            || self.menu_mode
             || self.panel_visible()
             || self.dragging()
             || self.press.is_some()
