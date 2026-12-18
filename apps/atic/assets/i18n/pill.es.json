@@ -4425,6 +4425,8 @@
  "pill.tray.hideNotch": "Usar sin notch",
  "pill.tray.showNotch": "Mostrar el notch",
  "pill.home.groupTools": "Herramientas",
+ "pill.home.more": "Más",
+ "pill.home.less": "Menos",
  "pill.home.record": "Grabar reunión",
  "pill.home.recordHint": "Queda guardada en Reuniones",
  "pill.home.stop": "Detener",

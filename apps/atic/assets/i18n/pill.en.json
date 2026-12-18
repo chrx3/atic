@@ -4424,6 +4424,8 @@
  "pill.settings.noNotchHint": "Hides the notch and opens everything from the Atic face in the menu bar. To go back, click “Use notch” in that panel.",
  "pill.tray.hideNotch": "Use without the notch",
  "pill.tray.showNotch": "Show the notch",
+ "pill.home.more": "More",
+ "pill.home.less": "Less",
  "pill.home.groupTools": "Tools",
  "pill.home.record": "Record a meeting",
  "pill.home.recordHint": "It’s saved in Meetings",

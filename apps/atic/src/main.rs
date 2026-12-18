@@ -1305,6 +1305,8 @@ struct Frame {
     wheel_m3: Option<wheel_m3::WheelPaint>,
     panel: Option<PanelShape>,
     preview: Option<PreviewShape>,
+    /// Sin notch, el vistazo de una herramienta al lado de la tarjeta.
+    side_card: Option<Rect>,
     walls: Vec<Circle>,
     /// En un costado con su bloque: la columna y el bloque en un solo
     /// contorno (`geometry::side_outline`).
@@ -1520,6 +1522,7 @@ impl Pill {
                 home_panel::HomeEvent::Open(entry) => pill.open_home_entry(*entry, window, cx),
                 home_panel::HomeEvent::Record => pill.studio.update(cx, |studio, cx| studio.toggle_recording(cx)),
                 home_panel::HomeEvent::Install => pill.agents.update(cx, |panel, cx| panel.tray_install(cx)),
+                home_panel::HomeEvent::MediaToggle => pill.media.control(media::Control::Toggle),
             }),
             cx.subscribe(&customize, |pill, _, event: &customize::CustomizeEvent, cx| match event {
                 customize::CustomizeEvent::Close => pill.close_panel(true, cx),
@@ -4255,6 +4258,8 @@ impl Pill {
                 cx.defer(|cx| whats_new::open(cx));
             }
             home_panel::Entry::Quit => cx.quit(),
+            // La despliega el mismo inicio.
+            home_panel::Entry::More(_) => {}
             home_panel::Entry::Tool(tool) => {
                 if !Self::tool_opens_in_notch(tool) {
                     self.close_panel(false, cx);
@@ -5123,7 +5128,15 @@ impl Pill {
     /// desde la franja de arriba. La inercia del trackpad sigue moviendo, y
     /// cuando para se acomoda hacia donde iba (`settle_scroll`).
     fn on_scroll(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flight.is_some() || self.press.is_some() || self.menu_mode {
+        if self.menu_mode {
+            // Sin notch, el scroll solo pasa las páginas del vistazo de al lado.
+            let p = (f32::from(event.position.x), f32::from(event.position.y));
+            if self.tool_peek_over(p, Instant::now()) {
+                self.peek_swipe(event, cx);
+            }
+            return;
+        }
+        if self.flight.is_some() || self.press.is_some() {
             return;
         }
         let now = Instant::now();
@@ -5956,7 +5969,7 @@ impl Pill {
             let inside = pointer.is_some_and(|c| {
                 self.over_pill(c, now, 0.0)
                     || self.panel_shape(now).is_some_and(|shape| shape.rect.contains(c, 0.0))
-                    || (self.menu_mode && self.over_menu_icon(c))
+                    || (self.menu_mode && (self.over_menu_icon(c) || self.tool_peek_over(c, now)))
             });
             if !inside {
                 self.close_panel(false, cx);
@@ -5993,7 +6006,14 @@ impl Pill {
             && self.strip.target() != 1.0
             && (!on_hang || self.hang_entry == Some(true))
             && (on_hang || cursor.is_some_and(|c| self.over_art(c, now)));
-        self.update_tool_peek(now, cursor, strip_tool, on_face, on_art, docked, cx);
+        // Sin notch, las herramientas del inicio abierto bajan su vistazo al
+        // lado de la tarjeta (`menu_mode.rs`).
+        if self.menu_mode {
+            let tool = self.menu_peek_tool(pointer, now, cx);
+            self.update_tool_peek(now, pointer, tool, false, false, docked, cx);
+        } else {
+            self.update_tool_peek(now, cursor, strip_tool, on_face, on_art, docked, cx);
+        }
         self.update_block(now);
         if self.demo_peek_until.is_some_and(|until| now < until) && docked {
             self.peek_entries = self.panel.read(cx).recent(PEEK_COUNT);
@@ -6069,6 +6089,7 @@ impl Pill {
             })
             || pointer.is_some_and(|c| {
                 (self.panel_open && self.over_panel(c, now, 6.0))
+                    || (self.menu_mode && self.tool_peek_over(c, now))
                     // El cartel del tour, para que su «Saltar tutorial» se pueda tocar.
                     || onboarding::over_coach(c)
             });
@@ -6712,6 +6733,7 @@ impl Pill {
             wheel_m3,
             panel: self.panel_shape(now),
             preview: self.preview_shape(now),
+            side_card: self.menu_mode.then(|| self.tool_peek_rect(now)).flatten(),
             walls,
             outline: match pill {
                 // M3 Expressive: el panel que nace de una ficha, colgando de
@@ -7274,6 +7296,9 @@ impl Frame {
             );
         }
 
+        if let Some(card) = &self.side_card {
+            window.paint_drop_shadows(bounds_of(card), Corners::all(px(PANEL_CORNER)), &shadow);
+        }
         if let Some(preview) = &self.preview {
             window.paint_drop_shadows(
                 bounds_of(&preview.rect),
@@ -7327,6 +7352,9 @@ impl Frame {
             let (anchor, anchor_r) = panel.anchor;
             let (near, near_r) = panel.near;
             skin.neck_within(anchor, anchor_r, near, near_r, PANEL_NECK_REACH);
+        }
+        if let Some(r) = &self.side_card {
+            skin.rounded_rect(r.x, r.y, r.w, r.h, PANEL_CORNER.min(r.w / 2.0).min(r.h / 2.0));
         }
         if let Some(preview) = &self.preview {
             let r = &preview.rect;
@@ -8010,7 +8038,7 @@ impl Render for Pill {
             None => 1.0,
         };
         let music_backdrop = match frame.pill {
-            PillShape::Tab { rect, edge, .. } if self.tool_peek_media_amount(now) * music_fade > 0.01 => {
+            PillShape::Tab { rect, edge, .. } if !self.menu_mode && self.tool_peek_media_amount(now) * music_fade > 0.01 => {
                 let rect = frame.fused.map_or(rect, |notch| geometry::under_notch(&rect, &notch));
                 // Las esquinas del tab: en un costado, las que miran al
                 // escritorio son redondas (arriba se desvanece antes de llegar).

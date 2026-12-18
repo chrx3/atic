@@ -1166,15 +1166,21 @@ impl Pill {
         // Ya abierto y con el cursor encima, cualquier página del carrusel
         // vale aunque la tira esté cerrada (se abrió desde la carátula).
         let on_open_peek = self.tool_peek.amount.target() == 1.0 && cursor.is_some_and(|c| self.tool_peek_over(c, now));
-        let usable = morphing
-            || (docked
-                && self.docked_still()
-                && !self.panel_visible()
-                && !self.dictation_shown()
-                && (self.strip.target() == 1.0 || from_art || on_open_peek));
+        // Sin notch, los vistazos salen al lado del inicio abierto.
+        let usable = if self.menu_mode {
+            self.menu_home_shown()
+        } else {
+            morphing
+                || (docked
+                    && self.docked_still()
+                    && !self.panel_visible()
+                    && !self.dictation_shown()
+                    && (self.strip.target() == 1.0 || from_art || on_open_peek))
+        };
         // En la tira pero sobre ninguna herramienta con vistazo: las acciones
         // rápidas, que así están siempre a la vista con la tira abierta.
         let resting = !on_face
+            && !self.menu_mode
             && !strip_hovered.is_some_and(any_peek)
             && cursor.is_some_and(|c| self.over_strip_band(c, now));
         let on_tool = strip_hovered
@@ -1355,7 +1361,7 @@ impl Pill {
         let width = if narrow { crate::SIDE_W } else { self.tool_peek_width() };
         if let Some(tool) = self.tool_peek.tool {
             let pages = self.peek_pages();
-            let row = quick_row_h(tool);
+            let row = self.peek_quick_h(tool);
             let open = self.tool_peek.amount.target() == 1.0 && self.tool_peek.amount.value(now) > 0.01;
             let h = if pages.contains(&tool) {
                 let tallest = pages.iter().map(|&page| self.tool_peek.content_height(page, width, narrow)).fold(0.0, f32::max) + row;
@@ -1692,7 +1698,7 @@ impl Pill {
     /// el Portapapeles y Agentes atienden sus clics por posición, como cuando
     /// tenían su propio vistazo. Mientras se desliza, ninguna.
     pub(crate) fn hosted_rect(&self, page: usize, now: Instant) -> Option<Rect> {
-        if self.panel_visible() || self.tool_peek.tool != Some(page) || self.tool_peek.amount.value(now) < 0.85 {
+        if (self.panel_visible() && !self.menu_mode) || self.tool_peek.tool != Some(page) || self.tool_peek.amount.value(now) < 0.85 {
             return None;
         }
         let sliding = self
@@ -1703,7 +1709,7 @@ impl Pill {
             return None;
         }
         let rect = self.tool_peek_rect(now)?;
-        Some(Rect::new(rect.x, rect.y, rect.w, self.tool_peek_height(now) - quick_row_h(page)))
+        Some(Rect::new(rect.x, rect.y, rect.w, self.tool_peek_height(now) - self.peek_quick_h(page)))
     }
 
     /// La página `page` se ve (o se está yendo): su contenido no se reinicia.
@@ -1715,6 +1721,16 @@ impl Pill {
     pub(crate) fn close_clipboard_page(&mut self, now: Instant, cx: &mut Context<Self>) {
         if self.tool_peek.tool == Some(crate::CLIPBOARD_TOOL) {
             self.close_tool_peek(now, cx);
+        }
+    }
+
+    /// La fila de acciones rápidas al pie del vistazo: sin notch ya van al pie
+    /// del inicio.
+    fn peek_quick_h(&self, tool: usize) -> f32 {
+        if self.menu_mode {
+            0.0
+        } else {
+            quick_row_h(tool)
         }
     }
 
@@ -1809,6 +1825,9 @@ impl Pill {
         if self.tool_peek.amount.value(now) <= 0.01 {
             return None;
         }
+        if self.menu_mode {
+            return self.menu_peek_rect(now);
+        }
         self.drawer_rect(Drawer::Tool, now)
     }
 
@@ -1823,7 +1842,7 @@ impl Pill {
         // el de Ahora suena abriendo el panel con el scroll: ese se corre
         // hasta donde quedan las mismas cosas en el panel y se funde en él.
         let morph = self.media_peek_morph();
-        if self.panel_visible() && morph.is_none() {
+        if self.panel_visible() && morph.is_none() && !self.menu_mode {
             return None;
         }
         let mut area = self.tool_peek_rect(now)?;
@@ -1846,7 +1865,8 @@ impl Pill {
         };
         let amount = self.tool_peek.amount.value(now);
         // Ahora suena va sobre la carátula: texto claro en cualquier tema.
-        let on_cover = tool == crate::MEDIA_TOOL && self.media.track().is_some_and(|t| t.backdrop.is_some());
+        // Sin notch va en una tarjeta lisa, sin la carátula detrás.
+        let on_cover = tool == crate::MEDIA_TOOL && !self.menu_mode && self.media.track().is_some_and(|t| t.backdrop.is_some());
         let c = if on_cover { Colors::cover() } else { Colors::current() };
         // El contenido se arma con el ancho al que llega (como su alto,
         // `content_height`), no con el del tab que todavía se ensancha: las
@@ -1863,7 +1883,7 @@ impl Pill {
         // Todas las páginas del carrusel miden lo mismo: el pie queda abajo.
         // Menos la fila de acciones rápidas, que va al pie y no se corre con ellas.
         let full_h = self.tool_peek_height(now) - BOTTOM;
-        let column_h = full_h - quick_row_h(tool);
+        let column_h = full_h - self.peek_quick_h(tool);
         let origin = (area.x, area.y);
         let column = self.peek_column(tool, self.tool_peek.shown_at, width, column_h, origin, narrow, &c, now, fade, slide, cx)?;
         // En el carrusel, la que se va y la que llega se corren juntas con el
@@ -1884,7 +1904,7 @@ impl Pill {
             .tool_peek
             .prev
             .filter(|(old, _)| *old != tool && (carousel.is_some() || since < 0.12) && morph.is_none())
-            .and_then(|(old, at)| self.peek_column(old, at, width, full_h - quick_row_h(old), origin, narrow, &c, now, fade, None, cx))
+            .and_then(|(old, at)| self.peek_column(old, at, width, full_h - self.peek_quick_h(old), origin, narrow, &c, now, fade, None, cx))
             .map(|column| {
                 let leaving = div().id("tool-peek-leaving").absolute().w_full();
                 match carousel {
@@ -1916,7 +1936,7 @@ impl Pill {
                     .items_center()
                     .child(nav)
             });
-        let quick = (tool != FACE).then(|| {
+        let quick = (self.peek_quick_h(tool) > 0.0).then(|| {
             div()
                 .absolute()
                 .left_0()
@@ -1956,10 +1976,13 @@ impl Pill {
                         }),
                     )
                 })
+                // Sin notch, una tarjeta propia junto al inicio (su fondo lo
+                // pinta la pill, `Frame::side_card`), que se va con él.
+                .when(self.menu_mode, |el| el.rounded(px(crate::PANEL_CORNER)))
                 // Transformándose en el panel, solo la franja del título y el
                 // pie se funden: lo demás lo sigue mostrando el vistazo hasta
                 // que pasa al panel (`media_handoff`).
-                .opacity(reveal)
+                .opacity(reveal * self.menu_alpha(now))
                 .child(
                     div()
                         .id("tool-peek-shown")

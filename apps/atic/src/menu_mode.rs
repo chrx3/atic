@@ -6,7 +6,8 @@
 //!
 //! La ventana de la pill no cambia: solo deja de pintar el tab y de responder
 //! al cursor. El panel va como el lanzador centrado (`PanelShape` sin notch),
-//! anclado al ícono. Dictando sí se asoma el tab, que muestra lo que se oye.
+//! anclado al ícono. El dictado no asoma el tab: se ve junto a la carita
+//! (`dictation_title`).
 //!
 //! `PILL_MENU=1` lo enciende sin tocar la config, para revisarlo; con
 //! `PILL_OPEN=inicio` el panel queda abierto al arrancar.
@@ -15,14 +16,17 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 
-use crate::anim::{lerp, segment, Anim};
+use crate::anim::{lerp, segment};
 use crate::geometry::{Edge, Rect};
-use crate::home_panel::MenuStatus;
+use crate::dictation::Phase;
+use crate::home_panel::{Glance, MenuStatus, TrackGlance};
 use crate::{meetings, tray, Home, NotchTool, Pill, BAND_H, MARK_GAP};
 
 /// Aire entre la barra de menús y el panel, y entre el panel y la pantalla.
 const DROP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
+/// Entre la tarjeta y el vistazo de una herramienta, a su lado.
+const PEEK_GAP: f32 = 8.0;
 /// Al volver el notch, lo que la tira queda abierta para ver dónde está.
 const SHOW_STRIP_FOR: Duration = Duration::from_millis(1800);
 /// Donde va el panel si no se sabe dónde está el ícono (escondido por falta de
@@ -50,10 +54,37 @@ pub(crate) fn card_rect(anchor: (f32, f32), screen: &Rect, size: (f32, f32), gro
     Rect::new(left + (size.0 - w) * share, top, w, lerp(BAND_H, full_h, grow))
 }
 
+/// El vistazo de una herramienta al lado de la tarjeta, con su borde de arriba:
+/// a la izquierda (el ícono suele estar a la derecha) o, si no cabe, a la
+/// derecha. `h` es lo que ya bajó.
+pub(crate) fn side_rect(card: &Rect, screen: &Rect, w: f32, h: f32) -> Rect {
+    let left = card.x - PEEK_GAP - w;
+    let x = if left >= screen.x + MARGIN {
+        left
+    } else {
+        (card.right() + PEEK_GAP).min(screen.right() - MARGIN - w)
+    };
+    Rect::new(x, card.y, w, h.min(screen.bottom() - card.y - MARGIN).max(0.0))
+}
+
 /// Lo que va junto a la carita: el reloj de lo que corre o, si no, cuántos
 /// esperan respuesta.
 pub(crate) fn icon_title(clock: Option<&str>, waiting: usize) -> Option<String> {
     clock.map(str::to_string).or_else(|| (waiting > 0).then(|| waiting.to_string()))
+}
+
+/// El dictado junto a la carita: un punto y el tiempo mientras escucha, puntos
+/// suspensivos mientras transcribe.
+pub(crate) fn dictation_title((phase, since): &(Phase, Instant)) -> Option<String> {
+    match phase {
+        Phase::Starting => Some("●".into()),
+        Phase::Listening => {
+            let secs = since.elapsed().as_secs();
+            Some(format!("● {}:{:02}", secs / 60, secs % 60))
+        }
+        Phase::Transcribing => Some("…".into()),
+        Phase::Idle | Phase::Pasted(_) | Phase::Error(_) => None,
+    }
 }
 
 /// Los pedidos que esperan respuesta: los de los agentes y los del celular.
@@ -66,14 +97,14 @@ fn waiting(items: &[tray::Item]) -> (usize, usize) {
 }
 
 impl Pill {
-    /// El tab no se ve ni responde: sin notch, salvo mientras se dicta.
-    pub(crate) fn tab_hidden(&self, now: Instant) -> bool {
-        self.menu_mode && (self.panel_visible() || self.dict_amount(now) <= 0.01)
+    /// El tab no se ve ni responde: sin notch, nunca.
+    pub(crate) fn tab_hidden(&self, _now: Instant) -> bool {
+        self.menu_mode
     }
 
     /// Sin notch, cuánto se ve lo que dibuja la pill: la tarjeta aparece al
-    /// empezar a crecer y el tab del dictado con su franja.
-    pub(crate) fn menu_alpha(&self, now: Instant) -> f32 {
+    /// empezar a crecer.
+    pub(crate) fn menu_alpha(&self, _now: Instant) -> f32 {
         if !self.menu_mode {
             1.0
         } else if self.panel_visible() {
@@ -85,7 +116,7 @@ impl Pill {
                 segment(self.notch_grow(), 0.45, 0.4)
             }
         } else {
-            self.dict_amount(now).clamp(0.0, 1.0)
+            0.0
         }
     }
 
@@ -95,6 +126,35 @@ impl Pill {
             let size = (self.notch_w(Edge::Top, now), self.notch_h.value(now));
             card_rect(self.menu_spot, &self.monitor, size, self.notch_grow())
         })
+    }
+
+    /// El inicio abierto y quieto en la tarjeta: ahí bajan los vistazos.
+    pub(crate) fn menu_home_shown(&self) -> bool {
+        self.menu_mode && self.panel_open && self.notch_tool == NotchTool::Inicio && self.panel_content_amount() >= 0.99
+    }
+
+    /// La herramienta del inicio bajo el cursor, con el cursor todavía en la
+    /// tarjeta: su vistazo sale al lado (`peeks.rs`).
+    pub(crate) fn menu_peek_tool(&self, pointer: Option<(f32, f32)>, now: Instant, cx: &gpui::App) -> Option<usize> {
+        if !self.menu_home_shown() {
+            return None;
+        }
+        // `PILL_PEEK=<herramienta>`: su vistazo queda abierto, para revisarlo.
+        static DEMO: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(tool) = *DEMO.get_or_init(|| std::env::var("PILL_PEEK").ok().and_then(|v| v.parse().ok())) {
+            return Some(tool);
+        }
+        let card = self.menu_card(now)?;
+        pointer.filter(|p| card.contains(*p, 0.0))?;
+        self.home_panel.read(cx).hovered_tool()
+    }
+
+    /// Dónde va ese vistazo: al lado de la tarjeta, bajando desde su borde de
+    /// arriba.
+    pub(crate) fn menu_peek_rect(&self, now: Instant) -> Option<Rect> {
+        let card = self.menu_card(now).filter(|_| self.panel_visible())?;
+        let h = self.tool_peek_height(now) * self.tool_peek_amount(now).max(0.0);
+        (h > 4.0).then(|| side_rect(&card, &self.monitor, self.tool_peek_width(), h))
     }
 
     /// El centro de la marca en la franja de la tarjeta.
@@ -218,6 +278,10 @@ impl Pill {
         }
         if self.ticks.is_multiple_of(15) {
             self.sync_menu_spot();
+        }
+        // Barato (solo cambia el ícono si cambió el texto) y el reloj del
+        // dictado cuenta segundos.
+        if self.ticks.is_multiple_of(5) {
             self.sync_menu_icon(cx);
         }
         if self.menu_pending && self.moving_to.is_none() {
@@ -237,7 +301,8 @@ impl Pill {
     fn sync_menu_icon(&mut self, cx: &mut Context<Self>) {
         let title = self.menu_mode.then(|| {
             let (agents, phone) = waiting(&self.agents.read(cx).inbox().ordered());
-            icon_title(self.rec_clock.as_deref().or(self.pomo_clock.as_deref()), agents + phone)
+            let dictation = dictation_title(&self.dictation.phase());
+            dictation.or_else(|| icon_title(self.rec_clock.as_deref().or(self.pomo_clock.as_deref()), agents + phone))
         });
         let title = title.flatten();
         if title != self.menu_title {
@@ -261,9 +326,29 @@ impl Pill {
                 update: crate::updater::available().map(|update| update.version),
                 agents,
                 phone,
+                glance: self.menu_glance(cx),
             }
         });
         self.home_panel.update(cx, |panel, cx| panel.set_menu(status, cx));
+    }
+
+    /// Lo que con notch se veía al pasar por el tab: el uso de los agentes
+    /// (se relee si está viejo), los que trabajan y lo que suena.
+    fn menu_glance(&self, cx: &mut Context<Self>) -> Glance {
+        // Lo de los agentes, solo si Agentes está entre las herramientas propias.
+        let agents = self.home_panel.read(cx).in_strip(crate::AGENTES_TOOL);
+        if agents {
+            self.usage.refresh();
+        }
+        Glance {
+            usage: if agents { self.usage_glance() } else { Vec::new() },
+            working: if agents { self.agents.read(cx).inbox().counts().working } else { 0 },
+            track: self.media.track().map(|track| TrackGlance {
+                title: track.title,
+                artist: track.artist,
+                playing: track.playing,
+            }),
+        }
     }
 }
 
@@ -293,6 +378,28 @@ mod tests {
         let start = card_rect((1300.0, 30.0), &SCREEN, (440.0, 500.0), 0.0);
         assert!(start.x >= full.x && start.right() <= full.right() + 0.01);
         assert_eq!((start.y, start.h), (full.y, BAND_H));
+    }
+
+    #[test]
+    fn el_vistazo_va_al_lado_con_lugar() {
+        // El ícono a la derecha: el vistazo, a la izquierda de la tarjeta.
+        let card = Rect::new(900.0, 36.0, 440.0, 500.0);
+        let side = side_rect(&card, &SCREEN, 440.0, 300.0);
+        assert_eq!((side.x, side.y, side.w, side.h), (452.0, 36.0, 440.0, 300.0));
+        // Pegada a la izquierda no cabe: va a la derecha.
+        let card = Rect::new(8.0, 36.0, 440.0, 500.0);
+        assert_eq!(side_rect(&card, &SCREEN, 440.0, 300.0).x, 456.0);
+        // No baja más allá de la pantalla.
+        assert_eq!(side_rect(&card, &SCREEN, 440.0, 2000.0).h, 900.0 - 36.0 - MARGIN);
+    }
+
+    #[test]
+    fn el_dictado_se_ve_junto_a_la_carita() {
+        let now = Instant::now();
+        assert_eq!(dictation_title(&(Phase::Listening, now)).as_deref(), Some("● 0:00"));
+        assert_eq!(dictation_title(&(Phase::Transcribing, now)).as_deref(), Some("…"));
+        assert_eq!(dictation_title(&(Phase::Idle, now)), None);
+        assert_eq!(dictation_title(&(Phase::Pasted("hola".into()), now)), None);
     }
 
     #[test]

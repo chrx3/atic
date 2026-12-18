@@ -60,6 +60,11 @@ const PAD_BOTTOM: f32 = 12.0;
 /// Sin notch: la ficha de grabar y cada aviso bajo ella.
 const RECORD_H: f32 = 64.0;
 const NOTICE_H: f32 = 44.0;
+/// Sin notch: la fila con el uso de los agentes y lo que suena.
+const GLANCE_H: f32 = 52.0;
+const GLANCE_RING: f32 = 30.0;
+/// Los anillos que caben junto a lo que suena.
+const GLANCE_RINGS: usize = 5;
 
 actions!(home_panel, [SelectPrev, SelectNext, Confirm, Dismiss]);
 
@@ -84,6 +89,8 @@ pub(crate) enum Entry {
     /// Solo sin notch: lo que con él está en el menú del ícono.
     WhatsNew,
     Quit,
+    /// Solo sin notch: muestra u oculta «Más herramientas» (`true`: abiertas).
+    More(bool),
 }
 
 /// Lo que el panel muestra sobre las herramientas cuando no hay notch.
@@ -101,6 +108,37 @@ pub(crate) struct MenuStatus {
     /// Cuántos agentes y pedidos del celular esperan respuesta.
     pub agents: usize,
     pub phone: usize,
+    pub glance: Glance,
+}
+
+/// Lo que sin notch se veía al pasar por el tab: el uso de los agentes, los
+/// que trabajan y lo que suena.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Glance {
+    pub usage: Vec<UsageRing>,
+    pub working: usize,
+    pub track: Option<TrackGlance>,
+}
+
+/// Un agente: su logo y su peor ventana (`None` sin cifras).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UsageRing {
+    pub logo: &'static str,
+    pub fraction: Option<f32>,
+    pub color: Hsla,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TrackGlance {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+impl Glance {
+    fn is_empty(&self) -> bool {
+        self.usage.is_empty() && self.working == 0 && self.track.is_none()
+    }
 }
 
 impl MenuStatus {
@@ -111,7 +149,8 @@ impl MenuStatus {
     /// Lo que ocupa arriba de las herramientas.
     fn height(&self) -> f32 {
         let record = if self.can_record { RECORD_H + GAP } else { 0.0 };
-        record + self.notices() as f32 * (NOTICE_H + GAP)
+        let glance = if self.glance.is_empty() { 0.0 } else { GLANCE_H + GAP };
+        glance + record + self.notices() as f32 * (NOTICE_H + GAP)
     }
 }
 
@@ -134,6 +173,8 @@ pub enum HomeEvent {
     Record,
     /// Instalar la versión nueva.
     Install,
+    /// Pausar o seguir lo que suena.
+    MediaToggle,
 }
 
 // --- La lógica, sin pantalla ---------------------------------------------------
@@ -150,6 +191,27 @@ pub(crate) fn sections_for(ring: &[usize], more: &[usize]) -> Sections {
     .into_iter()
     .filter(|(_, entries)| !entries.is_empty())
     .collect()
+}
+
+/// Sin notch, «Más herramientas» va plegado: una ficha al final de las
+/// herramientas propias las muestra (y ahí mismo, abiertas, las oculta). Así
+/// quien usa Atic para una sola cosa ve solo esa.
+pub(crate) fn fold_more(sections: &Sections, open: bool) -> Sections {
+    if !sections.iter().any(|(group, _)| *group == Group::More) {
+        return sections.clone();
+    }
+    let mut out = Sections::new();
+    if !sections.iter().any(|(group, _)| *group == Group::Strip) {
+        out.push((Group::Strip, vec![Entry::More(open)]));
+    }
+    for (group, entries) in sections {
+        match group {
+            Group::Strip => out.push((Group::Strip, entries.iter().copied().chain([Entry::More(open)]).collect())),
+            Group::More if !open => {}
+            _ => out.push((*group, entries.clone())),
+        }
+    }
+    out
 }
 
 /// ¿`name` contiene lo escrito? Sin tildes ni mayúsculas, y una búsqueda
@@ -224,6 +286,8 @@ fn entry_name(entry: Entry) -> String {
         Entry::Quit => t("pill.tray.quit").to_string(),
         Entry::Tool(tool) => pill_tools::name(tool).to_string(),
         Entry::Settings => t("pill.home.settings").to_string(),
+        Entry::More(false) => t("pill.home.more").to_string(),
+        Entry::More(true) => t("pill.home.less").to_string(),
     }
 }
 
@@ -233,6 +297,8 @@ fn entry_icon(entry: Entry) -> &'static str {
         Entry::Settings => "icons/settings-2.svg",
         Entry::WhatsNew => "icons/sparkles.svg",
         Entry::Quit => "icons/power.svg",
+        Entry::More(false) => "icons/chevron-down.svg",
+        Entry::More(true) => "icons/chevron-up.svg",
     }
 }
 
@@ -303,6 +369,10 @@ pub struct HomePanel {
     reveal: bool,
     /// Sin notch, lo que va arriba; con él, `None`.
     menu: Option<MenuStatus>,
+    /// La herramienta bajo el cursor: sin notch, su vistazo sale al lado.
+    hovered: Option<usize>,
+    /// Sin notch, «Más herramientas» desplegado (`fold_more`).
+    more_open: bool,
     scroll: ScrollHandle,
     pub width: f32,
     pub max_height: Option<f32>,
@@ -336,6 +406,8 @@ impl HomePanel {
             selected: None,
             reveal: false,
             menu: None,
+            hovered: None,
+            more_open: false,
             scroll: ScrollHandle::new(),
             width: crate::CUSTOMIZE_W,
             max_height: None,
@@ -351,8 +423,41 @@ impl HomePanel {
         self.shortcuts = load_shortcuts();
         self.selected = None;
         self.reveal = false;
+        self.hovered = None;
+        self.more_open = false;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    /// La herramienta bajo el cursor (la pill mira además que el cursor siga
+    /// en la tarjeta: el aviso de que salió puede no llegar).
+    pub(crate) fn hovered_tool(&self) -> Option<usize> {
+        self.hovered
+    }
+
+    /// La herramienta está entre las propias (la tira, con notch).
+    pub(crate) fn in_strip(&self, tool: usize) -> bool {
+        self.sections.iter().any(|(group, entries)| *group == Group::Strip && entries.contains(&Entry::Tool(tool)))
+    }
+
+    /// Lo que se ve sin buscar: sin notch, con «Más herramientas» plegado.
+    fn arranged(&self) -> Sections {
+        match self.menu {
+            Some(_) => fold_more(&self.sections, self.more_open),
+            None => self.sections.clone(),
+        }
+    }
+
+    /// Abre una entrada; la ficha de «Más» solo despliega o pliega.
+    fn activate(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        match entry {
+            Entry::More(open) => {
+                self.more_open = !open;
+                self.selected = None;
+                cx.notify();
+            }
+            entry => cx.emit(HomeEvent::Open(entry)),
+        }
     }
 
     /// Lo que cambia arriba sin notch. La primera vez suma Novedades y salir.
@@ -370,7 +475,7 @@ impl HomePanel {
     }
 
     pub fn desired_height(&self) -> f32 {
-        let tools = content_height(&self.sections, columns(self.width));
+        let tools = content_height(&self.arranged(), columns(self.width));
         let height = match &self.menu {
             // El pie habla del notch: sin él no va.
             Some(menu) => tools + menu.height() - FOOT_H - FOOT_GAP,
@@ -384,7 +489,12 @@ impl HomePanel {
     }
 
     fn visible(&self, cx: &App) -> Sections {
-        filter_sections(&self.sections, &self.query(cx), entry_name)
+        let query = self.query(cx);
+        if query.trim().is_empty() {
+            return self.arranged();
+        }
+        // Buscando, entre todas.
+        filter_sections(&self.sections, &query, entry_name)
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
@@ -405,7 +515,7 @@ impl HomePanel {
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
         let entries = flatten(&self.visible(cx));
         if let Some(&entry) = self.selected.and_then(|index| entries.get(index)) {
-            cx.emit(HomeEvent::Open(entry));
+            self.activate(entry, cx);
         }
     }
 
@@ -443,7 +553,7 @@ impl HomePanel {
         let (base, on) = (if selected { colors.tile_selected } else { colors.tile }, colors.text);
         let shortcut = match entry {
             Entry::Tool(tool) => self.shortcuts.get(&tool).cloned(),
-            Entry::Settings | Entry::WhatsNew | Entry::Quit => None,
+            Entry::Settings | Entry::WhatsNew | Entry::Quit | Entry::More(_) => None,
         };
         let id: ElementId = ("home-tile", index).into();
         div()
@@ -458,7 +568,18 @@ impl HomePanel {
             .gap(px(TILE_GAP))
             .overflow_hidden()
             .cursor_pointer()
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Open(entry))))
+            .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| panel.activate(entry, cx)))
+            .on_hover(cx.listener(move |panel, over: &bool, _, _| {
+                let tool = match entry {
+                    Entry::Tool(tool) => Some(tool),
+                    _ => None,
+                };
+                if *over {
+                    panel.hovered = tool;
+                } else if panel.hovered == tool {
+                    panel.hovered = None;
+                }
+            }))
             .child(
                 div()
                     .size(px(ICON_BOX))
@@ -620,6 +741,9 @@ impl HomePanel {
     /// Lo de arriba sin notch: grabar y lo que espera.
     fn menu_rows(&self, menu: &MenuStatus, colors: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
+        if !menu.glance.is_empty() {
+            rows.push(self.glance_row(&menu.glance, colors, cx));
+        }
         if menu.can_record {
             rows.push(self.record_tile(menu, colors, cx));
         }
@@ -640,6 +764,113 @@ impl HomePanel {
         }
         rows
     }
+}
+
+impl HomePanel {
+    /// Sin notch, lo que con él se veía al pasar por el tab: a la izquierda los
+    /// anillos de uso y cuántos agentes trabajan (abre Agentes); a la derecha lo
+    /// que suena, con su pausa (abre Ahora suena).
+    fn glance_row(&self, glance: &Glance, colors: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (base, on) = (colors.tile, colors.text);
+        let agents = (!glance.usage.is_empty() || glance.working > 0).then(|| {
+            let working = (glance.working > 0).then(|| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .type_style(type_scale::BODY_SMALL)
+                    .text_color(colors.muted)
+                    .child(tf("pill.agentsList.working", &[("w", &glance.working)]))
+            });
+            div()
+                .id("home-usage")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Open(Entry::Tool(crate::AGENTES_TOOL)))))
+                .children(glance.usage.iter().take(GLANCE_RINGS).map(|ring| usage_ring(ring, colors)))
+                .children(working)
+                .fx("home-usage-fx", move |el, h| el.rounded(px(16.)).bg(crate::hover::m3_layer(base, on, h)))
+        });
+        let track = glance.track.as_ref().map(|track| {
+            let icon = if track.playing { "icons/pause.svg" } else { "icons/play.svg" };
+            div()
+                .id("home-track")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(px(12.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(HomeEvent::Open(Entry::Tool(crate::MEDIA_TOOL)))))
+                .child(svg().path(crate::icons::themed("icons/music-2.svg")).size(px(18.)).flex_none().text_color(colors.text))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().type_style(type_scale::LABEL_LARGE).text_color(colors.text).child(track.title.clone()))
+                        .when(!track.artist.is_empty(), |el| {
+                            el.child(div().truncate().type_style(type_scale::BODY_SMALL).text_color(colors.muted).child(track.artist.clone()))
+                        }),
+                )
+                .child(gpui_m3::IconButton::new("home-track-toggle", icon).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(HomeEvent::MediaToggle);
+                })))
+                .fx("home-track-fx", move |el, h| el.rounded(px(16.)).bg(crate::hover::m3_layer(base, on, h)))
+        });
+        div()
+            .h(px(GLANCE_H))
+            .flex_none()
+            .mb(px(GAP))
+            .flex()
+            .gap(px(GAP))
+            .children(agents)
+            .children(track)
+            .into_any_element()
+    }
+}
+
+/// Un anillo de uso: la peor ventana del agente, con su logo al centro.
+fn usage_ring(ring: &UsageRing, colors: &Palette) -> gpui::Div {
+    let (fraction, color) = (ring.fraction, ring.color);
+    let track = colors.text.opacity(0.12);
+    div()
+        .relative()
+        .size(px(GLANCE_RING))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let c = bounds.center();
+                    let (x, y) = (f32::from(c.x), f32::from(c.y));
+                    let r = GLANCE_RING / 2.0 - 2.0;
+                    if let Some(path) = crate::usage::arc(x, y, r, 1.0, 3.0) {
+                        window.paint_path(path, track);
+                    }
+                    if let Some(path) = fraction.filter(|f| *f > 0.005).and_then(|f| crate::usage::arc(x, y, r, f, 3.0)) {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(svg().path(ring.logo).size(px(13.)).text_color(colors.text))
 }
 
 /// Los atajos de las herramientas que tienen, como se leen en este sistema.
@@ -772,6 +1003,7 @@ fn name_room(tile_w: f32) -> f32 {
             Entry::Settings => "Ajustes".into(),
             Entry::WhatsNew => "Novedades".into(),
             Entry::Quit => "Salir".into(),
+            Entry::More(_) => "Más".into(),
         }
     }
 
@@ -783,6 +1015,21 @@ fn name_room(tile_w: f32) -> f32 {
         assert_eq!(sections[0].1, [Entry::Tool(5), Entry::Tool(1), Entry::Tool(0)]);
         assert_eq!(sections[1].1, [Entry::Tool(9)]);
         assert_eq!(sections[2].1, [Entry::Settings]);
+    }
+
+    #[test]
+    fn without_the_notch_more_tools_fold_behind_a_tile() {
+        let sections = sections_for(&[5, 1], &[9, 4]);
+        let folded = fold_more(&sections, false);
+        assert_eq!(folded[0], (Group::Strip, vec![Entry::Tool(5), Entry::Tool(1), Entry::More(false)]));
+        assert!(folded.iter().all(|(group, _)| *group != Group::More));
+        // Abiertas, la ficha queda en su lugar y dice «Menos».
+        let open = fold_more(&sections, true);
+        assert_eq!(open[0].1.last(), Some(&Entry::More(true)));
+        assert_eq!(open[1], (Group::More, vec![Entry::Tool(9), Entry::Tool(4)]));
+        // Sin nada más, no hay ficha; sin propias, la ficha va sola.
+        assert_eq!(fold_more(&sections_for(&[1], &[]), false), sections_for(&[1], &[]));
+        assert_eq!(fold_more(&sections_for(&[], &[9]), false)[0], (Group::Strip, vec![Entry::More(false)]));
     }
 
     #[test]
@@ -870,8 +1117,13 @@ fn name_room(tile_w: f32) -> f32 {
             update: None,
             agents: 0,
             phone: 0,
+            glance: Glance::default(),
         };
         assert_eq!(idle.height(), RECORD_H + GAP);
+        // El uso de los agentes o lo que suena suman su fila.
+        let track = TrackGlance { title: "Canción".into(), artist: String::new(), playing: true };
+        let playing = MenuStatus { glance: Glance { track: Some(track), ..Glance::default() }, ..idle.clone() };
+        assert_eq!(playing.height(), idle.height() + GLANCE_H + GAP);
         // Tres agentes son un solo aviso; la versión nueva, otro.
         let waiting = MenuStatus { agents: 3, update: Some("1.0.0".into()), ..idle.clone() };
         assert_eq!(waiting.height(), idle.height() + 2.0 * (NOTICE_H + GAP));

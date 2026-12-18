@@ -111,6 +111,30 @@ impl Pill {
         HEADER_H + cards + (lines.len().max(1) as f32 - 1.0) * GAP + BOTTOM
     }
 
+    /// Sin notch, los anillos del inicio: cada agente a la vista con su peor
+    /// ventana, del color que tendría en el vistazo.
+    pub(crate) fn usage_glance(&self) -> Vec<crate::home_panel::UsageRing> {
+        let snap = self.usage.snapshot();
+        let prefs = self.usage.prefs();
+        let scheme = crate::pill_look::content_scheme();
+        visible(&snap, &prefs)
+            .iter()
+            .map(|row| {
+                let percent = worst(row);
+                let color = match (percent, scheme.as_ref()) {
+                    (Some(p), Some(s)) => m3_tone(p, s),
+                    (Some(p), None) => tone(p),
+                    (None, _) => gpui::Hsla::default(),
+                };
+                crate::home_panel::UsageRing {
+                    logo: row.family.logo,
+                    fraction: percent.map(|p| (p / 100.0).clamp(0.0, 1.0) as f32),
+                    color,
+                }
+            })
+            .collect()
+    }
+
     /// El cursor sobre el vistazo de uso (la bandeja lo cuenta como suyo).
     pub(crate) fn usage_over(&self, p: (f32, f32), now: Instant) -> bool {
         self.usage_rect(now)
