@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "0.9.3",
+      "date": "2026-12-17",
+      "items": [
+        {
+          "kind": "new",
+          "es": "En Mac puedes usar Atic sin notch: la carita de la barra de menús abre un panel para grabar reuniones y usar todas las herramientas",
+          "en": "On Mac you can use Atic without the notch: the face in the menu bar opens a panel to record meetings and use every tool"
+        },
+        {
+          "kind": "improved",
+          "es": "Las acciones rápidas están siempre a la vista al pasar el mouse por el notch, también con una herramienta",
+          "en": "Quick actions are always in view when you hover the notch, tools included"
+        },
+        {
+          "kind": "fixed",
+          "es": "En Reuniones, el botón de detener ya no tapa «Importar audio»",
+          "en": "In Meetings, the stop button no longer covers “Import audio”"
+        }
+      ]
+    },
+    {
       "version": "0.9.2",
       "date": "2026-12-17",
       "items": [
