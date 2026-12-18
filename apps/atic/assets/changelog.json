@@ -1,6 +1,32 @@
 {
   "versions": [
     {
+      "version": "0.9.4",
+      "date": "2026-12-18",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Sin notch, al pasar el mouse por una herramienta del panel de la carita, su vistazo sale al lado",
+          "en": "Without the notch, hovering a tool in the face's panel shows its peek beside it"
+        },
+        {
+          "kind": "new",
+          "es": "Sin notch, el panel muestra arriba el uso de tus agentes y lo que suena",
+          "en": "Without the notch, the panel shows your agents' usage and what's playing at the top"
+        },
+        {
+          "kind": "improved",
+          "es": "Sin notch, el panel muestra tus herramientas y deja las demás detrás de «Más»",
+          "en": "Without the notch, the panel shows your tools and keeps the rest behind “More”"
+        },
+        {
+          "kind": "fixed",
+          "es": "Sin notch, el dictado ya no hace aparecer el notch: se ve junto a la carita",
+          "en": "Without the notch, dictation no longer brings the notch back: it shows next to the face"
+        }
+      ]
+    },
+    {
       "version": "0.9.3",
       "date": "2026-12-17",
       "items": [
