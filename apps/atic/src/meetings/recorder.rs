@@ -1155,6 +1155,9 @@ impl MeetingsView {
                     cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_recording(cx)),
                 )))
             })
+            // Con la invitación y no al pie: ahí flota el botón de grabar, que
+            // con el reloj es más ancho y la tapaba.
+            .children(self.import_link(cx))
             .into_any_element()
     }
 }

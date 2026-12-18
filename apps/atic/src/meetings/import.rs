@@ -490,7 +490,7 @@ impl MeetingsView {
             return Some(
                 div()
                     .flex_none()
-                    .pb(px(18.))
+                    .pt(px(10.))
                     .flex()
                     .justify_center()
                     .child(
@@ -506,7 +506,7 @@ impl MeetingsView {
         Some(
             div()
                 .flex_none()
-                .pb(px(18.))
+                .pt(px(10.))
                 .flex()
                 .justify_center()
                 .child(

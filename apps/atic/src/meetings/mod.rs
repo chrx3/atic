@@ -821,8 +821,7 @@ impl MeetingsView {
                 ),
                 None => panel
                     .child(self.invite(cx))
-                    .children(self.import_rows(cx))
-                    .children(self.import_link(cx)),
+                    .children(self.import_rows(cx)),
             };
             return panel.children(self.drop_veil(cx));
         }
