@@ -28,7 +28,7 @@
 //! - **Exportar** (`export_panel.rs`) deja siempre otro archivo, «(editada)», con
 //!   `atic_capture::stream::export` (Core Image y el codificador de hardware).
 
-mod agent_bridge;
+pub(crate) mod agent_bridge;
 mod assistant;
 mod captions;
 mod export_panel;

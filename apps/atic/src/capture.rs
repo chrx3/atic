@@ -699,15 +699,22 @@ fn captures_dir() -> Option<PathBuf> {
     crate::paths::captures_dir()
 }
 
+/// Guarda un PNG ya codificado en la carpeta de capturas con un nombre nuevo, sin tocar el
+/// portapapeles (lo usa la acción `capture.take`).
+pub(crate) fn write_png(png: &[u8]) -> Result<PathBuf, String> {
+    let dir = captures_dir().ok_or(crate::i18n::t("pill.capture.noDir"))?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join(atic_capture::naming::unique_capture_filename(&dir));
+    std::fs::write(&path, png).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 /// Recorta, guarda el PNG y lo deja en el portapapeles. Corre en un hilo de
 /// fondo: codificar PNG de una pantalla 4K toma cientos de ms.
 pub fn save(frame: &Frame, region: PhysRect) -> Result<Saved, String> {
     let cropped = frame.crop(region).ok_or(crate::i18n::t("pill.capture.outside"))?;
     let png = cropped.to_png().map_err(|error| error.to_string())?;
-    let dir = captures_dir().ok_or(crate::i18n::t("pill.capture.noDir"))?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let path = dir.join(atic_capture::naming::unique_capture_filename(&dir));
-    std::fs::write(&path, &png).map_err(|error| error.to_string())?;
+    let path = write_png(&png)?;
     crate::clip_image::write(cropped.width(), cropped.height(), &cropped.bgra, &png)?;
     Ok(Saved {
         path,
