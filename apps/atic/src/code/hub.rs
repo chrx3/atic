@@ -1,7 +1,13 @@
-//! El hub de Atic Code: un servidor HTTP mínimo en localhost por el que `atic-mcp`
-//! (las herramientas `atic_delegate`, `atic_wait`…) le pide a Atic Code que abra
-//! conversaciones hijas con otro agente. Escribe `hub.json` (puerto, token y pid) en
-//! los datos de Atic; `atic-mcp` lo lee en cada llamada.
+//! El hub de Atic: un servidor HTTP mínimo en localhost por el que `atic-mcp` le pide cosas
+//! a la pill. Lo enciende la pill al arrancar (`start`) y vive lo que vive el proceso. Escribe
+//! `hub.json` (puerto, token y pid) en los datos de Atic; `atic-mcp` lo lee en cada llamada.
+//!
+//! Dos familias de rutas:
+//! - **Acciones** (`/v1/actions`, `/v1/actions/run`): las atiende el registro de
+//!   `crate::actions` en el hilo de la conexión, con Atic Code abierto o no.
+//! - **Delegación** (las herramientas `atic_delegate`, `atic_wait`…, para que un agente le pida
+//!   a Atic Code que abra conversaciones hijas con otro agente): se reenvían a Atic Code si está
+//!   enganchado (`attach_code`); sin él contestan `code_closed`.
 //!
 //! Hay dos clases de token. El de `hub.json` lo puede leer cualquier programa del usuario
 //! (y solo del usuario: el archivo se cierra a los demás): quien lo trae es alguien de fuera
@@ -14,7 +20,8 @@
 //!
 //! - **Transporte** (este archivo, sin GPUI): un hilo acepta conexiones y otro por
 //!   conexión lee el pedido (HTTP/1.1: línea, cabeceras y cuerpo por `Content-Length`),
-//!   mira de quién es el token y lo pasa como `HubCall` por un canal al hilo de la ventana.
+//!   mira de quién es el token y, si es de delegación, lo pasa como `HubCall` por el canal
+//!   con que Atic Code se enganchó al hilo de su ventana.
 //! - **Atic Code** (`delegate.rs`): resuelve cada `HubCall` y contesta por su `reply`.
 //!   Lo que espera a un hijo (`mode: "wait"`, `/v1/wait`) contesta más tarde; la
 //!   conexión espera hasta `waitS` más un margen.
@@ -29,6 +36,8 @@ use std::time::Duration;
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use serde_json::{json, Value};
+
+use crate::actions;
 
 /// El tope del cuerpo de un pedido.
 const MAX_BODY: usize = 1 << 20;
@@ -63,10 +72,11 @@ impl HubFault {
             "not_found" => 404,
             "method_not_allowed" => 405,
             "not_your_child" | "depth_exceeded" | "needs_user" => 403,
-            "busy" => 409,
+            "busy" | "unavailable" => 409,
+            "denied" => 403,
             "too_many_children" => 429,
             "code_closed" | "backend_unavailable" => 503,
-            "internal" => 500,
+            "internal" | "failed" => 500,
             // `bad_request`, `unknown_backend`…
             _ => 400,
         }
@@ -102,7 +112,7 @@ pub struct HubCall {
     pub reply: mpsc::Sender<HubReply>,
 }
 
-/// El servidor encendido. Al soltarlo (se cierra Atic Code) deja de atender y borra
+/// El servidor encendido. Al soltarlo (`stop`, al salir la pill) deja de atender y borra
 /// `hub.json` si es de este proceso.
 pub struct Server {
     pub port: u16,
@@ -118,6 +128,49 @@ impl Drop for Server {
         let address = std::net::SocketAddr::from(([127u8, 0, 0, 1], self.port));
         let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
     }
+}
+
+/// El servidor de este proceso, si lo encendió (`start`).
+static SERVER: Mutex<Option<Server>> = Mutex::new(None);
+
+/// Por dónde le llegan a Atic Code las rutas de delegación: el número del enganche y el canal
+/// hacia su ventana. Vacío mientras Atic Code no está abierto.
+static CODE: Mutex<Option<(u64, UnboundedSender<HubCall>)>> = Mutex::new(None);
+
+/// El enganche de Atic Code al hub. Mientras viva, las rutas de delegación llegan a su ventana;
+/// al soltarlo (se cierra Atic Code) se desengancha, salvo que otra ventana ya lo haya
+/// reemplazado.
+pub struct CodeLink {
+    id: u64,
+}
+
+impl Drop for CodeLink {
+    fn drop(&mut self) {
+        let mut slot = CODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
+    }
+}
+
+/// Engancha Atic Code al hub de este proceso: devuelve el enganche y el canal por donde llegan
+/// los pedidos de delegación. `None` si este proceso no tiene el hub (otra pill lo tiene, o es
+/// una ventana de capturas): no hay a quién atender. Si la pill no pudo encenderlo al arrancar
+/// (la anterior seguía cerrándose), lo intenta de nuevo.
+pub fn attach_code() -> Option<(CodeLink, UnboundedReceiver<HubCall>)> {
+    if !start() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (calls, incoming) = unbounded();
+    *CODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((id, calls));
+    Some((CodeLink { id }, incoming))
+}
+
+/// ¿Hay un Atic Code enganchado que atienda la delegación?
+pub fn code_attached() -> bool {
+    CODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().is_some_and(|(_, calls)| !calls.is_closed())
 }
 
 /// Un token que nadie adivina: 32 bytes del generador del sistema. `None` si no los da.
@@ -515,20 +568,24 @@ fn remove_hub_file() {
     }
 }
 
-/// Enciende el hub: escucha en un puerto libre de localhost, escribe `hub.json` y
-/// devuelve el canal por donde llegan los pedidos. `None` si no pudo escuchar.
-pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
+/// Enciende el hub: escucha en un puerto libre de localhost y escribe `hub.json`. Lo llama la
+/// pill al arrancar; el servidor vive hasta `stop`. `true` si este proceso tiene el hub (ya lo
+/// tenía o lo encendió ahora), `false` si no pudo o no le toca.
+pub fn start() -> bool {
+    if HUB_ON.load(Ordering::Relaxed) {
+        return true;
+    }
     // Una ventana para capturas (`CODE_OPEN`) no delega: si encendiera su hub, pisaría el
     // `hub.json` de la pill de verdad y al cerrarse lo borraría, y `atic_delegate` diría que
     // Atic Code no está abierto.
     if std::env::var_os("CODE_OPEN").is_some() {
-        return None;
+        return false;
     }
     // Otra pill (la instalada o la de desarrollo al lado) ya tiene un hub que contesta: es el
     // suyo. Esta no lo pisa.
     if hub_alive() {
-        tracing::info!("atic code: otra pill ya tiene el hub para delegar; este no se enciende");
-        return None;
+        tracing::info!("hub: otra pill ya tiene el hub; este no se enciende");
+        return false;
     }
     // Los tokens de conversaciones que sobrevivieron a la pill anterior (su `atic-mcp`
     // sigue pidiendo con el suyo): se cargan al mapa antes de atender a nadie. Los que
@@ -540,17 +597,18 @@ pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
         Err(error) => {
-            tracing::warn!(%error, "atic code: no se pudo abrir el hub para delegar");
-            return None;
+            tracing::warn!(%error, "hub: no se pudo abrir el puerto");
+            return false;
         }
     };
-    let port = listener.local_addr().ok()?.port();
+    let Some(port) = listener.local_addr().ok().map(|address| address.port()) else {
+        return false;
+    };
     let Some(token) = new_token() else {
-        tracing::warn!("atic code: el sistema no dio un token para el hub; no se enciende");
-        return None;
+        tracing::warn!("hub: el sistema no dio un token; no se enciende");
+        return false;
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let (calls, incoming) = unbounded();
     let (thread_token, thread_stop) = (token.clone(), stop.clone());
     let spawned = std::thread::Builder::new().name("code-hub".into()).spawn(move || {
         for stream in listener.incoming() {
@@ -558,14 +616,14 @@ pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            let (token, calls) = (thread_token.clone(), calls.clone());
+            let token = thread_token.clone();
             // Una conexión por hilo: un `wait` largo no frena a los demás.
-            let _ = std::thread::Builder::new().name("code-hub-call".into()).spawn(move || serve(stream, &token, &calls));
+            let _ = std::thread::Builder::new().name("code-hub-call".into()).spawn(move || serve(stream, &token));
         }
     });
     if let Err(error) = spawned {
-        tracing::warn!(%error, "atic code: no se pudo lanzar el hilo del hub");
-        return None;
+        tracing::warn!(%error, "hub: no se pudo lanzar el hilo");
+        return false;
     }
     write_hub_file(port, &token);
     HUB_ON.store(true, Ordering::Relaxed);
@@ -576,8 +634,15 @@ pub fn start() -> Option<(Server, UnboundedReceiver<HubCall>)> {
         foto_persistente(&sessions)
     };
     persistir_foto(foto);
-    tracing::info!(port, "atic code: hub para delegar encendido");
-    Some((Server { port, stop }, incoming))
+    tracing::info!(port, "hub: encendido");
+    *SERVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Server { port, stop });
+    true
+}
+
+/// Apaga el hub (al salir la pill): deja de atender y borra `hub.json`.
+pub fn stop() {
+    let server = SERVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    drop(server);
 }
 
 // --- HTTP ------------------------------------------------------------------------------
@@ -743,11 +808,11 @@ fn session_of_peer(_peer: SocketAddr) -> Option<String> {
     None
 }
 
-/// Las rutas que se atienden: `Ok(true)` si la atiende Atic Code, `Ok(false)` si la
-/// contesta el transporte (`health`).
+/// Las rutas que se atienden: `Ok(true)` si la atiende Atic Code (delegación), `Ok(false)` si
+/// la contesta el transporte (`health`) o el registro de acciones (`/v1/actions*`).
 pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
-    const GETS: [&str; 4] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions"];
-    const POSTS: [&str; 14] = ["/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard"];
+    const GETS: [&str; 5] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions", "/v1/actions"];
+    const POSTS: [&str; 15] = ["/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard"];
     let known = GETS.contains(&path) || POSTS.contains(&path);
     if !known {
         return Err(HubFault::new("not_found", format!("no existe la ruta {path}")));
@@ -760,7 +825,7 @@ pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     if !allowed {
         return Err(HubFault::new("method_not_allowed", format!("{method} no vale para {path}")));
     }
-    Ok(path != "/v1/health")
+    Ok(!matches!(path, "/v1/health" | "/v1/actions" | "/v1/actions/run"))
 }
 
 /// Cuánto puede tardar Atic Code en contestar: lo que se espera al hijo y un margen.
@@ -807,21 +872,22 @@ pub fn response(reply: &HubReply) -> Vec<u8> {
     out
 }
 
-/// Una conexión: lee el pedido, lo pasa a Atic Code y escribe lo que conteste.
-fn serve(stream: TcpStream, token: &str, calls: &UnboundedSender<HubCall>) {
+/// Una conexión: lee el pedido, lo atiende (el registro de acciones, o Atic Code si es de
+/// delegación) y escribe lo que conteste.
+fn serve(stream: TcpStream, token: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let peer = stream.peer_addr().ok();
     let mut reader = BufReader::new(&stream);
     let reply = match read_request(&mut reader) {
         Err(error) if error == "conexión cerrada" => return,
         Err(error) => Err(HubFault::new("bad_request", error)),
-        Ok(request) => answer(request, token, calls, peer),
+        Ok(request) => answer(request, token, peer),
     };
     let _ = (&stream).write_all(&response(&reply));
     let _ = (&stream).flush();
 }
 
-fn answer(request: Request, token: &str, calls: &UnboundedSender<HubCall>, peer: Option<SocketAddr>) -> HubReply {
+fn answer(request: Request, token: &str, peer: Option<SocketAddr>) -> HubReply {
     let Some(caller) = identify(&request, token) else {
         return Err(HubFault::new("unauthorized", "el token no es el de esta sesión de Atic Code"));
     };
@@ -836,21 +902,41 @@ fn answer(request: Request, token: &str, calls: &UnboundedSender<HubCall>, peer:
         },
         (caller, _) => caller,
     };
-    if !route(&request.method, &request.path)? {
-        return Ok(json!({ "ok": true }));
+    let code = CODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().map(|(_, calls)| calls.clone());
+    dispatch(request, caller, code.as_ref(), actions::registry())
+}
+
+/// El cuerpo de un pedido como JSON (`{}` si viene vacío).
+fn parse_body(request: &Request) -> Result<Value, HubFault> {
+    if request.body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(json!({}));
     }
-    let body = if request.body.iter().all(u8::is_ascii_whitespace) {
-        json!({})
-    } else {
-        serde_json::from_slice::<Value>(&request.body).map_err(|e| HubFault::new("bad_request", format!("el cuerpo no es JSON: {e}")))?
-    };
+    serde_json::from_slice::<Value>(&request.body).map_err(|e| HubFault::new("bad_request", format!("el cuerpo no es JSON: {e}")))
+}
+
+/// Atiende un pedido ya autenticado. `code` es el canal de Atic Code, si está enganchado: sin
+/// él, la delegación contesta `code_closed` y las acciones siguen funcionando.
+fn dispatch(request: Request, caller: Caller, code: Option<&UnboundedSender<HubCall>>, registry: &actions::Registry) -> HubReply {
+    if !route(&request.method, &request.path)? {
+        if request.path == "/v1/health" {
+            return Ok(json!({ "ok": true, "code": code.is_some_and(|calls| !calls.is_closed()) }));
+        }
+        let body = parse_body(&request)?;
+        return actions::serve(registry, &request.path, &request.query, &body, &actions::Requester::from(&caller));
+    }
+    let body = parse_body(&request)?;
     let limit = answer_limit(&request.path, &body);
     let (reply, wait) = mpsc::channel();
     let call = HubCall { caller, method: request.method, path: request.path, query: request.query, body, reply };
-    if calls.unbounded_send(call).is_err() {
-        return Err(HubFault::new("code_closed", "Atic Code se cerró: ábrelo para delegar"));
+    if code.map_or(true, |calls| calls.unbounded_send(call).is_err()) {
+        return Err(code_closed());
     }
     wait.recv_timeout(limit).unwrap_or_else(|_| Err(HubFault::new("internal", "Atic Code no respondió a tiempo")))
+}
+
+/// El error de las rutas de delegación cuando Atic Code no está abierto.
+fn code_closed() -> HubFault {
+    HubFault::new("code_closed", "Atic Code no está abierto: ábrelo para delegar.")
 }
 
 #[cfg(test)]
@@ -932,6 +1018,11 @@ mod tests {
         assert_eq!(route("POST", "/v1/integrate"), Ok(true));
         assert_eq!(route("POST", "/v1/integration"), Ok(true));
         assert_eq!(route("POST", "/v1/discard"), Ok(true));
+        // El registro de acciones y la salud los contesta el transporte, no Atic Code.
+        assert_eq!(route("GET", "/v1/actions"), Ok(false));
+        assert_eq!(route("POST", "/v1/actions/run"), Ok(false));
+        assert_eq!(route("GET", "/v1/actions/run").unwrap_err().code, "method_not_allowed");
+        assert_eq!(route("POST", "/v1/actions").unwrap_err().code, "method_not_allowed");
         assert_eq!(route("GET", "/v1/nada").unwrap_err().code, "not_found");
         assert_eq!(route("GET", "/v1/delegate").unwrap_err().code, "method_not_allowed");
         assert_eq!(route("DELETE", "/v1/agents").unwrap_err().status(), 405);
@@ -1152,5 +1243,108 @@ mod tests {
         assert!(!same_token("abc", "abd"));
         assert!(!same_token("abc", "abcd"));
         assert!(!same_token("", "abc"));
+    }
+
+    fn request(method: &str, path: &str, body: &str) -> Request {
+        Request { method: method.to_string(), path: path.to_string(), query: HashMap::new(), headers: HashMap::new(), body: body.as_bytes().to_vec() }
+    }
+
+    fn apagada() -> Result<(), String> {
+        Err("no hay celular conectado".to_string())
+    }
+
+    fn registry_con_una_apagada() -> actions::Registry {
+        actions::Registry::new(vec![actions::Action {
+            id: "prueba.apagada",
+            title: "Apagada",
+            description: "Una acción que no se puede usar ahora",
+            input: json!({ "type": "object", "properties": {} }),
+            risk: actions::Risk::Read,
+            available: apagada,
+            run: |input, _| Ok(input),
+        }])
+    }
+
+    #[test]
+    fn sin_atic_code_la_delegacion_contesta_code_closed() {
+        let registry = registry_con_una_apagada();
+        let delegacion = [
+            ("GET", "/v1/agents"),
+            ("GET", "/v1/models"),
+            ("GET", "/v1/sessions"),
+            ("POST", "/v1/delegate"),
+            ("POST", "/v1/prompt"),
+            ("POST", "/v1/wait"),
+            ("POST", "/v1/cancel"),
+            ("POST", "/v1/close"),
+            ("POST", "/v1/permission"),
+            ("POST", "/v1/spawn"),
+            ("POST", "/v1/rename"),
+            ("POST", "/v1/read"),
+            ("POST", "/v1/worktrees"),
+            ("POST", "/v1/integrate"),
+            ("POST", "/v1/integration"),
+            ("POST", "/v1/discard"),
+        ];
+        for (method, path) in delegacion {
+            let fault = dispatch(request(method, path, "{}"), Caller::External, None, &registry).unwrap_err();
+            assert_eq!(fault.code, "code_closed", "{method} {path}");
+            assert_eq!(fault.message, "Atic Code no está abierto: ábrelo para delegar.");
+            assert_eq!(fault.status(), 503);
+        }
+        // Un Atic Code que ya soltó su canal (se cerró) cuenta igual que ninguno.
+        let (calls, incoming) = unbounded::<HubCall>();
+        drop(incoming);
+        let fault = dispatch(request("GET", "/v1/agents", ""), Caller::External, Some(&calls), &registry).unwrap_err();
+        assert_eq!(fault.code, "code_closed");
+        // La salud sigue contestando, y dice si Atic Code está.
+        assert_eq!(dispatch(request("GET", "/v1/health", ""), Caller::External, None, &registry), Ok(json!({ "ok": true, "code": false })));
+        assert_eq!(dispatch(request("GET", "/v1/health", ""), Caller::External, Some(&calls), &registry), Ok(json!({ "ok": true, "code": false })));
+    }
+
+    #[test]
+    fn con_atic_code_enganchado_la_delegacion_le_llega_con_quien_pide() {
+        let registry = registry_con_una_apagada();
+        let (calls, mut incoming) = unbounded::<HubCall>();
+        let atic_code = std::thread::spawn(move || {
+            use futures::StreamExt;
+            let call = futures::executor::block_on(incoming.next()).unwrap();
+            let seen = json!({ "path": call.path, "caller": format!("{:?}", call.caller), "body": call.body });
+            let _ = call.reply.send(Ok(seen));
+        });
+        // Mientras su ventana escucha, la salud dice que Atic Code está.
+        assert_eq!(dispatch(request("GET", "/v1/health", ""), Caller::External, Some(&calls), &registry), Ok(json!({ "ok": true, "code": true })));
+        let caller = Caller::Session("c1".to_string());
+        let reply = dispatch(request("POST", "/v1/prompt", r#"{"text":"hola"}"#), caller, Some(&calls), &registry).unwrap();
+        atic_code.join().unwrap();
+        assert_eq!(reply, json!({ "path": "/v1/prompt", "caller": "Session(\"c1\")", "body": { "text": "hola" } }));
+    }
+
+    #[test]
+    fn las_acciones_no_pasan_por_atic_code() {
+        let registry = registry_con_una_apagada();
+        // Sin Atic Code, el catálogo y las acciones responden.
+        let catalog = dispatch(request("GET", "/v1/actions", ""), Caller::External, None, &registry).unwrap();
+        assert_eq!(catalog["actions"][0]["id"], json!("prueba.apagada"));
+        assert_eq!(catalog["actions"][0]["available"], json!(false));
+        let run = |body: &str| dispatch(request("POST", "/v1/actions/run", body), Caller::Session("c1".to_string()), None, &registry);
+        assert_eq!(run(r#"{"id":"no.existe"}"#).unwrap_err().code, "not_found");
+        assert_eq!(run(r#"{"id":"prueba.apagada","input":"texto"}"#).unwrap_err().code, "bad_request");
+        assert_eq!(run("no es json").unwrap_err().code, "bad_request");
+        let unavailable = run(r#"{"id":"prueba.apagada","input":{}}"#).unwrap_err();
+        assert_eq!((unavailable.code, unavailable.message.as_str(), unavailable.status()), ("unavailable", "no hay celular conectado", 409));
+    }
+
+    #[test]
+    fn el_enganche_de_atic_code_se_suelta_solo_si_sigue_siendo_el_suyo() {
+        // El hub de este proceso no está encendido en las pruebas: el enganche se arma a mano.
+        let (first, second) = (CodeLink { id: 9_000_001 }, CodeLink { id: 9_000_002 });
+        let (calls, _incoming) = unbounded::<HubCall>();
+        *CODE.lock().unwrap() = Some((9_000_002, calls));
+        // Soltar el viejo (ya reemplazado) no desengancha al nuevo.
+        drop(first);
+        assert!(CODE.lock().unwrap().is_some());
+        drop(second);
+        assert!(CODE.lock().unwrap().is_none());
     }
 }

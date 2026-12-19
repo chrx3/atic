@@ -49,7 +49,7 @@ pub(crate) mod git;
 mod git_actions;
 mod highlight;
 mod history_cache;
-mod hub;
+pub(crate) mod hub;
 pub(crate) mod integrate;
 pub(crate) mod link;
 mod marks;
@@ -1274,8 +1274,9 @@ pub struct CodeView {
     draft_seen: (usize, usize),
     /// Se está arrastrando una conversación de la barra (cada panel muestra dónde soltarla).
     dragging_chat: bool,
-    /// El hub por el que los agentes delegan en otros (`hub.rs`); se apaga con la ventana.
-    delegate_hub: Option<hub::Server>,
+    /// El enganche de esta ventana al hub de la pill (`hub.rs`), por el que los agentes
+    /// delegan en otros; se suelta con la ventana.
+    delegate_hub: Option<hub::CodeLink>,
     next_key: u64,
     next_doc: u64,
 }

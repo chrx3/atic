@@ -79,6 +79,7 @@ mod icons;
 mod liquid;
 mod live_loupe;
 mod peeks;
+mod actions;
 mod phone;
 mod phone_cursor;
 mod phone_camera;
@@ -9046,6 +9047,8 @@ fn main() {
         paste_queue::start();
         housekeeping::spawn();
     }
+    // El hub (acciones y delegación para `atic-mcp`) vive lo que la pill, con Atic Code abierto o no.
+    code::hub::start();
     // El agente de Atic Code queda corriendo antes de abrir su ventana (si ya se usó).
     code::warm_up();
     config_watch::spawn();
@@ -9056,6 +9059,7 @@ fn main() {
     }
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         cx.on_app_quit(|_| {
+            code::hub::stop();
             phone::stop();
             computers::stop();
             code::link::unpublish_links();

@@ -1601,7 +1601,7 @@ struct DiscardBody {
 }
 
 impl CodeView {
-    /// Enciende el hub y atiende sus pedidos en el hilo de la ventana.
+    /// Se engancha al hub de la pill y atiende sus pedidos de delegación en el hilo de la ventana.
     pub(super) fn start_hub(&mut self, cx: &mut Context<Self>) {
         // Worktrees de subagentes que quedaron sin hijo (la pill se cerró sin
         // ellos): se avisan una vez, no se borran solos. Con espera para que
@@ -1611,10 +1611,10 @@ impl CodeView {
             let _ = this.update(cx, |view, cx| view.note_orphan_worktrees(cx));
         })
         .detach();
-        let Some((server, mut calls)) = hub::start() else {
+        let Some((link, mut calls)) = hub::attach_code() else {
             return;
         };
-        self.delegate_hub = Some(server);
+        self.delegate_hub = Some(link);
         cx.spawn(async move |this, cx| {
             while let Some(call) = calls.next().await {
                 if this.update(cx, |view, cx| view.hub_call(call, cx)).is_err() {

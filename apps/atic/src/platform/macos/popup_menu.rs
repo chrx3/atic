@@ -5,7 +5,9 @@
 //! bucle hasta que se cierra: va fuera de cualquier préstamo de GPUI
 //! (`later`). La entrada elegida vuelve por un `oneshot`.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::{Pixels, Point, Window};
@@ -164,31 +166,77 @@ pub fn confirm(message: &str, info: &str, button: &str, light: bool) -> oneshot:
     let (tx, rx) = oneshot::channel();
     let (message, info, button) = (message.to_string(), info.to_string(), button.to_string());
     super::win::later(move || {
-        // SAFETY: AppKit en el hilo principal, fuera de GPUI.
-        let confirmed = unsafe {
-            let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
-            // `NSAlertStyleWarning`.
-            let _: () = msg_send![&alert, setAlertStyle: 0usize];
-            let _: () = msg_send![&alert, setMessageText: &*NSString::from_str(&message)];
-            let _: () = msg_send![&alert, setInformativeText: &*NSString::from_str(&info)];
-            let name = NSString::from_str(if light { "NSAppearanceNameAqua" } else { "NSAppearanceNameDarkAqua" });
-            let appearance: Option<Retained<AnyObject>> = msg_send![class!(NSAppearance), appearanceNamed: &*name];
-            // La apariencia va en la ventana del aviso: `NSAlert` no la tiene.
-            let panel: Retained<AnyObject> = msg_send![&alert, window];
-            let _: () = msg_send![&panel, setAppearance: appearance.as_deref()];
-            let action: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(&button)];
-            let responds: Bool = msg_send![&action, respondsToSelector: sel!(setHasDestructiveAction:)];
-            if responds.as_bool() {
-                let _: () = msg_send![&action, setHasDestructiveAction: Bool::YES];
-            }
-            let cancel: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(crate::i18n::t("pill.settings.cancel"))];
-            // Esc cancela: AppKit solo se lo da solo a un botón que diga «Cancel».
-            let _: () = msg_send![&cancel, setKeyEquivalent: &*NSString::from_str("\u{1b}")];
-            // `NSAlertFirstButtonReturn`.
-            let response: isize = msg_send![&alert, runModal];
-            response == 1000
-        };
-        let _ = tx.send(confirmed);
+        let _ = tx.send(run_confirm(&message, &info, &button, light));
     });
     rx
+}
+
+/// Como `confirm`, pero para quien pregunta desde otro hilo (el hub, por una acción
+/// sensible): trae la app al frente, muestra el aviso en el hilo principal y espera la
+/// respuesta hasta `timeout`. `None` si nadie contestó: el aviso se cierra solo (`abortModal`)
+/// para que no quede una pregunta que ya no vale. No llamar desde el hilo principal.
+pub fn confirm_blocking(message: &str, info: &str, button: &str, light: bool, timeout: Duration) -> Option<bool> {
+    // 0: pedido; 1: el aviso está abierto; 2: contestado; 3: cancelado antes de abrirse.
+    // Los dos cierres que lo cambian corren en el hilo principal, uno tras otro.
+    let state = Arc::new(AtomicU8::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (message, info, button) = (message.to_string(), info.to_string(), button.to_string());
+    let shown = state.clone();
+    super::main_thread::run(move || {
+        if shown.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        // SAFETY: AppKit en el hilo principal.
+        unsafe {
+            let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![&app, activateIgnoringOtherApps: Bool::YES];
+        }
+        let confirmed = run_confirm(&message, &info, &button, light);
+        shown.store(2, Ordering::SeqCst);
+        let _ = tx.send(confirmed);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(confirmed) => Some(confirmed),
+        Err(_) => {
+            super::main_thread::run(move || {
+                if state.compare_exchange(0, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() || state.load(Ordering::SeqCst) != 1 {
+                    return;
+                }
+                // SAFETY: AppKit en el hilo principal; el aviso de arriba sigue abierto.
+                unsafe {
+                    let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![&app, abortModal];
+                }
+            });
+            None
+        }
+    }
+}
+
+/// El aviso en sí, en el hilo principal y fuera de GPUI.
+fn run_confirm(message: &str, info: &str, button: &str, light: bool) -> bool {
+    // SAFETY: AppKit en el hilo principal, fuera de GPUI.
+    unsafe {
+        let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+        // `NSAlertStyleWarning`.
+        let _: () = msg_send![&alert, setAlertStyle: 0usize];
+        let _: () = msg_send![&alert, setMessageText: &*NSString::from_str(message)];
+        let _: () = msg_send![&alert, setInformativeText: &*NSString::from_str(info)];
+        let name = NSString::from_str(if light { "NSAppearanceNameAqua" } else { "NSAppearanceNameDarkAqua" });
+        let appearance: Option<Retained<AnyObject>> = msg_send![class!(NSAppearance), appearanceNamed: &*name];
+        // La apariencia va en la ventana del aviso: `NSAlert` no la tiene.
+        let panel: Retained<AnyObject> = msg_send![&alert, window];
+        let _: () = msg_send![&panel, setAppearance: appearance.as_deref()];
+        let action: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(button)];
+        let responds: Bool = msg_send![&action, respondsToSelector: sel!(setHasDestructiveAction:)];
+        if responds.as_bool() {
+            let _: () = msg_send![&action, setHasDestructiveAction: Bool::YES];
+        }
+        let cancel: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(crate::i18n::t("pill.settings.cancel"))];
+        // Esc cancela: AppKit solo se lo da solo a un botón que diga «Cancel».
+        let _: () = msg_send![&cancel, setKeyEquivalent: &*NSString::from_str("\u{1b}")];
+        // `NSAlertFirstButtonReturn`.
+        let response: isize = msg_send![&alert, runModal];
+        response == 1000
+    }
 }
