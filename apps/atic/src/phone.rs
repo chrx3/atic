@@ -805,7 +805,23 @@ pub fn can_send_files() -> bool {
 /// Manda `path` a los celulares conectados (llega a Descargas/Atic, con un
 /// aviso para abrirlo). `false` si no hay a quién; el resultado se avisa solo.
 pub fn send_file(path: PathBuf) -> bool {
-    let Some((desktop, devices)) = RUNNING.lock_or_recover().as_ref().map(|running| (running.desktop.clone(), running.connected.iter().cloned().collect::<Vec<_>>())) else {
+    send_file_to_devices(path, connected_ids())
+}
+
+/// Manda `path` a un solo celular conectado (`device`); `false` si no está
+/// conectado o no hay canal abierto, sin caer en otro equipo. Como
+/// [`send_file`], el envío sigue en segundo plano y el resultado se avisa solo.
+pub fn send_file_to(path: PathBuf, device: &str) -> bool {
+    if !connected_ids().iter().any(|id| id.as_str() == device) {
+        return false;
+    }
+    send_file_to_devices(path, vec![device.to_string()])
+}
+
+/// El envío en sí, a los equipos indicados: quien llama decide a quiénes (todos
+/// o uno solo) y aquí salen el archivo y los avisos de cómo terminó.
+fn send_file_to_devices(path: PathBuf, devices: Vec<String>) -> bool {
+    let Some(desktop) = RUNNING.lock_or_recover().as_ref().map(|running| running.desktop.clone()) else {
         return false;
     };
     let Some(rt) = runtime().filter(|_| !devices.is_empty()) else {
@@ -928,6 +944,18 @@ pub fn clipboard_copied(text: &str) {
     if let Some(desktop) = RUNNING.lock_or_recover().as_ref().map(|r| r.desktop.clone()) {
         desktop.send_clip(text.to_string(), chrono::Utc::now().timestamp_millis());
     }
+}
+
+/// Le manda un texto a un celular (`device`) para que le quede en su
+/// portapapeles, directo: no pasa por el portapapeles de este PC ni respeta el
+/// interruptor de portapapeles compartido, a propósito — es un envío puntual,
+/// como [`send_file_to`], no una copia más del historial compartido. `false`
+/// si no hay canal, el texto no vale o el mensaje no salió a ese equipo.
+pub fn send_text(device: &str, text: &str) -> bool {
+    let Some(desktop) = RUNNING.lock_or_recover().as_ref().map(|running| running.desktop.clone()) else {
+        return false;
+    };
+    desktop.send_clip_to(device, text.to_string(), chrono::Utc::now().timestamp_millis())
 }
 
 async fn ensure_running() -> Result<Arc<Desktop>, String> {
@@ -2320,6 +2348,24 @@ pub fn request_control(device: &str) -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|r| r.desktop.request_control(device))
 }
 
+/// Todos los celulares conectados ahora (ids, siempre en el mismo orden).
+/// Sin leer el disco: alcanza con el canal abierto.
+pub fn connected_ids() -> Vec<String> {
+    let guard = RUNNING.lock_or_recover();
+    let Some(running) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = running.connected.iter().cloned().collect();
+    ids.sort();
+    ids
+}
+
+/// Lo que anunció ese celular al conectarse ([`feature`]); vacío si no está
+/// conectado o el canal no está abierto.
+pub fn phone_features(device: &str) -> Vec<String> {
+    RUNNING.lock_or_recover().as_ref().map_or_else(Vec::new, |running| running.desktop.phone_features(device))
+}
+
 /// Hace sonar el celular para encontrarlo; `false` para que se calle.
 pub fn ring_phone(device: &str, on: bool) -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.ring_phone(device, on))
@@ -2341,13 +2387,23 @@ fn connected_with(f: &str) -> Vec<String> {
 /// Pide una foto al celular conectado (a uno, si hay varios): abre su
 /// cámara y la foto llega al portapapeles. `false` si no hay a quién.
 pub fn take_photo() -> bool {
-    let devices = connected_with(feature::PHOTO);
-    let Some(device) = devices.first() else {
-        return false;
-    };
+    connected_with(feature::PHOTO).first().is_some_and(|device| ask_photo(device))
+}
+
+/// Pide una foto a un celular en particular: abre su cámara y la foto llega al
+/// portapapeles. `false` si no está conectado, no anunció [`feature::PHOTO`]
+/// o no salió el pedido — sin caer en otro celular en silencio.
+pub fn take_photo_from(device: &str) -> bool {
+    connected_with(feature::PHOTO).iter().any(|id| id.as_str() == device) && ask_photo(device)
+}
+
+/// El pedido de foto en sí, a un equipo ya revisado: lo manda y anota cuándo
+/// se le pidió, para pegar solo esa foto aunque el portapapeles compartido
+/// esté apagado.
+fn ask_photo(device: &str) -> bool {
     let asked = RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.take_photo(device));
     if asked {
-        PHOTO_ASKED.lock_or_recover().insert(device.clone(), Instant::now());
+        PHOTO_ASKED.lock_or_recover().insert(device.to_string(), Instant::now());
     }
     asked
 }
@@ -2373,9 +2429,19 @@ pub fn can_open_links() -> bool {
 /// Abre el enlace en el navegador del celular conectado (en uno, si hay
 /// varios). `false` si no salió.
 pub fn open_on_phone(url: &str) -> bool {
-    let devices = connected_with(feature::LINKS);
-    let guard = RUNNING.lock_or_recover();
-    devices.first().zip(guard.as_ref()).is_some_and(|(device, running)| running.desktop.open_url(device, url.trim().to_string()))
+    connected_with(feature::LINKS).first().is_some_and(|device| open_url_on(device, url))
+}
+
+/// Abre el enlace en el navegador de un celular en particular. `false` si no
+/// está conectado, no anunció [`feature::LINKS`], la URL no es web o no
+/// salió — sin caer en otro celular en silencio.
+pub fn open_on_phone_for(device: &str, url: &str) -> bool {
+    connected_with(feature::LINKS).iter().any(|id| id.as_str() == device) && open_url_on(device, url)
+}
+
+/// El envío del enlace en sí, a un equipo ya revisado.
+fn open_url_on(device: &str, url: &str) -> bool {
+    RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.open_url(device, url.trim().to_string()))
 }
 
 fn run_command(command: PcCommand) {

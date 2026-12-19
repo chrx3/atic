@@ -18,6 +18,7 @@
 mod atic;
 mod confirm;
 mod log;
+mod phone;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -137,9 +138,8 @@ pub struct Registry {
 fn all() -> Vec<Action> {
     let mut all = Vec::new();
     all.extend(atic::actions());
-    // F1: `actions/phone.rs` (lo escribe quien hace el celular). Para engancharlo:
-    // agregar `mod phone;` arriba y descomentar la línea de abajo.
-    // all.extend(phone::actions());
+    // F1: las acciones del celular (`actions/phone.rs`).
+    all.extend(phone::actions());
     all
 }
 
