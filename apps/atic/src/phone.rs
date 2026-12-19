@@ -1359,10 +1359,11 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 let _ = tx.send(Command::OpenUrl(url));
             }
         }
-        // Lo que pasó con un enlace de `open_on_phone`. Por ahora solo queda en el log:
-        // quien lo mandó ya mostró «abriendo en el celular».
+        // Lo que pasó con un enlace de `open_on_phone`: queda anotado para quien lo mandó
+        // (la acción `phone.link_status`); quien lo mandó desde la pill ya mostró «abriendo».
         PhoneRequest::UrlResult { url, opened } => {
             tracing::info!(equipo = %device, %url, opened, "celular: resultado del enlace");
+            note_link_result(&device, &url, Some(opened));
         }
         // La foto que se pidió con «Foto» (`take_photo`): al portapapeles aunque
         // el compartido esté apagado (se pidió desde aquí), y el historial la
@@ -2434,7 +2435,36 @@ pub fn open_on_phone(url: &str) -> bool {
 /// está conectado, no anunció [`feature::LINKS`], la URL no es web o no
 /// salió — sin caer en otro celular en silencio.
 pub fn open_on_phone_for(device: &str, url: &str) -> bool {
-    connected_with(feature::LINKS).iter().any(|id| id.as_str() == device) && open_url_on(device, url)
+    if !connected_with(feature::LINKS).iter().any(|id| id.as_str() == device) {
+        return false;
+    }
+    // Pendiente hasta que el celular cuente qué pasó (`PhoneRequest::UrlResult`).
+    note_link_result(device, url, None);
+    open_url_on(device, url)
+}
+
+/// Lo que se sabe de los enlaces mandados a cada celular: `None` mientras el celular no
+/// cuente qué pasó (pregunta antes de abrir, o quedó en una notificación), `Some(abierto)`
+/// después. Se olvidan a las 24 h.
+static LINK_RESULTS: LazyLock<Mutex<HashMap<(String, String), (Option<bool>, Instant)>>> = LazyLock::new(Default::default);
+const LINK_RESULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn note_link_result(device: &str, url: &str, opened: Option<bool>) {
+    let mut results = LINK_RESULTS.lock_or_recover();
+    results.retain(|_, (_, at)| at.elapsed() < LINK_RESULT_TTL);
+    results.insert((device.to_string(), url.trim().to_string()), (opened, Instant::now()));
+}
+
+/// Qué pasó con `url` en `device` (o en el último celular al que se mandó, sin `device`):
+/// `None` si no se le mandó (o pasó más de un día), `Some((equipo, None))` si sigue
+/// pendiente, `Some((equipo, Some(abierto)))` si el celular ya contó.
+pub fn link_result(device: Option<&str>, url: &str) -> Option<(String, Option<bool>)> {
+    let results = LINK_RESULTS.lock_or_recover();
+    results
+        .iter()
+        .filter(|((d, u), (_, at))| u == url.trim() && device.map_or(true, |wanted| wanted == d) && at.elapsed() < LINK_RESULT_TTL)
+        .max_by_key(|(_, (_, at))| *at)
+        .map(|((d, _), (opened, _))| (d.clone(), *opened))
 }
 
 /// El envío del enlace en sí, a un equipo ya revisado.

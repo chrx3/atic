@@ -61,7 +61,7 @@ pub(super) fn actions() -> Vec<Action> {
         Action {
             id: "phone.open_url",
             title: "Abrir un enlace en el celular",
-            description: "Le manda un enlace web a un celular conectado para que lo abra en su navegador. Solo valen http:// y https:// (los demás se rechazan con un error claro). «device» es opcional (el id de un celular conectado) y sin él va al primero conectado que sabe abrir enlaces. Devuelve «sent», el equipo y el enlace tal como se mandó; que el enlace se haya abierto allá lo confirma el celular aparte, esta acción no espera. Úsala para seguir en el celular algo que está abierto o pegado en este PC.",
+            description: "Le manda un enlace web a un celular conectado para que lo abra en su navegador. Solo valen http:// y https:// (los demás se rechazan con un error claro). «device» es opcional (el id de un celular conectado) y sin él va al primero conectado que sabe abrir enlaces. Ojo: Atic Android puede preguntar antes de abrir (un cuadro con el sitio, o una notificación «Enlace de…» si el celular está bloqueado), así que no siempre se abre al tiro. Espera unos segundos la respuesta del celular y devuelve «state»: «opened» (se abrió), «declined» (no se abrió) o «pending» (espera a que el usuario lo toque); con «pending», pregunta después con phone.link_status y no lo des por abierto. Úsala para seguir en el celular algo que está abierto o pegado en este PC.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -73,6 +73,22 @@ pub(super) fn actions() -> Vec<Action> {
             risk: Risk::SendOut,
             available: enlaces_disponibles,
             run: open_url,
+        },
+        Action {
+            id: "phone.link_status",
+            title: "Qué pasó con un enlace",
+            description: "Dice qué pasó con un enlace que se mandó con phone.open_url: «opened» (se abrió en el celular), «declined» (el usuario no lo abrió) o «pending» (sigue esperando en el cuadro o en una notificación del celular). «url» es el enlace tal como se mandó; «device» es opcional (sin él, el último celular al que se mandó ese enlace). Se recuerda por 24 horas. Úsala cuando phone.open_url devolvió «pending» y necesitas saber si el usuario ya lo abrió.",
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "El enlace tal como se mandó con phone.open_url" },
+                    "device": { "type": "string", "description": "Id del celular (opcional; sin él, el último al que se mandó ese enlace)" },
+                },
+                "required": ["url"],
+            }),
+            risk: Risk::Read,
+            available: always_available,
+            run: link_status,
         },
         Action {
             id: "phone.ring",
@@ -436,7 +452,44 @@ fn open_url(input: Value, _: &Requester) -> Result<Value, String> {
     if !crate::phone::open_on_phone_for(&device, &url) {
         return Err(format!("No se pudo mandar el enlace al celular {}.", nombre_y_id(&device)));
     }
-    Ok(json!({ "sent": true, "device": device, "url": url }))
+    // Abriendo sin preguntar, el celular contesta al tiro; si pregunta, queda pendiente.
+    let deadline = std::time::Instant::now() + LINK_WAIT;
+    let mut opened = None;
+    while std::time::Instant::now() < deadline {
+        if let Some((_, Some(result))) = crate::phone::link_result(Some(&device), &url) {
+            opened = Some(result);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut out = link_json(&device, &url, opened);
+    out["sent"] = json!(true);
+    Ok(out)
+}
+
+/// Lo que `phone.open_url` espera a que el celular cuente si abrió el enlace.
+const LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// El estado de un enlace mandado, como lo lee un agente. Puro a propósito.
+fn link_json(device: &str, url: &str, opened: Option<bool>) -> Value {
+    let (state, note) = match opened {
+        Some(true) => ("opened", "El celular abrió el enlace."),
+        Some(false) => ("declined", "El enlace no se abrió en el celular (el usuario no lo abrió o falló el navegador)."),
+        None => (
+            "pending",
+            "El celular pregunta antes de abrir (un cuadro o una notificación «Enlace de…»): espera a que el usuario lo toque. No lo des por abierto; pregunta con phone.link_status.",
+        ),
+    };
+    json!({ "device": device, "url": url, "state": state, "note": note })
+}
+
+fn link_status(input: Value, _: &Requester) -> Result<Value, String> {
+    let url = campo(&input, "url")?;
+    let wanted = input.get("device").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty());
+    match crate::phone::link_result(wanted, &url) {
+        Some((device, opened)) => Ok(link_json(&device, url.trim(), opened)),
+        None => Err(format!("No hay registro de que se haya mandado «{}» a un celular en las últimas 24 horas: mándalo con phone.open_url.", url.trim())),
+    }
 }
 
 fn ring(input: Value, _: &Requester) -> Result<Value, String> {
@@ -562,7 +615,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn las_nueve_acciones_con_sus_riesgos() {
+    fn el_estado_de_un_enlace_se_lee_claro() {
+        assert_eq!(link_json("d1", "https://a.cl", Some(true))["state"], json!("opened"));
+        assert_eq!(link_json("d1", "https://a.cl", Some(false))["state"], json!("declined"));
+        let pending = link_json("d1", "https://a.cl", None);
+        assert_eq!(pending["state"], json!("pending"));
+        assert!(pending["note"].as_str().unwrap().contains("phone.link_status"));
+    }
+
+    #[test]
+    fn las_acciones_con_sus_riesgos() {
         let actions = actions();
         let ids: Vec<(&str, Risk)> = actions.iter().map(|action| (action.id, action.risk)).collect();
         assert_eq!(
@@ -572,6 +634,7 @@ mod tests {
                 ("phone.send_file", Risk::SendOut),
                 ("phone.send_text", Risk::SendOut),
                 ("phone.open_url", Risk::SendOut),
+                ("phone.link_status", Risk::Read),
                 ("phone.ring", Risk::SendOut),
                 ("phone.take_photo", Risk::Sensitive),
                 ("phone.notices", Risk::Sensitive),
