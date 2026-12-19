@@ -141,6 +141,16 @@ pub struct Registry {
     ask: fn(&Action, &Requester) -> Result<(), String>,
 }
 
+/// Guarda el reproductor de la pill para las acciones de Ahora suena.
+pub(crate) fn install_media(player: crate::media::Media) {
+    media::install(player);
+}
+
+/// Guarda el hilo de Sistema de la pill para las acciones de Sistema.
+pub(crate) fn install_system(backend: crate::system::os::Backend) {
+    system::install(backend);
+}
+
 /// Todas las acciones de Atic, una lista por dominio. Cada herramienta suma la suya aquí.
 fn all() -> Vec<Action> {
     let mut all = Vec::new();
