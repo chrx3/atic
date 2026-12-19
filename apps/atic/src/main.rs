@@ -1474,6 +1474,7 @@ impl Pill {
         let launcher = cx.new(launcher::LauncherPanel::new);
         let agents = cx.new(agents::AgentsPanel::new);
         let media = media::Media::start();
+        actions::install_media(media.clone());
         let phone = phone::start(media.clone());
         // El mouse y el teclado compartidos con otro computador, si ya hay vinculados.
         computers::start();
@@ -1485,6 +1486,7 @@ impl Pill {
         // Un solo hilo para hablar con el audio y las pantallas: lo usan
         // Sistema y Ahora suena (volumen y salida).
         let backend = system::os::Backend::start();
+        actions::install_system(backend.clone());
         let media_panel = cx.new(|cx| media::MediaPanel::new(media.clone(), backend.clone(), cx));
         let system = cx.new(|cx| system::SystemPanel::new(privacy.clone(), backend, cx));
         let customize = cx.new(customize::CustomizePanel::new);
