@@ -875,6 +875,32 @@ impl Desktop {
         self.shared.clips.send(Outgoing { item, from: None }).is_ok()
     }
 
+    /// Manda un texto copiado en el PC a un celular en particular, para que
+    /// quede en su portapapeles. Es el mismo mensaje que [`Desktop::send_clip`]
+    /// pero dirigido a un solo equipo (por el canal de avisos), sin función
+    /// que lo frene: un celular viejo lo entiende igual. `false` si el texto
+    /// es vacío o demasiado largo, el id no vale o el mensaje no salió.
+    pub fn send_clip_to(&self, device_id: &str, text: String, copied_at_ms: i64) -> bool {
+        if text.is_empty() || text.len() > MAX_CLIP_BYTES {
+            return false;
+        }
+        let Ok(to) = device_id.parse::<EndpointId>() else {
+            return false;
+        };
+        let item = ClipItem {
+            id: new_token(),
+            text,
+            source_name: self.shared.name.clone(),
+            copied_at_ms,
+            pinned: false,
+            kind: Default::default(),
+            thumb: None,
+            width: 0,
+            height: 0,
+        };
+        self.shared.notices.send((Some(to), ToPhone::Clip { item })).is_ok()
+    }
+
     /// Deja de aceptar a un equipo y corta su conexión si está abierta.
     pub fn revoke(&self, device_id: &str) -> Result<()> {
         let id: EndpointId = device_id.parse().context("id de equipo inválido")?;
