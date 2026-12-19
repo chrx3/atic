@@ -94,9 +94,14 @@ impl AticServer {
     /// Limita tanto el listado como las llamadas al modo elegido al arrancar.
     fn rutas(&self) -> ToolRouter<AticServer> {
         match self.modo {
-            ModoServidor::Completo => AticServer::tool_router() + AticServer::editor_router(),
+            ModoServidor::Completo => {
+                AticServer::tool_router()
+                    + AticServer::actions_router()
+                    + AticServer::phone_router()
+                    + AticServer::editor_router()
+            }
             ModoServidor::Editor => AticServer::editor_router(),
-            ModoServidor::Delegate => AticServer::tool_router(),
+            ModoServidor::Delegate => AticServer::tool_router() + AticServer::actions_router(),
         }
     }
 
@@ -158,13 +163,13 @@ impl AticServer {
         }
     }
 
-    fn error(fallo: HubFallo) -> Result<CallToolResult, McpError> {
+    pub(crate) fn error(fallo: HubFallo) -> Result<CallToolResult, McpError> {
         Ok(CallToolResult::error(vec![ContentBlock::text(
             fallo.mensaje(),
         )]))
     }
 
-    fn exito<T: serde::Serialize>(hub: &Hub, valor: &T) -> Result<CallToolResult, McpError> {
+    pub(crate) fn exito<T: serde::Serialize>(hub: &Hub, valor: &T) -> Result<CallToolResult, McpError> {
         // Nada de texto vacío en silencio: si la respuesta no serializa, el
         // modelo tiene que leer por qué, no un `""`.
         let aviso = hub.aviso();
