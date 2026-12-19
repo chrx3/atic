@@ -446,7 +446,7 @@ mod tests {
             out["tasks"],
             json!([
                 { "text": "Enviar el acta", "done": false },
-                { "text": "Compartir lista", "done": true },
+                { "text": "Compartir la lista", "done": true },
             ])
         );
     }

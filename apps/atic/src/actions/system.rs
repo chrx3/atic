@@ -140,7 +140,7 @@ fn status_json(s: &Snapshot) -> Value {
         "awake": s.awake,
         "battery": battery,
         "mic_muted": s.mic_muted,
-        "cpu_percent": vitals.map(|v| (v.cpu.clamp(0.0, 100.0) * 10.0).round() / 10.0),
+        "cpu_percent": vitals.map(|v| (f64::from(v.cpu.clamp(0.0, 100.0)) * 10.0).round() / 10.0),
         "ram_used_bytes": vitals.map(|v| v.ram_used),
         "ram_total_bytes": vitals.map(|v| v.ram_total),
     })
