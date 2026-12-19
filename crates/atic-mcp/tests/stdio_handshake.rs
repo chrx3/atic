@@ -106,6 +106,9 @@ fn handshake_lista_y_errores_hablan_espanol() {
         "atic_read",
         "atic_cancel",
         "atic_close",
+        "atic_actions",
+        "atic_run",
+        "atic_phone_send_file",
     ] {
         assert!(nombres.contains(&esperada.to_string()), "falta {esperada}");
     }

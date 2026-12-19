@@ -5,11 +5,95 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn acciones_falsas() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({"id":"phone.send_file","title":"Mandar un archivo al celular","description":"Envía un archivo del PC al celular emparejado.","input":{"type":"object","properties":{"path":{"type":"string"},"device":{"type":"string"}},"required":["path"]},"risk":"send_out","available":true,"reason":null}),
+        json!({"id":"phone.open_url","title":"Abrir un enlace en el celular","description":"Abre un enlace en el navegador del celular.","input":{"type":"object","properties":{"url":{"type":"string"},"device":{"type":"string"}},"required":["url"]},"risk":"send_out","available":true,"reason":null}),
+        json!({"id":"phone.send_text","title":"Mandar un texto al celular","description":"Manda un texto al celular emparejado.","input":{"type":"object","properties":{"text":{"type":"string"},"device":{"type":"string"}},"required":["text"]},"risk":"send_out","available":false,"reason":"No hay celular conectado."}),
+        json!({"id":"phone.ring","title":"Hacer sonar el celular","description":"Hace sonar el celular emparejado.","input":{"type":"object","properties":{"device":{"type":"string"},"on":{"type":"boolean"}}},"risk":"send_out","available":true,"reason":null}),
+        json!({"id":"phone.status","title":"Estado del celular","description":"Muestra el estado del celular emparejado.","input":{"type":"object","properties":{}},"risk":"read","available":true,"reason":null}),
+        json!({"id":"atic.status","title":"Estado de Atic","description":"Estado general de Atic.","input":{"type":"object","properties":{}},"risk":"read","available":true,"reason":null}),
+        json!({"id":"clipboard.recent","title":"Clipboard reciente","description":"Lo último copiado.","input":{"type":"object","properties":{}},"risk":"read","available":false,"reason":"El clipboard está apagado en Ajustes."}),
+    ]
+}
+
+/// Filtra el catálogo falso según `domain` y `q` de la query.
+fn catalogo_falso(ruta: &str) -> serde_json::Value {
+    let mut acciones = acciones_falsas();
+    if let Some((_, query)) = ruta.split_once('?') {
+        for par in query.split('&') {
+            let Some((clave, valor)) = par.split_once('=') else { continue };
+            let valor = valor.replace('+', " ").to_lowercase();
+            match clave {
+                "domain" => acciones.retain(|a| {
+                    a["id"].as_str().unwrap_or("").starts_with(&format!("{valor}."))
+                }),
+                "q" => acciones.retain(|a| {
+                    let texto = format!(
+                        "{} {} {}",
+                        a["id"].as_str().unwrap_or(""),
+                        a["title"].as_str().unwrap_or(""),
+                        a["description"].as_str().unwrap_or("")
+                    )
+                    .to_lowercase();
+                    texto.contains(&valor)
+                }),
+                _ => {}
+            }
+        }
+    }
+    serde_json::json!({ "actions": acciones })
+}
+
 /// Respuestas fijas por `(método, ruta)`.
 pub fn responder(metodo: &str, ruta: &str, cuerpo: &[u8]) -> (u16, String) {
     let base = ruta.split('?').next().unwrap_or(ruta);
     let pedido: serde_json::Value = serde_json::from_slice(cuerpo).unwrap_or_default();
+    if pedido.get("session").and_then(|s| s.as_str()) == Some("code_closed") {
+        return (
+            403,
+            r#"{"error":{"code":"code_closed","message":"Atic Code no está abierto: ábrelo para delegar."}}"#
+                .to_string(),
+        );
+    }
     let json = match (metodo, base) {
+        ("GET", "/v1/actions") => catalogo_falso(ruta).to_string(),
+        ("POST", "/v1/actions/run") => {
+            let id = pedido["id"].as_str().unwrap_or("");
+            let input = &pedido["input"];
+            return match id {
+                "phone.status" | "phone.send_file" | "phone.open_url" | "phone.ring" => {
+                    let result = match id {
+                        "phone.status" => serde_json::json!({"connected": true, "device": "cel-1"}),
+                        "phone.send_file" => {
+                            serde_json::json!({"sent": true, "path": input["path"]})
+                        }
+                        "phone.open_url" => serde_json::json!({"opened": input["url"]}),
+                        _ => serde_json::json!({"ringing": input["on"].as_bool().unwrap_or(true)}),
+                    };
+                    (
+                        200,
+                        serde_json::json!({"id": id, "ok": true, "result": result}).to_string(),
+                    )
+                }
+                "phone.send_text" => (
+                    409,
+                    r#"{"error":{"code":"unavailable","message":"No hay celular conectado."}}"#
+                        .to_string(),
+                ),
+                "test.denied" => (
+                    403,
+                    r#"{"error":{"code":"denied","message":"El usuario no permitió la acción."}}"#
+                        .to_string(),
+                ),
+                _ => (
+                    404,
+                    serde_json::json!({"error":{"code":"not_found","message":format!("No existe la acción «{id}».")}})
+                        .to_string(),
+                ),
+            };
+        }
         ("GET", "/v1/health") => r#"{"version":"0.0.0-test","pid":1}"#.to_string(),
         ("GET", "/v1/agents") => r#"{"agents":[
             {"id":"claude-code","name":"Claude Code","available":true,"blurb":"Planes."},

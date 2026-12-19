@@ -84,6 +84,9 @@ impl HubFallo {
     pub fn mensaje(&self) -> String {
         match self {
             HubFallo::Ausente => HUB_MISSING.to_string(),
+            // Con Atic Code cerrado el hub de la pill contesta `code_closed` en
+            // las rutas de delegación: el modelo tiene que leer el mismo copy.
+            HubFallo::Error(e) if e.code == "code_closed" => HUB_MISSING.to_string(),
             HubFallo::Error(e) => {
                 // El agente necesita el código y `data` para resolver casos
                 // como `ambiguous_session` sin tener que adivinar qué pasó.
@@ -391,6 +394,44 @@ impl Hub {
         cuerpo: &crate::payload::DiscardRequest,
     ) -> Result<serde_json::Value, HubFallo> {
         self.post("/v1/discard", cuerpo, 30).await
+    }
+
+    /// Catálogo de acciones de Atic, filtrado por dominio y texto.
+    pub async fn actions(
+        &self,
+        domain: Option<&str>,
+        q: Option<&str>,
+    ) -> Result<serde_json::Value, HubFallo> {
+        let resp = self
+            .enviar(|token, _| {
+                let mut pedido = self
+                    .cliente
+                    .get(format!("{}/v1/actions", self.base))
+                    .header("Authorization", format!("Bearer {token}"));
+                let mut filtros: Vec<(&str, &str)> = Vec::new();
+                if let Some(dominio) = domain.map(str::trim).filter(|d| !d.is_empty()) {
+                    filtros.push(("domain", dominio));
+                }
+                if let Some(texto) = q.map(str::trim).filter(|t| !t.is_empty()) {
+                    filtros.push(("q", texto));
+                }
+                if !filtros.is_empty() {
+                    pedido = pedido.query(&filtros);
+                }
+                pedido
+            })
+            .await?;
+        self.leer(resp).await
+    }
+
+    /// Ejecuta una acción por id con su entrada.
+    pub async fn run_action(
+        &self,
+        id: &str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, HubFallo> {
+        let cuerpo = serde_json::json!({ "id": id, "input": input });
+        self.post("/v1/actions/run", &cuerpo, 60).await
     }
 }
 
