@@ -41,6 +41,10 @@ pub(super) fn ask(action: &Action, who: &Requester) -> Result<(), String> {
         }
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
+    // Sin tiempo para contestar no se muestra nada: un aviso que nadie espera quedaría abierto.
+    if remaining < Duration::from_secs(2) {
+        return Err(NO_ANSWER.to_string());
+    }
     let title = crate::i18n::tf("pill.actions.confirmTitle", &[("who", &who.display()), ("action", &action.title)]);
     let detail = crate::i18n::tf("pill.actions.confirmDetail", &[("detail", &action.description), ("seconds", &TIMEOUT.as_secs())]);
     let allow = crate::i18n::t("pill.actions.confirmAllow");

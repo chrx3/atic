@@ -166,15 +166,16 @@ pub fn confirm(message: &str, info: &str, button: &str, light: bool) -> oneshot:
     let (tx, rx) = oneshot::channel();
     let (message, info, button) = (message.to_string(), info.to_string(), button.to_string());
     super::win::later(move || {
-        let _ = tx.send(run_confirm(&message, &info, &button, light));
+        let _ = tx.send(run_confirm(&message, &info, &button, light, true, None).unwrap_or(false));
     });
     rx
 }
 
 /// Como `confirm`, pero para quien pregunta desde otro hilo (el hub, por una acción
 /// sensible): trae la app al frente, muestra el aviso en el hilo principal y espera la
-/// respuesta hasta `timeout`. `None` si nadie contestó: el aviso se cierra solo (`abortModal`)
-/// para que no quede una pregunta que ya no vale. No llamar desde el hilo principal.
+/// respuesta hasta `timeout`. `None` si nadie contestó: el aviso se cierra solo al vencer el
+/// plazo (un `abortModal` programado en su propio bucle modal), para que no quede una pregunta
+/// que ya no vale ni se apilen avisos. No llamar desde el hilo principal.
 pub fn confirm_blocking(message: &str, info: &str, button: &str, light: bool, timeout: Duration) -> Option<bool> {
     // 0: pedido; 1: el aviso está abierto; 2: contestado; 3: cancelado antes de abrirse.
     // Los dos cierres que lo cambian corren en el hilo principal, uno tras otro.
@@ -191,12 +192,14 @@ pub fn confirm_blocking(message: &str, info: &str, button: &str, light: bool, ti
             let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![&app, activateIgnoringOtherApps: Bool::YES];
         }
-        let confirmed = run_confirm(&message, &info, &button, light);
+        let confirmed = run_confirm(&message, &info, &button, light, false, Some(timeout));
         shown.store(2, Ordering::SeqCst);
         let _ = tx.send(confirmed);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(confirmed) => Some(confirmed),
+    // El aviso se cierra solo al vencer `timeout` desde que se muestra; el margen cubre que el
+    // hilo principal tarde en abrirlo. Pasado eso, sin respuesta, se cancela por si no alcanzó.
+    match rx.recv_timeout(timeout + Duration::from_secs(5)) {
+        Ok(confirmed) => confirmed,
         Err(_) => {
             super::main_thread::run(move || {
                 if state.compare_exchange(0, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() || state.load(Ordering::SeqCst) != 1 {
@@ -213,8 +216,10 @@ pub fn confirm_blocking(message: &str, info: &str, button: &str, light: bool, ti
     }
 }
 
-/// El aviso en sí, en el hilo principal y fuera de GPUI.
-fn run_confirm(message: &str, info: &str, button: &str, light: bool) -> bool {
+/// El aviso en sí, en el hilo principal y fuera de GPUI. `destructive` pinta el botón como
+/// acción destructiva (salir de Atic); `abort_after` lo cierra solo pasado ese tiempo.
+/// `None` si se cerró solo, sin respuesta.
+fn run_confirm(message: &str, info: &str, button: &str, light: bool, destructive: bool, abort_after: Option<Duration>) -> Option<bool> {
     // SAFETY: AppKit en el hilo principal, fuera de GPUI.
     unsafe {
         let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
@@ -229,14 +234,29 @@ fn run_confirm(message: &str, info: &str, button: &str, light: bool) -> bool {
         let _: () = msg_send![&panel, setAppearance: appearance.as_deref()];
         let action: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(button)];
         let responds: Bool = msg_send![&action, respondsToSelector: sel!(setHasDestructiveAction:)];
-        if responds.as_bool() {
+        if destructive && responds.as_bool() {
             let _: () = msg_send![&action, setHasDestructiveAction: Bool::YES];
         }
         let cancel: Retained<AnyObject> = msg_send![&alert, addButtonWithTitle: &*NSString::from_str(crate::i18n::t("pill.settings.cancel"))];
         // Esc cancela: AppKit solo se lo da solo a un botón que diga «Cancel».
         let _: () = msg_send![&cancel, setKeyEquivalent: &*NSString::from_str("\u{1b}")];
-        // `NSAlertFirstButtonReturn`.
+        // El cierre por plazo va en el bucle del propio aviso (`NSModalPanelRunLoopMode`): un
+        // pedido por la cola principal podría no atenderse mientras `runModal` corre.
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        if let Some(after) = abort_after {
+            let mode = NSString::from_str("NSModalPanelRunLoopMode");
+            let modes: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*mode];
+            let _: () = msg_send![&app, performSelector: sel!(abortModal), withObject: None::<&AnyObject>, afterDelay: after.as_secs_f64(), inModes: &*modes];
+        }
         let response: isize = msg_send![&alert, runModal];
-        response == 1000
+        if abort_after.is_some() {
+            let _: () = msg_send![class!(NSObject), cancelPreviousPerformRequestsWithTarget: &*app, selector: sel!(abortModal), object: None::<&AnyObject>];
+        }
+        // `NSAlertFirstButtonReturn` = 1000; `NSModalResponseAbort` = -1001 (se cerró solo).
+        match response {
+            1000 => Some(true),
+            -1001 => None,
+            _ => Some(false),
+        }
     }
 }

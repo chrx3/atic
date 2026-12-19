@@ -17,6 +17,9 @@ use super::{always_available, Action, Requester, Risk};
 
 /// Lo más pesado que se lee para el OCR: una captura 5K en PNG pesa menos que esto.
 const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// El tope de píxeles de una imagen a leer, como en el OCR del clipboard: un PNG chico en
+/// disco puede tener dimensiones enormes y llenar la memoria al decodificarlo.
+pub(super) const MAX_IMAGE_PIXELS: u64 = 60_000_000;
 /// Cuántas ventanas como mucho trae `capture.list_windows`.
 const MAX_WINDOWS: usize = 60;
 /// El texto del OCR se corta aquí para no llenar el contexto del agente.
@@ -207,6 +210,15 @@ fn bgra_from_rgba(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
+/// Rechaza una imagen con más de `MAX_IMAGE_PIXELS`, leyendo solo su encabezado.
+pub(super) fn check_pixels(path: &Path) -> Result<(), String> {
+    let (width, height) = image::image_dimensions(path).map_err(|error| format!("No se pudo leer la imagen (¿es un PNG o JPG válido?): {error}"))?;
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(format!("La imagen es demasiado grande para leerla ({width}×{height} píxeles; el tope es 60 millones)."));
+    }
+    Ok(())
+}
+
 /// Decodifica un PNG o JPG del disco a (ancho, alto, BGRA).
 fn read_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let meta = std::fs::metadata(path).map_err(|error| match error.kind() {
@@ -219,6 +231,7 @@ fn read_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     if meta.len() > MAX_IMAGE_BYTES {
         return Err("La imagen pesa demasiado para leerla (el tope es 50 MiB).".to_string());
     }
+    check_pixels(path)?;
     let decoded = image::ImageReader::open(path)
         .and_then(|reader| reader.with_guessed_format())
         .map_err(|error| format!("No se pudo abrir la imagen: {error}"))?

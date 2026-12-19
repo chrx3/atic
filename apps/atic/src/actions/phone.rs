@@ -45,7 +45,7 @@ pub(super) fn actions() -> Vec<Action> {
         Action {
             id: "phone.send_text",
             title: "Mandar un texto al celular",
-            description: "Le deja un texto en el portapapeles de un celular conectado, para pegarlo allá (una dirección, un código, un comando…). «text» es el texto tal cual; «device» es opcional (el id de un celular conectado) y sin él va a todos los conectados. Va directo al celular como envío puntual: a propósito no pasa por el portapapeles de este PC ni necesita que el portapapeles compartido de Ajustes esté prendido, pero por eso tampoco queda en el historial compartido de este PC. Devuelve «sent» y los equipos que lo recibieron. No cambia el portapapeles de este PC.",
+            description: "Le deja un texto en el portapapeles de un celular conectado, para pegarlo allá (una dirección, un código, un comando…). «text» es el texto tal cual; «device» es opcional (el id de un celular conectado) y sin él va a todos los conectados. Va directo al celular como envío puntual: a propósito no pasa por el portapapeles de este PC ni necesita que el portapapeles compartido de Ajustes esté prendido, pero por eso tampoco queda en el historial compartido de este PC. Devuelve «sent» y los equipos a los que se mandó (sale al canal sin esperar confirmación del celular). No cambia el portapapeles de este PC.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -342,6 +342,14 @@ fn can_json(connected: bool, features: &[String]) -> Value {
 fn send_file(input: Value, _: &Requester) -> Result<Value, String> {
     let raw = campo(&input, "path")?;
     let path = validate_file_path(&raw)?;
+    // La ruta real, sin enlaces simbólicos: es la que se revisa y la que se manda.
+    let path = std::fs::canonicalize(&path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => format!("El archivo no existe en este PC: «{}».", path.display()),
+        _ => format!("No se pudo revisar el archivo «{}»: {error}", path.display()),
+    })?;
+    if is_atic_secret(&path) {
+        return Err("Ese archivo guarda las llaves con que los agentes hablan con Atic: no se manda a ningún lado.".to_string());
+    }
     let meta = std::fs::metadata(&path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!("El archivo no existe en este PC: «{}».", path.display()),
         _ => format!("No se pudo revisar el archivo «{}»: {error}", path.display()),
@@ -364,6 +372,18 @@ fn send_file(input: Value, _: &Requester) -> Result<Value, String> {
     }
     let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(json!({ "sending": true, "file": file, "devices": recipients }))
+}
+
+/// ¿Es uno de los archivos con los tokens del hub (`hub.json`, `hub-sessions.json`)? Con
+/// ellos cualquiera podría hablarle a Atic como un agente suyo.
+fn is_atic_secret(path: &std::path::Path) -> bool {
+    let Some(hub) = atic_core::AppDirs::new().ok().map(|dirs| dirs.hub_path()) else {
+        return false;
+    };
+    [hub.clone(), hub.with_file_name("hub-sessions.json")]
+        .iter()
+        .filter_map(|secret| std::fs::canonicalize(secret).ok())
+        .any(|secret| secret == path)
 }
 
 /// La forma de la ruta nomás (absoluta y con nombre de archivo): lo que hay en el disco
@@ -527,7 +547,13 @@ fn notice_dismiss(input: Value, _: &Requester) -> Result<Value, String> {
     if key.is_empty() {
         return Err("«key» está vacía: usa la clave que trae el aviso en phone.notices.".to_string());
     }
-    crate::phone::notice_dismiss(&device, &key);
+    let present = crate::phone::alerts().iter().any(|alert| matches!(alert, crate::phone::Alert::Notice { device: d, key: k, .. } if d == &device && k == &key));
+    if !present {
+        return Err(format!("Ese aviso ya no está a la vista en este PC (clave «{key}» en {}): revísalo con phone.notices.", nombre_y_id(&device)));
+    }
+    if !crate::phone::notice_dismiss(&device, &key) {
+        return Err(format!("El celular {} no recibió el pedido de descartar el aviso.", nombre_y_id(&device)));
+    }
     Ok(json!({ "dismissed": true, "device": device, "key": key }))
 }
 

@@ -330,6 +330,7 @@ fn copiar_texto(text: &str) -> Result<(), String> {
 }
 
 fn copiar_imagen(path: &str) -> Result<(), String> {
+    super::capture::check_pixels(std::path::Path::new(path))?;
     let rgba = image::open(path)
         .map_err(|error| format!("No se pudo abrir la imagen «{path}»: {error}"))?
         .to_rgba8();

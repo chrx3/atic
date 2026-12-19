@@ -193,13 +193,11 @@ pub fn notice_reply(device: &str, key: &str, text: &str) -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.notice_reply(device, key.to_string(), text.to_string()))
 }
 
-/// «Descartar» un aviso: se va también del celular.
-pub fn notice_dismiss(device: &str, key: &str) {
+/// «Descartar» un aviso: se va también del celular. `false` si el pedido no salió al celular.
+pub fn notice_dismiss(device: &str, key: &str) -> bool {
     ALERTS.lock_or_recover().retain(|alert| !matches!(alert, Alert::Notice { device: d, key: k, .. } if d == device && k == key));
     alerts_changed();
-    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
-        running.desktop.notice_dismiss(device, key.to_string());
-    }
+    RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.notice_dismiss(device, key.to_string()))
 }
 
 /// Le pide al celular que muestre su pantalla en una ventana de este PC y, con

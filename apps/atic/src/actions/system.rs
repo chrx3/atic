@@ -109,10 +109,24 @@ fn status(_: Value, _: &Requester) -> Result<Value, String> {
     Ok(status_json(&snapshot))
 }
 
-/// Lee el estado del hilo del sistema, esperando la respuesta.
+/// Lo que se espera al hilo de Sistema: si se traba (WMI, DDC/CI, CoreAudio), la conexión
+/// del hub no queda colgada.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Lee el estado del hilo del sistema, esperando la respuesta hasta `READ_TIMEOUT`.
 fn leer(backend: &Backend, want: Want) -> Result<Snapshot, String> {
-    futures::executor::block_on(backend.read(want))
-        .map_err(|_| "El hilo de Sistema no respondió a tiempo.".to_string())
+    let pending = backend.read(want);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("action-system".into())
+        .spawn(move || {
+            let _ = tx.send(futures::executor::block_on(pending));
+        })
+        .map_err(|_| "No se pudo consultar el hilo de Sistema.".to_string())?;
+    match rx.recv_timeout(READ_TIMEOUT) {
+        Ok(Ok(snapshot)) => Ok(snapshot),
+        _ => Err("El hilo de Sistema no respondió a tiempo.".to_string()),
+    }
 }
 
 /// El estado para `system.status`. Puro a propósito, para probarlo sin tocar el SO.

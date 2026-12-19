@@ -58,7 +58,7 @@ pub struct EjecutarAccion {
 pub struct ArchivoAlCelular {
     /// Ruta absoluta del archivo en este equipo.
     pub path: String,
-    /// Id del celular; sin valor, el conectado (o el primero si hay varios).
+    /// Id del celular; sin valor, va a todos los conectados.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
@@ -78,7 +78,7 @@ pub struct EnlaceAlCelular {
 pub struct TextoAlCelular {
     /// Texto que se manda al celular.
     pub text: String,
-    /// Id del celular; sin valor, el conectado (o el primero si hay varios).
+    /// Id del celular; sin valor, va a todos los conectados.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
