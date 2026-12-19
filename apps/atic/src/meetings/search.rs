@@ -73,12 +73,12 @@ fn fold(c: char) -> char {
     }
 }
 
-pub(super) fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     text.chars().map(fold).collect()
 }
 
 /// Las palabras buscadas, normalizadas y sin signos en los bordes.
-pub(super) fn terms(query: &str) -> Vec<String> {
+pub(crate) fn terms(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in normalize(query).split(' ') {
         let word = word.trim_matches(|c: char| !c.is_alphanumeric());

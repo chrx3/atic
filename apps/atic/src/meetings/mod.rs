@@ -38,7 +38,7 @@ pub(crate) use pill::{actions_row, button, head_row};
 /// El rojo de grabar: el punto del tab y el de la ventana.
 pub const RECORD_RED: u32 = RED;
 mod row_peek;
-mod search;
+pub(crate) mod search;
 mod import;
 mod summary;
 mod text;
