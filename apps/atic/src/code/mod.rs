@@ -6167,9 +6167,10 @@ impl CodeView {
         self.toggle_menu(Menu::Mode, at, cx);
     }
 
-    /// El selector de proyecto («atic ⌄») como menú nativo de macOS: los
-    /// recientes, el chat sin proyecto (o volver al proyecto) y abrir carpeta,
-    /// colgando bajo el botón.
+    /// El selector de proyecto («atic ⌄») como menú nativo de macOS: todos los
+    /// proyectos menos el actual, por carpeta y en el orden de la barra lateral,
+    /// el chat sin proyecto (o volver al proyecto) y abrir carpeta, colgando bajo
+    /// el botón. Si son muchos, el menú se desplaza solo.
     #[cfg(target_os = "macos")]
     pub(super) fn native_project_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::platform::popup_menu::{pop_up, Entry, Item};
@@ -6180,17 +6181,26 @@ impl CodeView {
             Open,
         }
         let active = self.workspaces.active_id();
-        let others: Vec<(u64, String)> =
-            self.workspaces.list().iter().filter(|w| Some(w.id) != active).map(|w| (w.id, w.name.clone())).take(5).collect();
+        let named = |ids: &[u64]| -> Vec<(u64, String)> {
+            ids.iter().filter(|id| Some(**id) != active).filter_map(|id| self.workspaces.get(*id)).map(|w| (w.id, w.name.clone())).collect()
+        };
+        let layout = self.configs.layout(&self.sidebar_ids());
+        let mut sections: Vec<(String, Vec<(u64, String)>)> = layout
+            .groups
+            .iter()
+            .filter_map(|(id, members)| self.configs.groups.iter().find(|g| g.id == *id).map(|g| (g.name.clone(), named(members))))
+            .collect();
+        sections.push((crate::i18n::t("pill.code.sidebar.projects").to_string(), named(&layout.loose)));
+        sections.retain(|(_, projects)| !projects.is_empty());
         let mut items = Vec::new();
         let mut picks = Vec::new();
         let mut push = |item: Item, pick: Option<Pick>| {
             items.push(item);
             picks.push(pick);
         };
-        if !others.is_empty() {
-            push(Item::Header(crate::i18n::t("pill.code.mod.recents").into()), None);
-            for (id, name) in others {
+        for (heading, projects) in sections {
+            push(Item::Header(heading), None);
+            for (id, name) in projects {
                 push(Item::Entry(Entry { symbol: Some("folder"), ..Entry::new(name) }), Some(Pick::Workspace(id)));
             }
             push(Item::Separator, None);
