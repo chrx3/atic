@@ -462,7 +462,7 @@ fn write_hub_file(port: u16, token: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let text = json!({ "port": port, "token": token, "pid": std::process::id() }).to_string();
+    let text = json!({ "port": port, "token": token, "pid": std::process::id(), "code": is_code_process() }).to_string();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -581,9 +581,20 @@ pub fn start() -> bool {
     if std::env::var_os("CODE_OPEN").is_some() {
         return false;
     }
-    // Otra pill (la instalada o la de desarrollo al lado) ya tiene un hub que contesta: es el
-    // suyo. Esta no lo pisa.
-    if hub_alive() {
+    // En macOS, Atic Code es otro proceso (`Atic Code.app`) junto a la pill. La pill siempre
+    // enciende su hub (las acciones viven en ella) y anota su dirección en `pill-hub.json`;
+    // Atic Code enciende el suyo para la delegación y se queda con `hub.json` mientras viva,
+    // reenviándole a la pill las acciones (`forward_to_pill`).
+    let code_process = is_code_process();
+    let alive = hub_alive();
+    if alive && code_process && !hub_is_pills() {
+        // Otro Atic Code (u otra pill que no es la nuestra) ya atiende: este no lo pisa.
+        tracing::info!("hub: otro proceso ya tiene el hub; este no se enciende");
+        return false;
+    }
+    if alive && !code_process && !hub_is_pills() && !hub_owner_is_code_app() {
+        // Otra pill (la instalada o la de desarrollo al lado) ya tiene un hub que contesta:
+        // es el suyo. Esta no lo pisa.
         tracing::info!("hub: otra pill ya tiene el hub; este no se enciende");
         return false;
     }
@@ -625,7 +636,15 @@ pub fn start() -> bool {
         tracing::warn!(%error, "hub: no se pudo lanzar el hilo");
         return false;
     }
-    write_hub_file(port, &token);
+    if code_process || !alive {
+        write_hub_file(port, &token);
+    }
+    if !code_process {
+        if let Some(path) = pill_hub_path() {
+            write_json_file(&path, port, &token);
+        }
+        watch_hub_file(port, token.clone(), stop.clone());
+    }
     HUB_ON.store(true, Ordering::Relaxed);
     // Lo que se acuñó antes de encender el hub (`session_token` sin hub propio no
     // escribe) queda persistido ahora, junto con lo recién cargado del archivo.
@@ -639,10 +658,153 @@ pub fn start() -> bool {
     true
 }
 
-/// Apaga el hub (al salir la pill): deja de atender y borra `hub.json`.
+/// Apaga el hub (al salir la pill): deja de atender y borra `hub.json` (y `pill-hub.json`).
 pub fn stop() {
     let server = SERVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     drop(server);
+    if let Some(path) = pill_hub_path() {
+        if read_hub_json(&path).is_some_and(|saved| saved["pid"] == json!(std::process::id())) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// ¿Este proceso es `Atic Code.app` (macOS), aparte de la pill?
+fn is_code_process() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::is_code_app()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// `pill-hub.json`, junto a `hub.json`: el hub de la pill, donde viven las acciones.
+fn pill_hub_path() -> Option<PathBuf> {
+    hub_path().map(|path| path.with_file_name("pill-hub.json"))
+}
+
+fn read_hub_json(path: &std::path::Path) -> Option<Value> {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+}
+
+/// ¿El `hub.json` vigente es el de la pill (el mismo pid que `pill-hub.json`)?
+fn hub_is_pills() -> bool {
+    let (Some(hub), Some(pill)) = (hub_path().and_then(|p| read_hub_json(&p)), pill_hub_path().and_then(|p| read_hub_json(&p))) else {
+        return false;
+    };
+    hub["pid"].is_u64() && hub["pid"] == pill["pid"]
+}
+
+/// ¿El `hub.json` vigente es de un Atic Code (otro proceso que no anotó `pill-hub.json`)
+/// cuyo hub contesta? La pill que arranca con Atic Code ya abierto no lo pisa, pero sí
+/// enciende el suyo para las acciones.
+fn hub_owner_is_code_app() -> bool {
+    hub_path().and_then(|p| read_hub_json(&p)).is_some_and(|hub| hub["code"] == json!(true))
+}
+
+/// Escribe `{port, token, pid}` con los mismos cuidados que `hub.json`.
+fn write_json_file(path: &std::path::Path, port: u16, token: &str) {
+    let text = json!({ "port": port, "token": token, "pid": std::process::id(), "code": is_code_process() }).to_string();
+    if let Err(error) = write_restricted_atomic(path, &text) {
+        tracing::warn!(%error, file = %path.display(), "hub: no se pudo escribir el archivo del hub");
+    }
+}
+
+/// La pill vuelve a anotarse en `hub.json` cuando Atic Code se cierra y lo borra (o la pill
+/// que lo tenía se fue): sin esto, `atic-mcp` diría que no hay Atic.
+fn watch_hub_file(port: u16, token: String, stop: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new().name("hub-watch".into()).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(3));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !hub_alive() {
+                let ours = hub_path().and_then(|p| read_hub_json(&p)).is_some_and(|saved| saved["pid"] == json!(std::process::id()));
+                if !ours {
+                    tracing::info!(port, "hub: la pill vuelve a atender hub.json");
+                    write_hub_file(port, &token);
+                }
+            }
+        }
+    });
+}
+
+/// El código de un error que llegó de la pill, como `&'static str` de `HubFault`.
+fn known_code(code: &str) -> &'static str {
+    const CODES: [&str; 16] = [
+        "unauthorized", "not_found", "method_not_allowed", "not_your_child", "depth_exceeded", "needs_user", "busy", "unavailable",
+        "denied", "too_many_children", "code_closed", "backend_unavailable", "internal", "failed", "bad_request", "unknown_backend",
+    ];
+    CODES.iter().find(|known| **known == code).copied().unwrap_or("failed")
+}
+
+/// Un valor para la URL (`domain`, `q`): todo lo que no es letra, número o `-_.~` va
+/// como `%XX`.
+fn encode_query_value(value: &str) -> String {
+    value.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) { (byte as char).to_string() } else { format!("%{byte:02X}") }).collect()
+}
+
+/// Lo que se espera a la pill en una acción: la confirmación (45 s) y la acción misma.
+const FORWARD_LIMIT: Duration = Duration::from_secs(80);
+
+/// Atic Code (otro proceso) le pasa una ruta de acciones a la pill, que es donde viven el
+/// celular, la música, el portapapeles… Va con el token de la pill y quién la pidió.
+/// `None` si la pill no está (Atic Code solo): entonces la atiende el registro local.
+fn forward_to_pill(request: &Request, caller: &Caller) -> Option<HubReply> {
+    let saved = pill_hub_path().and_then(|p| read_hub_json(&p))?;
+    if saved["pid"] == json!(std::process::id()) {
+        return None;
+    }
+    let port = saved["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+    let token = saved["token"].as_str()?.to_string();
+    let address = std::net::SocketAddr::from(([127u8, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(FORWARD_LIMIT));
+    let mut path = request.path.clone();
+    let mut pairs: Vec<_> = request.query.iter().collect();
+    pairs.sort();
+    if !pairs.is_empty() {
+        let query: Vec<String> = pairs.iter().map(|(k, v)| format!("{}={}", encode_query_value(k), encode_query_value(v))).collect();
+        path = format!("{path}?{}", query.join("&"));
+    }
+    let requester = match caller {
+        Caller::Session(key) => format!("session:{key}"),
+        Caller::External => "external".to_string(),
+    };
+    let head = format!(
+        "{} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Atic-Requester: {requester}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        request.method,
+        request.body.len()
+    );
+    let mut stream = stream;
+    if stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&request.body)).is_err() {
+        return Some(Err(HubFault::new("unavailable", "La pill de Atic no recibió el pedido.")));
+    }
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() && raw.is_empty() {
+        return Some(Err(HubFault::new("unavailable", "La pill de Atic no contestó a tiempo.")));
+    }
+    Some(parse_forwarded(&raw))
+}
+
+/// La respuesta HTTP de la pill como `HubReply`.
+fn parse_forwarded(raw: &[u8]) -> HubReply {
+    let text = String::from_utf8_lossy(raw);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err(HubFault::new("unavailable", "La pill de Atic contestó algo que no se entiende."));
+    };
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(500);
+    let value: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+    if status == 200 {
+        return Ok(value);
+    }
+    let code = value["error"]["code"].as_str().unwrap_or("failed");
+    let message = value["error"]["message"].as_str().unwrap_or("La acción falló en la pill de Atic.");
+    Err(HubFault::new(known_code(code), message.to_string()))
 }
 
 // --- HTTP ------------------------------------------------------------------------------
@@ -901,6 +1063,22 @@ fn answer(request: Request, token: &str, peer: Option<SocketAddr>) -> HubReply {
             None => Caller::External,
         },
         (caller, _) => caller,
+    };
+    let is_action = matches!(request.path.as_str(), "/v1/actions" | "/v1/actions/run");
+    // Desde Atic Code (otro proceso), las acciones las atiende la pill.
+    if is_action && is_code_process() {
+        if let Some(reply) = forward_to_pill(&request, &caller) {
+            return reply;
+        }
+    }
+    // Un pedido reenviado por Atic Code trae quién lo hizo; solo vale con el token de la pill
+    // (`Caller::External`) y solo para acciones (la delegación no pasa por acá).
+    let caller = match (&caller, request.headers.get("x-atic-requester")) {
+        (Caller::External, Some(who)) if is_action => match who.strip_prefix("session:") {
+            Some(key) if !key.is_empty() => Caller::Session(key.to_string()),
+            _ => caller,
+        },
+        _ => caller,
     };
     let code = CODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().map(|(_, calls)| calls.clone());
     dispatch(request, caller, code.as_ref(), actions::registry())
@@ -1263,6 +1441,18 @@ mod tests {
             available: apagada,
             run: |input, _| Ok(input),
         }])
+    }
+
+    #[test]
+    fn la_respuesta_reenviada_por_la_pill_se_entiende() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        assert_eq!(parse_forwarded(ok), Ok(json!({ "ok": true })));
+        let denied = b"HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":{\"code\":\"denied\",\"message\":\"no\"}}";
+        let fault = parse_forwarded(denied).unwrap_err();
+        assert_eq!((fault.code, fault.message.as_str()), ("denied", "no"));
+        assert_eq!(parse_forwarded(b"basura").unwrap_err().code, "unavailable");
+        assert_eq!(known_code("algo_raro"), "failed");
+        assert_eq!(encode_query_value("a b/ñ"), "a%20b%2F%C3%B1");
     }
 
     #[test]
