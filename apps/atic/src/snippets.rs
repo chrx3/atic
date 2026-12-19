@@ -444,6 +444,10 @@ pub struct SnippetsPanel {
     new_task: Entity<TextInput>,
     _new_task_changed: Subscription,
     tasks: crate::tasks::Tasks,
+    /// La versión de `crate::tasks` al leer `tasks` por última vez: si una
+    /// acción externa la sube, el panel relee en el próximo dibujo (ver
+    /// `render`) en vez de seguir mostrando su copia.
+    tasks_version: u64,
     /// Lo que dijo «Traer de Reuniones» la última vez, en el pie; y si está
     /// leyendo.
     task_notice: Option<String>,
@@ -514,6 +518,7 @@ impl SnippetsPanel {
             new_task,
             _new_task_changed: new_task_changed,
             tasks: crate::tasks::Tasks::load(),
+            tasks_version: crate::tasks::version(),
             task_notice: None,
             importing: false,
             pinned: false,
@@ -543,6 +548,7 @@ impl SnippetsPanel {
         // Al abrir solo se relee lo guardado: los resúmenes nuevos llegan
         // solos al generarse, y el resto, con «Traer de Reuniones».
         self.tasks = crate::tasks::Tasks::load();
+        self.tasks_version = crate::tasks::version();
         self.task_notice = None;
     }
 
@@ -581,7 +587,7 @@ impl SnippetsPanel {
         if text.trim().is_empty() {
             return;
         }
-        self.tasks.add(&text);
+        let _ = self.tasks.add(&text);
         self.new_task.update(cx, |input, cx| input.clear(cx));
         cx.notify();
     }
@@ -641,6 +647,7 @@ impl SnippetsPanel {
             }
             Tab::Tareas => {
                 self.tasks = crate::tasks::Tasks::load();
+                self.tasks_version = crate::tasks::version();
                 window.focus(&self.new_task.focus_handle(cx), cx);
             }
             _ => {
@@ -1188,7 +1195,7 @@ impl SnippetsPanel {
                 .when(m3.is_some(), |el| el.size(px(18.)).rounded(px(4.)).border_2())
                 .cursor_pointer()
                 .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
-                    panel.tasks.toggle(id);
+                    let _ = panel.tasks.toggle(id);
                     cx.notify();
                 }))
                 .when(done, |el| el.child(svg().path(crate::icons::themed("icons/check.svg")).size(px(11.)).text_color(check_ink)));
@@ -1205,7 +1212,7 @@ impl SnippetsPanel {
                 .text_color(faint)
                 .hover(|el| el.text_color(text).bg(text.opacity(0.08)))
                 .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
-                    panel.tasks.remove(id);
+                    let _ = panel.tasks.remove(id);
                     cx.notify();
                 }))
                 .child("×");
@@ -1555,6 +1562,15 @@ impl SnippetsPanel {
 
 impl Render for SnippetsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Las tareas pudieron cambiar fuera de este panel (una acción
+        // `tasks.*`, un resumen recién hecho) mientras estaba abierto: se
+        // releen en este dibujo. Sin esto el panel seguía mostrando su
+        // copia; pisarla no podía, porque al guardar `Tasks` relee de
+        // disco bajo su candado, pero ver lo nuevo al tiro sí hace falta.
+        if self.tab == Tab::Tareas && self.tasks_version != crate::tasks::version() {
+            self.tasks = crate::tasks::Tasks::load();
+            self.tasks_version = crate::tasks::version();
+        }
         // El estilo de la pill puede cambiar con el panel ya creado.
         self.colors = Colors::current();
         let (text, faint, muted) = (self.colors.text, self.colors.faint, self.colors.muted);

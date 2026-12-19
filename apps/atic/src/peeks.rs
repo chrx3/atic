@@ -3417,7 +3417,7 @@ impl Pill {
                             cx.listener(move |pill, _: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 let mut all = crate::tasks::Tasks::load();
-                                all.toggle(id);
+                                let _ = all.toggle(id);
                                 pill.tool_peek.data.tasks.retain(|t| t.id != id);
                                 pill.tool_peek.data.tasks_today = all.today();
                                 cx.notify();
@@ -5445,7 +5445,7 @@ impl Pill {
                     let toggle = cx.listener(move |pill, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         let mut all = crate::tasks::Tasks::load();
-                        all.toggle(id);
+                        let _ = all.toggle(id);
                         pill.tool_peek.data.tasks.retain(|t| t.id != id);
                         pill.tool_peek.data.tasks_today = all.today();
                         cx.notify();

@@ -48,6 +48,24 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Una escritura a la vez en todo el proceso: el panel de Textos escribe en
+/// el hilo de la UI, la importación de Reuniones en el suyo y las acciones
+/// (`tasks.*`) en el de la conexión del hub. Sin esto, dos «carga, cambia,
+/// guarda» seguidos se pisaban: el segundo guardaba su copia vieja.
+/// `update` toma este candado por toda la operación (releer, cambiar y
+/// guardar), así que quien entra después relee lo que el otro dejó.
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Cuántas veces este proceso guardó las tareas. El panel de Textos lo
+/// compara con el suyo al dibujarse y relee de disco si cambió: así ve al
+/// tiro lo que agregó una acción, sin que nadie tenga que despertarlo.
+static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// La versión de las tareas guardadas en este proceso (ver `VERSION`).
+pub fn version() -> u64 {
+    VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Tasks {
     pub fn load() -> Self {
         let Some(path) = file() else {
@@ -86,12 +104,15 @@ impl Tasks {
                 tracing::warn!(%error, "tareas: no se pudo guardar tasks.json");
             }
         }
+        VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Un cambio sobre lo que está en disco: un resumen recién hecho pudo
     /// traer tareas mientras Textos estaba abierto con su copia, y guardarla
-    /// tal cual las borraba.
+    /// tal cual las borraba. El candado (`LOCK`) cubre releer, cambiar y
+    /// guardar, para que ningún otro hilo se cruce en el medio.
     fn update<R>(&mut self, change: impl FnOnce(&mut Tasks) -> R) -> R {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !cfg!(test) {
             *self = Tasks::load();
         }
@@ -100,31 +121,43 @@ impl Tasks {
         out
     }
 
-    fn push(&mut self, text: String, meeting: Option<(String, String)>) {
+    fn push(&mut self, text: String, meeting: Option<(String, String)>) -> u64 {
         self.next += 1;
-        self.items.push(Task { id: self.next, text, done: false, created_ms: now_ms(), meeting, done_ms: None });
+        let task = Task { id: self.next, text, done: false, created_ms: now_ms(), meeting, done_ms: None };
+        self.items.push(task);
+        self.next
     }
 
-    /// Una tarea escrita a mano.
-    pub fn add(&mut self, text: &str) {
+    /// Una tarea escrita a mano: la devuelve tal como quedó; `None` si el
+    /// texto venía vacío.
+    pub fn add(&mut self, text: &str) -> Option<Task> {
         let text = text.trim();
         if text.is_empty() {
-            return;
+            return None;
         }
-        self.update(|tasks| tasks.push(text.to_string(), None));
+        let id = self.update(|tasks| tasks.push(text.to_string(), None));
+        self.items.iter().find(|t| t.id == id).cloned()
     }
 
-    pub fn toggle(&mut self, id: u64) {
+    /// Marca o desmarca una tarea y la devuelve tal como quedó; `None` si
+    /// no hay una tarea con ese id.
+    pub fn toggle(&mut self, id: u64) -> Option<Task> {
         self.update(|tasks| {
-            if let Some(task) = tasks.items.iter_mut().find(|t| t.id == id) {
+            tasks.items.iter_mut().find(|t| t.id == id).map(|task| {
                 task.done = !task.done;
                 task.done_ms = task.done.then(now_ms);
-            }
-        });
+                task.clone()
+            })
+        })
     }
 
-    pub fn remove(&mut self, id: u64) {
-        self.update(|tasks| tasks.items.retain(|t| t.id != id));
+    /// Borra una tarea: `true` si estaba y la borró.
+    pub fn remove(&mut self, id: u64) -> bool {
+        self.update(|tasks| {
+            let before = tasks.items.len();
+            tasks.items.retain(|t| t.id != id);
+            tasks.items.len() != before
+        })
     }
 
     /// Las pendientes primero (las más nuevas arriba) y después las hechas.
@@ -157,8 +190,16 @@ impl Tasks {
     /// Las tareas de un resumen, si no se leyó ya. `stamp` lo distingue de
     /// uno anterior de la misma reunión. `edited`: el resumen se corrigió a
     /// mano, y una tarea borrada no vuelve por arreglar una errata. Devuelve
-    /// cuántas llegaron.
+    /// cuántas llegaron. Pasa por `update`: relee de disco bajo el candado
+    /// antes de guardar, para no pisar lo que otro hilo haya agregado
+    /// mientras se leía la base de Reuniones.
     pub fn import(&mut self, meeting: &str, title: &str, stamp: &str, body: &str, edited: bool) -> usize {
+        self.update(|tasks| tasks.import_inner(meeting, title, stamp, body, edited))
+    }
+
+    /// El cuerpo de `import`, sin releer ni guardar: lo usa quien ya está
+    /// dentro de un `update` (con el candado tomado).
+    fn import_inner(&mut self, meeting: &str, title: &str, stamp: &str, body: &str, edited: bool) -> usize {
         if self.imported.get(meeting).is_some_and(|seen| seen == stamp) {
             return 0;
         }
@@ -179,7 +220,6 @@ impl Tasks {
                 added += 1;
             }
         }
-        self.save();
         added
     }
 }
@@ -201,7 +241,7 @@ pub fn extract(body: &str) -> Vec<String> {
 pub fn import_summary(meeting: &str, title: &str, summary: &atic_core::Summary) -> usize {
     let mut tasks = Tasks::default();
     let stamp = summary.created_at.to_rfc3339();
-    tasks.update(|tasks| tasks.import(meeting, title, &stamp, &summary.body, summary.backend == "manual"))
+    tasks.update(|tasks| tasks.import_inner(meeting, title, &stamp, &summary.body, summary.backend == "manual"))
 }
 
 /// Lee los resúmenes de Reuniones y trae sus tareas (en un hilo aparte: abre
@@ -219,6 +259,13 @@ pub fn import_meetings(tasks: &mut Tasks) -> usize {
             continue;
         };
         let stamp = summary.created_at.to_rfc3339();
+        // Ya leído según esta copia: se salta sin pasar por `import`, que
+        // relee y guarda; así repetir «Traer» no reescribe el archivo una
+        // vez por reunión. Si la copia quedó vieja, `import` relee y se
+        // entera solo de que ese resumen ya llegó.
+        if tasks.imported.get(&recording.id).is_some_and(|seen| seen == &stamp) {
+            continue;
+        }
         added += tasks.import(&recording.id, &recording.title, &stamp, &summary.body, summary.backend == "manual");
     }
     added
@@ -269,12 +316,18 @@ mod tests {
     #[test]
     fn pendientes_primero() {
         let mut tasks = Tasks::default();
-        tasks.add("una");
-        tasks.add("dos");
-        let first = tasks.items[0].id;
-        tasks.toggle(first);
+        let una = tasks.add("una").unwrap();
+        let dos = tasks.add("dos").unwrap();
+        assert!(tasks.add("  ").is_none());
+        let first = una.id;
+        let toggled = tasks.toggle(first).unwrap();
+        assert!(toggled.done);
+        assert!(tasks.toggle(9999).is_none());
+        assert_eq!(dos.text, "dos");
         let order: Vec<&str> = tasks.ordered().iter().map(|t| t.text.as_str()).collect();
         assert_eq!(order, ["dos", "una"]);
         assert_eq!(tasks.pending(), 1);
+        assert!(tasks.remove(first));
+        assert!(!tasks.remove(first));
     }
 }
