@@ -791,6 +791,17 @@ fn forward_to_pill(request: &Request, caller: &Caller) -> Option<HubReply> {
     Some(parse_forwarded(&raw))
 }
 
+/// Corre una acción en la pill desde Atic Code (otro proceso en macOS), por su hub. `None`
+/// si este proceso es la pill (o la pill no está): entonces se corre aquí mismo.
+pub(crate) fn run_action_in_pill(id: &str, input: &Value) -> Option<HubReply> {
+    if !is_code_process() {
+        return None;
+    }
+    let body = serde_json::to_vec(&json!({ "id": id, "input": input })).ok()?;
+    let request = Request { method: "POST".into(), path: "/v1/actions/run".into(), query: HashMap::new(), headers: HashMap::new(), body };
+    forward_to_pill(&request, &Caller::External)
+}
+
 /// La respuesta HTTP de la pill como `HubReply`.
 fn parse_forwarded(raw: &[u8]) -> HubReply {
     let text = String::from_utf8_lossy(raw);

@@ -16,14 +16,22 @@
 #![allow(dead_code)]
 
 mod atic;
+mod automations;
+mod board;
 mod capture;
 mod clipboard;
 mod confirm;
+mod dictation;
 mod editor;
+mod flip;
 mod log;
 mod media;
 mod meetings;
+mod notes;
 mod phone;
+mod pomodoro;
+mod prompts;
+mod snippets;
 mod system;
 mod tasks;
 
@@ -165,10 +173,31 @@ fn all() -> Vec<Action> {
     all.extend(media::actions());
     all.extend(system::actions());
     all.extend(editor::actions());
+    // F2b: el resto de las herramientas.
+    all.extend(notes::actions());
+    all.extend(snippets::actions());
+    all.extend(prompts::actions());
+    all.extend(pomodoro::actions());
+    all.extend(flip::actions());
+    all.extend(dictation::actions());
+    all.extend(board::actions());
+    // F5: las automatizaciones también se manejan como acciones.
+    all.extend(automations::actions());
     all
 }
 
 /// El registro de este proceso, armado una vez.
+/// Corre una acción desde otra parte de Atic (un botón, una automatización, el celular) con los
+/// mismos permisos, confirmación y registro de uso que un agente. En Atic Code (otro proceso en
+/// macOS) se la pide a la pill, donde viven el celular y las demás herramientas. Bloquea hasta
+/// ~45 s si la acción pide confirmación: no llamar desde el hilo de la UI.
+pub fn run(id: &str, input: Value, who: &Requester) -> Result<Value, HubFault> {
+    if let Some(reply) = crate::code::hub::run_action_in_pill(id, &input) {
+        return reply;
+    }
+    registry().run(id, input, who)
+}
+
 pub fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| Registry::new(all()))
