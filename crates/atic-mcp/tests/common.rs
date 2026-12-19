@@ -63,6 +63,17 @@ pub fn responder(metodo: &str, ruta: &str, cuerpo: &[u8]) -> (u16, String) {
             let id = pedido["id"].as_str().unwrap_or("");
             let input = &pedido["input"];
             return match id {
+                "test.images" => (
+                    200,
+                    serde_json::json!({"id": id, "ok": true, "result": {
+                        "path": "/tmp/captura.png",
+                        "images": [
+                            {"mime": "image/jpeg", "data": "AAAA", "caption": "1.5 s"},
+                            {"mime": "image/png", "data": "BBBB"}
+                        ]
+                    }})
+                    .to_string(),
+                ),
                 "phone.status" | "phone.send_file" | "phone.open_url" | "phone.ring" => {
                     let result = match id {
                         "phone.status" => serde_json::json!({"connected": true, "device": "cel-1"}),

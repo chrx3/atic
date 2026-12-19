@@ -297,6 +297,13 @@ fn route(request: &Value) -> Reply {
     wait.recv_timeout(EDITOR_LIMIT).unwrap_or_else(|_| Err(Fault::new("internal", "el editor no respondió a tiempo")))
 }
 
+/// Lo mismo que un pedido del puente TCP, pero sin pasar por el socket: lo usan las acciones
+/// `editor.*` (`actions/editor.rs`). Corre en un hilo que no es el de GPUI y espera al editor
+/// (hasta `EDITOR_LIMIT`).
+pub fn call(tool: &str, args: Value) -> Reply {
+    route(&json!({ "tool": tool, "args": args }))
+}
+
 // --- Lo que hace el editor con cada herramienta ----------------------------------------------
 
 fn bad_args(message: impl Into<String>) -> Fault {
@@ -401,7 +408,7 @@ impl RecordingEditor {
                 let _ = reply.send(result);
             }
             "frames" => self.agent_frames(&args, reply),
-            "transcript" => self.agent_transcript(reply, cx),
+            "transcript" => self.agent_transcript(&args, reply, cx),
             "export" => self.agent_export(&args, reply, cx),
             other => {
                 let _ = reply.send(Err(bad_args(format!("herramienta `{other}` desconocida"))));
@@ -513,11 +520,19 @@ impl RecordingEditor {
         });
     }
 
-    fn agent_transcript(&mut self, reply: mpsc::Sender<Reply>, cx: &mut Context<Self>) {
+    fn agent_transcript(&mut self, args: &Value, reply: mpsc::Sender<Reply>, cx: &mut Context<Self>) {
+        // `wait` (s) acorta la espera para quien tiene un tope más corto (las acciones del hub).
+        let wait = match arg_f64(args, "wait") {
+            Ok(w) => w.map_or(ANSWER_LIMIT, |w| Duration::from_secs_f64(w.clamp(0.0, ANSWER_LIMIT.as_secs_f64()))),
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
         if matches!(self.transcript_status(), Transcript::Idle) {
             self.start_transcript(cx);
         }
-        let deadline = Instant::now() + ANSWER_LIMIT;
+        let deadline = Instant::now() + wait;
         cx.spawn(async move |view, cx| loop {
             let status = view.update(cx, |view, _| view.transcript_status());
             let answer = match status {

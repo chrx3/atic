@@ -217,6 +217,33 @@ fn atic_run_devuelve_el_result_y_errores_como_herramienta() {
 }
 
 #[test]
+fn atic_run_devuelve_las_imagenes_del_result_como_imagenes() {
+    let (_port, hub_json, pedidos) = common::arrancar_con_pedidos();
+    let mut cliente = Cliente::nuevo(&hub_json, &["--host", "cursor"]);
+
+    let r = cliente.llamar("atic_run", json!({"id": "test.images"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let contenido = r["content"].as_array().unwrap();
+    // Texto del resultado, y por imagen: la imagen y, si trae, su caption.
+    assert_eq!(contenido.len(), 4, "{r}");
+    assert_eq!(contenido[0]["type"], "text");
+    let texto = contenido[0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(texto).unwrap(), json!({"path": "/tmp/captura.png"}));
+    assert!(!texto.contains("AAAA") && !texto.contains("images"), "sin el base64 en el texto: {texto}");
+    assert_eq!(contenido[1]["type"], "image");
+    assert_eq!(contenido[1]["data"], "AAAA");
+    assert_eq!(contenido[1]["mimeType"], "image/jpeg");
+    assert_eq!(contenido[2]["type"], "text");
+    assert_eq!(contenido[2]["text"], "1.5 s");
+    assert_eq!(contenido[3]["type"], "image");
+    assert_eq!(contenido[3]["data"], "BBBB");
+    assert_eq!(contenido[3]["mimeType"], "image/png");
+    let (ruta, cuerpo) = pedidos.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ruta, "/v1/actions/run");
+    assert_eq!(cuerpo["id"], "test.images");
+}
+
+#[test]
 fn atic_phone_send_file_ejecuta_la_accion_del_celular() {
     let (_port, hub_json, pedidos) = common::arrancar_con_pedidos();
     let mut cliente = Cliente::nuevo(&hub_json, &["--host", "cursor"]);
