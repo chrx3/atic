@@ -12,6 +12,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::editor::Imagen;
 use crate::hub_client::{self, HubFallo};
 use crate::tools::AticServer;
 
@@ -255,7 +256,41 @@ pub async fn ejecutar_accion(id: &str, input: Value) -> Result<CallToolResult, M
         ))]));
     }
     let resultado = respuesta.get("result").cloned().unwrap_or(Value::Null);
-    AticServer::exito(&hub, &resultado)
+    let (resultado, imagenes) = separar_imagenes(resultado);
+    let mut salida = AticServer::exito(&hub, &resultado)?;
+    // Primero el texto del resultado y luego cada imagen con su caption, como las del editor.
+    for imagen in imagenes {
+        salida.content.push(ContentBlock::image(imagen.data, imagen.mime));
+        if let Some(caption) = imagen.caption.filter(|c| !c.trim().is_empty()) {
+            salida.content.push(ContentBlock::text(caption));
+        }
+    }
+    Ok(salida)
+}
+
+/// Si el `result` de una acción trae `images` (`[{mime, data, caption?}]`, `data` en base64),
+/// las saca para devolverlas como imágenes MCP y deja el resto del resultado como texto, sin
+/// el base64 (que llenaría el contexto del modelo). Sin imágenes válidas, el resultado queda tal cual.
+fn separar_imagenes(resultado: Value) -> (Value, Vec<Imagen>) {
+    let imagenes: Vec<Imagen> = resultado
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|lista| {
+            lista
+                .iter()
+                .filter_map(|i| serde_json::from_value::<Imagen>(i.clone()).ok())
+                .filter(|i| !i.data.is_empty() && i.mime.starts_with("image/"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if imagenes.is_empty() {
+        return (resultado, imagenes);
+    }
+    let mut resto = resultado;
+    if let Some(mapa) = resto.as_object_mut() {
+        mapa.remove("images");
+    }
+    (resto, imagenes)
 }
 
 fn input_de<T: serde::Serialize>(p: &T) -> Value {
@@ -283,7 +318,7 @@ impl AticServer {
 
     #[tool(
         name = "atic_run",
-        description = "Ejecuta una acción de Atic (de sus herramientas o del celular) por su id, con `input` según su JSON Schema. Descubre ids y esquemas con atic_actions. Devuelve el `result` de la acción. Las acciones de riesgo sensible piden confirmación al usuario; las de envío al celular corren directo. Ejemplos: `phone.send_file` con {path}, `phone.open_url` con {url}, `atic.status` sin entrada."
+        description = "Ejecuta una acción de Atic (de sus herramientas o del celular) por su id, con `input` según su JSON Schema. Descubre ids y esquemas con atic_actions. Devuelve el `result` de la acción; si trae «images» (p. ej. editor.frames), llegan como imágenes y no como texto. Las acciones de riesgo sensible piden confirmación al usuario; las de envío al celular corren directo. Ejemplos: `phone.send_file` con {path}, `phone.open_url` con {url}, `atic.status` sin entrada."
     )]
     async fn atic_run(
         &self,
@@ -350,5 +385,51 @@ impl AticServer {
     )]
     async fn atic_phone_status(&self) -> Result<CallToolResult, McpError> {
         ejecutar_accion("phone.status", json!({})).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn las_imagenes_se_separan_del_resultado() {
+        let resultado = json!({
+            "count": 2,
+            "images": [
+                {"mime": "image/jpeg", "data": "AAAA", "caption": "1.5 s"},
+                {"mime": "image/png", "data": "BBBB"},
+            ]
+        });
+        let (resto, imagenes) = separar_imagenes(resultado);
+        assert_eq!(resto, json!({"count": 2}));
+        assert_eq!(imagenes.len(), 2);
+        assert_eq!(imagenes[0].data, "AAAA");
+        assert_eq!(imagenes[0].caption.as_deref(), Some("1.5 s"));
+        assert_eq!(imagenes[1].mime, "image/png");
+        assert_eq!(imagenes[1].caption, None);
+    }
+
+    #[test]
+    fn sin_imagenes_validas_el_resultado_queda_igual() {
+        for resultado in [
+            json!({"ok": true}),
+            json!("texto"),
+            Value::Null,
+            json!({"images": []}),
+            json!({"images": "no es una lista"}),
+            json!({"images": [{"foo": 1}, {"mime": "text/plain", "data": "x"}, {"mime": "image/png", "data": ""}]}),
+        ] {
+            let (resto, imagenes) = separar_imagenes(resultado.clone());
+            assert_eq!(resto, resultado);
+            assert!(imagenes.is_empty());
+        }
+    }
+
+    #[test]
+    fn las_invalidas_se_descartan_y_las_buenas_pasan() {
+        let (resto, imagenes) = separar_imagenes(json!({"images": [{"foo": 1}, {"mime": "image/jpeg", "data": "AAAA"}], "path": "/tmp/a.png"}));
+        assert_eq!(resto, json!({"path": "/tmp/a.png"}));
+        assert_eq!(imagenes.len(), 1);
     }
 }
