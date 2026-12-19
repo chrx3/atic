@@ -16,9 +16,16 @@
 #![allow(dead_code)]
 
 mod atic;
+mod capture;
+mod clipboard;
 mod confirm;
+mod editor;
 mod log;
+mod media;
+mod meetings;
 mod phone;
+mod system;
+mod tasks;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -140,6 +147,14 @@ fn all() -> Vec<Action> {
     all.extend(atic::actions());
     // F1: las acciones del celular (`actions/phone.rs`).
     all.extend(phone::actions());
+    // F2: las herramientas del escritorio, una por archivo.
+    all.extend(meetings::actions());
+    all.extend(tasks::actions());
+    all.extend(clipboard::actions());
+    all.extend(capture::actions());
+    all.extend(media::actions());
+    all.extend(system::actions());
+    all.extend(editor::actions());
     all
 }
 
