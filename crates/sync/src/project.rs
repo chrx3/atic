@@ -8,6 +8,7 @@
 //! es un archivo regular, la lista de bloqueo (`.env`, llaves, `.git/`…) y lo que
 //! pasa el tope de tamaño.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -178,7 +179,9 @@ pub struct Artifact {
 }
 
 /// Los artefactos de `root` modificados desde `since` (aunque git los ignore),
-/// lo más nuevo primero y hasta `limit`. No sigue symlinks.
+/// lo más nuevo primero y hasta `limit`. No sigue symlinks. En un repo, lo que git
+/// sigue y no cambió desde `HEAD` no cuenta aunque sea nuevo en disco: un worktree recién
+/// creado deja todo con fecha de ahora (`logo.png`, los `.wav`) sin que nadie lo hiciera.
 pub fn find_artifacts(root: &Path, since: SystemTime, limit: usize) -> Vec<Artifact> {
     let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -225,9 +228,39 @@ pub fn find_artifacts(root: &Path, since: SystemTime, limit: usize) -> Vec<Artif
             break;
         }
     }
+    if !found.is_empty() {
+        if let Some(clean) = clean_tracked(root) {
+            found.retain(|artifact| !clean.contains(&artifact.rel_path));
+        }
+    }
     found.sort_by(|a, b| b.modified.cmp(&a.modified));
     found.truncate(limit);
     found
+}
+
+/// Los archivos que git sigue bajo `root` y que no cambiaron desde `HEAD` (ni en el índice
+/// ni en disco), relativos a `root` con `/`. `None` si `root` no está en un repo o no hay
+/// git: entonces vale solo la fecha. En un repo sin commits nada está sin cambios.
+fn clean_tracked(root: &Path) -> Option<HashSet<String>> {
+    let tracked = git_paths(root, &["ls-files", "-z", "--cached"])?;
+    let Some(changed) = git_paths(root, &["diff", "--name-only", "-z", "--relative", "HEAD"]) else {
+        return Some(HashSet::new());
+    };
+    Some(tracked.into_iter().filter(|path| !changed.contains(path)).collect())
+}
+
+/// Las rutas que imprime git (separadas por NUL, `-z`), o `None` si falló.
+fn git_paths(root: &Path, args: &[&str]) -> Option<HashSet<String>> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().ok().filter(|output| output.status.success())?;
+    Some(output.stdout.split(|b| *b == 0).filter(|path| !path.is_empty()).map(|path| String::from_utf8_lossy(path).into_owned()).collect())
 }
 
 /// Cuántos calces trae un [`crate::proto::ToPhone::FileMatches`] como mucho.
@@ -505,6 +538,55 @@ mod tests {
         // Con tope chico se avisa que hay más.
         let (hits, truncated) = search_files(&root, "debug", 2);
         assert!(truncated && hits.len() == 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn un_artefacto_tiene_que_ser_nuevo_para_git() {
+        let root = std::env::temp_dir().join(format!("atic-artefactos-{}", crate::ticket::new_token()));
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=Atic", "-c", "user.email=atic@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            // Sin git no hay nada que probar.
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(root.join("assets/logo.png"), b"png").unwrap();
+        std::fs::write(root.join("assets/tono.wav"), b"wav").unwrap();
+        std::fs::write(root.join(".gitignore"), b"build/\n").unwrap();
+        assert!(git(&["add", "."]) && git(&["commit", "-q", "-m", "inicio"]));
+        let since = SystemTime::UNIX_EPOCH;
+        let rels = |root: &Path| {
+            let mut rels: Vec<String> = find_artifacts(root, since, 50).into_iter().map(|a| a.rel_path).collect();
+            rels.sort();
+            rels
+        };
+        // Recién extraídos: nuevos en disco, pero git los tiene iguales a HEAD.
+        assert!(rels(&root).is_empty());
+        // Cambiado, nuevo sin seguir e ignorado: esos sí los dejó alguien.
+        std::fs::write(root.join("assets/tono.wav"), b"wav nuevo").unwrap();
+        std::fs::write(root.join("assets/grabacion.wav"), b"wav").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/app.apk"), b"apk").unwrap();
+        assert_eq!(rels(&root), ["assets/grabacion.wav", "assets/tono.wav", "build/app.apk"]);
+        // Desde una subcarpeta del repo, las rutas siguen siendo relativas a ella.
+        assert_eq!(rels(&root.join("assets")), ["grabacion.wav", "tono.wav"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuera_de_un_repo_vale_la_fecha() {
+        let root = mtime_tree();
+        let found: Vec<String> = find_artifacts(&root, SystemTime::UNIX_EPOCH, 50).into_iter().map(|a| a.rel_path).collect();
+        assert!(found.contains(&"app/build/outputs/apk/app-debug.apk".to_string()), "{found:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
