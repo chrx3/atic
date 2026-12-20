@@ -20,6 +20,21 @@ pub(super) struct FileTarget {
 }
 
 impl CodeView {
+    /// Manda un archivo al celular por el registro de acciones (`phone.send_file`): en
+    /// un hilo, con el resultado en el aviso. Atic Code no sabe si hay celular (en macOS
+    /// la pill es otro proceso), así que el motivo viene de la acción.
+    fn send_file_to_phone(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.show_toast(t("pill.phoneShare.sendingFile"), cx);
+        cx.spawn(async move |this, cx| {
+            let sent = cx.background_spawn(async move { crate::phone_share::send_file("code", &path) }).await;
+            let _ = this.update(cx, |view, cx| match sent {
+                Ok(()) => view.show_toast(t("pill.phoneShare.sendingFile"), cx),
+                Err(error) => view.show_toast(error, cx),
+            });
+        })
+        .detach();
+    }
+
     /// Abre el menú: en macOS, el del sistema (`NSMenu`); si no, el dibujado.
     pub(super) fn open_file_menu(&mut self, path: PathBuf, dir: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
@@ -106,6 +121,13 @@ impl CodeView {
                 view.focus_composer(window, cx);
             })),
         ));
+        if !dir {
+            let phone = path.clone();
+            entries.push((
+                entry(t("pill.phoneShare.action"), "iphone"),
+                Some(Box::new(move |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| view.send_file_to_phone(phone, cx))),
+            ));
+        }
         entries.push((Item::Separator, None));
         let full = path.clone();
         entries.push((
@@ -192,6 +214,10 @@ impl CodeView {
             view.attach_paths(vec![attach.clone()]);
             view.focus_composer(window, cx);
         })));
+        if !dir {
+            let phone = path.clone();
+            menu = menu.item(item("file-phone", t("pill.phoneShare.action"), "export", Box::new(move |view, _, cx| view.send_file_to_phone(phone.clone(), cx))));
+        }
         let full = path.clone();
         menu = menu.separator().item(item("file-copy-path", t("pill.code.fileMenu.copyPath"), "copy", Box::new(move |view, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(full.display().to_string()));

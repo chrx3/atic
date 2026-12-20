@@ -928,14 +928,43 @@ impl ClipboardPanel {
         }
     }
 
-    /// La imagen al celular conectado (`phone::send_file`). Las que no están
-    /// en disco se guardan antes en un PNG temporal.
+    /// La imagen al celular conectado (`phone.send_file`, por el registro de
+    /// acciones). Las que no están en disco se guardan antes en un PNG temporal.
     fn send_to_phone(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(path) = self.image_file(index, cx) else {
             return;
         };
-        let note = if crate::phone::send_file(path) { t("pill.clipboard.sendingToPhone") } else { t("pill.clipboard.noPhone") };
-        self.show_note(note, cx);
+        self.send_in_background(
+            move || crate::phone_share::send_file("clipboard", &path),
+            t("pill.clipboard.sendingToPhone"),
+            cx,
+        );
+    }
+
+    /// El texto de una fila al portapapeles del celular (`phone.send_text`).
+    fn send_text_to_phone(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Content::Text(text)) = self.entries.get(index).map(|e| e.content.clone()) else {
+            return;
+        };
+        self.send_in_background(
+            move || crate::phone_share::send_text("clipboard", &text, t("pill.phoneShare.fileTitle")),
+            t("pill.phoneShare.sentText"),
+            cx,
+        );
+    }
+
+    /// Corre un envío al celular fuera del hilo de la UI y avisa en el pie: primero
+    /// que va, después `done` o el motivo si falló.
+    fn send_in_background(&mut self, send: impl FnOnce() -> Result<(), String> + Send + 'static, done: &'static str, cx: &mut Context<Self>) {
+        self.show_note(t("pill.clipboard.sendingToPhone"), cx);
+        cx.spawn(async move |this, cx| {
+            let sent = cx.background_spawn(async move { send() }).await;
+            let _ = this.update(cx, |panel, cx| match sent {
+                Ok(()) => panel.show_note(done, cx),
+                Err(error) => panel.show_note(error, cx),
+            });
+        })
+        .detach();
     }
 
     /// La imagen adjunta en la conversación abierta de Atic Code, lista para escribirle.
@@ -1036,7 +1065,7 @@ impl ClipboardPanel {
     }
 
     /// Un aviso en el pie por unos segundos.
-    fn show_note(&mut self, text: &'static str, cx: &mut Context<Self>) {
+    fn show_note(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
         self.note = Some((text.into(), std::time::Instant::now()));
         cx.notify();
@@ -1764,6 +1793,18 @@ impl ClipboardPanel {
                 .fx((id, entry.id), move |el, h| el.bg(color.opacity(crate::pill_look::PillTokens::layer_alpha(h.t, h.press))))
         };
         let star_color = if pinned { s.primary } else { s.on_surface_variant };
+        // Un texto con secretos no se ofrece para mandarlo al celular.
+        let phone_text = crate::phone::can_send_files() && matches!(entry.content, Content::Text(_)) && !entry.secret;
+        let to_phone = phone_text.then(|| {
+            div()
+                .id(("clip-phone-m3", entry.id))
+                .tooltip(crate::hover::tip(t("pill.phoneShare.action")))
+                .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    panel.send_text_to_phone(index, cx)
+                }))
+                .child(action("clip-phone-fx", "icons/smartphone.svg", s.on_surface_variant))
+        });
         let actions = div()
             .absolute()
             .right(px(0.))
@@ -1771,6 +1812,7 @@ impl ClipboardPanel {
             .h_full()
             .flex()
             .items_center()
+            .children(to_phone)
             .child(
                 div()
                     .id(("clip-star-m3", entry.id))
@@ -1859,7 +1901,7 @@ impl ClipboardPanel {
                             .child(
                                 div()
                                     .relative()
-                                    .w(px(56.))
+                                    .w(px(if phone_text { 82. } else { 56. }))
                                     .h_full()
                                     .flex_none()
                                     .flex()

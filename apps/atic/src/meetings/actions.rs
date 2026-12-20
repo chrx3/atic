@@ -139,6 +139,8 @@ enum Cmd {
     Rename,
     Retranscribe(String),
     Copy,
+    /// El resumen al portapapeles del celular (o como archivo si es muy largo).
+    SendToPhone,
     Folder,
     Delete(String),
     Template(SummaryTemplate),
@@ -619,6 +621,9 @@ impl MeetingsView {
                 }
                 if has_summary {
                     items.push(entry("more-copy", Some("icons/copy.svg"), t("pill.meetings.actions.copySummary"), Some(key_copy()), Cmd::Copy));
+                    if crate::phone::can_send_files() {
+                        items.push(entry("more-phone", Some("icons/smartphone.svg"), t("pill.phoneShare.summary"), None, Cmd::SendToPhone));
+                    }
                 }
                 if writable {
                     items.push(entry("more-folder", Some("icons/folder.svg"), t("page.meetings.openFolder"), None, Cmd::Folder));
@@ -683,6 +688,7 @@ impl MeetingsView {
                 self.start_transcribe(id, cx);
             }
             Cmd::Copy => self.copy_summary(window, cx),
+            Cmd::SendToPhone => self.send_summary_to_phone(window, cx),
             Cmd::Folder => {
                 self.ops.menu = None;
                 self.open_folder();
@@ -1105,6 +1111,33 @@ impl MeetingsView {
                 view.notice(&id, t("pill.meetings.actions.summaryCopied"), None, cx);
             }
             None => view.notice(&id, t("pill.meetings.actions.noSummaryToCopy"), None, cx),
+        });
+    }
+
+    /// Manda el resumen al celular por el registro de acciones (`phone.send_text`):
+    /// en un hilo, y el resultado sale en el aviso de la reunión.
+    fn send_summary_to_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rec) = self.selected_rec().cloned() else {
+            return;
+        };
+        self.ops.menu = None;
+        let id = rec.id.clone();
+        let file_name = export::file_name(&rec.title, Format::Markdown);
+        self.with_summary(rec.id, window, cx, move |view, summary, _, cx| {
+            let Some(summary) = summary else {
+                view.notice(&id, t("pill.phoneShare.noSummary"), None, cx);
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let sent = cx
+                    .background_spawn(async move { crate::phone_share::send_text("meetings", &summary.body, &file_name) })
+                    .await;
+                let _ = this.update(cx, |view, cx| match sent {
+                    Ok(()) => view.notice(&id, t("pill.phoneShare.summarySent"), None, cx),
+                    Err(error) => view.notice(&id, error, None, cx),
+                });
+            })
+            .detach();
         });
     }
 

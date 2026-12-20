@@ -81,6 +81,7 @@ mod live_loupe;
 mod peeks;
 mod actions;
 mod phone;
+mod phone_share;
 mod phone_cursor;
 mod phone_camera;
 mod phone_screen;
