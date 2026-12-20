@@ -997,7 +997,17 @@ fn claude_entries(v: &Value, images: bool) -> Vec<atic_sync::AgentEntry> {
     match v.get("type").and_then(Value::as_str) {
         Some("user") => {
             let has_images = content.and_then(Value::as_array).is_some_and(|blocks| blocks.iter().any(|b| of_type(&b, "image")));
+            // Un comando con barra («/skill») y su salida: Claude Code los guarda con
+            // etiquetas que el celular esconde; van como lo que se escribió y lo que respondió.
+            let commands: Vec<_> = match content {
+                Some(Value::String(text)) => command_echo(text).into_iter().collect(),
+                Some(Value::Array(blocks)) => {
+                    blocks.iter().filter(|b| of_type(b, "text")).filter_map(|b| b.get("text").and_then(Value::as_str)).filter_map(command_echo).collect()
+                }
+                _ => Vec::new(),
+            };
             let (text, images) = match content {
+                Some(Value::String(text)) if is_command_wrapper(text) => (String::new(), Vec::new()),
                 Some(Value::String(text)) => (text.trim().to_string(), Vec::new()),
                 // Los resultados de herramientas no; las marcas de imagen de Claude
                 // Code tampoco: la imagen va de verdad.
@@ -1018,7 +1028,7 @@ fn claude_entries(v: &Value, images: bool) -> Vec<atic_sync::AgentEntry> {
             // El resultado de un subagente de Atic (`<atic-subagent>`) no lo escribió el
             // usuario: va como una respuesta con su encabezado («Codex terminó: …»).
             let (text, notes) = crate::code::chat::split_subagent_notes(&text);
-            let mut entries = Vec::new();
+            let mut entries = commands;
             if !text.is_empty() || (if with_images { !images.is_empty() } else { has_images }) {
                 entries.push(atic_sync::AgentEntry { kind: EntryKind::User, text, images, tool: None });
             }
@@ -1044,6 +1054,68 @@ fn claude_entries(v: &Value, images: bool) -> Vec<atic_sync::AgentEntry> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Lo que encierra `<tag>…</tag>` en `text`, sin espacios a los lados.
+fn tag_inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = start + text[start..].find(&close)?;
+    Some(text[start..end].trim())
+}
+
+/// Un mensaje que Claude Code arma solo alrededor de un comando con barra: el comando
+/// (`<command-name>`), su salida (`<local-command-stdout>`) o el aviso que va antes
+/// (`<local-command-caveat>`). No es texto que escribió la persona.
+fn is_command_wrapper(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("<command-") || text.starts_with("<local-command-")
+}
+
+/// Sin los colores de terminal (`ESC[…m`) que trae la salida de un comando.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // `ESC[` sigue con parámetros hasta una letra; otro `ESC x` ocupa un carácter.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lo que el celular muestra de un comando con barra guardado por Claude Code: el
+/// comando con sus argumentos («/compact», «/skill algo») como mensaje de la persona, o
+/// su salida como respuesta. `None` si no es uno o no hay nada que mostrar (el aviso
+/// `<local-command-caveat>`, una salida vacía).
+fn command_echo(text: &str) -> Option<atic_sync::AgentEntry> {
+    use atic_sync::EntryKind;
+    if !is_command_wrapper(text) {
+        return None;
+    }
+    if let Some(name) = tag_inner(text, "command-name").filter(|n| !n.is_empty()) {
+        let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+        let args = tag_inner(text, "command-args").unwrap_or("");
+        return Some(entry(EntryKind::User, if args.is_empty() { name } else { format!("{name} {args}") }));
+    }
+    let output = ["local-command-stdout", "local-command-stderr"]
+        .into_iter()
+        .filter_map(|tag| tag_inner(text, tag))
+        .map(|out| strip_ansi(out).trim().to_string())
+        .filter(|out| !out.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!output.is_empty()).then(|| entry(EntryKind::Assistant, output))
 }
 
 /// El resultado de un subagente para el celular: el encabezado y su respuesta en Markdown.
@@ -1134,6 +1206,21 @@ fn chat_item_entries(item: &crate::code::chat::Item) -> Vec<atic_sync::AgentEntr
         Item::Task(note) => vec![subagent_entry(note)],
         Item::Peer(note) => vec![entry(EntryKind::Assistant, format!("**{}**\n\n{}", note.label(), note.body.trim()))],
         Item::Thinking(_) | Item::Turn(_) | Item::Model(_) | Item::Notice { .. } | Item::ProviderFailure(_) | Item::Compact | Item::Transfer(_) => Vec::new(),
+    }
+}
+
+/// Qué está haciendo una conversación de Atic Code con un turno en curso, desde lo que
+/// tiene en memoria (la de un agente ACP no deja un registro que leer): lo mismo que
+/// `claude_activity` saca del último mensaje.
+pub fn chat_activity(items: &[crate::code::chat::Item]) -> String {
+    use crate::code::chat::Item;
+    let last = items.iter().rev().find(|item| matches!(item, Item::User { .. } | Item::Text(_) | Item::Thinking(_) | Item::Tool(_)));
+    match last {
+        Some(Item::Tool(tool)) if tool.result.is_none() => {
+            tool_activity(&serde_json::json!({ "name": tool.name, "input": tool.input.clone().unwrap_or(Value::Null) }))
+        }
+        Some(Item::Text(_)) => crate::i18n::t("pill.activity.writing").into(),
+        _ => crate::i18n::t("pill.activity.thinking").into(),
     }
 }
 
@@ -4151,6 +4238,46 @@ mod tests {
         assert_eq!(codex_lines(&exec), vec!["• Ejecutando cargo test --locked"]);
         let entries = codex_entries(&exec);
         assert_eq!((entries[0].kind, entries[0].text.as_str()), (atic_sync::EntryKind::Tool, "Ejecutando cargo test --locked"));
+    }
+
+    #[test]
+    fn el_celular_ve_los_comandos_con_barra_y_su_salida() {
+        use atic_sync::EntryKind;
+        let parts = |content: Value| -> Vec<(EntryKind, String)> {
+            claude_entries(&json!({ "type": "user", "message": { "content": content } }), false).into_iter().map(|e| (e.kind, e.text)).collect()
+        };
+        // Como lo guarda Claude Code: texto con etiquetas, en el orden que sea.
+        let skill = "<command-message>impeccable</command-message>\n<command-name>/impeccable</command-name>\n<command-args>audita la web</command-args>";
+        assert_eq!(parts(json!(skill)), vec![(EntryKind::User, "/impeccable audita la web".to_string())]);
+        let compact = "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>";
+        assert_eq!(parts(json!(compact)), vec![(EntryKind::User, "/compact".to_string())]);
+        // También como bloque de texto.
+        assert_eq!(parts(json!([{ "type": "text", "text": compact }])), vec![(EntryKind::User, "/compact".to_string())]);
+        // La salida va como respuesta, sin los colores de la terminal.
+        let out = "<local-command-stdout>\u{1b}[2mCompacted\u{1b}[22m </local-command-stdout>";
+        assert_eq!(parts(json!(out)), vec![(EntryKind::Assistant, "Compacted".to_string())]);
+        // El aviso de antes y una salida vacía no muestran nada (ni las etiquetas crudas).
+        assert!(parts(json!("<local-command-caveat>The command below was run directly in Claude Code…</local-command-caveat>")).is_empty());
+        assert!(parts(json!("<local-command-stdout></local-command-stdout>")).is_empty());
+        // Un mensaje normal sigue igual.
+        assert_eq!(parts(json!("hola")), vec![(EntryKind::User, "hola".to_string())]);
+    }
+
+    #[test]
+    fn la_actividad_de_una_conversacion_sale_de_lo_ultimo() {
+        use crate::code::chat::Item;
+        let thinking = crate::i18n::t("pill.activity.thinking");
+        // Recién enviado o sin nada: pensando.
+        assert_eq!(chat_activity(&[]), thinking);
+        assert_eq!(chat_activity(&[user("hola")]), thinking);
+        // Una herramienta que corre: lo que hace, como en el notch.
+        let mut edit = crate::code::chat::ToolCall::new("t1".into(), "Edit".into(), Some(json!({ "file_path": "/repo/src/main.rs" })));
+        assert_eq!(chat_activity(&[user("hola"), Item::Tool(edit.clone())]), "Editando main.rs");
+        assert_eq!(chat_activity(&[user("hola"), bash("t2", "cargo test --locked", None, false), Item::Turn("1 s".into())]), "Ejecutando cargo test");
+        // Ya terminó: vuelve a pensar. Con texto, escribe.
+        edit.result = Some(String::new());
+        assert_eq!(chat_activity(&[Item::Tool(edit)]), thinking);
+        assert_eq!(chat_activity(&[Item::Text("Listo".into())]), crate::i18n::t("pill.activity.writing"));
     }
 
     fn user(text: &str) -> crate::code::chat::Item {

@@ -2920,7 +2920,44 @@ fn pc_state() -> PcState {
 /// Lo que muestra el notch de Agentes, para el celular: las sesiones en curso
 /// y los permisos que esperan. Lo llama el notch en cada barrido.
 /// Conversaciones quietas de Atic Code que también van al celular («Recientes»).
-const MAX_RECENT: usize = 12;
+/// Con 30 caben las abiertas de una sesión larga; cada tarjeta ocupa unos cientos de
+/// bytes (más un plan que espera), lejos del tope de un mensaje del protocolo (8 MiB).
+const MAX_RECENT: usize = 30;
+
+/// La actividad de una línea del notch («Editando main.rs») para el celular: el tipo por
+/// su verbo y el detalle sin él, porque el celular antepone el verbo en su idioma. Lo que
+/// no empieza con un verbo conocido va entero como herramienta, como antes.
+fn activity_of(line: &str) -> AgentActivity {
+    use crate::i18n::t;
+    let line = line.trim();
+    let bare = |key: &'static str| t(key).trim_end_matches('…');
+    let only = |kind| AgentActivity { kind, detail: None };
+    if line.trim_end_matches('…') == bare("pill.activity.thinking") {
+        return only(ActivityKind::Thinking);
+    }
+    if line.trim_end_matches('…') == bare("pill.activity.writing") {
+        return only(ActivityKind::Writing);
+    }
+    let verbs = [
+        ("pill.agentsList.verb.editing", ActivityKind::Editing),
+        ("pill.agentsList.verb.reading", ActivityKind::Reading),
+        ("pill.agentsList.verb.searching", ActivityKind::Searching),
+        ("pill.agentsList.verb.running", ActivityKind::Running),
+        ("pill.agentsList.verb.delegating", ActivityKind::Delegating),
+        ("pill.agentsList.verb.using", ActivityKind::Tool),
+    ];
+    for (key, kind) in verbs {
+        let Some(rest) = line.strip_prefix(t(key)) else {
+            continue;
+        };
+        // «Editando main.rs» o «Editando…», no «Editandola».
+        if rest.is_empty() || rest.starts_with([' ', '…']) {
+            let detail = rest.trim().trim_end_matches('…').trim();
+            return AgentActivity { kind, detail: (!detail.is_empty()).then(|| detail.to_string()) };
+        }
+    }
+    AgentActivity { kind: ActivityKind::Tool, detail: Some(line.to_string()).filter(|d| !d.is_empty()) }
+}
 
 /// Lo que ve el celular: las sesiones en curso o recién terminadas, las que
 /// esperan un permiso y las demás conversaciones abiertas en Atic Code
@@ -2941,10 +2978,7 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
                     crate::agents::Status::Working | crate::agents::Status::Waiting => AgentStatus::Working,
                     crate::agents::Status::Ready => AgentStatus::Ready,
                 },
-                activity: session.activity.clone().map(|detail| AgentActivity {
-                    kind: ActivityKind::Tool,
-                    detail: Some(detail),
-                }),
+                activity: session.activity.as_deref().map(activity_of),
                 preview: session.preview.clone(),
                 permission: link.and_then(|l| l.permission.as_ref()).map(permission_ask),
                 title: link.map(|l| l.title.clone()).filter(|t| !t.trim().is_empty()),
@@ -2977,7 +3011,8 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
             backend_name: name.to_string(),
             project: crate::agents::folder_name(&link.cwd.to_string_lossy()),
             status: if link.busy || link.waiting.is_some() { AgentStatus::Working } else if link.unread { AgentStatus::Ready } else { AgentStatus::Idle },
-            activity: None,
+            // La de un agente ACP sale de su conversación: no hay registro que leer.
+            activity: link.activity.as_deref().filter(|_| link.busy).map(activity_of),
             preview: None,
             permission: link.permission.as_ref().map(permission_ask),
             title: Some(link.title.clone()).filter(|t| !t.trim().is_empty()),
@@ -3217,6 +3252,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn la_actividad_va_con_su_tipo_y_sin_repetir_el_verbo() {
+        let of = |line: &str| {
+            let activity = activity_of(line);
+            (activity.kind, activity.detail)
+        };
+        assert_eq!(of("Editando main.rs"), (ActivityKind::Editing, Some("main.rs".to_string())));
+        assert_eq!(of("Ejecutando cargo test"), (ActivityKind::Running, Some("cargo test".to_string())));
+        assert_eq!(of("Leyendo…"), (ActivityKind::Reading, None));
+        assert_eq!(of("Buscando fn main"), (ActivityKind::Searching, Some("fn main".to_string())));
+        assert_eq!(of("Delegando revisar"), (ActivityKind::Delegating, Some("revisar".to_string())));
+        assert_eq!(of("Usando atic_list_agents"), (ActivityKind::Tool, Some("atic_list_agents".to_string())));
+        assert_eq!(of(crate::i18n::t("pill.activity.thinking")), (ActivityKind::Thinking, None));
+        assert_eq!(of(crate::i18n::t("pill.activity.writing")), (ActivityKind::Writing, None));
+        // Lo que no empieza con un verbo va entero, como antes.
+        assert_eq!(of("Esperando a 2 subagentes"), (ActivityKind::Tool, Some("Esperando a 2 subagentes".to_string())));
+        assert_eq!(of("Editandola"), (ActivityKind::Tool, Some("Editandola".to_string())));
+    }
+
+    #[test]
     fn el_envio_vale_si_llego_a_algun_celular() {
         assert_eq!(send_outcome(vec![Err("sin respuesta".into()), Ok(())]), Ok(()));
         assert_eq!(send_outcome(vec![Err("uno".into()), Err("dos".into())]), Err("uno".to_string()));
@@ -3417,6 +3471,7 @@ mod tests {
             effort: None,
             workspace: Some(4),
             permission: None,
+            activity: None,
         };
         let session = crate::agents::Session {
             id: "s1".into(),
