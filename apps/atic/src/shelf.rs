@@ -458,6 +458,23 @@ impl crate::Pill {
         }
     }
 
+    /// Manda la captura o grabación al celular por el registro de acciones
+    /// (`phone.send_file`). Corre en un hilo: el aviso sale en la foto.
+    fn shelf_to_phone(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(path) = self.shelf_mut(id).map(|shelf| shelf.path.clone()) else {
+            return;
+        };
+        self.shelf_note(id, crate::i18n::t("pill.phoneShare.sendingFile"), cx);
+        cx.spawn(async move |this, cx| {
+            let sent = cx.background_spawn(async move { crate::phone_share::send_file("shelf", &path) }).await;
+            let _ = this.update(cx, |pill, cx| match sent {
+                Ok(()) => pill.shelf_note(id, crate::i18n::t("pill.phoneShare.sendingFile"), cx),
+                Err(error) => pill.shelf_note(id, &error, cx),
+            });
+        })
+        .detach();
+    }
+
     fn shelf_folder(&mut self, id: u64) {
         if let Some(shelf) = self.shelf_mut(id) {
             let _ = crate::paths::reveal(&shelf.path);
@@ -634,6 +651,16 @@ impl crate::Pill {
                             .on_click(cx.listener(move |pill, _: &ClickEvent, _, _| pill.shelf_folder(id)))
                             .hover_bg(("shelf-folder-fx", id as usize), chip_bg, gpui::black().opacity(0.8)),
                     )
+                    .when(crate::phone::can_send_files(), |el| {
+                        el.child(
+                            dot("shelf-phone", "icons/smartphone.svg")
+                                .tooltip(crate::hover::tip(crate::i18n::t("pill.phoneShare.action")))
+                                .right(px(6.))
+                                .bottom(px(6.))
+                                .on_click(cx.listener(move |pill, _: &ClickEvent, _, cx| pill.shelf_to_phone(id, cx)))
+                                .hover_bg(("shelf-phone-fx", id as usize), chip_bg, gpui::black().opacity(0.8)),
+                        )
+                    })
                     .child(
                         // `.shelf-center`: una columna al centro de la foto.
                         div()
@@ -668,6 +695,7 @@ impl crate::Pill {
             .when_some(note, |el, note| {
                 el.flex().items_end().justify_center().pb(px(10.)).child(
                     div()
+                        .max_w(px(thumb.w - 12.))
                         .px(px(10.))
                         .py(px(4.))
                         .rounded(px(10.))
