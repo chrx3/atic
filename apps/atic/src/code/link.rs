@@ -74,6 +74,10 @@ pub struct ChatLink {
     pub workspace: Option<u64>,
     /// La primera solicitud que espera respuesta (permiso, pregunta o plan), para el celular.
     pub permission: Option<PhoneAsk>,
+    /// Qué hace con un turno en curso («Editando main.rs»), como la actividad del notch.
+    /// Un `code-links.json` de una versión anterior no la trae.
+    #[serde(default)]
+    pub activity: Option<String>,
 }
 
 /// Una solicitud de la conversación como la contesta el celular (`atic_sync::PermissionAsk`).
@@ -100,6 +104,8 @@ fn first_session(chat: &Chat) -> Option<&str> {
 fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<ChatLink> {
     chats
         .iter()
+        // La sesión de sondeo (`PROBE`) es interna: no es una conversación que mostrar.
+        .filter(|chat| chat.key != super::PROBE)
         .flat_map(|chat| {
             let in_view = window_active && active == Some(chat.key.as_str());
             let delegation = chat.delegation.as_ref();
@@ -107,6 +113,7 @@ fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<Ch
             let role = delegation.and_then(|d| d.role.clone()).filter(|r| !r.trim().is_empty());
             let pending = chat.pending(chats);
             let waiting = (!chat.busy && pending.any()).then(|| pending.label());
+            let activity = chat.busy.then(|| crate::agents::chat_activity(&chat.items));
             [chat.session_id.as_deref(), chat.acp_session.as_deref()]
                 .into_iter()
                 .flatten()
@@ -129,6 +136,7 @@ fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<Ch
                     effort: None,
                     workspace: (chat.workspace != super::LOOSE).then_some(chat.workspace),
                     permission: chat.permissions.first().map(super::permissions::phone_ask),
+                    activity: activity.clone(),
                 })
         })
         .collect()
@@ -582,9 +590,9 @@ pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), St
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
             if chat.acp.is_some() {
-                if !chat.acp_cfg.modes.iter().any(|m| m.0 == mode) {
-                    return Err(crate::i18n::t("pill.phone.code.noMode").into());
-                }
+                // El celular ofrece los modos de Claude: se traducen al del agente que se parece.
+                let mode = acp_mode_for(mode, &chat.acp_cfg.modes).ok_or_else(|| crate::i18n::t("pill.phone.code.noMode").to_string())?;
+                let mode = mode.as_str();
                 let option = chat.acp_cfg.mode_config.clone();
                 match &option {
                     Some(id) => chat.acp_cfg.set(id, mode),
@@ -610,6 +618,25 @@ pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), St
             Ok(())
         })
         .unwrap_or_else(|_| Err(crate::i18n::t("pill.phone.code.closed").into()))
+}
+
+/// El modo de un agente ACP que corresponde a `requested`. El celular recibe una sola lista
+/// de modos, la de Claude (`default`, `acceptEdits`, `plan`, `bypassPermissions`), así que
+/// uno de esos se traduce al del agente que hace lo mismo (`plan` en OpenCode, `read-only`
+/// en Codex, `yolo` en Gemini…). Un id que el agente tenga tal cual vale directo. `None`:
+/// el agente no tiene uno parecido.
+fn acp_mode_for(requested: &str, modes: &[(String, String, String)]) -> Option<String> {
+    if let Some((id, _, _)) = modes.iter().find(|(id, _, _)| id == requested) {
+        return Some(id.clone());
+    }
+    let similar: &[&str] = match requested {
+        "default" => &["default", "auto", "build", "agent", "code"],
+        "acceptEdits" => &["acceptedits", "autoedit", "auto_edit", "auto-edit"],
+        "plan" => &["plan", "read-only", "readonly"],
+        "bypassPermissions" => &["bypasspermissions", "full-access", "yolo", "bypass"],
+        _ => &[],
+    };
+    similar.iter().find_map(|want| modes.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(want)).map(|(id, _, _)| id.clone()))
 }
 
 /// Una conversación guardada que se le escribe desde el celular: se retoma en Atic
@@ -1205,6 +1232,49 @@ mod tests {
         assert!(link_for(&links, "").is_none());
         // Una sesión de una terminal cualquiera no es de Atic Code.
         assert!(link_for(&links, "bbb").is_none());
+    }
+
+    #[test]
+    fn la_sesion_de_sondeo_no_se_publica() {
+        let chats = [chat(super::super::PROBE, Some("probe-1"), None), chat("c1", Some("aaa"), None)];
+        let links = links_of(&chats, Some("c1"), true);
+        assert_eq!(links.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), vec!["c1"]);
+        assert!(link_for(&links, "probe-1").is_none());
+    }
+
+    #[test]
+    fn la_actividad_va_solo_con_un_turno_en_curso() {
+        let mut busy = chat("c1", Some("aaa"), None);
+        busy.busy = true;
+        let links = links_of(&[busy, chat("c2", Some("bbb"), None)], None, false);
+        assert_eq!(link_for(&links, "aaa").and_then(|l| l.activity.as_deref()), Some(crate::i18n::t("pill.activity.thinking")));
+        assert!(link_for(&links, "bbb").unwrap().activity.is_none());
+        // Un `code-links.json` de antes, sin `activity`, se sigue leyendo.
+        let mut old = serde_json::to_value(&links[0]).unwrap();
+        old.as_object_mut().unwrap().remove("activity");
+        let read: ChatLink = serde_json::from_value(old).unwrap();
+        assert!(read.activity.is_none());
+    }
+
+    #[test]
+    fn los_modos_de_claude_se_traducen_a_los_del_agente() {
+        let modes = |ids: &[&str]| ids.iter().map(|id| (id.to_string(), id.to_string(), String::new())).collect::<Vec<_>>();
+        let opencode = modes(&["build", "plan"]);
+        let codex = modes(&["read-only", "auto", "full-access"]);
+        let gemini = modes(&["default", "autoEdit", "yolo"]);
+        // El id tal cual, si el agente lo tiene.
+        assert_eq!(acp_mode_for("build", &opencode).as_deref(), Some("build"));
+        assert_eq!(acp_mode_for("plan", &opencode).as_deref(), Some("plan"));
+        assert_eq!(acp_mode_for("default", &opencode).as_deref(), Some("build"));
+        assert_eq!(acp_mode_for("plan", &codex).as_deref(), Some("read-only"));
+        assert_eq!(acp_mode_for("default", &codex).as_deref(), Some("auto"));
+        assert_eq!(acp_mode_for("bypassPermissions", &codex).as_deref(), Some("full-access"));
+        assert_eq!(acp_mode_for("acceptEdits", &gemini).as_deref(), Some("autoEdit"));
+        assert_eq!(acp_mode_for("bypassPermissions", &gemini).as_deref(), Some("yolo"));
+        // Sin uno parecido (o sin modos), no se inventa.
+        assert_eq!(acp_mode_for("acceptEdits", &opencode), None);
+        assert_eq!(acp_mode_for("plan", &[]), None);
+        assert_eq!(acp_mode_for("otro", &codex), None);
     }
 
     #[test]
