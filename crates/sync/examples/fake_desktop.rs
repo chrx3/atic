@@ -251,6 +251,14 @@ async fn main() -> anyhow::Result<()> {
                     PhoneRequest::ListChanges { agent_id } => println!("→ Cambios de {agent_id}"),
                     PhoneRequest::FileFetched { rel_path, error, .. } => println!("→ Bajó {rel_path} ({error:?})"),
                     PhoneRequest::UrlResult { url, opened } => println!("→ Enlace {url}: {}", if opened { "abierto" } else { "no se abrió" }),
+                    PhoneRequest::ListActions { req_id } => {
+                        println!("→ Pide acciones ({req_id})");
+                        host.send_actions(&device_id, req_id, vec![]);
+                    }
+                    PhoneRequest::RunAction { req_id, id, .. } => {
+                        println!("→ Pide correr {id} ({req_id})");
+                        host.send_action_result(&device_id, req_id, false, None, Some("unavailable".into()), Some("El PC de prueba no tiene acciones.".into()));
+                    }
                 },
                 DesktopEvent::Disconnected { .. } => println!("→ Desconectado"),
                 DesktopEvent::Decide { agent_id, permission_id, decision, .. } => {

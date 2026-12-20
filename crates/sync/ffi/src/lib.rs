@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atic_sync::{
     peer::{check_buzz, check_text, BuzzStep, PairedPeer, PeerEvent, Peers},
     phone::{LinkStatus, PairedDesktop, Phone, PhoneConfig, PhoneEvent, Target},
-    AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
+    ActionInfo, AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
     PcCommand, PcState, PhoneNotice, ProjectInfo, PromptImage,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -316,6 +316,12 @@ pub trait PhoneListener: Send + Sync {
     fn on_file_done(&self, desktop_id: String, id: String, error: Option<String>);
     /// Proyectos, chats nuevos, cambios, archivos del proyecto y artefactos de ese PC.
     fn on_code(&self, desktop_id: String, event: CodeEvent);
+    /// Las acciones que expone ese PC (respuesta a `list_actions`, mismo `req_id`).
+    /// Solo llega con un PC que anuncia "actions".
+    fn on_actions(&self, desktop_id: String, req_id: String, actions: Vec<ActionInfo>);
+    /// Resultado de ejecutar una acción en ese PC (respuesta a `run_action`, mismo
+    /// `req_id`). Con `ok`, `result` es JSON como texto; si no, `code` y `message`.
+    fn on_action_result(&self, desktop_id: String, req_id: String, ok: bool, result: Option<String>, code: Option<String>, message: Option<String>);
 }
 
 /// Lo que llega de los otros celulares vinculados ([`AticPhone::start_peers`]).
@@ -382,6 +388,12 @@ pub fn feature_mic() -> String {
 #[uniffi::export]
 pub fn feature_cursor_in() -> String {
     atic_sync::feature::CURSOR_IN.to_string()
+}
+
+/// La función con que un PC anuncia que acepta `list_actions` y `run_action`.
+#[uniffi::export]
+pub fn feature_actions() -> String {
+    atic_sync::feature::ACTIONS.to_string()
 }
 
 /// El id de un PC guardado (lo que llegó en `on_paired`).
@@ -714,6 +726,19 @@ impl AticPhone {
         self.phone.search_files(&desktop_id, agent_id, query, req_id)
     }
 
+    /// Pide a ese PC la lista de sus acciones; llega `on_actions` con el mismo `req_id`.
+    /// `false` si ese PC no anuncia "actions" (o el `req_id` no vale).
+    pub fn list_actions(&self, desktop_id: String, req_id: String) -> bool {
+        self.phone.list_actions(&desktop_id, req_id)
+    }
+
+    /// Ejecuta una acción en ese PC; llega `on_action_result` con el mismo `req_id`.
+    /// `input` es un objeto JSON como texto (`""` o `"{}"` si no lleva parámetros).
+    /// `false` si ese PC no anuncia "actions" o algún campo está fuera de tope.
+    pub fn run_action(&self, desktop_id: String, req_id: String, id: String, input: String) -> bool {
+        self.phone.run_action(&desktop_id, req_id, id, input)
+    }
+
     /// Empieza a mandar la pantalla a ese PC (lo que entrega MediaCodec en H.264, por
     /// [`AticVideo::send`]). `None` si ese PC no está conectado o no muestra video. Lo
     /// que pide el PC y el final llegan a `listener`. Para parar, soltar el `AticVideo`.
@@ -1000,6 +1025,10 @@ impl AticPhone {
                         listener.on_code(d, CodeEvent::FileMatches { agent_id, req_id, files, truncated })
                     }
                     PhoneEvent::CodeError { agent_id, reason } => listener.on_code(d, CodeEvent::CodeError { agent_id, reason }),
+                    PhoneEvent::Actions { req_id, actions } => listener.on_actions(d, req_id, actions),
+                    PhoneEvent::ActionResult { req_id, ok, result, code, message } => {
+                        listener.on_action_result(d, req_id, ok, result, code, message)
+                    }
                 }
             }
         });

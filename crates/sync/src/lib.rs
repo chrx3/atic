@@ -32,6 +32,7 @@ pub use proto::{
     MAX_THUMB_BYTES, MAX_URL_BYTES, PromptImage, MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, ChangedFile, Choice, ProjectInfo,
     ProjectSession, ToolCall, ToolStatus, MAX_CHANGED_FILES, MAX_FILE_MATCHES, MAX_PROJECTS, MAX_PROJECT_SESSIONS, MAX_TOOL_DETAIL, MAX_TOOL_DIFF,
     CameraResolution, CameraStateInfo, CameraStatus, CursorAction, CursorLeft, Lens, MAX_CAMERA_LENSES, MAX_CAMERA_RESOLUTIONS,
+    ActionInfo, MAX_ACTIONS, MAX_ACTION_ID, MAX_ACTION_INPUT_BYTES, MAX_ACTION_REQ_ID, MAX_ACTION_RESULT_BYTES,
 };
 
 pub use files::SendRefused;
