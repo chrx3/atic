@@ -322,6 +322,17 @@ pub(crate) fn notes_dir() -> Option<PathBuf> {
 /// La página con la que abre el próximo Flip (`usize::MAX`: la primera).
 pub(crate) static OPEN_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
+/// Cuántas vistas del tablero hay vivas (`PaperView::new` suma, su `Drop`
+/// resta): mientras haya una, lo que se escriba en `note.json` desde fuera
+/// lo pisa la vista al autoguardar, así que las acciones de Flip no escriben
+/// con el tablero abierto.
+static BOARD_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Si el tablero de Flip está abierto ahora (hay una `PaperView` viva).
+pub(crate) fn board_open() -> bool {
+    BOARD_OPEN.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 /// Lo que se ve de una página del tablero, para el vistazo de Flip.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct PageGlance {
@@ -407,7 +418,7 @@ fn is_board_page(page: &serde_json::Value) -> bool {
 }
 
 /// Lee los bloques de la página sin título; `[]` si no hay nota todavía.
-fn load_blocks() -> Vec<Block> {
+pub(crate) fn load_blocks() -> Vec<Block> {
     let Some(file) = board_dir().map(|dir| dir.join("note.json")) else {
         return Vec::new();
     };
@@ -432,7 +443,7 @@ fn load_blocks() -> Vec<Block> {
 
 /// Escribe los bloques en la página sin título, dejando lo demás del archivo.
 /// A un lado y renombrar: un corte a medias no deja la nota rota.
-fn save_blocks(blocks: &[Block]) -> bool {
+pub(crate) fn save_blocks(blocks: &[Block]) -> bool {
     let Some(dir) = board_dir() else {
         return false;
     };
@@ -577,6 +588,67 @@ pub(crate) fn append_image_page(bytes: &[u8]) -> Option<usize> {
         body: Body::Image { asset, width, height },
     });
     save_blocks(&blocks).then_some(page)
+}
+
+/// Pone una nota de texto en el tablero y devuelve su id y su página (0 es
+/// la primera). Sin página va a la última, y si está llena, a una nueva si
+/// queda; con página pedida y llena, error. Escribe el archivo del tablero,
+/// igual que `append_image_page`: solo con Flip cerrado, o lo de memoria lo
+/// pisaría al guardar.
+pub(crate) fn append_text_note(text: &str, page: Option<usize>) -> Result<(String, usize), String> {
+    if text.trim().is_empty() {
+        return Err("La nota está vacía: escribe el texto que quieres poner en el tablero.".to_string());
+    }
+    if board_open() {
+        return Err(
+            "Flip está abierto ahora: cierra el tablero para agregar la nota desde una acción, o pisa lo que tengas sin guardar."
+                .to_string(),
+        );
+    }
+    let mut blocks = load_blocks();
+    place_if_needed(&mut blocks);
+    let pages = pages_for(&blocks).max(1);
+    let mut target = page.unwrap_or(pages - 1);
+    if target >= MAX_PAGES {
+        return Err(format!("«page» debe estar entre 0 y {} (el tablero tiene como mucho {MAX_PAGES} páginas).", MAX_PAGES - 1));
+    }
+    // Debajo de lo que ya hay en la página (sin contar la tinta, que no
+    // estorba el cálculo), o arriba si está vacía.
+    let bottom = |target: usize| {
+        blocks
+            .iter()
+            .filter(|b| !b.is_ink() && page_of(b.x, b.w) == target)
+            .map(|b| b.y + b.h)
+            .fold(None::<f32>, |acc, y| Some(acc.map_or(y, f32::max)))
+    };
+    let mut next_y = bottom(target).map_or(MARGIN, |y| y + 16.0);
+    if next_y + TEXT_H > PAGE_H - MARGIN {
+        if page.is_some() {
+            return Err(format!(
+                "La página {target} del tablero está llena: agrega la nota en otra página con «page»."
+            ));
+        }
+        if target + 1 >= MAX_PAGES {
+            return Err("El tablero está lleno (10 páginas con notas): no cabe otra nota.".to_string());
+        }
+        target += 1;
+        next_y = MARGIN;
+    }
+    let mut counter = 0;
+    let id = new_id(&mut counter);
+    blocks.push(Block {
+        id: id.clone(),
+        x: target as f32 * PAGE_W + MARGIN,
+        y: next_y,
+        w: TEXT_W,
+        h: TEXT_H,
+        body: Body::Text { body: text.to_string() },
+    });
+    if save_blocks(&blocks) {
+        Ok((id, target))
+    } else {
+        Err("No se pudo guardar la nota en el tablero de Flip.".to_string())
+    }
 }
 
 /// Una reunión ordenada en bloques desde la página `page`, en una columna a
@@ -986,12 +1058,12 @@ fn stroke_box(stroke: &Stroke) -> (f32, f32, f32, f32) {
 
 /// La página de algo: la de su centro, así eliminar una página nunca parte
 /// a la mitad lo que cruza el borde (`paginaDe`).
-fn page_of(x: f32, w: f32) -> usize {
+pub(crate) fn page_of(x: f32, w: f32) -> usize {
     ((x + w / 2.0) / PAGE_W).floor().max(0.0) as usize
 }
 
 /// Cuánto hay en una página: lo que se perdería al eliminarla.
-fn page_content(blocks: &[Block], index: usize) -> (usize, usize) {
+pub(crate) fn page_content(blocks: &[Block], index: usize) -> (usize, usize) {
     let mut objects = 0;
     let mut strokes = 0;
     for block in blocks {
@@ -1450,6 +1522,7 @@ impl Focusable for PaperView {
 impl Drop for PaperView {
     /// Si se cierra antes de que venza el retardo, lo pendiente no se pierde.
     fn drop(&mut self) {
+        BOARD_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         // Con los ejemplos de prueba no se toca el tablero de verdad.
         if demo_mode() {
             return;
@@ -1470,6 +1543,7 @@ struct Layout {
 
 impl PaperView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        BOARD_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let colors = Colors::chrome();
         // El editor escribe sobre la hoja clara: letra oscura, la de `light`.
         let ink: Hsla = rgb(0x1c1917).into();

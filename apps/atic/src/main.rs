@@ -1035,6 +1035,10 @@ struct Pill {
     notch_from_extra: f32,
     /// El reloj del Pomodoro empezado, para el tab (cambia cada segundo).
     pomo_clock: Option<String>,
+    /// Si el Pomodoro iba corriendo la última vez que se miró: una acción
+    /// externa puede pausarlo o seguirlo sin que el texto del reloj cambie,
+    /// y eso también se dibuja.
+    pomo_running: bool,
     /// Computadores en el tab, donde el reloj: dónde anda el cursor («En Mac
     /// de Chris», «Desde LENOVO…») o un aviso corto, con el color del punto
     /// (`computers::tab_status`).
@@ -1475,6 +1479,12 @@ impl Pill {
         let agents = cx.new(agents::AgentsPanel::new);
         let media = media::Media::start();
         actions::install_media(media.clone());
+        // El Pomodoro y el dictado se comparten con las acciones tal cual
+        // viven en la pill: un clon del mismo mango, sin otro dueño.
+        let pomodoro = pomodoro::Pomodoro::load();
+        actions::install_pomodoro(pomodoro.clone());
+        let dictation = dictation::Dictation::new();
+        actions::install_dictation(dictation.clone());
         let phone = phone::start(media.clone());
         // El mouse y el teclado compartidos con otro computador, si ya hay vinculados.
         computers::start();
@@ -1756,7 +1766,7 @@ impl Pill {
             studio,
             meetings_notch,
             rec_clock: None,
-            pomodoro: pomodoro::Pomodoro::load(),
+            pomodoro,
             pomodoro_focus: cx.focus_handle(),
             face_right: false,
             strip_large: atic_core::AppDirs::new()
@@ -1768,6 +1778,7 @@ impl Pill {
             menu_title: None,
             notch_from_extra: 0.0,
             pomo_clock: None,
+            pomo_running: false,
             kvm_tab: None,
             screen_rec: Default::default(),
             tray: tray::Banner::new(),
@@ -1791,7 +1802,7 @@ impl Pill {
             hang: Anim::of(Tween::new(0.0, Duration::from_millis(DRAWER_MS), ease_island), SpringKind::Spatial),
             lyric_fill: Default::default(),
             lyric_wave_source: Default::default(),
-            dictation: dictation::Dictation::new(),
+            dictation,
             // ~620 ms con `SLOW`; los tramos y sus curvas van al pintar.
             update_mark: Tween::new(0.0, Duration::from_millis(420), |t| t),
             reduced_motion: crate::code::style::system_reduced_motion(),
@@ -4623,6 +4634,14 @@ impl Pill {
         let clock = self.pomodoro.clock(now);
         if clock != self.pomo_clock {
             self.pomo_clock = clock;
+            cx.notify();
+        }
+        // Corriendo/pausado puede cambiar desde una acción sin que el texto
+        // del reloj se mueva (pausar congela los mismos «mm:ss»): se dibuja
+        // igual, para que el panel y el vistazo no queden viejos.
+        let running = self.pomodoro.running();
+        if running != self.pomo_running {
+            self.pomo_running = running;
             cx.notify();
         }
     }

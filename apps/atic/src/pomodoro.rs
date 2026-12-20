@@ -12,6 +12,7 @@
 //! atrasa, no se atrasa el Pomodoro. Los ajustes y lo enfocado hoy se guardan
 //! en `<datos de Atic>/pill/pomodoro.json`; la ronda en curso no.
 
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,15 @@ impl Mode {
             Mode::Focus => crate::i18n::t("pill.pomodoro.focus"),
             Mode::Short => crate::i18n::t("pill.pomodoro.short"),
             Mode::Long => crate::i18n::t("pill.pomodoro.long"),
+        }
+    }
+
+    /// La clave estable del modo, sin traducir (para las acciones).
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Focus => "focus",
+            Mode::Short => "short",
+            Mode::Long => "long",
         }
     }
 }
@@ -82,7 +92,17 @@ fn day() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
+/// El Pomodoro: un mango compartido (`Clone`) a un estado con candado.
+/// La pill lo guarda y las acciones toman un clon al arrancar: así un agente
+/// puede empezar, pausar o parar la misma ronda que muestra la interfaz, sin
+/// pasar por el hilo de GPUI. Cada método toma el candado solo el rato que
+/// dura el cálculo.
+#[derive(Clone)]
 pub struct Pomodoro {
+    inner: Arc<Mutex<Inner>>,
+}
+
+struct Inner {
     settings: Settings,
     mode: Mode,
     /// Lo que quedaba al pausar (o todo, sin empezar).
@@ -91,6 +111,26 @@ pub struct Pomodoro {
     since: Option<Instant>,
     /// Enfoques terminados en esta tanda: cada `rounds` toca la larga.
     done: u32,
+    /// El largo pedido para esta ronda (acción `pomodoro.start` con
+    /// «minutes»): manda sobre el ajuste del modo hasta que la ronda se
+    /// reinicia, se cambia de modo o termina. No se guarda en los ajustes.
+    session: Option<Duration>,
+}
+
+/// Una foto del estado en un instante, para quien lo lee desde fuera
+/// (las acciones): todo junto y sin candados.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub mode: Mode,
+    pub running: bool,
+    pub started: bool,
+    pub remaining: Duration,
+    pub progress: f32,
+    pub round: u32,
+    pub rounds: u32,
+    pub today_done: u32,
+    pub today_secs: u64,
+    pub settings: Settings,
 }
 
 impl Default for Pomodoro {
@@ -101,9 +141,7 @@ impl Default for Pomodoro {
 
 impl Pomodoro {
     fn with(settings: Settings) -> Self {
-        let mut pomodoro = Self { settings, mode: Mode::Focus, left: Duration::ZERO, since: None, done: 0 };
-        pomodoro.left = pomodoro.length(Mode::Focus);
-        pomodoro
+        Self { inner: Arc::new(Mutex::new(Inner::with(settings))) }
     }
 
     /// Con los ajustes guardados.
@@ -113,6 +151,135 @@ impl Pomodoro {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self::with(settings)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Si un hilo se cayó con el candado tomado, el estado sigue siendo
+        // usable: se toma el interior tal cual quedó.
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.lock().settings.clone()
+    }
+
+    pub fn length(&self, mode: Mode) -> Duration {
+        self.lock().length(mode)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.lock().mode
+    }
+
+    pub fn running(&self) -> bool {
+        self.lock().since.is_some()
+    }
+
+    pub fn started(&self) -> bool {
+        self.lock().started()
+    }
+
+    pub fn rounds(&self) -> u32 {
+        self.lock().rounds()
+    }
+
+    pub fn round(&self) -> u32 {
+        self.lock().round()
+    }
+
+    pub fn today(&self) -> (u32, Duration) {
+        self.lock().today()
+    }
+
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.lock().remaining(now)
+    }
+
+    pub fn progress(&self, now: Instant) -> f32 {
+        self.lock().progress(now)
+    }
+
+    /// Empezar, pausar o seguir.
+    pub fn toggle(&self, now: Instant) {
+        self.lock().toggle(now);
+    }
+
+    /// Empezar o seguir, sin pausar si ya va corriendo (para las acciones:
+    /// pedir «empieza» dos veces no debe pausarlo la segunda).
+    pub fn start(&self, now: Instant) {
+        self.lock().start(now);
+    }
+
+    /// Empezar de cero una ronda de `minutes` minutos en el modo actual,
+    /// dure lo que dure el ajuste de ese modo. Solo vale para esta ronda.
+    pub fn start_minutes(&self, now: Instant, minutes: u32) {
+        self.lock().start_minutes(now, minutes);
+    }
+
+    /// Pausar si está corriendo; si ya está en pausa, no hace nada.
+    pub fn pause(&self, now: Instant) {
+        self.lock().pause(now);
+    }
+
+    /// Parar: vuelve al principio del modo, en pausa, con el largo del
+    /// ajuste (lo pedido con `start_minutes` se olvida).
+    pub fn stop(&self) {
+        self.lock().reset();
+    }
+
+    /// Vuelve al principio del modo, en pausa.
+    pub fn reset(&self) {
+        self.lock().reset();
+    }
+
+    /// Otro modo, desde el principio y en pausa.
+    pub fn set_mode(&self, mode: Mode) {
+        self.lock().set_mode(mode);
+    }
+
+    /// Pasa al que sigue sin esperar (un enfoque saltado no suma a hoy).
+    pub fn skip(&self, now: Instant) {
+        self.lock().skip(now);
+    }
+
+    /// En cada sondeo: si se acabó el tiempo, pasa al siguiente y devuelve el
+    /// que terminó, para avisar.
+    pub fn tick(&self, now: Instant) -> Option<Mode> {
+        self.lock().tick(now)
+    }
+
+    /// El reloj del tab: mientras esté empezado.
+    pub fn clock(&self, now: Instant) -> Option<String> {
+        self.lock().clock(now)
+    }
+
+    pub fn nudge_minutes(&self, mode: Mode, delta: i32) {
+        self.lock().nudge_minutes(mode, delta);
+    }
+
+    pub fn nudge_rounds(&self, delta: i32) {
+        self.lock().nudge_rounds(delta);
+    }
+
+    pub fn set_auto_start(&self, on: bool) {
+        self.lock().set_auto_start(on);
+    }
+
+    pub fn set_sound(&self, on: bool) {
+        self.lock().set_sound(on);
+    }
+
+    /// La foto completa del estado ahora.
+    pub fn snapshot(&self, now: Instant) -> Snapshot {
+        self.lock().snapshot(now)
+    }
+}
+
+impl Inner {
+    fn with(settings: Settings) -> Self {
+        let mut pomodoro = Self { settings, mode: Mode::Focus, left: Duration::ZERO, since: None, done: 0, session: None };
+        pomodoro.left = pomodoro.length(Mode::Focus);
+        pomodoro
     }
 
     fn save(&self) {
@@ -131,21 +298,20 @@ impl Pomodoro {
         }
     }
 
-    pub fn settings(&self) -> &Settings {
-        &self.settings
-    }
-
     pub fn length(&self, mode: Mode) -> Duration {
+        // La ronda con largo pedido (`start_minutes`) manda sobre el ajuste
+        // mientras sea la ronda actual.
+        if mode == self.mode {
+            if let Some(session) = self.session {
+                return session;
+            }
+        }
         let minutes = match mode {
             Mode::Focus => self.settings.focus_min,
             Mode::Short => self.settings.short_min,
             Mode::Long => self.settings.long_min,
         };
         Duration::from_secs(u64::from(minutes.max(1)) * 60)
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.mode
     }
 
     pub fn running(&self) -> bool {
@@ -198,8 +364,37 @@ impl Pomodoro {
         }
     }
 
-    /// Vuelve al principio del modo, en pausa.
+    /// Empezar o seguir; si ya corre, queda como está.
+    pub fn start(&mut self, now: Instant) {
+        if self.since.is_some() {
+            return;
+        }
+        if self.left.is_zero() {
+            self.left = self.length(self.mode);
+        }
+        self.since = Some(now);
+    }
+
+    /// Empezar de cero una ronda de `minutes` minutos en el modo actual.
+    pub fn start_minutes(&mut self, now: Instant, minutes: u32) {
+        let session = Duration::from_secs(u64::from(minutes.max(1)) * 60);
+        self.session = Some(session);
+        self.left = session;
+        self.since = Some(now);
+    }
+
+    /// Pausar si está corriendo; si ya está en pausa, no hace nada.
+    pub fn pause(&mut self, now: Instant) {
+        if self.since.is_some() {
+            self.left = self.remaining(now);
+            self.since = None;
+        }
+    }
+
+    /// Vuelve al principio del modo, en pausa. El largo pedido para esta
+    /// ronda (`session`) se olvida: manda el ajuste otra vez.
     pub fn reset(&mut self) {
+        self.session = None;
         self.left = self.length(self.mode);
         self.since = None;
     }
@@ -284,6 +479,22 @@ impl Pomodoro {
         self.settings.sound = on;
         self.save();
     }
+
+    pub fn snapshot(&self, now: Instant) -> Snapshot {
+        let (today_done, today_dur) = self.today();
+        Snapshot {
+            mode: self.mode,
+            running: self.running(),
+            started: self.started(),
+            remaining: self.remaining(now),
+            progress: self.progress(now),
+            round: self.round(),
+            rounds: self.rounds(),
+            today_done,
+            today_secs: today_dur.as_secs(),
+            settings: self.settings.clone(),
+        }
+    }
 }
 
 /// «24:13»: los segundos se redondean hacia arriba (en 0 ya terminó).
@@ -319,7 +530,7 @@ mod tests {
     #[test]
     fn pausar_guarda_lo_que_quedaba() {
         let start = Instant::now();
-        let mut p = Pomodoro::default();
+        let p = Pomodoro::default();
         assert!(!p.started() && p.clock(start).is_none());
         p.toggle(start);
         let later = start + Duration::from_secs(60);
@@ -332,7 +543,7 @@ mod tests {
     #[test]
     fn cada_cuatro_enfoques_la_pausa_larga() {
         let now = Instant::now();
-        let mut p = Pomodoro::default();
+        let p = Pomodoro::default();
         let mut seen = Vec::new();
         for _ in 0..8 {
             p.skip(now);
@@ -345,7 +556,7 @@ mod tests {
     #[test]
     fn al_terminar_pasa_al_siguiente_en_pausa() {
         let start = Instant::now();
-        let mut p = Pomodoro::default();
+        let p = Pomodoro::default();
         p.toggle(start);
         assert_eq!(p.tick(start + Duration::from_secs(60)), None);
         assert_eq!(p.tick(start + Duration::from_secs(25 * 60)), Some(Mode::Focus));
@@ -356,9 +567,46 @@ mod tests {
     #[test]
     fn con_arranque_solo_la_pausa_corre() {
         let start = Instant::now();
-        let mut p = Pomodoro::with(Settings { auto_start: true, focus_min: 1, ..Settings::default() });
+        let p = Pomodoro::with(Settings { auto_start: true, focus_min: 1, ..Settings::default() });
         p.toggle(start);
         assert_eq!(p.tick(start + Duration::from_secs(60)), Some(Mode::Focus));
         assert!(p.running() && p.mode() == Mode::Short);
+    }
+
+    #[test]
+    fn empezar_no_pausa_y_un_clon_ve_lo_mismo() {
+        let start = Instant::now();
+        let p = Pomodoro::default();
+        let clon = p.clone();
+        p.start(start);
+        p.start(start + Duration::from_secs(30));
+        assert!(clon.running());
+        // Pausar dos veces deja lo mismo que una, y parar reinicia la ronda.
+        clon.pause(start + Duration::from_secs(60));
+        clon.pause(start + Duration::from_secs(120));
+        assert!(!p.running());
+        assert_eq!(p.remaining(start + Duration::from_secs(999)), Duration::from_secs(24 * 60));
+        p.stop();
+        assert!(!p.started());
+        assert_eq!(p.remaining(start), Duration::from_secs(25 * 60));
+        assert_eq!(p.snapshot(start).mode.key(), "focus");
+    }
+
+    #[test]
+    fn una_ronda_con_minutos_pedidos_dura_eso_y_no_toca_el_ajuste() {
+        let start = Instant::now();
+        let p = Pomodoro::default();
+        p.start_minutes(start, 10);
+        assert!(p.running());
+        assert_eq!(p.remaining(start), Duration::from_secs(10 * 60));
+        assert_eq!(p.settings().focus_min, 25);
+        // Al terminar suma 10 minutos a hoy, no los 25 del ajuste.
+        assert_eq!(p.tick(start + Duration::from_secs(10 * 60)), Some(Mode::Focus));
+        let (_, today) = p.today();
+        assert_eq!(today, Duration::from_secs(10 * 60));
+        // Parar una ronda pedida la olvida: vuelve el largo del ajuste.
+        p.start_minutes(start, 10);
+        p.stop();
+        assert_eq!(p.remaining(start), Duration::from_secs(25 * 60));
     }
 }
