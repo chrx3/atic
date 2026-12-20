@@ -5746,7 +5746,10 @@ impl Pill {
                                 let done = phone::report_error(device, session.clone());
                                 crate::code::link::resume_from_phone(cx, workspace, session, title, text, images, done);
                             }
-                            None => tracing::warn!(%session, "celular: el agente no tiene consola ni conversación abierta"),
+                            None => {
+                                tracing::warn!(%session, "celular: el agente no tiene consola ni conversación abierta");
+                                phone::reply_error(&device, Some(session), crate::i18n::t("pill.phone.code.noChat").into());
+                            }
                         },
                     }
                 }
