@@ -1081,7 +1081,7 @@ pub type ChatKey = (usize, usize);
 
 /// Las partes de una conversación de Atic Code sacadas de lo que la ventana tiene en
 /// memoria, para la que no deja registro en disco (las de OpenCode, Cursor, Grok…).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChatEntries {
     /// Desde qué mensaje van las últimas; antes solo puede ir el primer pedido.
     pub start: usize,

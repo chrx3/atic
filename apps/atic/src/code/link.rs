@@ -278,11 +278,41 @@ pub fn chat_links(cx: &App) -> Vec<ChatLink> {
 /// Si la sesión se traspasó en el mismo chat, se sigue a la nueva (`continued_as`).
 pub fn publish_watched(cx: &App) {
     let wanted = crate::phone::watched_chats();
+    // En macOS la ventana vive en otro proceso (`Atic Code.app`): se le dice qué se mira y
+    // ella deja sus partes junto a sus conversaciones (`code-links.json`).
+    if handle(cx).is_none() {
+        ask_watched(&wanted);
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(published) = remote_published() else {
+            // Cerrada: no hay de dónde sacarlas.
+            for session in wanted {
+                crate::phone::publish_chat(&session, None);
+            }
+            return;
+        };
+        for session in wanted {
+            // Lo que todavía no contestó se deja esperar (`phone::CHAT_WAIT`).
+            if let Some((_, entries)) = published.chats.iter().find(|(asked, _)| *asked == session) {
+                crate::phone::publish_chat(&session, entries.clone());
+            }
+        }
+        return;
+    }
     if wanted.is_empty() {
         return;
     }
-    let found = handle(cx)
-        .and_then(|handle| {
+    let found = watched_entries(cx, &wanted).unwrap_or_else(|| wanted.iter().map(|session| (session.clone(), None)).collect());
+    for (session, entries) in found {
+        crate::phone::publish_chat(&session, entries);
+    }
+}
+
+/// Las últimas partes de cada sesión de `wanted` según la ventana de este proceso (`None`
+/// por sesión si no es suya). `None` si la ventana no está abierta aquí.
+fn watched_entries(cx: &App, wanted: &[String]) -> Option<Vec<(String, Option<crate::agents::ChatEntries>)>> {
+    handle(cx).and_then(|handle| {
             handle
                 .read_with(cx, |view, _| {
                     wanted
@@ -298,10 +328,6 @@ pub fn publish_watched(cx: &App) {
                 })
                 .ok()
         })
-        .unwrap_or_else(|| wanted.iter().map(|session| (session.clone(), None)).collect());
-    for (session, entries) in found {
-        crate::phone::publish_chat(&session, entries);
-    }
 }
 
 /// Una conversación de un proyecto, como la ve el celular (`phone::reply_projects`).
@@ -835,6 +861,43 @@ const REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
 struct Published {
     pid: u32,
     links: Vec<ChatLink>,
+    /// Las partes de las sesiones que la pill pidió en `WATCHED_FILE` (`None` si no es
+    /// de esta ventana): lo que escribe un agente ACP no queda en disco.
+    #[serde(default)]
+    chats: Vec<(String, Option<crate::agents::ChatEntries>)>,
+}
+
+/// Las sesiones que el celular mira y la pill le pide a la Atic Code de al lado.
+const WATCHED_FILE: &str = "code-watched.json";
+
+/// La pill deja (o quita, sin ninguna) la lista de sesiones que el celular mira.
+fn ask_watched(wanted: &[String]) {
+    static LAST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    if last.as_deref() == Some(wanted) {
+        return;
+    }
+    let Some(path) = crate::paths::file(WATCHED_FILE) else {
+        return;
+    };
+    let done = if wanted.is_empty() {
+        std::fs::remove_file(&path).is_ok() || !path.exists()
+    } else {
+        serde_json::to_vec(wanted).is_ok_and(|body| atic_core::write_atomic(&path, &body).is_ok())
+    };
+    if done {
+        *last = Some(wanted.to_vec());
+    }
+}
+
+/// Lo que la pill pidió mirar (`ask_watched`), para la Atic Code de su propio proceso.
+fn asked_watched() -> Vec<String> {
+    crate::paths::file(WATCHED_FILE)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 /// Lo que la pill (o el celular, por ella) le pide a la Atic Code de al lado.
@@ -862,7 +925,9 @@ pub fn publish_links(cx: &App) {
     let Some(path) = crate::paths::file(LINKS_FILE) else {
         return;
     };
-    let published = Published { pid: std::process::id(), links: chat_links(cx) };
+    let asked = asked_watched();
+    let chats = if asked.is_empty() { Vec::new() } else { watched_entries(cx, &asked).unwrap_or_default() };
+    let published = Published { pid: std::process::id(), links: chat_links(cx), chats };
     let Ok(body) = serde_json::to_string(&published) else {
         return;
     };
@@ -1283,7 +1348,7 @@ mod tests {
             can_always: false,
             questions: Vec::new(),
         });
-        let body = serde_json::to_string(&Published { pid: 7, links: links.clone() }).unwrap();
+        let body = serde_json::to_string(&Published { pid: 7, links: links.clone(), chats: Vec::new() }).unwrap();
         let read: Published = serde_json::from_str(&body).unwrap();
         assert_eq!(read.links, links);
     }
