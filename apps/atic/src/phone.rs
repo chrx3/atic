@@ -31,8 +31,9 @@ use crate::media::{Control, Media};
 pub enum Command {
     StopRecording,
     /// Texto para el agente de esa sesión que no tiene consola: si vive en una
-    /// conversación de Atic Code, va a ese chat, con sus imágenes (`mime` y bytes).
-    Prompt { session: String, text: String, images: Vec<(String, Vec<u8>)>, steer: bool },
+    /// conversación de Atic Code, va a ese chat, con sus imágenes (`mime` y bytes). Si
+    /// no llega, se le avisa al celular `device` (`report_error`).
+    Prompt { device: String, session: String, text: String, images: Vec<(String, Vec<u8>)>, steer: bool },
     /// Aceptar, abrir o detener el agente de esa sesión (`AgentAction`).
     AgentAction { session: String, action: AgentAction },
     /// Un enlace que el celular mandó a abrir aquí (ya revisado: `http` o `https`).
@@ -1352,7 +1353,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
             if !images.is_empty() {
                 tracing::info!(imagenes = images.len(), "celular: mensaje con imágenes para un agente");
                 if let Some(tx) = COMMANDS.get() {
-                    let _ = tx.send(Command::Prompt { session: agent_id, text, images, steer });
+                    let _ = tx.send(Command::Prompt { device: device.clone(), session: agent_id, text, images, steer });
                 }
                 return;
             }
@@ -1368,7 +1369,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
             // Sin consola puede ser una conversación de Atic Code: la resuelve la ventana.
             if !matches!(typed, Ok(Ok(()))) {
                 if let Some(tx) = COMMANDS.get() {
-                    let _ = tx.send(Command::Prompt { session: agent_id, text, images: Vec::new(), steer });
+                    let _ = tx.send(Command::Prompt { device: device.clone(), session: agent_id, text, images: Vec::new(), steer });
                 }
             }
         }
@@ -1794,6 +1795,16 @@ pub fn reply_error(device: &str, agent_id: Option<String>, reason: String) {
     tracing::info!(equipo = %device, ?agent_id, %reason, "celular: pedido de Atic Code rechazado");
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.code_error(device, agent_id, reason);
+    }
+}
+
+/// Para lo que el celular pidió sobre un agente y se sabe después si se pudo (lo atiende
+/// Atic Code, que puede ser otro proceso): avisa con `reply_error` si falló.
+pub fn report_error(device: String, agent_id: String) -> impl FnOnce(Result<(), String>) + Send + 'static {
+    move |result| {
+        if let Err(reason) = result {
+            reply_error(&device, Some(agent_id), reason);
+        }
     }
 }
 

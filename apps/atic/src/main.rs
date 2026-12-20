@@ -4655,7 +4655,7 @@ impl Pill {
         // Empaquetada, Atic Code es su propia app (`Atic Code.app`, con su ícono en
         // el Dock). Sin ella (la pill de hot reload, Windows) se abre aquí.
         #[cfg(target_os = "macos")]
-        if platform::open_code_app() {
+        if platform::open_code_app(true) {
             return;
         }
         if let Some(handle) = self.code {
@@ -4682,46 +4682,54 @@ impl Pill {
         }
     }
 
+    /// Atic Code abierta para algo que pidió el celular (un chat nuevo, retomar una
+    /// conversación): si es su propia app, sin traerla al frente, porque quien lo pidió
+    /// no está mirando el PC.
+    fn open_code_behind(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if platform::open_code_app(false) {
+            return;
+        }
+        self.open_code(cx);
+    }
+
     /// Lo que el celular le pide a Atic Code: sus proyectos, un chat nuevo (abre la
     /// ventana si estaba cerrada: el chat vive ahí) y el modelo o el modo de una
-    /// conversación. La respuesta vuelve al celular por `phone.rs`.
+    /// conversación. La respuesta vuelve al celular por `phone.rs`: enseguida o, si Atic
+    /// Code es otra app (`Atic Code.app`), cuando ella conteste.
     fn serve_phone_code(&mut self, device: String, request: phone::CodeRequest, cx: &mut Context<Self>) {
         use crate::code::link;
         match request {
             phone::CodeRequest::ListProjects => phone::reply_projects(device, link::projects_for_phone(cx)),
             phone::CodeRequest::NewChat { req_id, workspace, agent, model, text, images } => {
-                self.open_code(cx);
-                let result = link::new_chat_from_phone(cx, workspace, agent.as_deref(), model, &text, images);
-                phone::reply_chat(&device, req_id, result);
+                self.open_code_behind(cx);
+                link::new_chat_from_phone(cx, workspace, agent.as_deref(), model, &text, images, move |result| phone::reply_chat(&device, req_id, result));
             }
             phone::CodeRequest::SetModel { session, model, effort } => {
                 let links = link::chat_links(cx);
-                let result = match link::link_for(&links, &session).map(|l| l.key.clone()) {
-                    Some(key) => link::set_model_from_phone(cx, &key, &model, effort.as_deref()),
-                    None => Err(crate::i18n::t("pill.phone.code.noChat").to_string()),
-                };
-                if let Err(reason) = result {
-                    phone::reply_error(&device, Some(session), reason);
+                let key = link::link_for(&links, &session).map(|l| l.key.clone());
+                let done = phone::report_error(device, session);
+                match key {
+                    Some(key) => link::set_model_from_phone(cx, &key, &model, effort.as_deref(), done),
+                    None => done(Err(crate::i18n::t("pill.phone.code.noChat").to_string())),
                 }
             }
             phone::CodeRequest::SetMode { session, mode } => {
                 let links = link::chat_links(cx);
-                let result = match link::link_for(&links, &session).map(|l| l.key.clone()) {
-                    Some(key) => link::set_mode_from_phone(cx, &key, &mode),
-                    None => Err(crate::i18n::t("pill.phone.code.noChat").to_string()),
-                };
-                if let Err(reason) = result {
-                    phone::reply_error(&device, Some(session), reason);
+                let key = link::link_for(&links, &session).map(|l| l.key.clone());
+                let done = phone::report_error(device, session);
+                match key {
+                    Some(key) => link::set_mode_from_phone(cx, &key, &mode, done),
+                    None => done(Err(crate::i18n::t("pill.phone.code.noChat").to_string())),
                 }
             }
             phone::CodeRequest::Reply { session, request, reply } => {
                 let links = link::chat_links(cx);
-                let result = match link::link_for(&links, &session).map(|l| l.key.clone()) {
-                    Some(key) => link::reply_from_phone(cx, &key, &request, reply),
-                    None => Err(crate::i18n::t("pill.phone.code.noChat").to_string()),
-                };
-                if let Err(reason) = result {
-                    phone::reply_error(&device, Some(session), reason);
+                let key = link::link_for(&links, &session).map(|l| l.key.clone());
+                let done = phone::report_error(device, session);
+                match key {
+                    Some(key) => link::reply_from_phone(cx, &key, &request, reply, done),
+                    None => done(Err(crate::i18n::t("pill.phone.code.noChat").to_string())),
                 }
             }
         }
@@ -5715,11 +5723,11 @@ impl Pill {
                 }),
                 // Texto del celular para un agente sin consola: si es una conversación de
                 // Atic Code, va a su chat.
-                phone::Command::Prompt { session, text, images, steer } => {
+                phone::Command::Prompt { device, session, text, images, steer } => {
                     let links = crate::code::link::chat_links(cx);
                     match crate::code::link::link_for(&links, &session).map(|link| link.key.clone()) {
                         Some(key) => {
-                            crate::code::link::send_with_images(cx, &key, &text, images, steer);
+                            crate::code::link::send_from_phone(cx, &key, &text, images, steer, phone::report_error(device, session));
                         }
                         // Con imágenes llega aquí antes de probar la consola: el
                         // texto va a ella y las imágenes se pierden.
@@ -5734,10 +5742,9 @@ impl Pill {
                         // Una conversación guardada (cerrada): se retoma en Atic Code y le llega ahí.
                         None => match phone::historic(&session) {
                             Some((workspace, title)) => {
-                                self.open_code(cx);
-                                if let Err(error) = crate::code::link::resume_from_phone(cx, workspace, session.clone(), title, text, images) {
-                                    tracing::warn!(%session, %error, "celular: no se pudo retomar la conversación guardada");
-                                }
+                                self.open_code_behind(cx);
+                                let done = phone::report_error(device, session.clone());
+                                crate::code::link::resume_from_phone(cx, workspace, session, title, text, images, done);
                             }
                             None => tracing::warn!(%session, "celular: el agente no tiene consola ni conversación abierta"),
                         },

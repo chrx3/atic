@@ -12,9 +12,11 @@
 //! En macOS Atic Code es su propia app (`Atic Code.app`), otro proceso: ahí publica sus
 //! conversaciones en `code-links.json` y la pill las lee de ese archivo; lo que la pill
 //! o el celular le piden (un mensaje, contestar un permiso, detener…) le llega por
-//! `code-requests/`, un archivo por pedido, que Atic Code revisa cada medio segundo.
+//! `code-requests/`, un archivo por pedido, que Atic Code revisa cada medio segundo. Lo
+//! que el celular espera saber (la clave del chat nuevo, por qué no se pudo) vuelve por
+//! `code-replies/`, un archivo por respuesta.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -490,9 +492,28 @@ pub fn projects_for_phone(cx: &mut App) -> PhoneProjects {
 
 /// Un chat nuevo desde el celular en el proyecto `workspace`, con su primer mensaje:
 /// queda en la barra de Atic Code sin quitarle la vista a lo que se está mirando.
-/// Devuelve su clave (la que vuelve en la tarjeta como `chat_key`). La ventana tiene
-/// que estar abierta (`main.rs` la abre).
+/// `done` recibe su clave (la que vuelve en la tarjeta como `chat_key`) o por qué no se
+/// creó: enseguida si la ventana está en este proceso; si Atic Code es otra app
+/// (`Atic Code.app`), cuando ella conteste y desde otro hilo. La ventana tiene que estar
+/// abierta o abriéndose (`main.rs` la abre).
 pub fn new_chat_from_phone(
+    cx: &mut App,
+    workspace: u64,
+    agent: Option<&str>,
+    model: Option<String>,
+    text: &str,
+    images: Vec<(String, Vec<u8>)>,
+    done: impl FnOnce(Result<String, String>) + Send + 'static,
+) {
+    if handle(cx).is_none() {
+        let (agent, text, images) = (agent.map(str::to_string), text.to_string(), images_base64(images));
+        return ask_remote_reply(remote_expected(), |req_id| Remote::NewChat { req_id, workspace, agent, model, text, images }, done);
+    }
+    done(new_chat_here(cx, workspace, agent, model, text, images))
+}
+
+/// El chat nuevo en la ventana de este proceso.
+fn new_chat_here(
     cx: &mut App,
     workspace: u64,
     agent: Option<&str>,
@@ -533,11 +554,18 @@ pub fn new_chat_from_phone(
 }
 
 /// El modelo (vacío: el predeterminado) y el esfuerzo de una conversación, desde el
-/// celular. En un agente ACP, el modelo es su opción de modelo.
-pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option<&str>) -> Result<(), String> {
-    let Some(handle) = handle(cx) else {
-        return remote_result(&Remote::SetModel { key: key.to_string(), model: model.to_string(), effort: effort.map(str::to_string) });
-    };
+/// celular. En un agente ACP, el modelo es su opción de modelo. `done` recibe si se pudo,
+/// como en `new_chat_from_phone`.
+pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option<&str>, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    if handle(cx).is_none() {
+        let (key, model, effort) = (key.to_string(), model.to_string(), effort.map(str::to_string));
+        return ask_remote_reply(remote_published().is_some(), |req_id| Remote::SetModel { key, model, effort, req_id: Some(req_id) }, move |reply| done(reply.map(drop)));
+    }
+    done(set_model_here(cx, key, model, effort))
+}
+
+fn set_model_here(cx: &mut App, key: &str, model: &str, effort: Option<&str>) -> Result<(), String> {
+    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -573,11 +601,18 @@ pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option
 
 /// El modo de una conversación, desde el celular. En Claude el modo de permisos es uno
 /// para todos los proyectos (como al cambiarlo en el PC); en un agente ACP, el suyo.
-/// Quien llama ya decidió si `bypassPermissions` se permite (`phone.rs`).
-pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), String> {
-    let Some(handle) = handle(cx) else {
-        return remote_result(&Remote::SetMode { key: key.to_string(), mode: mode.to_string() });
-    };
+/// Quien llama ya decidió si `bypassPermissions` se permite (`phone.rs`). `done` recibe
+/// si se pudo, como en `new_chat_from_phone`.
+pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    if handle(cx).is_none() {
+        let (key, mode) = (key.to_string(), mode.to_string());
+        return ask_remote_reply(remote_published().is_some(), |req_id| Remote::SetMode { key, mode, req_id: Some(req_id) }, move |reply| done(reply.map(drop)));
+    }
+    done(set_mode_here(cx, key, mode))
+}
+
+fn set_mode_here(cx: &mut App, key: &str, mode: &str) -> Result<(), String> {
+    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -614,9 +649,26 @@ pub fn set_mode_from_phone(cx: &mut App, key: &str, mode: &str) -> Result<(), St
 
 /// Una conversación guardada que se le escribe desde el celular: se retoma en Atic
 /// Code sin quitarle la vista a lo que se mira (queda en la barra con su historial) y,
-/// cuando el historial ya está, sale el mensaje. La ventana tiene que estar abierta.
-/// Si la sesión se traspasó en el mismo chat, el mensaje va a la continuada.
-pub fn resume_from_phone(cx: &mut App, workspace: u64, session: String, title: String, text: String, images: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+/// cuando el historial ya está, sale el mensaje. La ventana tiene que estar abierta o
+/// abriéndose. Si la sesión se traspasó en el mismo chat, el mensaje va a la continuada.
+/// `done` recibe si se pudo, como en `new_chat_from_phone`.
+pub fn resume_from_phone(
+    cx: &mut App,
+    workspace: u64,
+    session: String,
+    title: String,
+    text: String,
+    images: Vec<(String, Vec<u8>)>,
+    done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    if handle(cx).is_none() {
+        let images = images_base64(images);
+        return ask_remote_reply(remote_expected(), |req_id| Remote::Resume { req_id, workspace, session, title, text, images }, move |reply| done(reply.map(drop)));
+    }
+    done(resume_here(cx, workspace, session, title, text, images))
+}
+
+fn resume_here(cx: &mut App, workspace: u64, session: String, title: String, text: String, images: Vec<(String, Vec<u8>)>) -> Result<(), String> {
     let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     let (blocks, thumbs) = image_blocks(images);
     if blocks.is_empty() && text.trim().is_empty() {
@@ -753,6 +805,21 @@ fn image_blocks(images: Vec<(String, Vec<u8>)>) -> (Vec<serde_json::Value>, Vec<
     (blocks, thumbs)
 }
 
+/// Las imágenes de un mensaje en base64, para un pedido a la Atic Code de al lado.
+fn images_base64(images: Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {
+    use base64::Engine;
+    images.into_iter().map(|(mime, data)| (mime, base64::engine::general_purpose::STANDARD.encode(data))).collect()
+}
+
+/// Las de un pedido, de vuelta en bytes; la que no se puede leer se salta.
+fn images_bytes(images: Vec<(String, String)>) -> Vec<(String, Vec<u8>)> {
+    use base64::Engine;
+    images
+        .into_iter()
+        .filter_map(|(mime, data)| base64::engine::general_purpose::STANDARD.decode(data).ok().map(|bytes| (mime, bytes)))
+        .collect()
+}
+
 /// «Aceptar» en la bandeja: la conversación queda leída.
 pub fn mark_read(cx: &mut App, key: &str) {
     let Some(handle) = handle(cx) else {
@@ -777,12 +844,10 @@ pub fn send_to_chat(cx: &mut App, key: &str, text: &str) -> bool {
 /// conversación: van al agente como imágenes y se ven en la burbuja.
 pub fn send_with_images(cx: &mut App, key: &str, text: &str, images: Vec<(String, Vec<u8>)>, steer: bool) -> bool {
     let Some(handle) = handle(cx) else {
-        use base64::Engine;
         if images.is_empty() && text.trim().is_empty() {
             return false;
         }
-        let images = images.into_iter().map(|(mime, data)| (mime, base64::engine::general_purpose::STANDARD.encode(data))).collect();
-        return ask_remote(&Remote::Send { key: key.to_string(), text: text.to_string(), images, steer });
+        return ask_remote(&Remote::Send { key: key.to_string(), text: text.to_string(), images: images_base64(images), steer, req_id: None });
     };
     let (blocks, thumbs) = image_blocks(images);
     // Ninguna imagen se pudo leer y no hay texto: no sale un mensaje vacío.
@@ -794,6 +859,25 @@ pub fn send_with_images(cx: &mut App, key: &str, text: &str, images: Vec<(String
         .unwrap_or(false)
 }
 
+/// Un mensaje del celular para una conversación, como `send_with_images`. `done` recibe
+/// si llegó, como en `new_chat_from_phone`.
+pub fn send_from_phone(cx: &mut App, key: &str, text: &str, images: Vec<(String, Vec<u8>)>, steer: bool, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    if handle(cx).is_none() {
+        let (key, text, images) = (key.to_string(), text.to_string(), images_base64(images));
+        return ask_remote_reply(remote_published().is_some(), |req_id| Remote::Send { key, text, images, steer, req_id: Some(req_id) }, move |reply| done(reply.map(drop)));
+    }
+    done(sent(send_with_images(cx, key, text, images, steer)))
+}
+
+/// Lo que dice `send_with_images`, como resultado para el celular.
+fn sent(arrived: bool) -> Result<(), String> {
+    if arrived {
+        Ok(())
+    } else {
+        Err(crate::i18n::t("pill.phone.code.notSent").to_string())
+    }
+}
+
 /// Lo que el celular contestó a una solicitud de la conversación `key`: una decisión
 /// (permitir, rechazar, aprobar un plan) o las respuestas de una pregunta.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -803,12 +887,18 @@ pub enum PhoneReply {
 }
 
 /// Contesta desde el celular la solicitud `request` de la conversación `key`, como la
-/// tarjeta del PC. Error si ya no está (se contestó aquí o se cerró).
-pub fn reply_from_phone(cx: &mut App, key: &str, request: &str, reply: PhoneReply) -> Result<(), String> {
-    let Some(handle) = handle(cx) else {
-        let request = Remote::Reply { key: key.to_string(), request: request.to_string(), reply };
-        return remote_result(&request);
-    };
+/// tarjeta del PC. Error si ya no está (se contestó aquí o se cerró). `done` recibe si se
+/// pudo, como en `new_chat_from_phone`.
+pub fn reply_from_phone(cx: &mut App, key: &str, request: &str, reply: PhoneReply, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    if handle(cx).is_none() {
+        let (key, request) = (key.to_string(), request.to_string());
+        return ask_remote_reply(remote_published().is_some(), |req_id| Remote::Reply { key, request, reply, req_id: Some(req_id) }, move |answer| done(answer.map(drop)));
+    }
+    done(reply_here(cx, key, request, reply))
+}
+
+fn reply_here(cx: &mut App, key: &str, request: &str, reply: PhoneReply) -> Result<(), String> {
+    let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
@@ -856,6 +946,14 @@ const LINKS_BEAT: Duration = Duration::from_secs(2);
 /// Un pedido más viejo que esto ya no se atiende: quedó de una Atic Code que se cerró y
 /// no debe salir horas después en la que se abra.
 const REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+/// Lo que Atic Code contesta a los pedidos con `req_id`: un archivo por respuesta.
+const REPLIES_DIR: &str = "code-replies";
+/// Cuánto espera la pill una respuesta. El celular espera 20 s por su chat nuevo.
+const REPLY_WAIT: Duration = Duration::from_secs(15);
+/// Lo que se espera de más si, vencido el plazo, Atic Code ya había tomado el pedido.
+const REPLY_GRACE: Duration = Duration::from_secs(2);
+/// Cada cuánto se mira si ya llegó.
+const REPLY_POLL: Duration = Duration::from_millis(150);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Published {
@@ -904,14 +1002,43 @@ fn asked_watched() -> Vec<String> {
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Remote {
-    /// Imágenes en base64, con su tipo.
-    Send { key: String, text: String, images: Vec<(String, String)>, steer: bool },
+    /// Imágenes en base64, con su tipo. Con `req_id`, alguien espera saber si se pudo
+    /// (el celular): Atic Code lo contesta en `code-replies/<req_id>.json`.
+    Send {
+        key: String,
+        text: String,
+        images: Vec<(String, String)>,
+        steer: bool,
+        #[serde(default)]
+        req_id: Option<String>,
+    },
     MarkRead { key: String },
     Interrupt { key: String },
-    Reply { key: String, request: String, reply: PhoneReply },
-    SetModel { key: String, model: String, effort: Option<String> },
-    SetMode { key: String, mode: String },
+    Reply {
+        key: String,
+        request: String,
+        reply: PhoneReply,
+        #[serde(default)]
+        req_id: Option<String>,
+    },
+    SetModel {
+        key: String,
+        model: String,
+        effort: Option<String>,
+        #[serde(default)]
+        req_id: Option<String>,
+    },
+    SetMode {
+        key: String,
+        mode: String,
+        #[serde(default)]
+        req_id: Option<String>,
+    },
     Select { key: String },
+    /// Un chat nuevo desde el celular (`new_chat_from_phone`): se contesta su clave.
+    NewChat { req_id: String, workspace: u64, agent: Option<String>, model: Option<String>, text: String, images: Vec<(String, String)> },
+    /// Una conversación guardada que se retoma con un mensaje (`resume_from_phone`).
+    Resume { req_id: String, workspace: u64, session: String, title: String, text: String, images: Vec<(String, String)> },
 }
 
 static LAST_PUBLISHED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
@@ -972,32 +1099,116 @@ fn remote_links() -> Vec<ChatLink> {
     remote_published().map(|published| published.links).unwrap_or_default()
 }
 
-/// Le deja un pedido a la Atic Code de al lado. `false` si no hay una abierta.
-fn ask_remote(request: &Remote) -> bool {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if remote_published().is_none() {
-        return false;
+/// Hay, o está por haber, una Atic Code en otro proceso a quien dejarle un pedido: ya
+/// publica sus conversaciones o es su propia app (`Atic Code.app`), que `main.rs` acaba
+/// de mandar a abrir y todavía no publica nada.
+fn remote_expected() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::platform::code_app().is_some() {
+        return true;
     }
-    let Some(dir) = crate::paths::file(REQUESTS_DIR) else {
-        return false;
-    };
-    let Ok(body) = serde_json::to_vec(request) else {
-        return false;
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-    let name = format!("{nanos:024}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-    // Se escribe aparte y se renombra: quien lee nunca ve un pedido a medias.
-    let tmp = dir.join(format!("{name}.tmp"));
-    std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, dir.join(format!("{name}.json"))).is_ok()
+    remote_published().is_some()
 }
 
-/// Lo mismo, para lo que contesta con error: el de «Atic Code está cerrada» si no llegó.
-fn remote_result(request: &Remote) -> Result<(), String> {
-    if ask_remote(request) {
-        Ok(())
-    } else {
-        Err(crate::i18n::t("pill.phone.code.closed").to_string())
+/// El nombre de un pedido: los ordena por hora y es su `req_id` (solo números y guiones).
+fn request_name() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    format!("{nanos:024}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Escribe un pedido en `code-requests/` y devuelve su archivo.
+fn write_request(name: &str, request: &Remote) -> Option<PathBuf> {
+    let dir = crate::paths::file(REQUESTS_DIR)?;
+    let body = serde_json::to_vec(request).ok()?;
+    let _ = std::fs::create_dir_all(&dir);
+    // Se escribe aparte y se renombra: quien lee nunca ve un pedido a medias.
+    let tmp = dir.join(format!("{name}.tmp"));
+    let path = dir.join(format!("{name}.json"));
+    (std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok()).then_some(path)
+}
+
+/// Le deja un pedido a la Atic Code de al lado. `false` si no hay una abierta.
+fn ask_remote(request: &Remote) -> bool {
+    remote_published().is_some() && write_request(&request_name(), request).is_some()
+}
+
+/// Le deja un pedido que se contesta (`build` lo arma con su `req_id`) y espera la
+/// respuesta en otro hilo, sin detener la ventana: `done` corre ahí con lo que contestó
+/// Atic Code, o enseguida con el error de «Atic Code está cerrada» si no hay a quién
+/// pedirle (`open`).
+fn ask_remote_reply(open: bool, build: impl FnOnce(String) -> Remote, done: impl FnOnce(Result<String, String>) + Send + 'static) {
+    let req_id = request_name();
+    let replies = crate::paths::file(REPLIES_DIR).filter(|_| open);
+    let request = replies.as_ref().and_then(|_| write_request(&req_id, &build(req_id.clone())));
+    let (Some(replies), Some(request)) = (replies, request) else {
+        return done(Err(crate::i18n::t("pill.phone.code.closed").to_string()));
+    };
+    std::thread::spawn(move || done(wait_reply(&replies, &req_id, &request)));
+}
+
+/// Espera la respuesta al pedido `req_id` (su archivo es `request`) hasta `REPLY_WAIT`.
+fn wait_reply(replies: &Path, req_id: &str, request: &Path) -> Result<String, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(reply) = take_reply(replies, req_id) {
+            return reply;
+        }
+        let waited = started.elapsed();
+        if waited >= REPLY_WAIT {
+            // El pedido se retira: no debe salir después de decirle al celular que falló.
+            // Si sigue ahí, nadie lo tomó (Atic Code no abrió); si no, lo están
+            // atendiendo y se espera un momento más.
+            if std::fs::remove_file(request).is_ok() {
+                return Err(crate::i18n::t("pill.phone.code.closed").to_string());
+            }
+            if waited >= REPLY_WAIT + REPLY_GRACE {
+                return Err(crate::i18n::t("pill.phone.code.timeout").to_string());
+            }
+        }
+        std::thread::sleep(REPLY_POLL);
+    }
+}
+
+/// El archivo de la respuesta a `req_id`. `None` si el id no sirve de nombre de archivo:
+/// lo pone la pill, pero llega en un pedido que cualquiera pudo dejar en la carpeta.
+fn reply_path(dir: &Path, req_id: &str) -> Option<PathBuf> {
+    let safe = !req_id.is_empty() && req_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    safe.then(|| dir.join(format!("{req_id}.json")))
+}
+
+/// Atic Code deja lo que contestó al pedido `req_id` y bota las respuestas que ya nadie
+/// espera.
+fn write_reply(dir: &Path, req_id: &str, reply: &Result<String, String>) {
+    prune_replies(dir, REQUEST_MAX_AGE);
+    let Some(path) = reply_path(dir, req_id) else {
+        tracing::warn!(%req_id, "atic code: pedido de la pill con un id que no sirve; queda sin respuesta");
+        return;
+    };
+    let written = serde_json::to_vec(reply).map_err(|error| error.to_string()).and_then(|body| atic_core::write_atomic(&path, &body).map_err(|error| error.to_string()));
+    if let Err(error) = written {
+        tracing::warn!(%error, "atic code: no se pudo dejar la respuesta para la pill");
+    }
+}
+
+/// La pill toma (lee y borra) la respuesta al pedido `req_id`, si ya está.
+fn take_reply(dir: &Path, req_id: &str) -> Option<Result<String, String>> {
+    let path = reply_path(dir, req_id)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Bota las respuestas más viejas que `max_age`: la pill ya no las espera.
+fn prune_replies(dir: &Path, max_age: Duration) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in read.flatten().map(|entry| entry.path()) {
+        let old = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age > max_age);
+        if old {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -1022,7 +1233,11 @@ pub fn take_remote_requests(cx: &mut App) {
     for path in files {
         let fresh = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age <= REQUEST_MAX_AGE);
         let request = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Remote>(&bytes).ok());
-        let _ = std::fs::remove_file(&path);
+        // Lo atiende solo quien logra retirarlo: la pill retira el suyo cuando deja de
+        // esperar la respuesta (`wait_reply`).
+        if std::fs::remove_file(&path).is_err() {
+            continue;
+        }
         match request {
             Some(request) if fresh => run_remote(request, cx),
             Some(request) => tracing::info!(?request, "atic code: pedido de la pill demasiado viejo, se descarta"),
@@ -1032,36 +1247,18 @@ pub fn take_remote_requests(cx: &mut App) {
 }
 
 fn run_remote(request: Remote, cx: &mut App) {
-    match request {
-        Remote::Send { key, text, images, steer } => {
-            use base64::Engine;
-            let images = images
-                .into_iter()
-                .filter_map(|(mime, data)| base64::engine::general_purpose::STANDARD.decode(data).ok().map(|bytes| (mime, bytes)))
-                .collect();
-            if !send_with_images(cx, &key, &text, images, steer) {
-                tracing::warn!(%key, "atic code: el mensaje de la pill no llegó a su conversación");
-            }
-        }
-        Remote::MarkRead { key } => mark_read(cx, &key),
+    // Lo que no vuelve con nada es `Ok` con un texto vacío.
+    let plain = |result: Result<(), String>| result.map(|_| String::new());
+    let (what, req_id, result) = match request {
+        Remote::Send { key, text, images, steer, req_id } => ("mandar el mensaje", req_id, plain(sent(send_with_images(cx, &key, &text, images_bytes(images), steer)))),
+        Remote::MarkRead { key } => return mark_read(cx, &key),
         Remote::Interrupt { key } => {
             interrupt(cx, &key);
+            return;
         }
-        Remote::Reply { key, request, reply } => {
-            if let Err(error) = reply_from_phone(cx, &key, &request, reply) {
-                tracing::warn!(%key, %error, "atic code: no se pudo contestar desde el celular");
-            }
-        }
-        Remote::SetModel { key, model, effort } => {
-            if let Err(error) = set_model_from_phone(cx, &key, &model, effort.as_deref()) {
-                tracing::warn!(%key, %error, "atic code: no se pudo cambiar el modelo desde el celular");
-            }
-        }
-        Remote::SetMode { key, mode } => {
-            if let Err(error) = set_mode_from_phone(cx, &key, &mode) {
-                tracing::warn!(%key, %error, "atic code: no se pudo cambiar el modo desde el celular");
-            }
-        }
+        Remote::Reply { key, request, reply, req_id } => ("contestar la solicitud", req_id, plain(reply_here(cx, &key, &request, reply))),
+        Remote::SetModel { key, model, effort, req_id } => ("cambiar el modelo", req_id, plain(set_model_here(cx, &key, &model, effort.as_deref()))),
+        Remote::SetMode { key, mode, req_id } => ("cambiar el modo", req_id, plain(set_mode_here(cx, &key, &mode))),
         Remote::Select { key } => {
             if let Some(handle) = handle(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -1069,7 +1266,21 @@ fn run_remote(request: Remote, cx: &mut App) {
                     view.select_chat(key, window, cx);
                 });
             }
+            return;
         }
+        Remote::NewChat { req_id, workspace, agent, model, text, images } => {
+            ("crear el chat", Some(req_id), new_chat_here(cx, workspace, agent.as_deref(), model, &text, images_bytes(images)))
+        }
+        Remote::Resume { req_id, workspace, session, title, text, images } => {
+            ("retomar la conversación", Some(req_id), plain(resume_here(cx, workspace, session, title, text, images_bytes(images))))
+        }
+    };
+    if let Err(error) = &result {
+        tracing::warn!(pedido = what, %error, "atic code: no se pudo hacer lo que pidió la pill");
+    }
+    // Quien pidió con `req_id` espera saber qué pasó (`ask_remote_reply`).
+    if let (Some(req_id), Some(dir)) = (req_id, crate::paths::file(REPLIES_DIR)) {
+        write_reply(&dir, &req_id, &result);
     }
 }
 impl CodeView {
@@ -1356,19 +1567,82 @@ mod tests {
     #[test]
     fn los_pedidos_a_atic_code_aparte_se_leen_como_se_escriben() {
         let requests = [
-            Remote::Send { key: "c1".into(), text: "hola".into(), images: vec![("image/png".into(), "AAAA".into())], steer: true },
+            Remote::Send { key: "c1".into(), text: "hola".into(), images: vec![("image/png".into(), "AAAA".into())], steer: true, req_id: None },
+            Remote::Send { key: "c1".into(), text: "hola".into(), images: Vec::new(), steer: false, req_id: Some("p1".into()) },
             Remote::MarkRead { key: "c1".into() },
             Remote::Interrupt { key: "c1".into() },
-            Remote::Reply { key: "c1".into(), request: "r1".into(), reply: PhoneReply::Answers(vec!["Sí".into()]) },
-            Remote::Reply { key: "c1".into(), request: "r2".into(), reply: PhoneReply::Decision(atic_sync::Decision::Allow) },
-            Remote::SetModel { key: "c1".into(), model: "opus".into(), effort: Some("high".into()) },
-            Remote::SetMode { key: "c1".into(), mode: "plan".into() },
+            Remote::Reply { key: "c1".into(), request: "r1".into(), reply: PhoneReply::Answers(vec!["Sí".into()]), req_id: Some("p2".into()) },
+            Remote::Reply { key: "c1".into(), request: "r2".into(), reply: PhoneReply::Decision(atic_sync::Decision::Allow), req_id: None },
+            Remote::SetModel { key: "c1".into(), model: "opus".into(), effort: Some("high".into()), req_id: Some("p3".into()) },
+            Remote::SetMode { key: "c1".into(), mode: "plan".into(), req_id: Some("p4".into()) },
             Remote::Select { key: "c1".into() },
+            Remote::NewChat {
+                req_id: "p5".into(),
+                workspace: 7,
+                agent: Some("opencode".into()),
+                model: None,
+                text: "Arregla el login".into(),
+                images: vec![("image/png".into(), "AAAA".into())],
+            },
+            Remote::Resume { req_id: "p6".into(), workspace: 7, session: "aaa".into(), title: "Login".into(), text: "sigue".into(), images: Vec::new() },
         ];
         for request in requests {
             let body = serde_json::to_vec(&request).unwrap();
             assert_eq!(serde_json::from_slice::<Remote>(&body).unwrap(), request);
         }
+    }
+
+    #[test]
+    fn un_pedido_sin_req_id_se_lee_como_antes() {
+        let old = r#"{"kind":"setMode","key":"c1","mode":"plan"}"#;
+        assert_eq!(serde_json::from_str::<Remote>(old).unwrap(), Remote::SetMode { key: "c1".into(), mode: "plan".into(), req_id: None });
+        let new_chat = r#"{"kind":"newChat","req_id":"p1","workspace":3,"agent":null,"model":"opus","text":"hola","images":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Remote>(new_chat).unwrap(),
+            Remote::NewChat { req_id: "p1".into(), workspace: 3, agent: None, model: Some("opus".into()), text: "hola".into(), images: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn la_respuesta_de_atic_code_se_toma_una_sola_vez() {
+        let dir = std::env::temp_dir().join(format!("atic-replies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Todavía no contesta (ni existe la carpeta).
+        assert_eq!(take_reply(&dir, "p1"), None);
+
+        write_reply(&dir, "p1", &Ok("c7".to_string()));
+        write_reply(&dir, "p2", &Err("Ese proyecto ya no está en Atic Code.".to_string()));
+        assert_eq!(take_reply(&dir, "p1"), Some(Ok("c7".to_string())));
+        assert_eq!(take_reply(&dir, "p1"), None);
+        assert_eq!(take_reply(&dir, "p2"), Some(Err("Ese proyecto ya no está en Atic Code.".to_string())));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Un id que no sirve de nombre de archivo no escribe ni lee nada fuera de la carpeta.
+        write_reply(&dir, "../fuera", &Ok(String::new()));
+        assert_eq!(reply_path(&dir, "../fuera"), None);
+        assert_eq!(reply_path(&dir, ""), None);
+        assert!(!dir.parent().unwrap().join("fuera.json").exists());
+        assert_eq!(reply_path(&dir, &request_name()).and_then(|path| path.parent().map(Path::to_path_buf)), Some(dir.clone()));
+
+        // Una respuesta ilegible se bota: la pill sigue esperando hasta su plazo.
+        std::fs::write(dir.join("p3.json"), b"{").unwrap();
+        assert_eq!(take_reply(&dir, "p3"), None);
+        assert!(!dir.join("p3.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn las_respuestas_que_nadie_espera_se_botan() {
+        let dir = std::env::temp_dir().join(format!("atic-replies-viejas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_reply(&dir, "vieja", &Ok("c1".to_string()));
+        let old = SystemTime::now() - REQUEST_MAX_AGE * 2;
+        std::fs::File::options().write(true).open(dir.join("vieja.json")).unwrap().set_modified(old).unwrap();
+        // Al dejar otra respuesta se va la vieja.
+        write_reply(&dir, "nueva", &Ok("c2".to_string()));
+        assert_eq!(take_reply(&dir, "vieja"), None);
+        assert_eq!(take_reply(&dir, "nueva"), Some(Ok("c2".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

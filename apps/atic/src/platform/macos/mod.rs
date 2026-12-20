@@ -312,13 +312,19 @@ pub fn code_app() -> Option<std::path::PathBuf> {
     app.join("Contents/Info.plist").is_file().then_some(app)
 }
 
-/// Abre (o trae al frente) `Atic Code.app`. `false` si no viene en el paquete:
-/// entonces Atic Code se abre en la pill, como siempre.
-pub fn open_code_app() -> bool {
+/// Abre `Atic Code.app` y, con `front`, la trae al frente (sin él queda detrás: lo que
+/// pide el celular). `false` si no viene en el paquete: entonces Atic Code se abre en
+/// la pill, como siempre.
+pub fn open_code_app(front: bool) -> bool {
     let Some(app) = code_app() else {
         return false;
     };
-    match std::process::Command::new("/usr/bin/open").arg(&app).spawn() {
+    let mut open = std::process::Command::new("/usr/bin/open");
+    if !front {
+        // `-g`: la abre sin activarla.
+        open.arg("-g");
+    }
+    match open.arg(&app).spawn() {
         Ok(_) => true,
         Err(error) => {
             tracing::warn!(%error, "no se pudo abrir Atic Code.app");
