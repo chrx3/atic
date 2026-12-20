@@ -1149,24 +1149,29 @@ fn ask_remote_reply(open: bool, build: impl FnOnce(String) -> Remote, done: impl
 
 /// Espera la respuesta al pedido `req_id` (su archivo es `request`) hasta `REPLY_WAIT`.
 fn wait_reply(replies: &Path, req_id: &str, request: &Path) -> Result<String, String> {
+    wait_reply_for(replies, req_id, request, REPLY_WAIT, REPLY_GRACE, REPLY_POLL)
+}
+
+/// Lo mismo con plazos a medida, para probarlo sin esperar de verdad.
+fn wait_reply_for(replies: &Path, req_id: &str, request: &Path, wait: Duration, grace: Duration, poll: Duration) -> Result<String, String> {
     let started = Instant::now();
     loop {
         if let Some(reply) = take_reply(replies, req_id) {
             return reply;
         }
         let waited = started.elapsed();
-        if waited >= REPLY_WAIT {
+        if waited >= wait {
             // El pedido se retira: no debe salir después de decirle al celular que falló.
             // Si sigue ahí, nadie lo tomó (Atic Code no abrió); si no, lo están
             // atendiendo y se espera un momento más.
             if std::fs::remove_file(request).is_ok() {
                 return Err(crate::i18n::t("pill.phone.code.closed").to_string());
             }
-            if waited >= REPLY_WAIT + REPLY_GRACE {
+            if waited >= wait + grace {
                 return Err(crate::i18n::t("pill.phone.code.timeout").to_string());
             }
         }
-        std::thread::sleep(REPLY_POLL);
+        std::thread::sleep(poll);
     }
 }
 
@@ -1643,6 +1648,50 @@ mod tests {
         assert_eq!(take_reply(&dir, "vieja"), None);
         assert_eq!(take_reply(&dir, "nueva"), Some(Ok("c2".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_espera_de_la_respuesta_se_resuelve_como_corresponde() {
+        let root = std::env::temp_dir().join(format!("atic-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Pedidos y respuestas viven en carpetas distintas (`code-requests/` y
+        // `code-replies/`), aunque compartan el nombre del pedido.
+        let dir = root.join("replies");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(root.join("requests"));
+        let request = root.join("requests").join("p1.json");
+        let (ms, poll) = (Duration::from_millis(60), Duration::from_millis(5));
+
+        // La respuesta ya llegó: sale al tiro con lo que contestó Atic Code.
+        write_reply(&dir, "p1", &Ok("c7".to_string()));
+        std::fs::write(&request, b"{}").unwrap();
+        assert_eq!(wait_reply_for(&dir, "p1", &request, ms, ms, poll), Ok("c7".to_string()));
+
+        // Nadie tomó el pedido: se retira al vencer el plazo y se dice que estaba cerrada.
+        assert_eq!(wait_reply_for(&dir, "p2", &request, ms, ms, poll), Err(crate::i18n::t("pill.phone.code.closed").to_string()));
+        assert!(!request.exists(), "el pedido que no se atendió se retira");
+
+        // Lo tomaron pero no contestan dentro de la gracia: es un plazo vencido.
+        assert_eq!(
+            wait_reply_for(&dir, "p3", &request, ms, Duration::from_millis(40), poll),
+            Err(crate::i18n::t("pill.phone.code.timeout").to_string())
+        );
+
+        // Lo tomaron y la respuesta llega dentro de la gracia: vale.
+        let (dir2, req2) = (dir.clone(), dir.join("p4.json"));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(90));
+            write_reply(&dir2, "p4", &Ok("c9".to_string()));
+        });
+        assert_eq!(wait_reply_for(&dir, "p4", &req2, ms, Duration::from_millis(250), poll), Ok("c9".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn las_imagenes_del_pedido_vuelven_en_bytes() {
+        let images = vec![("image/png".to_string(), vec![1u8, 2, 3]), ("image/jpeg".to_string(), Vec::new())];
+        assert_eq!(images_bytes(images_base64(images.clone())), images);
+        assert_eq!(images_bytes(vec![("image/png".into(), "no-es-base64".into())]), Vec::new());
     }
 
     #[test]
