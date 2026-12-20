@@ -581,6 +581,9 @@ fn run_summarize(
             println!("reuniones: {added} tareas del resumen de «{}» a Textos", rec.title);
         }
         auto_title(paths, id, summary);
+        // Las automatizaciones (cuando termine el resumen…) lo reciben con el título que quedó.
+        let title = if is_factory_title(&rec.title) { title_from_summary(summary).unwrap_or_else(|| rec.title.clone()) } else { rec.title.clone() };
+        crate::events::emit("meeting.summarized", serde_json::json!({ "id": id, "title": title, "summary": summary.body }));
     }
     outcome
 }

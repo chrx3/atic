@@ -706,6 +706,7 @@ pub(crate) fn write_png(png: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let path = dir.join(atic_capture::naming::unique_capture_filename(&dir));
     std::fs::write(&path, png).map_err(|error| error.to_string())?;
+    crate::events::emit("capture.saved", serde_json::json!({ "path": path.display().to_string(), "kind": "screenshot" }));
     Ok(path)
 }
 

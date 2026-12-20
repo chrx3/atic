@@ -1277,6 +1277,10 @@ async fn handle_request(device: String, request: PhoneRequest) {
             if !notice_allowed(&notice.app, &notice.app_name) {
                 return;
             }
+            crate::events::emit(
+                "phone.notice",
+                serde_json::json!({ "device": device, "app": notice.app_name, "title": notice.title, "text": notice.text }),
+            );
             let alert = Alert::Notice {
                 device: device.clone(),
                 key: notice.key.clone(),
@@ -1373,7 +1377,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
             }
         }
         PhoneRequest::File { header, path } => {
-            let _ = tokio::task::spawn_blocking(move || receive_file(header, path)).await;
+            let _ = tokio::task::spawn_blocking(move || receive_file(&device, header, path)).await;
         }
         PhoneRequest::Input(event) => crate::platform::control::input(event),
         PhoneRequest::Access { features } => {
@@ -2324,7 +2328,7 @@ pub fn copy_received(path: &std::path::Path) -> Result<(), String> {
 /// Una foto queda además en el portapapeles, lista para pegar.
 /// Una reunión (el audio y su transcripción llegan aparte, con el mismo `id`)
 /// va junta a Descargas/Atic/Reuniones/<fecha> <título>.
-fn receive_file(header: FileHeader, path: PathBuf) {
+fn receive_file(device: &str, header: FileHeader, path: PathBuf) {
     let Some(downloads) = crate::paths::home().map(|home| home.join("Downloads").join("Atic")) else {
         return;
     };
@@ -2351,6 +2355,7 @@ fn receive_file(header: FileHeader, path: PathBuf) {
     if header.kind == FileKind::File {
         mark_downloaded(&target);
         remember_received(&target);
+        crate::events::emit("phone.file_received", serde_json::json!({ "device": device, "path": target.display().to_string() }));
     }
     let shown = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Una reunión entra también a Reuniones, donde se transcribe y resume.
