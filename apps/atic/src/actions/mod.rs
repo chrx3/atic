@@ -230,6 +230,11 @@ impl Registry {
 
     /// El catálogo, con la disponibilidad de ahora. `domain` filtra por prefijo del id y `query`
     /// por palabras (todas deben aparecer en el id, el título o la descripción).
+    /// El título de una acción, sin preguntar si está disponible (eso puede tardar).
+    pub fn title(&self, id: &str) -> Option<&'static str> {
+        self.actions.iter().find(|action| action.id == id).map(|action| action.title)
+    }
+
     pub fn catalog(&self, domain: Option<&str>, query: Option<&str>) -> Value {
         let domain = domain.map(str::trim).filter(|d| !d.is_empty()).map(str::to_lowercase);
         let words: Vec<String> = query.unwrap_or("").split_whitespace().map(str::to_lowercase).collect();

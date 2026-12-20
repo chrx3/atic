@@ -432,14 +432,22 @@ fn unique_path(path: &std::path::Path) -> std::path::PathBuf {
     (2..1000).map(|n| parent.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Dónde va el archivo exportado: la ruta pedida si viene; si no, Descargas
-/// con el nombre del título, sin pisar lo que ya esté. Puro a propósito
-/// salvo el `stat` de Descargas.
-fn destino_de(input: &Value, title: &str, format: Format) -> std::path::PathBuf {
+/// Dónde va el archivo exportado: la ruta pedida si viene (absoluta y sin
+/// `..`); si no, Descargas con el nombre del título. En los dos casos nunca
+/// pisa un archivo que ya esté: le suma « (2)». Puro a propósito salvo los
+/// `stat`.
+fn destino_de(input: &Value, title: &str, format: Format) -> Result<std::path::PathBuf, String> {
     if let Some(path) = input.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()) {
-        return std::path::PathBuf::from(path);
+        let path = std::path::PathBuf::from(path);
+        if !path.is_absolute() || path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return Err("«path» debe ser una ruta absoluta y sin «..».".to_string());
+        }
+        if path.is_dir() {
+            return Ok(unique_path(&path.join(export::file_name(title, format))));
+        }
+        return Ok(unique_path(&path));
     }
-    unique_path(&descargas_dir().join(export::file_name(title, format)))
+    Ok(unique_path(&descargas_dir().join(export::file_name(title, format))))
 }
 
 fn exportar(input: Value, _: &Requester) -> Result<Value, String> {
@@ -459,7 +467,7 @@ fn exportar(input: Value, _: &Requester) -> Result<Value, String> {
             rec.title
         ));
     }
-    let destino = destino_de(&input, &rec.title, format);
+    let destino = destino_de(&input, &rec.title, format)?;
     let doc = export::Document { recording: &rec, transcript: transcripcion.as_ref(), summary: resumen.as_ref() };
     let path = export::write(&doc, format, &destino).map_err(|error| format!("No se pudo exportar la reunión: {error}"))?;
     Ok(json!({ "id": rec.id, "format": format.extension(), "path": path.display().to_string() }))
@@ -520,6 +528,23 @@ fn enviar_correo(input: Value, _: &Requester) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exportar_nunca_pisa_un_archivo_ni_acepta_rutas_relativas() {
+        let dir = std::env::temp_dir().join(format!("atic-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("acta.md");
+        std::fs::write(&existing, "mío").unwrap();
+        let path = destino_de(&json!({ "path": existing.to_str().unwrap() }), "Acta", Format::Markdown).unwrap();
+        assert_ne!(path, existing);
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        let into_dir = destino_de(&json!({ "path": dir.to_str().unwrap() }), "Acta", Format::Markdown).unwrap();
+        assert_eq!(into_dir.parent(), Some(dir.as_path()));
+        assert!(destino_de(&json!({ "path": "acta.md" }), "Acta", Format::Markdown).is_err());
+        assert!(destino_de(&json!({ "path": dir.join("../x.md").to_str().unwrap() }), "Acta", Format::Markdown).is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "mío");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn rec(id: &str, title: &str) -> Recording {
         Recording {

@@ -785,7 +785,8 @@ fn forward_to_pill(request: &Request, caller: &Caller) -> Option<HubReply> {
         return Some(Err(HubFault::new("unavailable", "La pill de Atic no recibió el pedido.")));
     }
     let mut raw = Vec::new();
-    if stream.read_to_end(&mut raw).is_err() && raw.is_empty() {
+    if stream.read_to_end(&mut raw).is_err() {
+        // Cortada a medias, la respuesta no sirve aunque haya empezado bien.
         return Some(Err(HubFault::new("unavailable", "La pill de Atic no contestó a tiempo.")));
     }
     Some(parse_forwarded(&raw))
@@ -809,10 +810,11 @@ fn parse_forwarded(raw: &[u8]) -> HubReply {
         return Err(HubFault::new("unavailable", "La pill de Atic contestó algo que no se entiende."));
     };
     let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(500);
-    let value: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+    let parsed = serde_json::from_str::<Value>(body.trim());
     if status == 200 {
-        return Ok(value);
+        return parsed.map_err(|_| HubFault::new("unavailable", "La pill de Atic contestó algo que no se entiende."));
     }
+    let value = parsed.unwrap_or(Value::Null);
     let code = value["error"]["code"].as_str().unwrap_or("failed");
     let message = value["error"]["message"].as_str().unwrap_or("La acción falló en la pill de Atic.");
     Err(HubFault::new(known_code(code), message.to_string()))

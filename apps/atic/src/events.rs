@@ -97,12 +97,18 @@ static SENDER: OnceLock<Sender<Event>> = OnceLock::new();
 /// Avisa que pasó `name` con su `payload` (un objeto con los campos de `EVENTS`). No espera
 /// a nadie: si no hay reglas que lo escuchen, no pasa nada.
 pub fn emit(name: &'static str, payload: Value) {
+    emit_caused(name, payload, None);
+}
+
+/// Como `emit`, pero con la regla que lo causó cuando se sabe desde otro hilo (si no, la del
+/// hilo actual).
+pub fn emit_caused(name: &'static str, payload: Value, cause: Option<String>) {
     // Las pruebas no deben disparar reglas con los datos de verdad.
     if cfg!(test) {
         return;
     }
     debug_assert!(spec(name).is_some(), "evento desconocido: {name}");
-    let event = Event { name, payload, cause: crate::automations::current_cause() };
+    let event = Event { name, payload, cause: cause.or_else(crate::automations::current_cause) };
     let _ = SENDER.get_or_init(start).send(event);
 }
 

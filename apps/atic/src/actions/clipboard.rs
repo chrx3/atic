@@ -325,12 +325,18 @@ fn copiar_texto(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Err("El texto está vacío: no hay nada que copiar.".to_string());
     }
+    if let Some(rule) = crate::automations::current_cause() {
+        crate::clipboard_owner::note_rule_copy(rule, Some(text));
+    }
     crate::platform::pooled(|| atic_clipboard::set_system_text(text))
         .map_err(|error| format!("No se pudo copiar al portapapeles del sistema: {error}"))
 }
 
 fn copiar_imagen(path: &str) -> Result<(), String> {
     super::capture::check_pixels(std::path::Path::new(path))?;
+    if let Some(rule) = crate::automations::current_cause() {
+        crate::clipboard_owner::note_rule_copy(rule, None);
+    }
     let rgba = image::open(path)
         .map_err(|error| format!("No se pudo abrir la imagen «{path}»: {error}"))?
         .to_rgba8();

@@ -9,7 +9,10 @@
 use serde_json::{json, Value};
 
 use super::{always_available, Action, Requester, Risk};
-use crate::snippets::{load_pad, save_pad};
+use crate::snippets::{load_pad, update_pad};
+
+/// Hasta dónde puede crecer el bloc desde una acción: el panel de Textos lo carga entero.
+const MAX_PAD_CHARS: usize = 200_000;
 
 pub(super) fn actions() -> Vec<Action> {
     vec![
@@ -91,10 +94,15 @@ fn get(_: Value, _: &Requester) -> Result<Value, String> {
 fn set(input: Value, _: &Requester) -> Result<Value, String> {
     let body = campo(&input, "body")?;
     let mode = mode_de(&input)?;
-    let nuevo = nuevo_cuerpo(&load_pad(), &body, mode)?;
-    if !save_pad(&nuevo) {
-        return Err("No se pudo guardar el bloc en este equipo.".to_string());
-    }
+    let nuevo = update_pad(|actual| {
+        let nuevo = nuevo_cuerpo(actual, &body, mode)?;
+        if nuevo.chars().count() > MAX_PAD_CHARS {
+            return Err(format!(
+                "El bloc quedaría con más de {MAX_PAD_CHARS} caracteres: acórtalo o usa «mode»: «replace»."
+            ));
+        }
+        Ok(nuevo)
+    })?;
     Ok(json!({ "ok": true, "mode": mode, "len": nuevo.chars().count() }))
 }
 

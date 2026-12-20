@@ -533,7 +533,7 @@ fn load_devices() -> Devices {
         // guardado no obligue a vincularlos de nuevo, y queda una copia (una
         // vez por sesión: no se pisa con cada lectura).
         Some(Err(error)) => {
-            let devices = raw.as_deref().map(salvage_devices).unwrap_or_default();
+            let devices = raw.as_deref().map(salvage_devices).unwrap_or_else(|| Devices { actions: false, ..Devices::default() });
             if !BAD_SAVED.swap(true, Ordering::Relaxed) {
                 tracing::error!(%error, rescatados = devices.devices.len(), "celular: phone.json no se pudo leer; queda una copia en phone.json.bad");
                 if let Some(path) = &path {
@@ -552,7 +552,7 @@ fn load_devices() -> Devices {
 /// entero y los interruptores que sean `true`; lo demás, como recién instalado.
 fn salvage_devices(raw: &str) -> Devices {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return Devices::default();
+        return Devices { actions: false, ..Devices::default() };
     };
     let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
     Devices {
@@ -571,7 +571,8 @@ fn salvage_devices(raw: &str) -> Devices {
         camera: flag("camera"),
         mic: flag("mic"),
         cursor_in: flag("cursor_in"),
-        actions: value.get("actions").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        // Dañado, solo si estaba prendido a la vista: no se vuelve a prender solo.
+        actions: flag("actions"),
         ..Devices::default()
     }
 }
@@ -1520,6 +1521,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
             let _ = (title, body);
         }
         // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
+        // Como mucho `PHONE_ACTIONS_MAX` a la vez: un celular con un bucle no copa la pill.
         PhoneRequest::ListActions { req_id } => {
             if !load_devices().actions {
                 return;
@@ -1559,10 +1561,27 @@ async fn handle_request(device: String, request: PhoneRequest) {
                     return;
                 }
             };
+            let Some(slot) = PhoneActionSlot::take() else {
+                if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                    running.desktop.send_action_result(
+                        &device,
+                        req_id,
+                        false,
+                        None,
+                        Some("unavailable".to_string()),
+                        Some("El PC ya está corriendo varias acciones pedidas desde el celular: espera a que terminen.".to_string()),
+                    );
+                }
+                return;
+            };
             tracing::info!(equipo = %device, action = %id, "celular: ejecuta una acción");
             tokio::spawn(async move {
                 let who = crate::actions::Requester::Phone(device.clone());
-                let outcome = tokio::task::spawn_blocking(move || crate::actions::run(&id, parsed, &who)).await;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    crate::actions::run(&id, parsed, &who)
+                })
+                .await;
                 let (ok, result, code, message) = match outcome {
                     Ok(Ok(reply)) => (true, Some(action_result_payload(reply)), None, None),
                     Ok(Err(fault)) => (false, None, Some(fault.code.to_string()), Some(fault.message)),
@@ -1573,6 +1592,28 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 }
             });
         }
+    }
+}
+
+/// Cuántas acciones pedidas desde el celular pueden correr a la vez.
+const PHONE_ACTIONS_MAX: usize = 4;
+static PHONE_ACTIONS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Un cupo de `PHONE_ACTIONS_MAX`: se suelta al soltarse.
+struct PhoneActionSlot;
+
+impl PhoneActionSlot {
+    fn take() -> Option<Self> {
+        PHONE_ACTIONS_RUNNING
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < PHONE_ACTIONS_MAX).then_some(n + 1))
+            .ok()
+            .map(|_| PhoneActionSlot)
+    }
+}
+
+impl Drop for PhoneActionSlot {
+    fn drop(&mut self) {
+        PHONE_ACTIONS_RUNNING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -3214,7 +3255,10 @@ mod tests {
         let saved_off: Devices = serde_json::from_str(r#"{"devices":[],"actions":false}"#).unwrap();
         assert!(!saved_off.actions);
         assert!(!salvage_devices(r#"{"devices":[],"actions":false}"#).actions);
-        assert!(salvage_devices(r#"{"devices":[]}"#).actions);
+        // Dañado, no se prende solo: solo si estaba prendido a la vista.
+        assert!(salvage_devices(r#"{"devices":[],"actions":true}"#).actions);
+        assert!(!salvage_devices(r#"{"devices":[]}"#).actions);
+        assert!(!salvage_devices("no es json").actions);
 
         // El catálogo para el celular omite `phone.*`, pero conserva prefijos parecidos.
         let catalog = serde_json::json!({

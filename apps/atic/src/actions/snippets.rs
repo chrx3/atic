@@ -90,13 +90,14 @@ fn coincide(stored: &Stored, query: &str) -> bool {
     if tokens.is_empty() {
         return true;
     }
+    // Todo enmascarado, como lo muestra `list_json`: buscar no debe servir para tantear una clave.
     let (masked, _) = secrets::mask(&stored.body);
-    let mut hay = crate::clipboard::fold(&stored.name);
+    let mut hay = crate::clipboard::fold(&secrets::mask(&stored.name).0);
     hay.push(' ');
     hay.push_str(&crate::clipboard::fold(&masked));
     for alias in &stored.aliases {
         hay.push(' ');
-        hay.push_str(&crate::clipboard::fold(alias));
+        hay.push_str(&crate::clipboard::fold(&secrets::mask(alias).0));
     }
     tokens.iter().all(|token| hay.contains(token))
 }

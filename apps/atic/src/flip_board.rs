@@ -444,6 +444,20 @@ pub(crate) fn load_blocks() -> Vec<Block> {
 /// Escribe los bloques en la página sin título, dejando lo demás del archivo.
 /// A un lado y renombrar: un corte a medias no deja la nota rota.
 pub(crate) fn save_blocks(blocks: &[Block]) -> bool {
+    let _guard = board_lock();
+    write_blocks(blocks)
+}
+
+/// Un cambio del archivo del tablero a la vez: el tablero al cerrarse, las
+/// acciones (`flip.add_note`) y «Enviar a Flip» leen y escriben desde hilos
+/// distintos. No es reentrante: lo de adentro usa `write_blocks`.
+pub(crate) fn board_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `save_blocks` sin tomar el candado: para quien ya lo tiene.
+fn write_blocks(blocks: &[Block]) -> bool {
     let Some(dir) = board_dir() else {
         return false;
     };
@@ -496,9 +510,7 @@ pub(crate) fn save_blocks(blocks: &[Block]) -> bool {
     let Ok(raw) = serde_json::to_string_pretty(&note) else {
         return false;
     };
-    let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join("note.json.tmp");
-    std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &file).is_ok()
+    atic_core::write_atomic_str(&file, &raw).is_ok()
 }
 
 /// Borra de `assets/` las imágenes que ya no menciona ninguna página, como
@@ -567,6 +579,7 @@ fn image_size(width: u32, height: u32) -> (f32, f32) {
 /// La Pizarra lo usa para «Enviar a Flip».
 pub(crate) fn append_image_page(bytes: &[u8]) -> Option<usize> {
     let (asset, width, height) = store_image(bytes)?;
+    let _guard = board_lock();
     let mut blocks = load_blocks();
     place_if_needed(&mut blocks);
     let used = blocks.iter().any(|b| !b.is_ink());
@@ -587,7 +600,7 @@ pub(crate) fn append_image_page(bytes: &[u8]) -> Option<usize> {
         h,
         body: Body::Image { asset, width, height },
     });
-    save_blocks(&blocks).then_some(page)
+    write_blocks(&blocks).then_some(page)
 }
 
 /// Pone una nota de texto en el tablero y devuelve su id y su página (0 es
@@ -599,6 +612,9 @@ pub(crate) fn append_text_note(text: &str, page: Option<usize>) -> Result<(Strin
     if text.trim().is_empty() {
         return Err("La nota está vacía: escribe el texto que quieres poner en el tablero.".to_string());
     }
+    // Con el candado tomado, el tablero no puede abrirse a medio cambio: al
+    // abrirse lee bajo el mismo candado.
+    let _guard = board_lock();
     if board_open() {
         return Err(
             "Flip está abierto ahora: cierra el tablero para agregar la nota desde una acción, o pisa lo que tengas sin guardar."
@@ -644,7 +660,7 @@ pub(crate) fn append_text_note(text: &str, page: Option<usize>) -> Result<(Strin
         h: TEXT_H,
         body: Body::Text { body: text.to_string() },
     });
-    if save_blocks(&blocks) {
+    if write_blocks(&blocks) {
         Ok((id, target))
     } else {
         Err("No se pudo guardar la nota en el tablero de Flip.".to_string())
@@ -1522,7 +1538,6 @@ impl Focusable for PaperView {
 impl Drop for PaperView {
     /// Si se cierra antes de que venza el retardo, lo pendiente no se pierde.
     fn drop(&mut self) {
-        BOARD_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         // Con los ejemplos de prueba no se toca el tablero de verdad.
         if demo_mode() {
             return;
@@ -1530,6 +1545,9 @@ impl Drop for PaperView {
         if !self.dirty || save_blocks(&self.blocks) {
             collect_garbage();
         }
+        // Recién ahora: hasta que lo pendiente quedó guardado, una acción no
+        // debe escribir el tablero.
+        BOARD_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1543,7 +1561,9 @@ struct Layout {
 
 impl PaperView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        BOARD_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !demo_mode() {
+            BOARD_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let colors = Colors::chrome();
         // El editor escribe sobre la hoja clara: letra oscura, la de `light`.
         let ink: Hsla = rgb(0x1c1917).into();
@@ -1551,7 +1571,10 @@ impl PaperView {
         let editor_changed = cx.subscribe(&editor, |paper, _, _: &text_input::Changed, cx| {
             paper.apply_edit(cx);
         });
-        let mut blocks = load_blocks();
+        let mut blocks = {
+            let _guard = board_lock();
+            load_blocks()
+        };
         place_if_needed(&mut blocks);
         // El vistazo de Flip puede pedir una página.
         let page = OPEN_PAGE.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);

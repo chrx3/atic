@@ -1494,7 +1494,11 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                     emit(PhoneEvent::FileMatches { agent_id, req_id, files, truncated })
                 }
                 Some(ToPhone::CodeError { agent_id, reason }) => emit(PhoneEvent::CodeError { agent_id, reason }),
-                Some(ToPhone::Actions { req_id, actions }) => emit(PhoneEvent::Actions { req_id, actions }),
+                Some(ToPhone::Actions { req_id, mut actions }) => {
+                    // Un PC que mande de más no llena el celular.
+                    actions.truncate(crate::MAX_ACTIONS);
+                    emit(PhoneEvent::Actions { req_id, actions })
+                }
                 Some(ToPhone::ActionResult { req_id, ok, result, code, message }) => {
                     emit(PhoneEvent::ActionResult { req_id, ok, result, code, message })
                 }

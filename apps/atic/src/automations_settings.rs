@@ -100,6 +100,9 @@ impl AutomationsPane {
                 RuleRow { rule, hint }
             })
             .collect();
+        if let Some(error) = automations::load_error() {
+            self.error = Some(error.into());
+        }
     }
 
     fn toggle(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {

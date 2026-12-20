@@ -1128,11 +1128,14 @@ impl MeetingsView {
                 view.notice(&id, t("pill.phoneShare.noSummary"), None, cx);
                 return;
             };
+            // Uno largo va como archivo, que termina de llegar después.
+            let as_file = summary.body.len() > atic_sync::MAX_CLIP_BYTES;
             cx.spawn(async move |this, cx| {
                 let sent = cx
                     .background_spawn(async move { crate::phone_share::send_text("meetings", &summary.body, &file_name) })
                     .await;
                 let _ = this.update(cx, |view, cx| match sent {
+                    Ok(()) if as_file => view.notice(&id, t("pill.phoneShare.sendingFile"), None, cx),
                     Ok(()) => view.notice(&id, t("pill.phoneShare.summarySent"), None, cx),
                     Err(error) => view.notice(&id, error, None, cx),
                 });

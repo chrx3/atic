@@ -52,6 +52,36 @@ pub fn start() {
 /// Cuánto del texto copiado viaja en el evento `clipboard.copied`.
 const EVENT_TEXT_CHARS: usize = 2000;
 
+/// Lo último que copió una automatización (`clipboard.copy`): su regla, el texto (`None` si
+/// fue una imagen) y cuándo. El vigilante del portapapeles lo ve en otro hilo, así que el
+/// `CAUSE` de `automations` no llega: con esto la regla no se dispara con su propia copia.
+static RULE_COPY: std::sync::Mutex<Option<(String, Option<String>, std::time::Instant)>> = std::sync::Mutex::new(None);
+const RULE_COPY_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(crate) fn note_rule_copy(rule: String, text: Option<&str>) {
+    *RULE_COPY.lock().unwrap_or_else(|e| e.into_inner()) = Some((rule, text.map(str::to_string), std::time::Instant::now()));
+}
+
+/// La regla que causó este cambio, si lo copió una automatización hace poco.
+fn rule_of(change: &atic_clipboard::Change<'_>) -> Option<String> {
+    let mut slot = RULE_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    let (rule, text, at) = slot.as_ref()?;
+    if at.elapsed() > RULE_COPY_WINDOW {
+        *slot = None;
+        return None;
+    }
+    let same = match change {
+        atic_clipboard::Change::Text(copied) => text.as_deref() == Some(*copied),
+        atic_clipboard::Change::Image => text.is_none(),
+    };
+    if !same {
+        return None;
+    }
+    let rule = rule.clone();
+    *slot = None;
+    Some(rule)
+}
+
 /// Avisa a las automatizaciones que entró algo nuevo al historial. El texto sale con lo que
 /// parece una clave tapado (`secrets::mask`).
 fn emit_copied(change: &atic_clipboard::Change<'_>) {
@@ -66,7 +96,7 @@ fn emit_copied(change: &atic_clipboard::Change<'_>) {
             serde_json::json!({ "kind": "image", "text": "", "path": path })
         }
     };
-    crate::events::emit("clipboard.copied", payload);
+    crate::events::emit_caused("clipboard.copied", payload, rule_of(change));
 }
 
 /// La pill es la dueña de `history.json` (`native_pill`): fijar y borrar van

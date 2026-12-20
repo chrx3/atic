@@ -251,6 +251,16 @@ pub fn list() -> Vec<Rule> {
     }
 }
 
+fn corrupt_message() -> String {
+    "automations.json está dañado: Atic dejó una copia en automations.json.bad. Arréglalo o bórralo antes de cambiar las automatizaciones.".to_string()
+}
+
+/// El motivo si `automations.json` existe pero no se puede leer (Ajustes lo muestra).
+pub fn load_error() -> Option<String> {
+    let path = file()?;
+    read_rules(&path).err().map(|_| corrupt_message())
+}
+
 /// Una escritura a la vez: la interfaz, las acciones (`automations.*`) y el motor leen el archivo
 /// desde hilos distintos.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -267,7 +277,9 @@ pub fn version() -> u64 {
 fn update<R>(change: impl FnOnce(&mut Vec<Rule>) -> Result<R, String>) -> Result<R, String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = file().ok_or_else(|| storage_ready().unwrap_err())?;
-    let mut rules = list();
+    // Directo del archivo y no de `list()`: si está dañado, mejor fallar que
+    // pisarlo con solo la regla nueva.
+    let mut rules = read_rules(&path).map_err(|_| corrupt_message())?;
     let out = change(&mut rules)?;
     write_rules(&path, &rules).map_err(|error| format!("No se pudieron guardar las automatizaciones: {error}"))?;
     VERSION.fetch_add(1, Ordering::Relaxed);
@@ -285,9 +297,7 @@ fn new_id() -> String {
 
 /// El título de una acción del registro, si existe.
 pub fn action_title(id: &str) -> Option<String> {
-    let catalog = crate::actions::registry().catalog(Some(id), None);
-    let found = catalog["actions"].as_array()?.iter().find(|action| action["id"] == id)?;
-    Some(found["title"].as_str().unwrap_or(id).to_string())
+    crate::actions::registry().title(id).map(str::to_string)
 }
 
 fn action_exists(id: &str) -> bool {
@@ -518,8 +528,8 @@ fn work(rule_id: &str) {
             if ran.is_err() {
                 record(&rule, Err("la automatización falló de forma inesperada".to_string()));
             }
+            with_states(|states| states.entry(rule_id.to_string()).or_default().guard.finished(Instant::now()));
         }
-        with_states(|states| states.entry(rule_id.to_string()).or_default().guard.finished(Instant::now()));
     }
 }
 

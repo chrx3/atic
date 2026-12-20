@@ -314,13 +314,34 @@ pub(crate) fn load_pad() -> String {
         .unwrap_or_default()
 }
 
+/// Un cambio del bloc a la vez: el autoguardado del panel y `notes.set`
+/// corren en hilos distintos. No es reentrante: lo de adentro usa `write_pad`.
+fn pad_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn save_pad(body: &str) -> bool {
+    let _guard = pad_lock();
+    write_pad(body)
+}
+
+/// Relee el bloc, lo cambia con `change` y lo guarda, todo bajo el candado:
+/// lo que se agregue a la vez desde otro lado no se pierde. Devuelve el bloc
+/// guardado.
+pub(crate) fn update_pad(change: impl FnOnce(&str) -> Result<String, String>) -> Result<String, String> {
+    let _guard = pad_lock();
+    let next = change(&load_pad())?;
+    if !write_pad(&next) {
+        return Err("No se pudo guardar el bloc en este equipo.".to_string());
+    }
+    Ok(next)
+}
+
+fn write_pad(body: &str) -> bool {
     let Some(path) = pad_file() else {
         return false;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let pad = Pad {
         body: body.to_string(),
         updated_at_ms: now_ms(),
@@ -329,8 +350,7 @@ pub(crate) fn save_pad(body: &str) -> bool {
         return false;
     };
     // Escribir a un lado y renombrar: un corte a medias no deja el bloc roto.
-    let tmp = path.with_extension("json.tmp");
-    let ok = std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    let ok = atic_core::write_atomic_str(&path, &raw).is_ok();
     if ok {
         PAD_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
