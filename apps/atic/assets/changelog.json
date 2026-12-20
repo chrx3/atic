@@ -1,6 +1,37 @@
 {
   "versions": [
     {
+      "version": "0.10.1",
+      "date": "2026-12-20",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "Crear o retomar una conversación de Atic Code desde el celular ya funciona en Mac, y si algo falla te avisa en el teléfono",
+          "en": "Starting or resuming an Atic Code chat from your phone now works on Mac, and errors show up on the phone"
+        },
+        {
+          "kind": "new",
+          "es": "El celular puede abrir imágenes y archivos que mencione el agente aunque estén fuera del proyecto, sin exponer claves ni archivos sensibles",
+          "en": "Your phone can open images and files mentioned by the agent even outside the project, while keeping keys and sensitive files blocked"
+        },
+        {
+          "kind": "new",
+          "es": "Al escribir / desde el celular ves la lista completa de skills y comandos disponibles en la conversación",
+          "en": "Typing / on your phone now shows the full list of skills and slash commands available in the chat"
+        },
+        {
+          "kind": "improved",
+          "es": "El celular muestra los avisos y errores del agente en vivo, el eco de tus /comandos y hasta 30 conversaciones recientes",
+          "en": "Your phone now shows live agent notices and errors, your /commands and their output, and up to 30 recent chats"
+        },
+        {
+          "kind": "fixed",
+          "es": "Se acabaron los avisos falsos de archivos nuevos al crear subagentes y los modos funcionan también en chats de OpenCode y otros agentes",
+          "en": "Fixed false new-file alerts when spawning subagents, and modes now map cleanly in OpenCode and other agent chats"
+        }
+      ]
+    },
+    {
       "version": "0.10.0",
       "date": "2026-12-20",
       "items": [
