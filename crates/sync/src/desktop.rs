@@ -21,9 +21,10 @@ use tracing::debug;
 use crate::{
     lock::MutexExt,
     proto::{
-        feature, read_frame_max, write_frame, AgentCard, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader,
-        FileKind, FileMatch, InputEvent, PcCommand, PcState, PhoneNotice, ProjectInfo, ToDesktop, ToPhone, ALPN, MAX_CHANGED_FILES, MAX_CLIP_BYTES,
-        MAX_GREETING, MAX_PROJECTS, MAX_PROJECT_SESSIONS,
+        feature, read_frame_max, write_frame, ActionInfo, AgentCard, CallAction, CallState, ChangedFile, Choice, ClipItem, Decision, FileHeader,
+        FileKind, FileMatch, InputEvent, PcCommand, PcState, PhoneNotice, ProjectInfo, ToDesktop, ToPhone, ALPN, MAX_ACTIONS, MAX_ACTION_ID,
+        MAX_ACTION_INPUT_BYTES, MAX_ACTION_REQ_ID, MAX_ACTION_RESULT_BYTES, MAX_CHANGED_FILES, MAX_CLIP_BYTES, MAX_GREETING, MAX_PROJECTS,
+        MAX_PROJECT_SESSIONS,
     },
     ticket::{new_token, PairingTicket},
 };
@@ -185,6 +186,12 @@ pub enum PhoneRequest {
     /// celular o su usuario dijo que no ([`feature::LINK_RESULT`]). No llega siempre:
     /// un celular viejo no lo manda, y uno nuevo tampoco si nadie contestó.
     UrlResult { url: String, opened: bool },
+    /// El celular pide la lista de acciones del PC; se contesta con
+    /// [`Desktop::send_actions`] ([`feature::ACTIONS`]).
+    ListActions { req_id: String },
+    /// El celular pide ejecutar una acción del PC; se contesta con
+    /// [`Desktop::send_action_result`] ([`feature::ACTIONS`]).
+    RunAction { req_id: String, id: String, input: String },
 }
 
 /// Lo que se le mostró a un celular del proyecto de un agente (cambios, artefactos o
@@ -639,6 +646,37 @@ impl Desktop {
     /// Avisa que lo que pidió el celular sobre un agente no se pudo hacer.
     pub fn code_error(&self, device_id: &str, agent_id: Option<String>, reason: String) -> bool {
         self.send_if(device_id, feature::PROJECTS, ToPhone::CodeError { agent_id, reason })
+    }
+
+    /// Contesta [`PhoneRequest::ListActions`] ([`feature::ACTIONS`]). Lo que pasa de
+    /// [`MAX_ACTIONS`] se omite.
+    pub fn send_actions(&self, device_id: &str, req_id: String, mut actions: Vec<ActionInfo>) -> bool {
+        actions.truncate(MAX_ACTIONS);
+        self.send_if(device_id, feature::ACTIONS, ToPhone::Actions { req_id, actions })
+    }
+
+    /// Contesta [`PhoneRequest::RunAction`] ([`feature::ACTIONS`]). Si el resultado
+    /// supera [`MAX_ACTION_RESULT_BYTES`], avisa `too_large` en vez de cortar la sesión.
+    pub fn send_action_result(
+        &self,
+        device_id: &str,
+        req_id: String,
+        ok: bool,
+        result: Option<String>,
+        code: Option<String>,
+        message: Option<String>,
+    ) -> bool {
+        let msg = match (ok, result) {
+            (true, Some(r)) if r.len() > MAX_ACTION_RESULT_BYTES => ToPhone::ActionResult {
+                req_id,
+                ok: false,
+                result: None,
+                code: Some("too_large".to_string()),
+                message: Some("El resultado es demasiado grande para mandarlo al celular.".to_string()),
+            },
+            (ok, result) => ToPhone::ActionResult { req_id, ok, result, code, message },
+        };
+        self.send_if(device_id, feature::ACTIONS, msg)
     }
 
     /// Contesta [`PhoneRequest::ListChanges`]. `root` es la carpeta del proyecto del
@@ -1616,6 +1654,28 @@ async fn session(
                     if crate::is_web_url(&url) {
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::UrlResult { url, opened } });
                     }
+                }
+                Some(ToDesktop::ListActions { req_id }) if shared.both(&device, feature::ACTIONS) => {
+                    if !req_id.is_empty() && req_id.len() <= MAX_ACTION_REQ_ID {
+                        shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::ListActions { req_id } });
+                    }
+                }
+                Some(ToDesktop::RunAction { req_id, id, input }) if shared.both(&device, feature::ACTIONS) => {
+                    if req_id.is_empty() || req_id.len() > MAX_ACTION_REQ_ID {
+                        continue;
+                    }
+                    if id.is_empty() || id.len() > MAX_ACTION_ID || input.len() > MAX_ACTION_INPUT_BYTES {
+                        let msg = ToPhone::ActionResult {
+                            req_id,
+                            ok: false,
+                            result: None,
+                            code: Some("bad_request".to_string()),
+                            message: Some("id o entrada de la acción fuera de tope".to_string()),
+                        };
+                        write_frame(send, &msg).await?;
+                        continue;
+                    }
+                    shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::RunAction { req_id, id, input } });
                 }
                 Some(ToDesktop::Clip { item }) => {
                     if item.text.is_empty() || item.text.len() > MAX_CLIP_BYTES {

@@ -9,7 +9,8 @@
 //! - **Sin GPUI:** las acciones corren en el hilo de la conexión del hub, no en el de la
 //!   interfaz. Si necesitan la interfaz, la llevan allá ellas mismas.
 //! - **Riesgos:** `read`, `act` y `send_out` corren directo (el celular emparejado es de
-//!   confianza: decisión D3); `sensitive` pregunta al usuario siempre (`confirm.rs`).
+//!   confianza: decisión D3); `sensitive` pregunta al usuario en el PC (`confirm.rs`),
+//!   salvo cuando la pide el celular (`Requester::Phone`), que confirma allá mismo antes de mandarla.
 
 // F0 estrena el registro con una sola acción: los riesgos, quienes piden y las ayudas que
 // todavía nadie usa las ocupan las acciones del celular (F1) y del escritorio (F2).
@@ -53,7 +54,8 @@ pub enum Risk {
     Act,
     /// Manda algo fuera del PC (al celular emparejado). Corre directo.
     SendOut,
-    /// Lee datos privados o usa sensores: avisos, cámara, pantalla. Pregunta siempre.
+    /// Lee datos privados o usa sensores: avisos, cámara, pantalla. Pregunta en el PC
+    /// (salvo si la pide el celular, que confirma en su propia pantalla).
     Sensitive,
 }
 
@@ -75,7 +77,7 @@ pub enum Requester {
     Session(String),
     /// Un agente de fuera, con el token de `hub.json`.
     External,
-    /// Un celular emparejado (id de equipo). Lo usa F3.
+    /// Un celular emparejado (id de equipo). Confirma las acciones sensibles en el celular.
     Phone(String),
     /// Otra herramienta de la pill, por su nombre (p. ej. clipboard o meetings).
     Tool(&'static str),
@@ -270,7 +272,9 @@ impl Registry {
         let input = if input.is_null() { json!({}) } else { input };
         validate_input(&action.input, &input).map_err(|message| HubFault::new("bad_request", format!("{}: {message}", action.id)))?;
         (action.available)().map_err(|reason| HubFault::new("unavailable", reason))?;
-        if action.risk == Risk::Sensitive {
+        // El celular emparejado es de confianza (D3) y confirma las sensibles en su propia
+        // pantalla: no abrimos otro aviso en el PC.
+        if action.risk == Risk::Sensitive && !matches!(who, Requester::Phone(_)) {
             (self.ask)(action, who).map_err(|reason| HubFault::new("denied", reason))?;
         }
         // Una acción que se cae no debe cortar la conexión sin contestar.
@@ -494,8 +498,11 @@ mod tests {
 
     #[test]
     fn lo_sensible_pregunta_y_lo_demas_corre_directo() {
+        fn never_phone(_: &Action, _: &Requester) -> Result<(), String> {
+            panic!("el celular confirma en su pantalla: no debe preguntar en el PC");
+        }
         let mut registry = registry_for_tests();
-        let who = Requester::Phone("equipo-1".into());
+        let who = Requester::External;
         let input = json!({ "text": "x" });
         // Si el usuario no lo permite, no corre.
         registry.ask = refuse;
@@ -505,7 +512,11 @@ mod tests {
         assert!(registry.run("prueba_b.manda", input.clone(), &who).is_ok());
         assert!(registry.run("prueba_a.eco", input.clone(), &who).is_ok());
         registry.ask = allow;
-        assert!(registry.run("prueba_c.secreta", input, &who).is_ok());
+        assert!(registry.run("prueba_c.secreta", input.clone(), &who).is_ok());
+        // Desde el celular emparejado, las sensibles no abren aviso en el PC (confirma allá).
+        registry.ask = never_phone;
+        let phone = Requester::Phone("equipo-1".into());
+        assert!(registry.run("prueba_c.secreta", input, &phone).is_ok());
     }
 
     #[test]

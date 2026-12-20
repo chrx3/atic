@@ -720,6 +720,32 @@ pub const MAX_COMBO_MODS: usize = 4;
 /// Tope de un [`InputEvent::Text`]: lo que se teclea de una vez.
 pub const MAX_INPUT_TEXT: usize = 1024;
 
+/// Una acción del PC que el celular puede mostrar y ejecutar ([`feature::ACTIONS`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ActionInfo {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    /// `"read"`, `"act"`, `"send_out"` o `"sensitive"`.
+    pub risk: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "uniffi", uniffi(default))]
+    pub reason: Option<String>,
+    /// JSON Schema de la entrada, serializado como texto.
+    #[serde(default)]
+    pub input: String,
+}
+
+/// Topes de las acciones pedidas desde el celular ([`feature::ACTIONS`]).
+pub const MAX_ACTIONS: usize = 500;
+pub const MAX_ACTION_REQ_ID: usize = 128;
+pub const MAX_ACTION_ID: usize = 128;
+pub const MAX_ACTION_INPUT_BYTES: usize = 256 * 1024;
+pub const MAX_ACTION_RESULT_BYTES: usize = 1 << 20;
+
 /// Lo que cada lado anuncia al saludar ([`ToDesktop::Hello`], [`ToPhone::Welcome`]).
 ///
 /// Un mensaje nuevo solo se manda a quien anunció su función: un equipo viejo
@@ -820,11 +846,16 @@ pub mod feature {
     /// [`super::ToDesktop::CursorLeft`]). Como [`CAMERA`] y [`MIC`]: apagada por
     /// defecto en los dos lados y no va en [`all`]: se anuncia solo prendida.
     pub const CURSOR_IN: &str = "cursor_in";
+    /// El celular puede listar y ejecutar las acciones del PC
+    /// ([`super::ToDesktop::ListActions`], [`super::ToDesktop::RunAction`],
+    /// [`super::ToPhone::Actions`], [`super::ToPhone::ActionResult`]).
+    /// El celular la anuncia en [`all`]; el PC la anuncia según Ajustes → Celular.
+    pub const ACTIONS: &str = "actions";
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     /// CAMERA, MIC y CURSOR_IN no van: salen solo prendidas a propósito en cada lado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT, ACTIONS].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -1252,6 +1283,20 @@ pub enum ToDesktop {
     /// usuario tocó el celular, se bloqueó, se apagó la opción… Un `reason`
     /// desconocido se lee como [`CursorLeft::Other`].
     CursorLeft { reason: CursorLeft },
+    /// Pide el catálogo de acciones del PC; vuelve [`ToPhone::Actions`] con el mismo
+    /// `req_id` ([`feature::ACTIONS`]).
+    #[serde(rename_all = "camelCase")]
+    ListActions { req_id: String },
+    /// Ejecuta una acción del PC; vuelve [`ToPhone::ActionResult`] con el mismo `req_id`
+    /// ([`feature::ACTIONS`]). `input` es un objeto JSON serializado como texto (`""` o
+    /// `"{}"` si la acción no pide entrada).
+    #[serde(rename_all = "camelCase")]
+    RunAction {
+        req_id: String,
+        id: String,
+        #[serde(default)]
+        input: String,
+    },
 }
 
 /// Del escritorio al celular.
@@ -1446,6 +1491,27 @@ pub enum ToPhone {
         accept: bool,
         #[serde(default)]
         too_large: bool,
+    },
+    /// Respuesta a [`ToDesktop::ListActions`] ([`feature::ACTIONS`]).
+    #[serde(rename_all = "camelCase")]
+    Actions {
+        req_id: String,
+        #[serde(default)]
+        actions: Vec<ActionInfo>,
+    },
+    /// Respuesta a [`ToDesktop::RunAction`] ([`feature::ACTIONS`]).
+    /// Con `ok`, `result` trae el JSON devuelto como texto; si no, `code` y `message`
+    /// explican por qué falló.
+    #[serde(rename_all = "camelCase")]
+    ActionResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
 }
 
@@ -2062,6 +2128,58 @@ mod tests {
         // Apagada por defecto: no sale en `all`, como cámara y micrófono.
         assert_eq!(feature::CURSOR_IN, "cursor_in");
         assert!(!feature::all().iter().any(|f| f == feature::CURSOR_IN));
+    }
+
+    #[tokio::test]
+    async fn las_acciones_van_y_vuelven_con_su_json() {
+        let list = ToDesktop::ListActions { req_id: "r1".into() };
+        assert_eq!(serde_json::to_string(&list).unwrap(), r#"{"type":"listActions","reqId":"r1"}"#);
+        let run = ToDesktop::RunAction { req_id: "r2".into(), id: "tasks.add".into(), input: r#"{"text":"probar"}"#.into() };
+        assert_eq!(serde_json::to_string(&run).unwrap(), r#"{"type":"runAction","reqId":"r2","id":"tasks.add","input":"{\"text\":\"probar\"}"}"#);
+        for msg in [list, run] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        // Sin `input`, vale cadena vacía.
+        let bare: ToDesktop = serde_json::from_str(r#"{"type":"runAction","reqId":"r3","id":"pomodoro.status"}"#).unwrap();
+        assert_eq!(bare, ToDesktop::RunAction { req_id: "r3".into(), id: "pomodoro.status".into(), input: String::new() });
+
+        let actions = ToPhone::Actions {
+            req_id: "r1".into(),
+            actions: vec![ActionInfo {
+                id: "tasks.add".into(),
+                title: "Agregar tarea".into(),
+                description: "Crea una tarea nueva".into(),
+                risk: "act".into(),
+                available: true,
+                reason: None,
+                input: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#.into(),
+            }],
+        };
+        let ok = ToPhone::ActionResult {
+            req_id: "r2".into(),
+            ok: true,
+            result: Some(r#"{"id":1}"#.into()),
+            code: None,
+            message: None,
+        };
+        let err = ToPhone::ActionResult {
+            req_id: "r3".into(),
+            ok: false,
+            result: None,
+            code: Some("bad_request".into()),
+            message: Some("falta «text»".into()),
+        };
+        assert!(!serde_json::to_string(&ok).unwrap().contains("code"));
+        assert!(!serde_json::to_string(&err).unwrap().contains("result"));
+        for msg in [actions, ok, err] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        assert_eq!(feature::ACTIONS, "actions");
+        assert!(feature::all().iter().any(|f| f == feature::ACTIONS));
     }
 
     #[test]

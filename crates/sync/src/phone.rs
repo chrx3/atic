@@ -200,6 +200,16 @@ pub enum PhoneEvent {
     FileMatches { agent_id: String, req_id: String, files: Vec<crate::FileMatch>, truncated: bool },
     /// Lo que se pidió sobre un agente no se pudo hacer.
     CodeError { agent_id: Option<String>, reason: String },
+    /// Respuesta a [`Phone::list_actions`].
+    Actions { req_id: String, actions: Vec<crate::ActionInfo> },
+    /// Respuesta a [`Phone::run_action`].
+    ActionResult {
+        req_id: String,
+        ok: bool,
+        result: Option<String>,
+        code: Option<String>,
+        message: Option<String>,
+    },
 }
 
 pub enum Target {
@@ -915,6 +925,28 @@ impl Phone {
             && self.send_to(desktop, ToDesktop::SearchFiles { agent_id, query, req_id })
     }
 
+    /// Pide a ese PC la lista de sus acciones; llega [`PhoneEvent::Actions`] con `req_id`.
+    /// `false` si ese PC no anuncia [`feature::ACTIONS`] o el `req_id` no vale.
+    pub fn list_actions(&self, desktop: &str, req_id: String) -> bool {
+        !req_id.is_empty()
+            && req_id.len() <= crate::MAX_ACTION_REQ_ID
+            && self.supports(desktop, feature::ACTIONS)
+            && self.send_to(desktop, ToDesktop::ListActions { req_id })
+    }
+
+    /// Ejecuta una acción en ese PC; llega [`PhoneEvent::ActionResult`] con `req_id`.
+    /// `input` es un objeto JSON como texto (`""` o `"{}"` si no lleva parámetros).
+    /// `false` si ese PC no anuncia [`feature::ACTIONS`] o algún campo está fuera de tope.
+    pub fn run_action(&self, desktop: &str, req_id: String, id: String, input: String) -> bool {
+        !req_id.is_empty()
+            && req_id.len() <= crate::MAX_ACTION_REQ_ID
+            && !id.is_empty()
+            && id.len() <= crate::MAX_ACTION_ID
+            && input.len() <= crate::MAX_ACTION_INPUT_BYTES
+            && self.supports(desktop, feature::ACTIONS)
+            && self.send_to(desktop, ToDesktop::RunAction { req_id, id, input })
+    }
+
     /// La respuesta a un [`PhoneEvent::FileOffered`] de ese PC: aceptarlo (su contenido
     /// empieza a llegar) o no (no llega nada). `false` si ese ofrecimiento ya no espera
     /// respuesta.
@@ -1462,6 +1494,10 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                     emit(PhoneEvent::FileMatches { agent_id, req_id, files, truncated })
                 }
                 Some(ToPhone::CodeError { agent_id, reason }) => emit(PhoneEvent::CodeError { agent_id, reason }),
+                Some(ToPhone::Actions { req_id, actions }) => emit(PhoneEvent::Actions { req_id, actions }),
+                Some(ToPhone::ActionResult { req_id, ok, result, code, message }) => {
+                    emit(PhoneEvent::ActionResult { req_id, ok, result, code, message })
+                }
                 Some(ToPhone::FileAnswer { id, accept, too_large }) => ctx.answers.deliver(&id, crate::files::FileAnswer { accept, too_large }),
                 Some(_) => {}
                 None => return Ok(Ended::Closed),

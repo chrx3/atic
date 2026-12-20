@@ -131,6 +131,11 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     if devices.cursor_in {
         features.push(feature::CURSOR_IN);
     }
+    // Listar y ejecutar acciones del registro: prendido por defecto (decisión D3:
+    // el celular emparejado es de confianza y confirma las sensibles en su pantalla).
+    if devices.actions {
+        features.push(feature::ACTIONS);
+    }
     if devices.control {
         features.push(feature::CONTROL);
         features.push(feature::REMOTE);
@@ -363,7 +368,11 @@ struct Running {
     pending_install: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Devices {
     devices: Vec<Device>,
     #[serde(default)]
@@ -397,6 +406,29 @@ struct Devices {
     /// (`feature::CURSOR_IN`): apagado de fábrica. Allá también hay que prenderlo.
     #[serde(default)]
     cursor_in: bool,
+    /// Listar y correr acciones del registro (`feature::ACTIONS`): prendido de fábrica
+    /// por decisión D3 (el celular emparejado es de confianza).
+    #[serde(default = "default_true")]
+    actions: bool,
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Self {
+            devices: Vec::new(),
+            clipboard: false,
+            prompt: false,
+            control: false,
+            muted_apps: Vec::new(),
+            known_apps: BTreeMap::new(),
+            files: false,
+            bypass: false,
+            camera: false,
+            mic: false,
+            cursor_in: false,
+            actions: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +497,8 @@ pub struct Status {
     pub camera_live: Vec<String>,
     /// Pasar el mouse y el teclado del PC al celular (`feature::CURSOR_IN`).
     pub cursor_in: bool,
+    /// Listar y correr acciones del registro desde el celular (`feature::ACTIONS`).
+    pub actions: bool,
     /// Bajar archivos de los proyectos desde el celular.
     pub files: bool,
     /// «Omitir permisos» desde el celular.
@@ -537,6 +571,7 @@ fn salvage_devices(raw: &str) -> Devices {
         camera: flag("camera"),
         mic: flag("mic"),
         cursor_in: flag("cursor_in"),
+        actions: value.get("actions").and_then(serde_json::Value::as_bool).unwrap_or(true),
         ..Devices::default()
     }
 }
@@ -648,6 +683,7 @@ pub fn status() -> Status {
         camera: devices.camera,
         mic: devices.mic,
         cursor_in: devices.cursor_in,
+        actions: devices.actions,
         can_camera,
         can_mic,
         camera_waiting: camera_waiting(),
@@ -758,6 +794,18 @@ pub fn set_cursor_access(on: bool) -> Result<(), String> {
 /// Si pasar el mouse al celular está prendido aquí.
 pub(crate) fn cursor_enabled() -> bool {
     load_devices().cursor_in
+}
+
+/// Prende o apaga listar y correr acciones del registro desde el celular
+/// (`feature::ACTIONS`). Vale al tiro: el celular lo ve sin reconectar.
+pub fn set_actions_access(on: bool) -> Result<(), String> {
+    let mut devices = load_devices();
+    devices.actions = on;
+    save_devices(&devices)?;
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    Ok(())
 }
 
 /// Si el puente debería andar: opción prendida, algún celular vinculado y
@@ -1467,7 +1515,112 @@ async fn handle_request(device: String, request: PhoneRequest) {
             #[cfg(not(any(windows, target_os = "macos")))]
             let _ = (title, body);
         }
+        // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
+        PhoneRequest::ListActions { req_id } => {
+            if !load_devices().actions {
+                return;
+            }
+            tokio::spawn(async move {
+                let Ok(actions) = tokio::task::spawn_blocking(|| phone_actions_from(&crate::actions::registry().catalog(None, None))).await else {
+                    return;
+                };
+                if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                    running.desktop.send_actions(&device, req_id, actions);
+                }
+            });
+        }
+        PhoneRequest::RunAction { req_id, id, input } => {
+            if !load_devices().actions {
+                return;
+            }
+            if id.starts_with("phone.") {
+                if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                    running.desktop.send_action_result(
+                        &device,
+                        req_id,
+                        false,
+                        None,
+                        Some("bad_request".to_string()),
+                        Some("Las acciones del dominio phone no se ejecutan desde el propio celular.".to_string()),
+                    );
+                }
+                return;
+            }
+            let parsed = match parse_action_input(&input) {
+                Ok(value) => value,
+                Err(message) => {
+                    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                        running.desktop.send_action_result(&device, req_id, false, None, Some("bad_request".to_string()), Some(message));
+                    }
+                    return;
+                }
+            };
+            tracing::info!(equipo = %device, action = %id, "celular: ejecuta una acción");
+            tokio::spawn(async move {
+                let who = crate::actions::Requester::Phone(device.clone());
+                let outcome = tokio::task::spawn_blocking(move || crate::actions::run(&id, parsed, &who)).await;
+                let (ok, result, code, message) = match outcome {
+                    Ok(Ok(reply)) => (true, Some(action_result_payload(reply)), None, None),
+                    Ok(Err(fault)) => (false, None, Some(fault.code.to_string()), Some(fault.message)),
+                    Err(_) => (false, None, Some("failed".to_string()), Some("La acción se interrumpió antes de terminar.".to_string())),
+                };
+                if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                    running.desktop.send_action_result(&device, req_id, ok, result, code, message);
+                }
+            });
+        }
     }
+}
+
+/// Arma la lista de acciones para el celular: sin el dominio `phone`, que no tiene sentido
+/// pedirse a sí mismo desde el propio celular.
+fn phone_actions_from(catalog: &serde_json::Value) -> Vec<atic_sync::ActionInfo> {
+    catalog
+        .get("actions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(serde_json::Value::as_str)?;
+            if id.starts_with("phone.") {
+                return None;
+            }
+            Some(atic_sync::ActionInfo {
+                id: id.to_string(),
+                title: item.get("title").and_then(serde_json::Value::as_str).unwrap_or(id).to_string(),
+                description: item.get("description").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                risk: item.get("risk").and_then(serde_json::Value::as_str).unwrap_or("act").to_string(),
+                available: item.get("available").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                reason: item.get("reason").and_then(serde_json::Value::as_str).map(str::to_string),
+                input: item
+                    .get("input")
+                    .map(serde_json::Value::to_string)
+                    .unwrap_or_else(|| r#"{"type":"object","properties":{}}"#.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// Parsea el JSON de entrada que llega desde el celular (vacío o `null` valen como `{}`).
+fn parse_action_input(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| format!("entrada JSON inválida: {error}"))?;
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    if !value.is_object() {
+        return Err("la entrada debe ser un objeto JSON".to_string());
+    }
+    Ok(value)
+}
+
+/// Desenvuelve el `result` interno de `crate::actions::run`, porque `ActionResult` ya lleva
+/// `ok: true` y `req_id`.
+fn action_result_payload(reply: serde_json::Value) -> String {
+    reply.get("result").cloned().unwrap_or(reply).to_string()
 }
 
 fn code_command(device: String, request: CodeRequest) {
@@ -3043,6 +3196,43 @@ mod tests {
     fn el_pc_anuncia_que_puede_pedir_el_control() {
         // Sin anunciarlo, el pedido no sale aunque el celular lo entienda.
         assert!(enabled_features(&Devices::default()).iter().any(|f| f == feature::CONTROL_REQUEST));
+    }
+
+    #[test]
+    fn las_acciones_del_celular_van_prendidas_y_sin_el_dominio_phone() {
+        // Prendida por defecto (D3), y se apaga con su interruptor.
+        assert!(Devices::default().actions);
+        assert!(enabled_features(&Devices::default()).iter().any(|f| f == feature::ACTIONS));
+        assert!(!enabled_features(&Devices { actions: false, ..Devices::default() }).iter().any(|f| f == feature::ACTIONS));
+        let old: Devices = serde_json::from_str(r#"{"devices":[]}"#).unwrap();
+        assert!(old.actions);
+        let saved_off: Devices = serde_json::from_str(r#"{"devices":[],"actions":false}"#).unwrap();
+        assert!(!saved_off.actions);
+        assert!(!salvage_devices(r#"{"devices":[],"actions":false}"#).actions);
+        assert!(salvage_devices(r#"{"devices":[]}"#).actions);
+
+        // El catálogo para el celular omite `phone.*`, pero conserva prefijos parecidos.
+        let catalog = serde_json::json!({
+            "actions": [
+                { "id": "phone.ring", "title": "Sonar", "description": "d", "risk": "send_out", "available": true, "reason": null, "input": { "type": "object" } },
+                { "id": "tasks.add", "title": "Agregar tarea", "description": "Crea", "risk": "act", "available": true, "reason": null, "input": { "type": "object", "required": ["text"] } },
+                { "id": "phone_extra.foo", "title": "Otra", "description": "", "risk": "read", "available": false, "reason": "no" }
+            ]
+        });
+        let list = phone_actions_from(&catalog);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "tasks.add");
+        assert_eq!(list[0].input, r#"{"required":["text"],"type":"object"}"#);
+        assert_eq!(list[1].id, "phone_extra.foo");
+        assert!(!list[1].available);
+        assert_eq!(list[1].reason.as_deref(), Some("no"));
+
+        assert_eq!(parse_action_input("").unwrap(), serde_json::json!({}));
+        assert_eq!(parse_action_input("null").unwrap(), serde_json::json!({}));
+        assert_eq!(parse_action_input(r#"{"a":1}"#).unwrap(), serde_json::json!({ "a": 1 }));
+        assert!(parse_action_input("[1]").is_err());
+        assert!(parse_action_input("{bad").is_err());
+        assert_eq!(action_result_payload(serde_json::json!({ "id": "tasks.add", "ok": true, "result": { "id": 7 } })), r#"{"id":7}"#);
     }
 
     #[test]

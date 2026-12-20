@@ -1885,3 +1885,69 @@ async fn cortar_la_sesion_estando_adentro_emite_cursor_leave() {
     next(&mut events, "cursor afuera al cortar el PC", |e| matches!(e, PhoneEvent::CursorLeave)).await;
     phone.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_celular_lista_y_ejecuta_acciones_con_su_funcion() {
+    use atic_sync::{desktop::PhoneRequest, feature, ActionInfo, MAX_ACTION_INPUT_BYTES, MAX_ACTION_RESULT_BYTES};
+    let (desktop, mut desk_events, phone, mut events, device) = paired_pair().await;
+
+    // Sin la función en el PC, no sale nada.
+    assert!(!phone.list_actions(&desktop.id(), "r0".into()));
+    assert!(!phone.run_action(&desktop.id(), "r0".into(), "tasks.add".into(), "{}".into()));
+
+    desktop.enable(vec![feature::ACCESS.into(), feature::ACTIONS.into()], None);
+    next(&mut events, "acciones prendidas en el PC", |e| {
+        matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|f| f == feature::ACTIONS))
+    })
+    .await;
+
+    // Validaciones locales en el celular.
+    assert!(!phone.list_actions(&desktop.id(), String::new()));
+    assert!(!phone.run_action(&desktop.id(), "r1".into(), String::new(), "{}".into()));
+    assert!(!phone.run_action(&desktop.id(), "r1".into(), "tasks.add".into(), "x".repeat(MAX_ACTION_INPUT_BYTES + 1)));
+
+    // Listar acciones.
+    assert!(phone.list_actions(&desktop.id(), "list-1".into()));
+    let got = next(&mut desk_events, "pedido de lista", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::ListActions { .. }, .. })).await;
+    assert_eq!(got, DesktopEvent::Phone { device_id: device.clone(), request: PhoneRequest::ListActions { req_id: "list-1".into() } });
+    let info = ActionInfo {
+        id: "tasks.add".into(),
+        title: "Agregar tarea".into(),
+        description: "Crea una tarea".into(),
+        risk: "act".into(),
+        available: true,
+        reason: None,
+        input: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#.into(),
+    };
+    assert!(desktop.send_actions(&device, "list-1".into(), vec![info.clone()]));
+    let got = next(&mut events, "lista de acciones", |e| matches!(e, PhoneEvent::Actions { .. })).await;
+    assert_eq!(got, PhoneEvent::Actions { req_id: "list-1".into(), actions: vec![info] });
+
+    // Ejecutar acción con resultado OK.
+    assert!(phone.run_action(&desktop.id(), "run-1".into(), "tasks.add".into(), r#"{"text":"probar"}"#.into()));
+    let got = next(&mut desk_events, "pedido de ejecutar", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::RunAction { .. }, .. })).await;
+    assert_eq!(
+        got,
+        DesktopEvent::Phone {
+            device_id: device.clone(),
+            request: PhoneRequest::RunAction { req_id: "run-1".into(), id: "tasks.add".into(), input: r#"{"text":"probar"}"#.into() },
+        }
+    );
+    assert!(desktop.send_action_result(&device, "run-1".into(), true, Some(r#"{"id":1}"#.into()), None, None));
+    let got = next(&mut events, "resultado ok", |e| matches!(e, PhoneEvent::ActionResult { req_id, .. } if req_id == "run-1")).await;
+    assert_eq!(got, PhoneEvent::ActionResult { req_id: "run-1".into(), ok: true, result: Some(r#"{"id":1}"#.into()), code: None, message: None });
+
+    // Error normal y resultado demasiado grande (`too_large`).
+    assert!(desktop.send_action_result(&device, "run-2".into(), false, None, Some("bad_request".into()), Some("falta «text»".into())));
+    let got = next(&mut events, "resultado error", |e| matches!(e, PhoneEvent::ActionResult { req_id, .. } if req_id == "run-2")).await;
+    assert_eq!(
+        got,
+        PhoneEvent::ActionResult { req_id: "run-2".into(), ok: false, result: None, code: Some("bad_request".into()), message: Some("falta «text»".into()) }
+    );
+    assert!(desktop.send_action_result(&device, "run-3".into(), true, Some("x".repeat(MAX_ACTION_RESULT_BYTES + 1)), None, None));
+    let got = next(&mut events, "resultado muy grande", |e| matches!(e, PhoneEvent::ActionResult { req_id, .. } if req_id == "run-3")).await;
+    assert!(matches!(got, PhoneEvent::ActionResult { ok: false, result: None, code: Some(c), .. } if c == "too_large"));
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}

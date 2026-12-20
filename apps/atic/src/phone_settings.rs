@@ -348,6 +348,7 @@ impl Render for PhonePane {
             let (files, bypass) = (status.files, status.bypass);
             let (camera, mic) = (status.camera, status.mic);
             let cursor_in = status.cursor_in;
+            let actions = status.actions;
             body = body
                 .child(heading(t("settings.phone.devices")))
                 .child(devices)
@@ -479,6 +480,23 @@ impl Render for PhonePane {
                                 cursor_in,
                                 cx.listener(move |pane, _: &ClickEvent, _, cx| {
                                     if let Err(error) = phone::set_cursor_access(!cursor_in) {
+                                        pane.error = Some(error.into());
+                                    }
+                                    pane.status = phone::status();
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        // Listar y correr acciones del registro desde el celular:
+                        // prendido por defecto (D3); las sensibles se confirman allá.
+                        .child(row(
+                            t("pill.phone.actions"),
+                            t("pill.phone.actionsHint"),
+                            switch(
+                                "phone-actions",
+                                actions,
+                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                    if let Err(error) = phone::set_actions_access(!actions) {
                                         pane.error = Some(error.into());
                                     }
                                     pane.status = phone::status();
