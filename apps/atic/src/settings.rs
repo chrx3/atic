@@ -69,6 +69,8 @@ pub enum Section {
     Phone,
     /// El mouse y el teclado compartidos con otro computador (`computers.rs`).
     Computers,
+    /// «Cuando pase X, haz Y» sobre las acciones de Atic (`automations.rs`).
+    Automations,
     /// Los permisos de privacidad de macOS.
     Permissions,
     /// Guías con el cursor de ejemplo sobre la pill (`onboarding::guides`).
@@ -78,7 +80,7 @@ pub enum Section {
 
 impl Section {
     #[cfg(target_os = "macos")]
-    const ALL: [Section; 15] = [
+    const ALL: [Section; 16] = [
         Section::General,
         Section::Permissions,
         Section::Appearance,
@@ -92,12 +94,13 @@ impl Section {
         Section::Agents,
         Section::Phone,
         Section::Computers,
+        Section::Automations,
         Section::Guides,
         Section::About,
     ];
 
     #[cfg(not(target_os = "macos"))]
-    const ALL: [Section; 14] = [
+    const ALL: [Section; 15] = [
         Section::General,
         Section::Appearance,
         Section::Pill,
@@ -110,6 +113,7 @@ impl Section {
         Section::Agents,
         Section::Phone,
         Section::Computers,
+        Section::Automations,
         Section::Guides,
         Section::About,
     ];
@@ -123,6 +127,7 @@ impl Section {
             Section::Agents => crate::i18n::t("settings.nav.agents"),
             Section::Phone => crate::i18n::t("settings.nav.phone"),
             Section::Computers => crate::i18n::t("pill.kvm.nav"),
+            Section::Automations => crate::i18n::t("pill.automations.nav"),
             Section::Appearance => crate::i18n::t("settings.appearance.title"),
             Section::Pill => crate::i18n::t("settings.nav.pill"),
             Section::Clipboard => crate::i18n::t("settings.phone.clipboard"),
@@ -143,6 +148,7 @@ impl Section {
             Section::Agents => crate::i18n::t("settings.agents.aticMcpTitle"),
             Section::Phone => crate::i18n::t("pill.phone.sectionHint"),
             Section::Computers => crate::i18n::t("pill.kvm.sectionHint"),
+            Section::Automations => crate::i18n::t("pill.automations.hint"),
             Section::Appearance => crate::i18n::t("pill.settings.appearanceHint"),
             Section::Pill => crate::i18n::t("pill.settings.pillHint"),
             Section::Clipboard => crate::i18n::t("pill.settings.clipboardHint"),
@@ -163,6 +169,7 @@ impl Section {
             Section::Agents => "icons/bot.svg",
             Section::Phone => "icons/laptop.svg",
             Section::Computers => "icons/mouse.svg",
+            Section::Automations => "icons/play.svg",
             Section::Appearance => "icons/sparkles.svg",
             Section::Pill => "icons/layers.svg",
             Section::Clipboard => "icons/clipboard.svg",
@@ -183,6 +190,7 @@ impl Section {
             Section::Agents => "settings-agents",
             Section::Phone => "settings-phone",
             Section::Computers => "settings-computers",
+            Section::Automations => "settings-automations",
             Section::Appearance => "settings-appearance",
             Section::Pill => "settings-pill",
             Section::Clipboard => "settings-clipboard",
@@ -265,6 +273,7 @@ pub struct SettingsView {
     agents: Option<Entity<crate::agents_settings::AgentsPane>>,
     phone: Option<Entity<crate::phone_settings::PhonePane>>,
     computers: Option<Entity<crate::computers_settings::ComputersPane>>,
+    automations: Option<Entity<crate::automations_settings::AutomationsPane>>,
     /// El material del sistema puesto detrás (`theme::sync_backdrop`).
     backdrop: Option<bool>,
     /// La píldora de la sección elegida, que se desliza entre las entradas.
@@ -289,6 +298,7 @@ impl SettingsView {
             agents: None,
             phone: None,
             computers: None,
+            automations: None,
             backdrop: None,
             glide: crate::glide::state(),
             entered: 0,
@@ -307,6 +317,7 @@ impl SettingsView {
             Section::Agents if self.agents.is_none() => self.agents = Some(crate::agents_settings::agents_pane(cx)),
             Section::Phone if self.phone.is_none() => self.phone = Some(crate::phone_settings::phone_pane(cx)),
             Section::Computers if self.computers.is_none() => self.computers = Some(crate::computers_settings::computers_pane(cx)),
+            Section::Automations if self.automations.is_none() => self.automations = Some(crate::automations_settings::automations_pane(cx)),
             _ => {}
         }
         if section != self.section {
@@ -388,6 +399,7 @@ impl SettingsView {
             Section::Agents => pane_or_missing(&self.agents, cx),
             Section::Phone => pane_or_missing(&self.phone, cx),
             Section::Computers => pane_or_missing(&self.computers, cx),
+            Section::Automations => pane_or_missing(&self.automations, cx),
             Section::Permissions => permissions(cx).into_any_element(),
             Section::Guides => crate::onboarding::guides(cx).into_any_element(),
             Section::About => about(cx).into_any_element(),

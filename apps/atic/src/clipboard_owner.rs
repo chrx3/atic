@@ -43,9 +43,30 @@ pub fn start() {
                 if let atic_clipboard::Change::Text(text) = change {
                     crate::phone::clipboard_copied(text);
                 }
+                emit_copied(&change);
             }),
         },
     );
+}
+
+/// Cuánto del texto copiado viaja en el evento `clipboard.copied`.
+const EVENT_TEXT_CHARS: usize = 2000;
+
+/// Avisa a las automatizaciones que entró algo nuevo al historial. El texto sale con lo que
+/// parece una clave tapado (`secrets::mask`).
+fn emit_copied(change: &atic_clipboard::Change<'_>) {
+    let payload = match change {
+        atic_clipboard::Change::Text(text) => {
+            let (masked, _) = crate::secrets::mask(text);
+            let shown: String = masked.chars().take(EVENT_TEXT_CHARS).collect();
+            serde_json::json!({ "kind": "text", "text": shown, "path": "" })
+        }
+        atic_clipboard::Change::Image => {
+            let path = with_history(|history, _| history.items.first().and_then(|item| item.image_path.clone())).flatten().unwrap_or_default();
+            serde_json::json!({ "kind": "image", "text": "", "path": path })
+        }
+    };
+    crate::events::emit("clipboard.copied", payload);
 }
 
 /// La pill es la dueña de `history.json` (`native_pill`): fijar y borrar van
