@@ -85,6 +85,13 @@ struct Inner {
     ready: Option<(String, Option<Target>)>,
     /// Se soltó el atajo antes de que el micrófono terminara de abrir.
     stop_early: bool,
+    /// Al terminar, la pill pega lo transcrito en la app de adelante. Sin
+    /// esto (el dictado que pide una acción) el texto solo queda en `last`:
+    /// nadie teclea nada en la ventana del usuario.
+    paste_ready: bool,
+    /// Lo último que se transcribió en esta sesión de la pill, pegado o no.
+    /// Es lo que lee la acción `dictation.last`; no se guarda en disco.
+    last: Option<String>,
 }
 
 /// El dictado, compartido entre la pill y sus hilos.
@@ -109,6 +116,8 @@ impl Dictation {
                 target: None,
                 ready: None,
                 stop_early: false,
+                paste_ready: true,
+                last: None,
             })),
             level: Default::default(),
             live: Default::default(),
@@ -173,9 +182,26 @@ impl Dictation {
         self.inner.lock().ok()?.ready.take()
     }
 
+    /// Lo último que se transcribió en esta sesión, con o sin pegado.
+    pub fn last_text(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|inner| inner.last.clone())
+    }
+
     /// Empezar a escuchar. El micrófono se abre en otro hilo: la pill no
-    /// espera al dispositivo.
+    /// espera al dispositivo. Al terminar, la pill pega lo transcrito en la
+    /// app de adelante, como siempre.
     pub fn start(&self, target: Option<Target>) {
+        self.begin(target, true);
+    }
+
+    /// Empezar a escuchar sin pegar nada al terminar: lo transcrito queda
+    /// solo en `last_text()` (lo lee `dictation.last`), para que una acción
+    /// pueda dictar sin teclear en la ventana del usuario.
+    pub fn start_no_paste(&self) {
+        self.begin(None, false);
+    }
+
+    fn begin(&self, target: Option<Target>, paste_ready: bool) {
         {
             let Ok(mut inner) = self.inner.lock() else { return };
             if matches!(inner.phase, Phase::Starting | Phase::Listening | Phase::Transcribing) {
@@ -185,6 +211,7 @@ impl Dictation {
             inner.since = Instant::now();
             inner.target = target;
             inner.stop_early = false;
+            inner.paste_ready = paste_ready;
         }
         self.clear_live();
         let this = self.clone();
@@ -278,8 +305,10 @@ impl Dictation {
     }
 
     /// Terminar: cerrar el micrófono, transcribir y dejar el texto listo.
+    /// Queda en `last` siempre; en `ready` (para pegar) solo si el dictado
+    /// empezó pegando.
     pub fn stop(&self) {
-        let (active, target) = {
+        let (active, target, paste_ready) = {
             let Ok(mut inner) = self.inner.lock() else { return };
             if inner.phase == Phase::Starting {
                 inner.stop_early = true;
@@ -288,7 +317,7 @@ impl Dictation {
             let Some(active) = inner.active.take() else { return };
             inner.phase = Phase::Transcribing;
             inner.since = Instant::now();
-            (active, inner.target)
+            (active, inner.target, inner.paste_ready)
         };
         let this = self.clone();
         std::thread::Builder::new()
@@ -370,7 +399,10 @@ impl Dictation {
                 match result {
                     Ok(text) => {
                         if let Ok(mut inner) = this.inner.lock() {
-                            inner.ready = Some((text.clone(), target));
+                            inner.last = Some(text.clone());
+                            if paste_ready {
+                                inner.ready = Some((text.clone(), target));
+                            }
                         }
                         this.set(Phase::Pasted(text));
                     }
@@ -458,6 +490,13 @@ fn usable_engine(cfg: &atic_core::Config) -> Result<Engine, String> {
         return Err(crate::i18n::t("pill.localStt.missing").into());
     }
     Ok(engine)
+}
+
+/// Si el motor elegido ya puede dictar (lo miran las acciones antes de
+/// prender el micrófono, para contestar el motivo sin abrir nada).
+pub(crate) fn engine_ready() -> Result<(), String> {
+    let (cfg, _) = config()?;
+    usable_engine(&cfg).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
