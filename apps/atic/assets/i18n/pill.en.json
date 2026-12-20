@@ -3057,6 +3057,8 @@
  "pill.phone.micHint": "Every time it's asked for, the phone asks your permission: if you don't accept, nothing turns on.",
  "pill.phone.cursorIn": "Move the mouse to the phone",
  "pill.phone.cursorInHint": "Your mouse and keyboard cross over to the phone, like another computer (arrange it under Computers). It also needs to be turned on on the phone.",
+ "pill.phone.actions": "Run PC actions",
+ "pill.phone.actionsHint": "Your phone can view and run your tools' actions (clipboard, meetings, tasks, system…). Sensitive ones are confirmed on the phone.",
  "pill.phone.cameraButton": "Camera",
  "pill.phone.micButton": "Microphone",
  "pill.phone.cameraWaiting": "Waiting for you to accept on the phone…",

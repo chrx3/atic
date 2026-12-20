@@ -3057,6 +3057,8 @@
  "pill.phone.micHint": "Cada vez que se pide, el celular te pide permiso: si no aceptas, no se prende nada.",
  "pill.phone.cursorIn": "Pasar el mouse al celular",
  "pill.phone.cursorInHint": "Tu mouse y tu teclado cruzan al celular, como a otro equipo (ajústalo en Computadores). En el celular también hay que prenderlo.",
+ "pill.phone.actions": "Ejecutar acciones del PC",
+ "pill.phone.actionsHint": "El celular puede ver y correr las acciones de tus herramientas (portapapeles, reuniones, tareas, sistema…). Las sensibles se confirman en el celular.",
  "pill.phone.cameraButton": "Cámara",
  "pill.phone.micButton": "Micrófono",
  "pill.phone.cameraWaiting": "Esperando que aceptes en el celular…",
