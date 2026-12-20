@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use super::{always_available, Action, Requester, Risk};
 use crate::meetings::data::Source;
 use crate::meetings::digest::digest_summary;
-use crate::meetings::search;
+use crate::meetings::export::{self, Format};
+use crate::meetings::pipeline::{self, MailOutcome};
+use crate::meetings::search::{self, Doc, Hit};
+use crate::meetings::text;
 
 pub(super) fn actions() -> Vec<Action> {
     vec![
@@ -64,6 +67,56 @@ pub(super) fn actions() -> Vec<Action> {
             risk: Risk::Read,
             available: always_available,
             run: transcript,
+        },
+        Action {
+            id: "meetings.search",
+            title: "Buscar en las reuniones",
+            description: "Busca «query» en todas las reuniones, la que se dijo y lo que se resumió además del título, con el mismo criterio que el buscador de la ventana de Reuniones: todas las palabras tienen que aparecer, sin importar tildes ni mayúsculas. Devuelve «hits» de la más nueva a la más vieja con id, título, started_at, «match» («title» si coincidió por el título; «content» si fue por el resumen o la transcripción) y, en ese caso, «snippet»: el pedazo donde aparece lo buscado. «limit» recorta cuántos trae (por defecto 20, hasta 50). Es solo lectura y puede tardar si hay muchas reuniones con transcripción. Úsala para encontrar una reunión sin saber su título exacto; de ahí sacas el id para meetings.summary.",
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Las palabras a buscar en títulos, resúmenes y transcripciones, sin importar tildes (todas tienen que aparecer)" },
+                    "limit": { "type": "integer", "description": "Cuántas coincidencias traer como mucho (por defecto 20, hasta 50)" },
+                },
+                "required": ["query"],
+            }),
+            risk: Risk::Read,
+            available: always_available,
+            run: buscar,
+        },
+        Action {
+            id: "meetings.export",
+            title: "Exportar una reunión a un archivo",
+            description: "Exporta una reunión a un archivo y devuelve su ruta («path»): el resumen y la transcripción en un solo documento, igual que «Exportar» en la ventana de Reuniones. «format» es «md» (por defecto), «docx» o «pdf». «id» es el de meetings.list o «latest». «path» es el destino si quieres elegirlo (se le agrega la extensión del formato si falta y se crea la carpeta si no existe); sin «path» va a Descargas con el nombre del título, sin pisar un archivo que ya esté. Si la reunión no tiene ni resumen ni transcripción, lo dice con un error claro. Es la acción para dejar el acta lista para compartir fuera de Atic.",
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "El id de la reunión (de meetings.list) o «latest» para la más reciente" },
+                    "format": { "type": "string", "enum": ["md", "docx", "pdf"], "description": "El formato del archivo: «md» (por defecto), «docx» o «pdf»" },
+                    "path": { "type": "string", "description": "La ruta de destino (opcional; sin ella va a Descargas con el título de la reunión)" },
+                },
+                "required": ["id"],
+            }),
+            risk: Risk::Act,
+            available: always_available,
+            run: exportar,
+        },
+        Action {
+            id: "meetings.send_mail",
+            title: "Mandar el resumen por correo",
+            description: "Manda el resumen de una reunión por correo a «to», igual que «Mandar por correo» en la ventana de Reuniones: el asunto es el del resumen o «Seguimiento: <título>» y el cuerpo es el resumen guardado. «id» es el de meetings.list o «latest». «to» acepta un texto con direcciones separadas por comas, punto y coma o espacios («ana@x.cl, bo@y.com») o una lista de direcciones. «subject» cambia el asunto si lo mandas. Como el correo sale del equipo a terceros, esta acción siempre le pide confirmación al usuario antes de correr. Si Atic no tiene SMTP configurado no manda nada: devuelve «outcome»: «draft» con «mail_url» (el borrador mailto: para abrirlo en el cliente de correo); si mandó por SMTP, «outcome»: «sent». Sin resumen guardado, falla con un error claro.",
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "El id de la reunión (de meetings.list) o «latest» para la más reciente" },
+                    "to": { "description": "Los destinatarios: un texto con direcciones separadas por comas o una lista de direcciones (p. ej. [\"ana@x.cl\"])" },
+                    "subject": { "type": "string", "description": "El asunto del correo (opcional; por defecto el del resumen o «Seguimiento: <título>»)" },
+                },
+                "required": ["id", "to"],
+            }),
+            risk: Risk::Sensitive,
+            available: always_available,
+            run: enviar_correo,
         },
     ]
 }
@@ -297,6 +350,173 @@ fn transcript(input: Value, _: &Requester) -> Result<Value, String> {
     Ok(transcript_json(rec, &transcript, offset, limit))
 }
 
+/// El texto buscable de una reunión, armado igual que en la ventana de
+/// Reuniones: el resumen leído como documento y la transcripción en
+/// párrafos, juntos en una sola línea (`search::doc_text`). Lo que no se
+/// pudo leer simplemente no entra en la búsqueda de esa reunión.
+fn documento(source: &Source, id: &str) -> Doc {
+    let sections = source
+        .summary(id)
+        .ok()
+        .flatten()
+        .map(|s| crate::meetings::summary::parse(&s.body, crate::i18n::t("page.summary.title")))
+        .unwrap_or_default();
+    let blocks = source.transcript(id).ok().flatten().map(|t| text::blocks(&t.segments)).unwrap_or_default();
+    Doc::new(search::doc_text(&sections, &blocks))
+}
+
+/// Una coincidencia de `meetings.search` como JSON. Puro a propósito.
+fn hit_json(rec: &Recording, kind: &str, snippet: Option<&str>) -> Value {
+    let mut out = json!({
+        "id": rec.id,
+        "title": rec.title,
+        "started_at": rec.started_at.to_rfc3339(),
+        "match": kind,
+    });
+    if let Some(snippet) = snippet {
+        out["snippet"] = json!(snippet);
+    }
+    out
+}
+
+fn buscar(input: Value, _: &Requester) -> Result<Value, String> {
+    let query = campo(&input, "query")?;
+    let terms = search::terms(&query);
+    if terms.is_empty() {
+        return Err("«query» no trae palabras para buscar: escribe qué quieres encontrar en las reuniones.".to_string());
+    }
+    let limit = limite(&input, 20, 50)?;
+    let source = abrir()?;
+    let recordings = listar(&source)?;
+    let mut hits = Vec::new();
+    for rec in &recordings {
+        if hits.len() >= limit {
+            break;
+        }
+        let doc = documento(&source, &rec.id);
+        match search::find(&rec.title, Some(&doc), &terms) {
+            Some(Hit::Title) => hits.push(hit_json(rec, "title", None)),
+            Some(Hit::Content(snippet)) => hits.push(hit_json(rec, "content", Some(&snippet.text))),
+            None => {}
+        }
+    }
+    Ok(json!({ "query": query, "hits": hits }))
+}
+
+/// El formato pedido en la entrada: `md` si no viene. Puro a propósito.
+fn formato_de(input: &Value) -> Result<Format, String> {
+    match input.get("format").and_then(Value::as_str) {
+        None | Some("md") | Some("markdown") => Ok(Format::Markdown),
+        Some("docx") | Some("word") => Ok(Format::Word),
+        Some("pdf") => Ok(Format::Pdf),
+        Some(other) => Err(format!("«format» debe ser «md», «docx» o «pdf» (llegó «{other}»).")),
+    }
+}
+
+/// Descargas del usuario, o la carpeta temporal si no existe (como «Exportar»).
+fn descargas_dir() -> std::path::PathBuf {
+    crate::paths::home()
+        .map(|home| home.join("Downloads"))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// `acta.pdf` → `acta (2).pdf` si ya existe: el respaldo en Descargas no pisa nada.
+fn unique_path(path: &std::path::Path) -> std::path::PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(crate::i18n::t("pill.meetings.notch.untitled"));
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+    (2..1000).map(|n| parent.join(format!("{stem} ({n}).{ext}"))).find(|p| !p.exists()).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Dónde va el archivo exportado: la ruta pedida si viene; si no, Descargas
+/// con el nombre del título, sin pisar lo que ya esté. Puro a propósito
+/// salvo el `stat` de Descargas.
+fn destino_de(input: &Value, title: &str, format: Format) -> std::path::PathBuf {
+    if let Some(path) = input.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()) {
+        return std::path::PathBuf::from(path);
+    }
+    unique_path(&descargas_dir().join(export::file_name(title, format)))
+}
+
+fn exportar(input: Value, _: &Requester) -> Result<Value, String> {
+    let format = formato_de(&input)?;
+    let source = abrir()?;
+    let recordings = listar(&source)?;
+    let rec = resolver(&recordings, &id_de(&input)?)?.clone();
+    let resumen = source
+        .summary(&rec.id)
+        .map_err(|_| "No se pudo leer el resumen de esta reunión.".to_string())?;
+    let transcripcion = source
+        .transcript(&rec.id)
+        .map_err(|_| "No se pudo leer la transcripción de esta reunión.".to_string())?;
+    if resumen.is_none() && transcripcion.is_none() {
+        return Err(format!(
+            "La reunión «{}» no tiene resumen ni transcripción para exportar: mira meetings.list y, si hace falta, genéralos en Reuniones.",
+            rec.title
+        ));
+    }
+    let destino = destino_de(&input, &rec.title, format);
+    let doc = export::Document { recording: &rec, transcript: transcripcion.as_ref(), summary: resumen.as_ref() };
+    let path = export::write(&doc, format, &destino).map_err(|error| format!("No se pudo exportar la reunión: {error}"))?;
+    Ok(json!({ "id": rec.id, "format": format.extension(), "path": path.display().to_string() }))
+}
+
+/// Los destinatarios pedidos: un texto con direcciones separadas o una lista.
+/// Puro a propósito, salvo el mensaje de `pipeline::parse_recipients`.
+fn destinatarios_de(input: &Value) -> Result<Vec<String>, String> {
+    let raw = input.get("to").ok_or_else(|| "falta «to» (los destinatarios del correo).".to_string())?;
+    let texto = match raw {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(|item| item.as_str().unwrap_or("")).collect::<Vec<_>>().join(", "),
+        _ => return Err("«to» debe ser un texto con direcciones o una lista de direcciones.".to_string()),
+    };
+    pipeline::parse_recipients(&texto)
+}
+
+fn enviar_correo(input: Value, _: &Requester) -> Result<Value, String> {
+    let to = destinatarios_de(&input)?;
+    let source = abrir()?;
+    let recordings = listar(&source)?;
+    let rec = resolver(&recordings, &id_de(&input)?)?;
+    let Some(paths) = source.paths().cloned() else {
+        return Err("Con los datos de prueba de Reuniones no se puede mandar correo.".to_string());
+    };
+    let resumen = source.summary(&rec.id).map_err(|_| "No se pudo leer el resumen de esta reunión.".to_string())?.ok_or_else(|| {
+        format!(
+            "La reunión «{}» no tiene resumen para mandar por correo: mira has_summary en meetings.list y, si hace falta, genéralo en Reuniones.",
+            rec.title
+        )
+    })?;
+    let subject = input
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| pipeline::mail_subject(Some(&resumen), &rec.title));
+    let mail = atic_mailer::OutgoingMail { to: to.clone(), subject: subject.clone(), body: resumen.body.clone() };
+    match pipeline::send_mail(&paths, &mail)? {
+        MailOutcome::Sent(message) => Ok(json!({
+            "id": rec.id,
+            "outcome": "sent",
+            "to": to,
+            "subject": subject,
+            "message": message,
+        })),
+        MailOutcome::Draft(url) => Ok(json!({
+            "id": rec.id,
+            "outcome": "draft",
+            "to": to,
+            "subject": subject,
+            "mail_url": url,
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn las_tres_acciones_con_sus_riesgos() {
+    fn las_seis_acciones_con_sus_riesgos() {
         let actions = actions();
         let ids: Vec<(&str, Risk)> = actions.iter().map(|action| (action.id, action.risk)).collect();
         assert_eq!(
@@ -327,6 +547,9 @@ mod tests {
                 ("meetings.list", Risk::Read),
                 ("meetings.summary", Risk::Read),
                 ("meetings.transcript", Risk::Read),
+                ("meetings.search", Risk::Read),
+                ("meetings.export", Risk::Act),
+                ("meetings.send_mail", Risk::Sensitive),
             ]
         );
         for action in &actions {
@@ -336,6 +559,47 @@ mod tests {
         }
         assert_eq!(actions[1].input["required"], json!(["id"]));
         assert_eq!(actions[2].input["required"], json!(["id"]));
+        assert_eq!(actions[3].input["required"], json!(["query"]));
+        assert_eq!(actions[4].input["required"], json!(["id"]));
+        assert_eq!(actions[4].input["properties"]["format"]["enum"], json!(["md", "docx", "pdf"]));
+        assert_eq!(actions[5].input["required"], json!(["id", "to"]));
+    }
+
+    #[test]
+    fn el_formato_es_md_por_defecto_y_tiene_tres_valores() {
+        assert_eq!(formato_de(&json!({})).unwrap(), Format::Markdown);
+        assert_eq!(formato_de(&json!({ "format": "md" })).unwrap(), Format::Markdown);
+        assert_eq!(formato_de(&json!({ "format": "docx" })).unwrap(), Format::Word);
+        assert_eq!(formato_de(&json!({ "format": "pdf" })).unwrap(), Format::Pdf);
+        assert!(formato_de(&json!({ "format": "txt" })).is_err());
+    }
+
+    #[test]
+    fn los_destinatarios_aceptan_texto_o_lista() {
+        assert_eq!(
+            destinatarios_de(&json!({ "to": "ana@x.cl, bo@y.com" })).unwrap(),
+            ["ana@x.cl", "bo@y.com"]
+        );
+        assert_eq!(
+            destinatarios_de(&json!({ "to": ["ana@x.cl", "bo@y.com"] })).unwrap(),
+            ["ana@x.cl", "bo@y.com"]
+        );
+        assert!(destinatarios_de(&json!({})).is_err());
+        assert!(destinatarios_de(&json!({ "to": 7 })).is_err());
+        assert!(destinatarios_de(&json!({ "to": "sin-arroba" })).is_err());
+        assert!(destinatarios_de(&json!({ "to": [] })).is_err());
+    }
+
+    #[test]
+    fn cada_coincidencia_lleva_su_tipo_y_su_pedazo() {
+        let by_content = hit_json(&rec("r1", "Planificación Q4"), "content", Some("…el precio sube…"));
+        assert_eq!(by_content["id"], json!("r1"));
+        assert_eq!(by_content["match"], json!("content"));
+        assert_eq!(by_content["snippet"], json!("…el precio sube…"));
+        let by_title = hit_json(&rec("r1", "Planificación Q4"), "title", None);
+        assert_eq!(by_title["match"], json!("title"));
+        assert!(by_title.get("snippet").is_none());
+        assert!(by_title["started_at"].as_str().is_some());
     }
 
     #[test]

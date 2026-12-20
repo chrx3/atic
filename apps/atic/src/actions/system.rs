@@ -100,7 +100,29 @@ pub fn actions() -> Vec<Action> {
             available: disponible,
             run: set_awake,
         },
+        Action {
+            id: "system.servers",
+            title: "Servidores locales de desarrollo",
+            description: "Lista los servidores locales que se levantaron para desarrollar y siguen escuchando un puerto en este equipo (Next.js, Vite, Python http.server y otros entornos conocidos), igual que la sección de Rendimiento de Sistema. Cada uno trae pid, ports (los que escucha), label (qué es), project (la carpeta del proyecto si se sabe), age (hace cuántos segundos empezó), connections (abiertas ahora) e idle (levantado hace más de una hora sin ninguna conexión, probablemente olvidado). Solo existe en Windows: en macOS la acción no está disponible y lo dice. Es solo lectura: detenerlos no es una acción, eso se hace desde Sistema.",
+            input: json!({ "type": "object", "properties": {} }),
+            risk: Risk::Read,
+            available: servidores_disponibles,
+            run: servers,
+        },
     ]
+}
+
+/// Los servidores locales solo se listan en Windows (así los lee Sistema);
+/// en macOS no hay lista que mostrar y la acción lo dice en el catálogo.
+fn servidores_disponibles() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Los servidores locales de desarrollo solo se listan en Windows por ahora.".to_string())
+    }
 }
 
 fn status(_: Value, _: &Requester) -> Result<Value, String> {
@@ -220,6 +242,27 @@ fn set_awake(input: Value, _: &Requester) -> Result<Value, String> {
     Ok(json!({ "awake": snapshot.awake }))
 }
 
+/// Un servidor local como JSON. Puro a propósito, para probarlo sin tocar el SO.
+fn server_json(server: &crate::system::servers::Server) -> Value {
+    json!({
+        "pid": server.pid,
+        "ports": server.ports,
+        "label": server.label,
+        "project": server.project,
+        "age": server.age,
+        "connections": server.connections,
+        "idle": server.idle(),
+        "title": server.title(),
+    })
+}
+
+fn servers(_: Value, _: &Requester) -> Result<Value, String> {
+    // En macOS el registro ya la marcó no disponible; esto cubre la llamada directa.
+    servidores_disponibles()?;
+    let servers: Vec<Value> = crate::system::servers::list().iter().map(server_json).collect();
+    Ok(json!({ "servers": servers }))
+}
+
 /// Un porcentaje entero de 0 a 100.
 fn level_de(input: &Value, nombre: &str) -> Result<u8, String> {
     let Some(raw) = input.get(nombre) else {
@@ -259,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn las_cinco_acciones_con_sus_riesgos() {
+    fn las_seis_acciones_con_sus_riesgos() {
         let actions = actions();
         let ids: Vec<(&str, Risk)> = actions.iter().map(|action| (action.id, action.risk)).collect();
         assert_eq!(
@@ -270,6 +313,7 @@ mod tests {
                 ("system.mute", Risk::Act),
                 ("system.set_brightness", Risk::Act),
                 ("system.set_awake", Risk::Act),
+                ("system.servers", Risk::Read),
             ]
         );
         for action in &actions {
@@ -351,5 +395,47 @@ mod tests {
         let chosen = pick_display(&displays).unwrap();
         assert_eq!(chosen.id, DisplayId::Internal);
         assert!(pick_display(&displays[..1]).is_none());
+    }
+
+    #[test]
+    fn un_servidor_sale_con_sus_puertos_y_su_edad() {
+        use crate::system::servers::Server;
+        let server = Server {
+            pid: 1234,
+            ports: vec![3000, 3001],
+            label: "Next.js".into(),
+            project: Some("tienda".into()),
+            age: Some(2 * 3600),
+            connections: 0,
+        };
+        let out = server_json(&server);
+        assert_eq!(out["pid"], json!(1234));
+        assert_eq!(out["ports"], json!([3000, 3001]));
+        assert_eq!(out["label"], json!("Next.js"));
+        assert_eq!(out["project"], json!("tienda"));
+        assert_eq!(out["age"], json!(7200));
+        assert_eq!(out["connections"], json!(0));
+        // Más de una hora sin conexiones: olvidado.
+        assert_eq!(out["idle"], json!(true));
+        assert_eq!(out["title"], json!("Next.js · tienda"));
+
+        // Sin proyecto ni edad conocida: null, no un texto vacío.
+        let bare = Server { project: None, age: None, connections: 2, ..server };
+        let out = server_json(&bare);
+        assert_eq!(out["project"], Value::Null);
+        assert_eq!(out["age"], Value::Null);
+        assert_eq!(out["idle"], json!(false));
+        assert_eq!(out["title"], json!("Next.js"));
+    }
+
+    #[test]
+    fn los_servidores_solo_existen_en_windows() {
+        let action = actions().into_iter().find(|action| action.id == "system.servers").unwrap();
+        assert_eq!(action.risk, Risk::Read);
+        if cfg!(windows) {
+            assert!((action.available)().is_ok());
+        } else {
+            assert!((action.available)().unwrap_err().contains("Windows"));
+        }
     }
 }

@@ -91,7 +91,7 @@ pub(crate) fn terms(query: &str) -> Vec<String> {
 
 /// El texto de una reunión para buscar: el resumen y después lo que se dijo,
 /// en una sola línea.
-pub(super) fn doc_text(sections: &[Section], blocks: &[Block]) -> String {
+pub(crate) fn doc_text(sections: &[Section], blocks: &[Block]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for section in sections {
         for block in &section.blocks {
@@ -107,7 +107,7 @@ pub(super) fn doc_text(sections: &[Section], blocks: &[Block]) -> String {
 }
 
 /// Lo indexado de una reunión.
-pub(super) struct Doc {
+pub(crate) struct Doc {
     stamp: Stamp,
     text: String,
     norm: String,
@@ -117,7 +117,7 @@ pub(super) struct Doc {
 type Stamp = (Option<SystemTime>, Option<SystemTime>);
 
 impl Doc {
-    pub(super) fn new(text: String) -> Self {
+    pub(crate) fn new(text: String) -> Self {
         Self { stamp: (None, None), norm: normalize(&text), text }
     }
 }
@@ -125,13 +125,13 @@ impl Doc {
 /// El pedazo del contenido donde aparece lo buscado; `marks` son rangos (en
 /// bytes de `text`) de las palabras encontradas.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Snippet {
+pub(crate) struct Snippet {
     pub text: String,
     pub marks: Vec<Range<usize>>,
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Hit {
+pub(crate) enum Hit {
     Title,
     Content(Snippet),
 }
@@ -139,7 +139,7 @@ pub(super) enum Hit {
 /// ¿Coincide? Todas las palabras tienen que estar en el título o en el
 /// contenido. Si alguna está solo en el contenido, va el pedazo donde aparece
 /// primero.
-pub(super) fn find(title: &str, doc: Option<&Doc>, terms: &[String]) -> Option<Hit> {
+pub(crate) fn find(title: &str, doc: Option<&Doc>, terms: &[String]) -> Option<Hit> {
     let title = normalize(title);
     let mut first: Option<usize> = None;
     for term in terms {

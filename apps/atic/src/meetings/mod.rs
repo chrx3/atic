@@ -9,7 +9,7 @@ pub(crate) mod data;
 /// Las reuniones como las importa Flip (resumen por secciones y tareas).
 pub(crate) mod digest;
 mod actions;
-mod export;
+pub(crate) mod export;
 pub(crate) mod pipeline;
 pub(crate) mod settings;
 mod player;
@@ -40,8 +40,8 @@ pub const RECORD_RED: u32 = RED;
 mod row_peek;
 pub(crate) mod search;
 mod import;
-mod summary;
-mod text;
+pub(crate) mod summary;
+pub(crate) mod text;
 
 use atic_core::{Recording, RecordingStatus};
 use chrono::Local;

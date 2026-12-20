@@ -71,6 +71,12 @@ fn path() -> Option<PathBuf> {
     crate::paths::data_dir().map(|dir| dir.join("prompts.json"))
 }
 
+/// Una escritura a la vez en todo el proceso: el editor de prompts escribe en
+/// el hilo de la UI y las acciones (`prompts.*`) en el del hub. Sin esto, dos
+/// «carga, cambia, guarda» seguidos se pisaban: el segundo guardaba su copia
+/// vieja. Cada mutación toma este candado por toda la operación.
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load() -> Store {
     path()
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -87,7 +93,7 @@ fn store(store: &Store) {
     }
     match serde_json::to_string_pretty(store) {
         Ok(text) => {
-            if let Err(error) = std::fs::write(&path, text) {
+            if let Err(error) = atic_core::write_atomic(&path, text.as_bytes()) {
                 tracing::warn!(%error, "no se pudieron guardar los prompts");
             }
         }
@@ -106,6 +112,7 @@ pub fn get(id: &str) -> Option<Saved> {
 
 /// Guarda uno nuevo y lo devuelve. Sin nombre, «Mi prompt N».
 pub fn add(kind: Kind, name: &str, text: &str) -> Saved {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     let count = all.prompts.iter().filter(|p| p.kind == kind).count() + 1;
     let name = name.trim();
@@ -122,6 +129,7 @@ pub fn add(kind: Kind, name: &str, text: &str) -> Saved {
 
 /// Cambia el nombre y el texto de uno propio.
 pub fn update(id: &str, name: &str, text: &str) {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     if let Some(prompt) = all.prompts.iter_mut().find(|p| p.id == id) {
         if !name.trim().is_empty() {
@@ -134,6 +142,7 @@ pub fn update(id: &str, name: &str, text: &str) {
 
 /// Borra uno propio; si era el del dictado, vuelve el de Atic.
 pub fn remove(id: &str) {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     all.prompts.retain(|p| p.id != id);
     if all.dictation.as_deref() == Some(id) {
@@ -151,6 +160,7 @@ pub fn active_dictation() -> Option<Saved> {
 
 /// Elige el prompt del dictado; `None`: el de Atic.
 pub fn set_active_dictation(id: Option<&str>) {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load();
     all.dictation = id.map(str::to_string);
     store(&all);

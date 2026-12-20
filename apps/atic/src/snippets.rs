@@ -113,14 +113,14 @@ pub enum SnippetEvent {
 /// Un fragmento tal como lo guarda Atic.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Stored {
-    id: String,
-    name: String,
-    body: String,
+pub(crate) struct Stored {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) body: String,
     #[serde(default)]
-    aliases: Vec<String>,
+    pub(crate) aliases: Vec<String>,
     #[serde(default)]
-    updated_at_ms: u64,
+    pub(crate) updated_at_ms: u64,
 }
 
 struct Snippet {
@@ -136,16 +136,10 @@ struct Snippet {
 
 impl Snippet {
     fn new(stored: Stored) -> Self {
-        let (shown, secret) = secrets::mask(&stored.body);
-        let preview: String = shown
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(160)
-            .collect();
+        let preview: String = snippet_preview(&stored.body);
+        let secret = snippet_secret(&stored.body);
         Self {
-            has_vars: VARIABLES.iter().any(|(name, _)| stored.body.contains(name)),
+            has_vars: snippet_has_vars(&stored.body),
             folded_name: fold(&stored.name),
             folded_aliases: stored.aliases.iter().map(|a| fold(a)).collect(),
             folded_body: fold(&stored.body),
@@ -225,6 +219,23 @@ pub(crate) fn expand(body: &str, clipboard: &str) -> String {
         .replace("{portapapeles}", clipboard)
 }
 
+/// Si el cuerpo parece guardar un secreto (el mismo criterio que el candado
+/// de la fila en Textos).
+pub(crate) fn snippet_secret(body: &str) -> bool {
+    secrets::mask(body).1
+}
+
+/// Una línea del cuerpo con los secretos ocultos, como la vista previa de la fila.
+pub(crate) fn snippet_preview(body: &str) -> String {
+    let (shown, _) = secrets::mask(body);
+    shown.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+}
+
+/// Si el cuerpo usa alguna variable de las que se expanden al pegar.
+pub(crate) fn snippet_has_vars(body: &str) -> bool {
+    VARIABLES.iter().any(|(name, _)| body.contains(name))
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Local {
     #[serde(default)]
@@ -285,7 +296,17 @@ struct Pad {
     updated_at_ms: u64,
 }
 
-fn load_pad() -> String {
+/// Cuántas veces este proceso guardó el bloc. El panel lo compara con el
+/// suyo al dibujarse y relee de disco si cambió (como `tasks::version`): así
+/// ve al tiro lo que escribió una acción `notes.*` en vez de pisarlo con su
+/// copia al autoguardar.
+static PAD_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// La versión del bloc guardado en este proceso (ver `PAD_VERSION`).
+pub(crate) fn pad_version() -> u64 {
+    PAD_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn load_pad() -> String {
     pad_file()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|raw| serde_json::from_str::<Pad>(&raw).ok())
@@ -293,7 +314,7 @@ fn load_pad() -> String {
         .unwrap_or_default()
 }
 
-fn save_pad(body: &str) -> bool {
+pub(crate) fn save_pad(body: &str) -> bool {
     let Some(path) = pad_file() else {
         return false;
     };
@@ -309,7 +330,11 @@ fn save_pad(body: &str) -> bool {
     };
     // Escribir a un lado y renombrar: un corte a medias no deja el bloc roto.
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    let ok = std::fs::write(&tmp, raw).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    if ok {
+        PAD_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
 }
 
 /// Los bloques de texto y de listas del tablero (`notes/atic-tablero`).
@@ -403,6 +428,19 @@ fn load_atic() -> Option<Vec<Stored>> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Los fragmentos guardados, del más reciente al más viejo: los de Atic más
+/// los creados aquí, sin los borrados. Lo mismo que muestra Textos, menos los
+/// de prueba (que solo existen en pantalla cuando no hay ningún archivo): una
+/// acción no debe entregar datos inventados como si fueran del usuario.
+pub(crate) fn stored_snippets() -> Vec<Stored> {
+    let local = Local::load();
+    let mut stored = load_atic().unwrap_or_default();
+    stored.extend(local.added.iter().cloned());
+    stored.retain(|s| !local.hidden.contains(&s.id));
+    stored.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+    stored
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -466,6 +504,9 @@ pub struct SnippetsPanel {
     pad_dirty: bool,
     pad_edits: u64,
     pad_saved: bool,
+    /// La versión de `save_pad` al leer el bloc por última vez: si una
+    /// acción externa la sube, el panel relee en el próximo dibujo.
+    pad_version: u64,
     _area_changed: Subscription,
     colors: Colors,
     local: Local,
@@ -530,6 +571,7 @@ impl SnippetsPanel {
             pad_dirty: false,
             pad_edits: 0,
             pad_saved: false,
+            pad_version: pad_version(),
             _area_changed: area_changed,
             colors,
             local: Local::load(),
@@ -599,6 +641,7 @@ impl SnippetsPanel {
         }
         let body = load_pad();
         self.area.update(cx, |area, cx| area.set_text(&body, cx));
+        self.pad_version = pad_version();
         self.pad_saved = false;
     }
 
@@ -627,6 +670,9 @@ impl SnippetsPanel {
         if save_pad(&body) {
             self.pad_dirty = false;
             self.pad_saved = true;
+            // Lo guardado es lo que el área ya muestra: el panel queda al día
+            // sin releerse a sí mismo en el próximo dibujo.
+            self.pad_version = pad_version();
         }
         cx.notify();
     }
@@ -1570,6 +1616,12 @@ impl Render for SnippetsPanel {
         if self.tab == Tab::Tareas && self.tasks_version != crate::tasks::version() {
             self.tasks = crate::tasks::Tasks::load();
             self.tasks_version = crate::tasks::version();
+        }
+        // El bloc pudo cambiar fuera de este panel (una acción `notes.*`)
+        // mientras estaba abierto: se relee en este dibujo, salvo que haya
+        // algo escrito sin guardar, para no perder lo que se está tecleando.
+        if self.tab == Tab::Bloc && !self.pad_dirty && self.pad_version != pad_version() {
+            self.load_pad_into_area(cx);
         }
         // El estilo de la pill puede cambiar con el panel ya creado.
         self.colors = Colors::current();
