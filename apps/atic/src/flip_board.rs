@@ -619,7 +619,7 @@ pub(crate) fn append_text_note(text: &str, page: Option<usize>) -> Result<(Strin
             .iter()
             .filter(|b| !b.is_ink() && page_of(b.x, b.w) == target)
             .map(|b| b.y + b.h)
-            .fold(None::<f32>, |acc, y| Some(acc.map_or(y, f32::max)))
+            .fold(None::<f32>, |acc, y| Some(acc.map_or(y, |top| top.max(y))))
     };
     let mut next_y = bottom(target).map_or(MARGIN, |y| y + 16.0);
     if next_y + TEXT_H > PAGE_H - MARGIN {
