@@ -117,6 +117,12 @@ pub enum EntryKind {
     Assistant,
     /// Una herramienta que usó: una línea corta («Editando main.rs»).
     Tool,
+    /// Un aviso del agente o de Atic, en una línea o dos: un modelo que cambió, un
+    /// contexto compactado, un traspaso. Solo a un celular con [`feature::ENTRY_NOTICES`].
+    Notice,
+    /// Un error del proveedor o del agente (sin sesión, sin cuota, sin red…), con el
+    /// mensaje listo para leer. Solo a un celular con [`feature::ENTRY_NOTICES`].
+    Error,
 }
 
 /// Una parte de la conversación que se mira en vivo.
@@ -746,6 +752,53 @@ pub const MAX_ACTION_ID: usize = 128;
 pub const MAX_ACTION_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_ACTION_RESULT_BYTES: usize = 1 << 20;
 
+/// Un comando con «/» o una skill de un agente ([`feature::COMMANDS`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SlashCommand {
+    /// Sin la barra inicial: `review`, `compact`.
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "uniffi", uniffi(default = ""))]
+    pub description: String,
+}
+
+/// Topes de [`ToDesktop::ListCommands`] y [`ToPhone::Commands`].
+pub const MAX_COMMANDS: usize = 500;
+pub const MAX_COMMAND_NAME: usize = 128;
+pub const MAX_COMMAND_DESCRIPTION: usize = 300;
+/// Tope de la ruta de [`ToDesktop::FetchPath`], en bytes.
+pub const MAX_FETCH_PATH: usize = 4096;
+
+/// La lista de comandos como sale al celular: sin la barra inicial ni espacios, sin
+/// nombres vacíos ni repetidos (sin distinguir mayúsculas; vale el primero), con los
+/// textos a su tope y hasta [`MAX_COMMANDS`].
+pub fn clean_commands(commands: Vec<SlashCommand>) -> Vec<SlashCommand> {
+    fn cut(mut text: String, max: usize) -> String {
+        if text.len() > max {
+            let mut end = max;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for command in commands {
+        let name = command.name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+            continue;
+        }
+        out.push(SlashCommand { name: cut(name, MAX_COMMAND_NAME), description: cut(command.description.trim().to_string(), MAX_COMMAND_DESCRIPTION) });
+        if out.len() == MAX_COMMANDS {
+            break;
+        }
+    }
+    out
+}
+
 /// Lo que cada lado anuncia al saludar ([`ToDesktop::Hello`], [`ToPhone::Welcome`]).
 ///
 /// Un mensaje nuevo solo se manda a quien anunció su función: un equipo viejo
@@ -851,11 +904,25 @@ pub mod feature {
     /// [`super::ToPhone::Actions`], [`super::ToPhone::ActionResult`]).
     /// El celular la anuncia en [`all`]; el PC la anuncia según Ajustes → Celular.
     pub const ACTIONS: &str = "actions";
+    /// Bajar un archivo por su ruta en el PC, aunque esté fuera del proyecto
+    /// ([`super::ToDesktop::FetchPath`]): solo uno de la carpeta del agente o que el
+    /// agente nombró en la conversación, y nunca uno sensible. Lo anuncia el PC solo con
+    /// los archivos prendidos en sus ajustes (junto con [`PROJECT_FILES`]); pide además
+    /// [`FILES`]. El celular no necesita anunciarla: no va en [`all`].
+    pub const CHAT_FILES: &str = "chat_files";
+    /// La lista completa de skills y comandos con «/» de un agente
+    /// ([`super::ToDesktop::ListCommands`], [`super::ToPhone::Commands`]). Lo anuncia el
+    /// PC y también el celular (va en [`all`]): la respuesta solo sale si están los dos.
+    pub const COMMANDS: &str = "commands";
+    /// El celular entiende [`super::EntryKind::Notice`] y [`super::EntryKind::Error`] en
+    /// lo que se mira en vivo. Lo anuncia solo el celular (va en [`all`]); sin él, el PC
+    /// no manda esas partes. No es [`NOTICES`], que son las notificaciones del celular.
+    pub const ENTRY_NOTICES: &str = "entry_notices";
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     /// CAMERA, MIC y CURSOR_IN no van: salen solo prendidas a propósito en cada lado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT, ACTIONS].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT, ACTIONS, COMMANDS, ENTRY_NOTICES].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -1287,6 +1354,19 @@ pub enum ToDesktop {
     /// `req_id` ([`feature::ACTIONS`]).
     #[serde(rename_all = "camelCase")]
     ListActions { req_id: String },
+    /// Baja un archivo por su ruta en el PC, fuera del proyecto si hace falta: la ruta
+    /// de una imagen o un archivo que el agente nombró en la conversación. El PC solo lo
+    /// entrega si está en la carpeta de ese agente o el agente lo mencionó en lo que le
+    /// mandó al celular, y nunca si es sensible (llaves, credenciales, `.env`…); también
+    /// pone tope de tamaño (20 MB una imagen, 4 MB lo demás). Vuelve
+    /// [`ToPhone::FetchResult`] y, si se puede, el archivo por su corriente con
+    /// [`FileHeader::id`] igual a `req_id` ([`feature::CHAT_FILES`] y [`feature::FILES`]).
+    #[serde(rename_all = "camelCase")]
+    FetchPath { agent_id: String, path: String, req_id: String },
+    /// Pide la lista completa de skills y comandos con «/» de un agente; vuelve
+    /// [`ToPhone::Commands`] con el mismo `req_id` ([`feature::COMMANDS`]).
+    #[serde(rename_all = "camelCase")]
+    ListCommands { agent_id: String, req_id: String },
     /// Ejecuta una acción del PC; vuelve [`ToPhone::ActionResult`] con el mismo `req_id`
     /// ([`feature::ACTIONS`]). `input` es un objeto JSON serializado como texto (`""` o
     /// `"{}"` si la acción no pide entrada).
@@ -1498,6 +1578,14 @@ pub enum ToPhone {
         req_id: String,
         #[serde(default)]
         actions: Vec<ActionInfo>,
+    },
+    /// Respuesta a [`ToDesktop::ListCommands`] ([`feature::COMMANDS`]): sin repetidos, hasta
+    /// [`MAX_COMMANDS`].
+    #[serde(rename_all = "camelCase")]
+    Commands {
+        req_id: String,
+        #[serde(default)]
+        commands: Vec<SlashCommand>,
     },
     /// Respuesta a [`ToDesktop::RunAction`] ([`feature::ACTIONS`]).
     /// Con `ok`, `result` trae el JSON devuelto como texto; si no, `code` y `message`
@@ -2180,6 +2268,69 @@ mod tests {
         }
         assert_eq!(feature::ACTIONS, "actions");
         assert!(feature::all().iter().any(|f| f == feature::ACTIONS));
+    }
+
+    #[tokio::test]
+    async fn bajar_por_ruta_y_listar_comandos_van_y_vuelven() {
+        let fetch = ToDesktop::FetchPath { agent_id: "a".into(), path: "/tmp/captura.png".into(), req_id: "r1".into() };
+        assert_eq!(serde_json::to_string(&fetch).unwrap(), r#"{"type":"fetchPath","agentId":"a","path":"/tmp/captura.png","reqId":"r1"}"#);
+        let list = ToDesktop::ListCommands { agent_id: "a".into(), req_id: "r2".into() };
+        assert_eq!(serde_json::to_string(&list).unwrap(), r#"{"type":"listCommands","agentId":"a","reqId":"r2"}"#);
+        let commands = ToPhone::Commands {
+            req_id: "r2".into(),
+            commands: vec![SlashCommand { name: "review".into(), description: "Revisa el diff".into() }],
+        };
+        assert_eq!(serde_json::to_string(&commands).unwrap(), r#"{"type":"commands","reqId":"r2","commands":[{"name":"review","description":"Revisa el diff"}]}"#);
+        for msg in [fetch, list] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &msg).await.unwrap();
+            assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+        }
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &commands).await.unwrap();
+        assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(commands));
+        // Sin descripción ni lista, vale vacío.
+        let bare: ToPhone = serde_json::from_str(r#"{"type":"commands","reqId":"r3"}"#).unwrap();
+        assert_eq!(bare, ToPhone::Commands { req_id: "r3".into(), commands: vec![] });
+        let nameless: SlashCommand = serde_json::from_str(r#"{"name":"compact"}"#).unwrap();
+        assert_eq!(nameless.description, "");
+        // El PC anuncia lo suyo; el celular, lo que entiende.
+        assert_eq!((feature::CHAT_FILES, feature::COMMANDS, feature::ENTRY_NOTICES), ("chat_files", "commands", "entry_notices"));
+        assert!(feature::all().iter().any(|f| f == feature::COMMANDS));
+        assert!(feature::all().iter().any(|f| f == feature::ENTRY_NOTICES));
+        assert!(!feature::all().iter().any(|f| f == feature::CHAT_FILES));
+    }
+
+    #[test]
+    fn los_comandos_salen_limpios_y_sin_repetir() {
+        let command = |name: &str, description: &str| SlashCommand { name: name.into(), description: description.into() };
+        let clean = clean_commands(vec![
+            command("/review", " Revisa "),
+            command("Review", "otro"),
+            command("", "sin nombre"),
+            command("  ", "en blanco"),
+            command("compact", ""),
+            command(&"x".repeat(300), &"á".repeat(400)),
+        ]);
+        let names: Vec<&str> = clean.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names[..2], ["review", "compact"]);
+        assert_eq!(clean[0].description, "Revisa");
+        assert_eq!(clean[2].name.len(), MAX_COMMAND_NAME);
+        assert!(clean[2].description.len() <= MAX_COMMAND_DESCRIPTION);
+        assert!(clean[2].description.chars().all(|c| c == 'á'));
+        let many = (0..MAX_COMMANDS + 10).map(|i| command(&format!("c{i}"), "")).collect();
+        assert_eq!(clean_commands(many).len(), MAX_COMMANDS);
+    }
+
+    #[tokio::test]
+    async fn los_avisos_y_errores_del_agente_van_con_su_nombre() {
+        let entry = |kind, text: &str| AgentEntry { kind, text: text.into(), images: vec![], tool: None };
+        assert_eq!(serde_json::to_string(&entry(EntryKind::Notice, "Cambiado a Opus")).unwrap(), r#"{"kind":"notice","text":"Cambiado a Opus"}"#);
+        assert_eq!(serde_json::to_string(&entry(EntryKind::Error, "Sin sesión")).unwrap(), r#"{"kind":"error","text":"Sin sesión"}"#);
+        let msg = ToPhone::AgentEntries { agent_id: "a".into(), entries: vec![entry(EntryKind::Notice, "n"), entry(EntryKind::Error, "e")], reset: false };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg).await.unwrap();
+        assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
     }
 
     #[test]

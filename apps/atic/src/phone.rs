@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::media::{Control, Media};
 
+mod chat_paths;
+
 /// Lo que el celular le pide a la ventana de la pill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -108,12 +110,17 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         feature::FILE_OFFER,
         // El celular cuenta si abrió el enlace que se le mandó (`PhoneRequest::UrlResult`).
         feature::LINK_RESULT,
+        // La lista completa de skills y comandos con «/» de un agente (`PhoneRequest::ListCommands`).
+        feature::COMMANDS,
     ];
     // Bajar archivos de los proyectos: apagado hasta que se prenda en Ajustes → Celular.
     if devices.files {
         features.push(feature::PROJECT_FILES);
         // Buscar cualquier archivo del proyecto para bajarlo (mismo permiso que bajarlos).
         features.push(feature::PROJECT_SEARCH);
+        // Imágenes y archivos que el agente nombró en la conversación, aunque estén fuera
+        // del proyecto (`chat_paths`): mismo permiso, con lista de bloqueo y tope de tamaño.
+        features.push(feature::CHAT_FILES);
     }
     if devices.prompt {
         features.push(feature::PROMPT);
@@ -1521,6 +1528,40 @@ async fn handle_request(device: String, request: PhoneRequest) {
             #[cfg(not(any(windows, target_os = "macos")))]
             let _ = (title, body);
         }
+        // Un archivo por su ruta (una captura, algo de Descargas): solo de la carpeta del agente
+        // o nombrado por él en la conversación, y nunca algo sensible (`chat_paths`).
+        PhoneRequest::FetchPath { agent_id, path, req_id } => {
+            let root = agent_root(&agent_id);
+            let checked = if load_devices().files {
+                let wanted = path.clone();
+                let agent = agent_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    chat_paths::check(&chat_paths::Env::current(), &wanted, root.as_deref(), |key| chat_paths::was_mentioned(&agent, key))
+                })
+                .await
+                .unwrap_or(Err(chat_paths::Refusal::NotFound))
+            } else {
+                Err(chat_paths::Refusal::Disabled)
+            };
+            if let Err(refusal) = &checked {
+                tracing::info!(equipo = %device, %path, ?refusal, "celular: archivo por ruta rechazado");
+            }
+            let found = checked.map(|file| atic_sync::desktop::FetchedPath { path: file.path, size: file.size }).map_err(chat_paths::Refusal::reason);
+            if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                running.desktop.answer_fetch_path(&device, agent_id, req_id, path.replace('\\', "/"), found);
+            }
+        }
+        // Las skills del disco y los comandos que la sesión dijo tener, sin repetir.
+        PhoneRequest::ListCommands { agent_id, req_id } => {
+            let session = session_commands(&agent_id);
+            let root = agent_root(&agent_id);
+            let Ok(commands) = tokio::task::spawn_blocking(move || crate::code::link::slash_commands(&session, root.as_deref())).await else {
+                return;
+            };
+            if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+                running.desktop.send_commands(&device, req_id, commands);
+            }
+        }
         // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
         // Como mucho `PHONE_ACTIONS_MAX` a la vez: un celular con un bucle no copa la pill.
         PhoneRequest::ListActions { req_id } => {
@@ -1871,6 +1912,28 @@ struct Saved {
     workspace: u64,
     root: PathBuf,
     title: String,
+}
+
+/// La carpeta de trabajo de un agente: la de su tarjeta o, si es una conversación guardada,
+/// la de su proyecto.
+fn agent_root(agent_id: &str) -> Option<PathBuf> {
+    AGENT_DIRS.lock_or_recover().get(agent_id).cloned().or_else(|| SAVED.lock_or_recover().get(agent_id).map(|s| s.root.clone()))
+}
+
+/// Los comandos con «/» que dijo tener cada sesión (id de la sesión → nombre y descripción),
+/// de las conversaciones de Atic Code abiertas (`set_agents`). Con las skills del disco
+/// arman la lista del celular (`PhoneRequest::ListCommands`).
+static SESSION_COMMANDS: LazyLock<Mutex<HashMap<String, Vec<(String, String)>>>> = LazyLock::new(Default::default);
+
+fn session_commands(agent_id: &str) -> Vec<(String, String)> {
+    SESSION_COMMANDS.lock_or_recover().get(agent_id).cloned().unwrap_or_default()
+}
+
+/// Lo que se mira en vivo, al celular: antes de mandarlo se anotan las rutas que el agente
+/// nombró, que son las que el celular puede pedir fuera del proyecto (`chat_paths`).
+fn send_entries(device: &str, agent_id: &str, entries: Vec<atic_sync::AgentEntry>, reset: bool) -> bool {
+    chat_paths::note_entries(agent_id, &entries);
+    RUNNING.lock_or_recover().as_ref().is_some_and(|running| running.desktop.agent_entries(device, agent_id.to_string(), entries, reset))
 }
 
 /// Una conversación guardada que el celular vio: su proyecto y su título.
@@ -2226,11 +2289,7 @@ async fn watch_chat(device: String, agent_id: String) {
                         if reset {
                             last_reset = Instant::now();
                         }
-                        let sent_ok = RUNNING
-                            .lock_or_recover()
-                            .as_ref()
-                            .is_some_and(|running| running.desktop.agent_entries(&device, agent_id.clone(), entries, reset));
-                        if !sent_ok {
+                        if !send_entries(&device, &agent_id, entries, reset) {
                             return;
                         }
                     }
@@ -2324,11 +2383,7 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         if !first && entries.is_empty() {
             continue;
         }
-        let sent = RUNNING
-            .lock_or_recover()
-            .as_ref()
-            .is_some_and(|running| running.desktop.agent_entries(&device, agent_id.clone(), entries, first));
-        if !sent {
+        if !send_entries(&device, &agent_id, entries, first) {
             return;
         }
         first = false;
@@ -3088,6 +3143,15 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
         }
     }
     *AGENT_DIRS.lock_or_recover() = dirs;
+    // Los comandos de Claude vienen en una sola conversación (son los mismos en todas).
+    let claude = links.iter().find(|l| l.acp.is_none() && !l.commands.is_empty()).map(|l| &l.commands);
+    *SESSION_COMMANDS.lock_or_recover() = links
+        .iter()
+        .filter_map(|l| {
+            let commands = if l.acp.is_none() { claude? } else { &l.commands };
+            (!commands.is_empty()).then(|| (l.session.clone(), commands.clone()))
+        })
+        .collect();
     *AGENTS.lock_or_recover() = Some(cards);
 }
 
@@ -3388,6 +3452,55 @@ mod tests {
     }
 
     #[test]
+    fn los_archivos_por_ruta_van_con_los_archivos_y_los_comandos_siempre() {
+        let has = |devices: &Devices, f: &str| enabled_features(devices).iter().any(|x| x == f);
+        // Bajar por ruta es tan sensible como bajar archivos de proyecto: mismo interruptor.
+        assert!(!has(&Devices { files: false, ..Devices::default() }, feature::CHAT_FILES));
+        assert!(has(&Devices { files: true, ..Devices::default() }, feature::CHAT_FILES));
+        assert!(has(&Devices { files: true, ..Devices::default() }, feature::PROJECT_FILES));
+        // La lista de comandos solo lee skills y nombres: sin interruptor.
+        assert!(has(&Devices { files: false, ..Devices::default() }, feature::COMMANDS));
+    }
+
+    #[test]
+    fn los_comandos_de_cada_sesion_salen_de_su_conversacion() {
+        use crate::code::link::ChatLink;
+        let pair = |name: &str| (name.to_string(), String::new());
+        let link = |session: &str, acp: Option<&str>, commands: Vec<(String, String)>| ChatLink {
+            session: session.into(),
+            key: session.into(),
+            in_view: false,
+            title: String::new(),
+            cwd: PathBuf::from("/repos/atic"),
+            unread: false,
+            busy: false,
+            waiting: None,
+            model: None,
+            acp: acp.map(str::to_string),
+            subagent: false,
+            parent: None,
+            role: None,
+            mode: None,
+            effort: None,
+            workspace: None,
+            permission: None,
+            activity: None,
+            commands,
+        };
+        // Los de Claude vienen en una sola conversación y valen para todas; los de un agente ACP, solo para él.
+        let links = [link("claude-1", None, vec![pair("compact"), pair("review")]), link("claude-2", None, vec![]), link("acp-1", Some("opencode"), vec![pair("init")]), link("acp-2", Some("agy"), vec![])];
+        set_agents(&[], &[], &links);
+        assert_eq!(session_commands("claude-1"), vec![pair("compact"), pair("review")]);
+        assert_eq!(session_commands("claude-2"), vec![pair("compact"), pair("review")]);
+        assert_eq!(session_commands("acp-1"), vec![pair("init")]);
+        assert!(session_commands("acp-2").is_empty());
+        assert!(session_commands("desconocida").is_empty());
+        // Al cerrarse las conversaciones no queda nada.
+        set_agents(&[], &[], &[]);
+        assert!(session_commands("claude-1").is_empty());
+    }
+
+    #[test]
     fn la_camara_y_el_microfono_van_apagados_de_fabrica() {
         let off = enabled_features(&Devices::default());
         assert!(!off.iter().any(|f| f == feature::CAMERA));
@@ -3472,6 +3585,7 @@ mod tests {
             workspace: Some(4),
             permission: None,
             activity: None,
+            commands: Vec::new(),
         };
         let session = crate::agents::Session {
             id: "s1".into(),

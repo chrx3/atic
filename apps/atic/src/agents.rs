@@ -1205,8 +1205,28 @@ fn chat_item_entries(item: &crate::code::chat::Item) -> Vec<atic_sync::AgentEntr
         Item::Tool(tool) => vec![chat_tool_entry(tool)],
         Item::Task(note) => vec![subagent_entry(note)],
         Item::Peer(note) => vec![entry(EntryKind::Assistant, format!("**{}**\n\n{}", note.label(), note.body.trim()))],
-        Item::Thinking(_) | Item::Turn(_) | Item::Model(_) | Item::Notice { .. } | Item::ProviderFailure(_) | Item::Compact | Item::Transfer(_) => Vec::new(),
+        // Los avisos van como `Notice` o `Error`: `Desktop::agent_entries` se los quita a un
+        // celular que no anuncia `entry_notices`.
+        Item::Notice { text, error } => {
+            let text = text.trim();
+            let kind = if *error { EntryKind::Error } else { EntryKind::Notice };
+            if text.is_empty() { Vec::new() } else { vec![entry(kind, text.to_string())] }
+        }
+        Item::ProviderFailure(card) => vec![entry(EntryKind::Error, provider_failure_text(card))],
+        Item::Compact => vec![entry(EntryKind::Notice, crate::i18n::t("pill.code.view.compacted").to_string())],
+        Item::Model(name) => vec![entry(EntryKind::Notice, crate::i18n::tf("pill.code.view.switchedTo", &[("name", name)]))],
+        Item::Transfer(mark) => vec![entry(EntryKind::Notice, crate::i18n::tf("pill.code.transfer.continues", &[("dest", &mark.to_label)]))],
+        Item::Thinking(_) | Item::Turn(_) => Vec::new(),
     }
+}
+
+/// Lo que se le cuenta al celular de un fallo del proveedor: el título y la frase de qué
+/// hacer; si no se supo clasificar, el mensaje original (cortado) en vez de la frase genérica.
+fn provider_failure_text(card: &crate::code::provider_error::ProviderFailureCard) -> String {
+    use crate::code::provider_error::ProviderFailure;
+    let detail = head(card.detail.trim(), 300);
+    let body = if card.failure == ProviderFailure::Other && !detail.is_empty() { detail.to_string() } else { card.body() };
+    format!("{}\n{body}", card.title())
 }
 
 /// Qué está haciendo una conversación de Atic Code con un turno en curso, desde lo que
@@ -4303,7 +4323,6 @@ mod tests {
             bash("t3", "sleep 5", None, false),
             Item::Text("  Listo.  ".into()),
             Item::Turn("3 s".into()),
-            Item::Notice { text: "aviso".into(), error: false },
         ];
         let found = chat_entries(&items, 60);
         assert_eq!(found.start, 0);
@@ -4320,6 +4339,36 @@ mod tests {
         assert_eq!((tool(3).status, tool(3).detail.as_deref()), (ToolStatus::Running, Some("sleep 5")));
         assert_eq!(entries[1].text, "Ejecutando cargo test");
         assert_eq!((entries[4].kind, entries[4].text.as_str()), (EntryKind::Assistant, "Listo."));
+    }
+
+    #[test]
+    fn los_avisos_y_errores_de_la_conversacion_van_como_avisos() {
+        use crate::code::chat::Item;
+        use crate::code::provider_error::ProviderFailureCard;
+        use atic_sync::EntryKind;
+        let items = vec![
+            user("hola"),
+            Item::Notice { text: "  Sin conexión con el servidor  ".into(), error: true },
+            Item::Notice { text: "Plan activado".into(), error: false },
+            Item::Notice { text: "   ".into(), error: false },
+            Item::Model("Opus 4.5".into()),
+            Item::Compact,
+            Item::ProviderFailure(ProviderFailureCard::new(None, "401 Please run /login", None)),
+            Item::ProviderFailure(ProviderFailureCard::new(None, "algo raro pasó con el proveedor", None)),
+            Item::Turn("3 s".into()),
+            Item::Thinking("hmm".into()),
+        ];
+        let entries: Vec<_> = chat_entries(&items, 60).entries.into_iter().map(|(_, entry)| (entry.kind, entry.text)).collect();
+        assert_eq!(entries.len(), 7);
+        assert_eq!(entries[1], (EntryKind::Error, "Sin conexión con el servidor".to_string()));
+        assert_eq!(entries[2], (EntryKind::Notice, "Plan activado".to_string()));
+        assert_eq!(entries[3], (EntryKind::Notice, crate::i18n::tf("pill.code.view.switchedTo", &[("name", &"Opus 4.5")])));
+        assert_eq!(entries[4], (EntryKind::Notice, crate::i18n::t("pill.code.view.compacted").to_string()));
+        // Un fallo clasificado: el título y qué hacer. Uno sin clasificar: el mensaje original.
+        let login = ProviderFailureCard::new(None, "401 Please run /login", None);
+        assert_eq!(entries[5], (EntryKind::Error, format!("{}\n{}", login.title(), login.body())));
+        assert_eq!(entries[6].0, EntryKind::Error);
+        assert!(entries[6].1.ends_with("algo raro pasó con el proveedor"), "{}", entries[6].1);
     }
 
     #[test]

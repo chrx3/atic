@@ -33,6 +33,7 @@ pub use proto::{
     ProjectSession, ToolCall, ToolStatus, MAX_CHANGED_FILES, MAX_FILE_MATCHES, MAX_PROJECTS, MAX_PROJECT_SESSIONS, MAX_TOOL_DETAIL, MAX_TOOL_DIFF,
     CameraResolution, CameraStateInfo, CameraStatus, CursorAction, CursorLeft, Lens, MAX_CAMERA_LENSES, MAX_CAMERA_RESOLUTIONS,
     ActionInfo, MAX_ACTIONS, MAX_ACTION_ID, MAX_ACTION_INPUT_BYTES, MAX_ACTION_REQ_ID, MAX_ACTION_RESULT_BYTES,
+    clean_commands, SlashCommand, MAX_COMMANDS, MAX_COMMAND_DESCRIPTION, MAX_COMMAND_NAME, MAX_FETCH_PATH,
 };
 
 pub use files::SendRefused;

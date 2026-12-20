@@ -192,6 +192,22 @@ pub enum PhoneRequest {
     /// El celular pide ejecutar una acción del PC; se contesta con
     /// [`Desktop::send_action_result`] ([`feature::ACTIONS`]).
     RunAction { req_id: String, id: String, input: String },
+    /// El celular pide un archivo por su ruta en el PC, fuera del proyecto si hace falta.
+    /// Quien hospeda decide si la ruta vale (la carpeta del agente o algo que el agente
+    /// nombró, nada sensible, con tope de tamaño) y contesta con
+    /// [`Desktop::answer_fetch_path`] ([`feature::CHAT_FILES`]).
+    FetchPath { agent_id: String, path: String, req_id: String },
+    /// El celular pide los comandos con «/» y las skills de un agente; se contesta con
+    /// [`Desktop::send_commands`] ([`feature::COMMANDS`]).
+    ListCommands { agent_id: String, req_id: String },
+}
+
+/// Un archivo que quien hospeda aprobó para [`Desktop::answer_fetch_path`]: la ruta real
+/// (ya canónica) y su tamaño.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPath {
+    pub path: PathBuf,
+    pub size: u64,
 }
 
 /// Lo que se le mostró a un celular del proyecto de un agente (cambios, artefactos o
@@ -612,6 +628,13 @@ impl Desktop {
         };
         let has = self.shared.phone_features.lock_or_recover().get(&to).is_some_and(|fs| fs.iter().any(|f| f == feature::AGENTS));
         let entries = tools_for(entries, self.shared.both(&to, feature::TOOLS));
+        let before = entries.len();
+        let entries = notices_for(entries, self.phone_features(device_id).iter().any(|f| f == feature::ENTRY_NOTICES));
+        // Si solo había avisos y el celular no los entiende, no queda nada que mandar
+        // (y no es un fallo: quien mira sigue mirando).
+        if entries.is_empty() && before > 0 && !reset {
+            return has && self.shared.enabled(feature::WATCH);
+        }
         has && self.shared.enabled(feature::WATCH)
             && self.shared.notices.send((Some(to), ToPhone::AgentEntries { agent_id, entries: cap_entries(entries), reset })).is_ok()
     }
@@ -653,6 +676,56 @@ impl Desktop {
     pub fn send_actions(&self, device_id: &str, req_id: String, mut actions: Vec<ActionInfo>) -> bool {
         actions.truncate(MAX_ACTIONS);
         self.send_if(device_id, feature::ACTIONS, ToPhone::Actions { req_id, actions })
+    }
+
+    /// Contesta [`PhoneRequest::ListCommands`] ([`feature::COMMANDS`]): la lista sale limpia
+    /// ([`crate::clean_commands`]), sin repetidos y hasta [`crate::MAX_COMMANDS`].
+    pub fn send_commands(&self, device_id: &str, req_id: String, commands: Vec<crate::SlashCommand>) -> bool {
+        self.send_if(device_id, feature::COMMANDS, ToPhone::Commands { req_id, commands: crate::clean_commands(commands) })
+    }
+
+    /// Contesta [`PhoneRequest::FetchPath`] ([`feature::CHAT_FILES`]). `found` es el archivo que
+    /// quien hospeda ya revisó (alcance, bloqueados, tope de tamaño) o por qué no. Con un
+    /// archivo, sale [`ToPhone::FetchResult`] y después el contenido por su corriente con
+    /// `req_id` de id, y al terminar avisa [`PhoneRequest::FileFetched`] (con `path` como
+    /// `rel_path`). Hay que llamarla dentro del runtime de tokio de este [`Desktop`].
+    pub fn answer_fetch_path(&self, device_id: &str, agent_id: String, req_id: String, path: String, found: std::result::Result<FetchedPath, String>) -> bool {
+        let Ok(to) = device_id.parse::<EndpointId>() else {
+            return false;
+        };
+        if !self.shared.enabled(feature::CHAT_FILES) {
+            return false;
+        }
+        let file = match found {
+            Ok(file) if self.shared.both(&to, feature::FILES) => file,
+            Ok(_) => return self.send_fetch_failure(to, req_id, "El celular no recibe archivos."),
+            Err(reason) => return self.send_fetch_failure(to, req_id, &reason),
+        };
+        let Some(conn) = self.shared.live.lock_or_recover().get(&to).cloned() else {
+            return false;
+        };
+        let name = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mime = crate::project::mime_for(&name).to_string();
+        let result = ToPhone::FetchResult { req_id: req_id.clone(), ok: true, reason: None, size: file.size, name: name.clone(), mime: mime.clone() };
+        if self.shared.notices.send((Some(to), result)).is_err() {
+            return false;
+        }
+        let events = self.shared.events.clone();
+        let answers = self.shared.both(&to, feature::FILE_OFFER).then(|| self.shared.file_answers.clone());
+        tokio::spawn(async move {
+            let meta = serde_json::json!({ "agentId": agent_id, "path": path }).to_string();
+            let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false };
+            let sent = send_to_phone(&conn, header, &file.path, answers).await;
+            let error = sent.err().map(|e| format!("{e:#}"));
+            let request = PhoneRequest::FileFetched { agent_id, rel_path: path, size: file.size, error };
+            let _ = events.send(DesktopEvent::Phone { device_id: to.to_string(), request });
+        });
+        true
+    }
+
+    fn send_fetch_failure(&self, to: EndpointId, req_id: String, reason: &str) -> bool {
+        let msg = ToPhone::FetchResult { req_id, ok: false, reason: Some(reason.to_string()), size: 0, name: String::new(), mime: String::new() };
+        self.shared.notices.send((Some(to), msg)).is_ok()
     }
 
     /// Contesta [`PhoneRequest::RunAction`] ([`feature::ACTIONS`]). Si el resultado
@@ -1238,6 +1311,16 @@ fn cap_entries(entries: Vec<crate::AgentEntry>) -> Vec<crate::AgentEntry> {
 
 /// Las herramientas con detalle, a su tope, a un celular que las entiende; a uno
 /// viejo, sin ellas y sin las entradas que solo traen un resultado.
+/// Los avisos y errores del agente ([`crate::EntryKind::Notice`], [`crate::EntryKind::Error`])
+/// solo a un celular que los entiende ([`feature::ENTRY_NOTICES`]): uno viejo no conoce
+/// el tipo, falla al leer la entrada y corta la sesión.
+fn notices_for(entries: Vec<crate::AgentEntry>, notices: bool) -> Vec<crate::AgentEntry> {
+    if notices {
+        return entries;
+    }
+    entries.into_iter().filter(|e| !matches!(e.kind, crate::EntryKind::Notice | crate::EntryKind::Error)).collect()
+}
+
 fn tools_for(entries: Vec<crate::AgentEntry>, tools: bool) -> Vec<crate::AgentEntry> {
     entries
         .into_iter()
@@ -1655,6 +1738,22 @@ async fn session(
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::UrlResult { url, opened } });
                     }
                 }
+                Some(ToDesktop::FetchPath { agent_id, path, req_id }) if shared.enabled(feature::CHAT_FILES) => {
+                    if req_id.is_empty() || req_id.len() > 128 || agent_id.is_empty() || agent_id.len() > 128 || path.is_empty() || path.len() > crate::MAX_FETCH_PATH {
+                        continue;
+                    }
+                    if shared.both(&device, feature::FILES) {
+                        shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::FetchPath { agent_id, path, req_id } });
+                    } else {
+                        let reason = "El celular no recibe archivos.".to_string();
+                        write_frame(send, &ToPhone::FetchResult { req_id, ok: false, reason: Some(reason), size: 0, name: String::new(), mime: String::new() }).await?;
+                    }
+                }
+                Some(ToDesktop::ListCommands { agent_id, req_id }) if shared.both(&device, feature::COMMANDS) => {
+                    if !agent_id.is_empty() && agent_id.len() <= 128 && !req_id.is_empty() && req_id.len() <= 128 {
+                        shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::ListCommands { agent_id, req_id } });
+                    }
+                }
                 Some(ToDesktop::ListActions { req_id }) if shared.both(&device, feature::ACTIONS) => {
                     if !req_id.is_empty() && req_id.len() <= MAX_ACTION_REQ_ID {
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::ListActions { req_id } });
@@ -1787,6 +1886,21 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_un_celular_sin_avisos_no_le_llegan_avisos_ni_errores() {
+        use crate::{AgentEntry, EntryKind};
+        let entry = |kind, text: &str| AgentEntry { kind, text: text.into(), images: vec![], tool: None };
+        let entries = vec![
+            entry(EntryKind::User, "hola"),
+            entry(EntryKind::Notice, "Cambiado a Opus"),
+            entry(EntryKind::Error, "Sin sesión"),
+            entry(EntryKind::Assistant, "listo"),
+        ];
+        let old = notices_for(entries.clone(), false);
+        assert_eq!(old.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![EntryKind::User, EntryKind::Assistant]);
+        assert_eq!(notices_for(entries.clone(), true), entries);
     }
 
     #[test]

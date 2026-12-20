@@ -259,6 +259,14 @@ async fn main() -> anyhow::Result<()> {
                         println!("→ Pide correr {id} ({req_id})");
                         host.send_action_result(&device_id, req_id, false, None, Some("unavailable".into()), Some("El PC de prueba no tiene acciones.".into()));
                     }
+                    PhoneRequest::FetchPath { path, req_id, agent_id } => {
+                        println!("→ Pide el archivo {path} ({req_id})");
+                        host.answer_fetch_path(&device_id, agent_id, req_id, path, Err("El PC de prueba no entrega archivos por ruta.".into()));
+                    }
+                    PhoneRequest::ListCommands { req_id, .. } => {
+                        println!("→ Pide los comandos ({req_id})");
+                        host.send_commands(&device_id, req_id, vec![]);
+                    }
                 },
                 DesktopEvent::Disconnected { .. } => println!("→ Desconectado"),
                 DesktopEvent::Decide { agent_id, permission_id, decision, .. } => {

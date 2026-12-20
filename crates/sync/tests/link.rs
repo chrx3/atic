@@ -1951,3 +1951,68 @@ async fn el_celular_lista_y_ejecuta_acciones_con_su_funcion() {
     phone.shutdown().await;
     desktop.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archivos_por_ruta_comandos_y_avisos_del_agente() {
+    use atic_sync::{desktop::{FetchedPath, PhoneRequest}, feature, AgentEntry, EntryKind, SlashCommand};
+    let Linked { desktop, mut desk_events, phone, mut events, device, pc_inbox, .. } = linked_without(&[]).await;
+    let id = desktop.id();
+    let has = |e: &PhoneEvent, f: &str| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|x| x == f));
+
+    // Sin `chat_files` en el PC, el celular ni lo pide.
+    assert!(!phone.fetch_path(&id, "a".into(), "/tmp/captura.png".into(), "p0".into()));
+    let mut all = feature::all();
+    all.push(feature::CHAT_FILES.into());
+    desktop.enable(all, Some(pc_inbox));
+    next(&mut events, "chat_files prendido", |e| has(e, feature::CHAT_FILES)).await;
+    // Un campo fuera de tope tampoco sale.
+    assert!(!phone.fetch_path(&id, "a".into(), String::new(), "p0".into()));
+    assert!(!phone.fetch_path(&id, "a".into(), "/tmp/x.png".into(), String::new()));
+
+    // Lo que el PC aprueba llega entero, con el `req_id` como id, y el PC se entera.
+    let dir = temp_dir("ruta");
+    let image = dir.join("captura.png");
+    std::fs::write(&image, b"png de mentira").unwrap();
+    assert!(phone.fetch_path(&id, "a".into(), "/tmp/captura.png".into(), "p1".into()));
+    let got = next(&mut desk_events, "pedido de ruta", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::FetchPath { .. }, .. })).await;
+    assert_eq!(
+        got,
+        DesktopEvent::Phone { device_id: device.clone(), request: PhoneRequest::FetchPath { agent_id: "a".into(), path: "/tmp/captura.png".into(), req_id: "p1".into() } }
+    );
+    assert!(desktop.answer_fetch_path(&device, "a".into(), "p1".into(), "/tmp/captura.png".into(), Ok(FetchedPath { path: image.clone(), size: 14 })));
+    let got = next(&mut events, "resultado", |e| matches!(e, PhoneEvent::FetchResult { .. })).await;
+    assert!(matches!(&got, PhoneEvent::FetchResult { req_id, ok: true, size: 14, name, mime, .. } if req_id == "p1" && name == "captura.png" && mime == "image/png"));
+    let PhoneEvent::FileReceived { header, path } = next(&mut events, "archivo por ruta", |e| matches!(e, PhoneEvent::FileReceived { .. })).await else { unreachable!() };
+    assert_eq!(header.id, "p1");
+    assert_eq!(std::fs::read(&path).unwrap(), b"png de mentira");
+    next(&mut desk_events, "aviso en el PC", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::FileFetched { error: None, rel_path, .. }, .. } if rel_path == "/tmp/captura.png")).await;
+
+    // Lo que el PC rechaza vuelve con su motivo y no viaja nada.
+    assert!(phone.fetch_path(&id, "a".into(), "~/.ssh/id_rsa".into(), "p2".into()));
+    next(&mut desk_events, "otro pedido", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::FetchPath { .. }, .. })).await;
+    assert!(desktop.answer_fetch_path(&device, "a".into(), "p2".into(), "~/.ssh/id_rsa".into(), Err("Ese archivo no se puede compartir.".into())));
+    let got = next(&mut events, "rechazo", |e| matches!(e, PhoneEvent::FetchResult { req_id, .. } if req_id == "p2")).await;
+    assert!(matches!(got, PhoneEvent::FetchResult { ok: false, reason: Some(r), .. } if r == "Ese archivo no se puede compartir."));
+
+    // Los comandos salen sin repetir y sin la barra.
+    assert!(!phone.list_commands(&id, "a".into(), String::new()));
+    assert!(phone.list_commands(&id, "a".into(), "c1".into()));
+    let got = next(&mut desk_events, "pedido de comandos", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::ListCommands { .. }, .. })).await;
+    assert_eq!(got, DesktopEvent::Phone { device_id: device.clone(), request: PhoneRequest::ListCommands { agent_id: "a".into(), req_id: "c1".into() } });
+    let command = |name: &str, description: &str| SlashCommand { name: name.into(), description: description.into() };
+    assert!(desktop.send_commands(&device, "c1".into(), vec![command("/review", "Revisa"), command("review", "repetido"), command("compact", "")]));
+    let got = next(&mut events, "comandos", |e| matches!(e, PhoneEvent::Commands { .. })).await;
+    assert_eq!(got, PhoneEvent::Commands { req_id: "c1".into(), commands: vec![command("review", "Revisa"), command("compact", "")] });
+
+    // El celular anuncia que entiende avisos y errores: le llegan.
+    let entries = vec![
+        AgentEntry { kind: EntryKind::Notice, text: "Cambiado a Opus".into(), images: vec![], tool: None },
+        AgentEntry { kind: EntryKind::Error, text: "Sin sesión".into(), images: vec![], tool: None },
+    ];
+    assert!(desktop.agent_entries(&device, "a".into(), entries.clone(), true));
+    let got = next(&mut events, "avisos", |e| matches!(e, PhoneEvent::AgentEntries { .. })).await;
+    assert_eq!(got, PhoneEvent::AgentEntries { agent_id: "a".into(), entries, reset: true });
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}

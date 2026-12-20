@@ -202,6 +202,9 @@ pub enum PhoneEvent {
     CodeError { agent_id: Option<String>, reason: String },
     /// Respuesta a [`Phone::list_actions`].
     Actions { req_id: String, actions: Vec<crate::ActionInfo> },
+    /// Respuesta a [`Phone::list_commands`]: los comandos con «/» y las skills de ese agente,
+    /// sin repetidos.
+    Commands { req_id: String, commands: Vec<crate::SlashCommand> },
     /// Respuesta a [`Phone::run_action`].
     ActionResult {
         req_id: String,
@@ -925,6 +928,48 @@ impl Phone {
             && self.send_to(desktop, ToDesktop::SearchFiles { agent_id, query, req_id })
     }
 
+    /// Baja un archivo por su ruta en el PC, aunque esté fuera del proyecto: la que el
+    /// agente nombró en la conversación. Llega [`PhoneEvent::FetchResult`] y, si el PC
+    /// lo permite (carpeta del agente o mencionado, nada sensible, tope de 20 MB una imagen
+    /// y 4 MB lo demás), el archivo con `header.id == req_id` (avance en
+    /// [`PhoneEvent::FileReceiving`]). `false` si ese PC no lo anuncia
+    /// ([`feature::CHAT_FILES`] y [`feature::FILES`]), falta la carpeta de entrada o un campo
+    /// no vale.
+    pub fn fetch_path(&self, desktop: &str, agent_id: String, path: String, req_id: String) -> bool {
+        let allowed = self.inbox.is_some()
+            && !agent_id.is_empty()
+            && agent_id.len() <= 128
+            && !path.is_empty()
+            && path.len() <= crate::MAX_FETCH_PATH
+            && !req_id.is_empty()
+            && req_id.len() <= MAX_FILE_ID
+            && self.supports(desktop, feature::CHAT_FILES)
+            && self.supports(desktop, feature::FILES);
+        if !allowed {
+            return false;
+        }
+        let Some(requested) = self.sessions.lock_or_recover().get(desktop).map(|s| s.requested.clone()) else {
+            return false;
+        };
+        requested.lock_or_recover().insert(req_id.clone());
+        let sent = self.send_to(desktop, ToDesktop::FetchPath { agent_id, path, req_id: req_id.clone() });
+        if !sent {
+            requested.lock_or_recover().remove(&req_id);
+        }
+        sent
+    }
+
+    /// Pide los comandos con «/» y las skills de un agente; llega [`PhoneEvent::Commands`]
+    /// con `req_id`. `false` si ese PC no anuncia [`feature::COMMANDS`] o un campo no vale.
+    pub fn list_commands(&self, desktop: &str, agent_id: String, req_id: String) -> bool {
+        !agent_id.is_empty()
+            && agent_id.len() <= 128
+            && !req_id.is_empty()
+            && req_id.len() <= 128
+            && self.supports(desktop, feature::COMMANDS)
+            && self.send_to(desktop, ToDesktop::ListCommands { agent_id, req_id })
+    }
+
     /// Pide a ese PC la lista de sus acciones; llega [`PhoneEvent::Actions`] con `req_id`.
     /// `false` si ese PC no anuncia [`feature::ACTIONS`] o el `req_id` no vale.
     pub fn list_actions(&self, desktop: &str, req_id: String) -> bool {
@@ -1498,6 +1543,10 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                     // Un PC que mande de más no llena el celular.
                     actions.truncate(crate::MAX_ACTIONS);
                     emit(PhoneEvent::Actions { req_id, actions })
+                }
+                Some(ToPhone::Commands { req_id, commands }) => {
+                    // Un PC que mande de más no llena el celular.
+                    emit(PhoneEvent::Commands { req_id, commands: crate::clean_commands(commands) })
                 }
                 Some(ToPhone::ActionResult { req_id, ok, result, code, message }) => {
                     emit(PhoneEvent::ActionResult { req_id, ok, result, code, message })

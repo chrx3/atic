@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atic_sync::{
     peer::{check_buzz, check_text, BuzzStep, PairedPeer, PeerEvent, Peers},
     phone::{LinkStatus, PairedDesktop, Phone, PhoneConfig, PhoneEvent, Target},
-    ActionInfo, AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
+    ActionInfo, SlashCommand, AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
     PcCommand, PcState, PhoneNotice, ProjectInfo, PromptImage,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -229,6 +229,9 @@ pub enum CodeEvent {
     /// Avance de un archivo que llega de ese PC (cualquiera: `id` es el de su
     /// `FileHeader`, el `req_id` en uno pedido con `fetch_file`). Empieza en 0.
     FileReceiving { id: String, name: String, received: u64, total: u64 },
+    /// Respuesta a `list_commands` (mismo `req_id`): los comandos con «/» y las skills del
+    /// agente, sin repetidos y sin la barra inicial en `name`.
+    Commands { req_id: String, commands: Vec<SlashCommand> },
 }
 
 #[uniffi::export(with_foreign)]
@@ -394,6 +397,28 @@ pub fn feature_cursor_in() -> String {
 #[uniffi::export]
 pub fn feature_actions() -> String {
     atic_sync::feature::ACTIONS.to_string()
+}
+
+/// La función con que un PC anuncia que acepta `fetch_path` (archivos fuera del proyecto
+/// que el agente nombró). Mírala en `features` antes de ofrecer «ver archivo».
+#[uniffi::export]
+pub fn feature_chat_files() -> String {
+    atic_sync::feature::CHAT_FILES.to_string()
+}
+
+/// La función con que un PC anuncia que acepta `list_commands`. Este celular también la
+/// anuncia (ya va en las funciones anunciadas).
+#[uniffi::export]
+pub fn feature_commands() -> String {
+    atic_sync::feature::COMMANDS.to_string()
+}
+
+/// La función con que este celular anuncia que entiende `EntryKind::Notice` y
+/// `EntryKind::Error` en `on_agent_entries` (ya va en las funciones anunciadas): sin ella el
+/// PC no los manda. No confundir con "notices", las notificaciones del celular.
+#[uniffi::export]
+pub fn feature_entry_notices() -> String {
+    atic_sync::feature::ENTRY_NOTICES.to_string()
 }
 
 /// El id de un PC guardado (lo que llegó en `on_paired`).
@@ -708,6 +733,23 @@ impl AticPhone {
     /// Lo que cambió en el proyecto de un agente; llega `CodeEvent::Changes`.
     pub fn list_changes(&self, desktop_id: String, agent_id: String) -> bool {
         self.phone.list_changes(&desktop_id, agent_id)
+    }
+
+    /// Baja un archivo por su ruta en el PC, también fuera del proyecto: la de una imagen o
+    /// un archivo que el agente nombró en la conversación (absoluta, `~/…` o relativa a su
+    /// carpeta). Vuelve `CodeEvent::FetchResult` (mismo `req_id`) y, si el PC lo permite,
+    /// el archivo por `on_file_received` con `header.id == req_id`. El PC solo entrega lo que
+    /// está en la carpeta del agente o que el agente le mandó nombrado en la conversación, nunca
+    /// archivos sensibles, con tope de 20 MB una imagen y 4 MB lo demás. `false` si ese PC no
+    /// anuncia "chat_files" (ver `feature_chat_files`) o "files", o falta la carpeta de entrada.
+    pub fn fetch_path(&self, desktop_id: String, agent_id: String, path: String, req_id: String) -> bool {
+        self.phone.fetch_path(&desktop_id, agent_id, path, req_id)
+    }
+
+    /// Pide los comandos con «/» y las skills de un agente; llega `CodeEvent::Commands` con el
+    /// mismo `req_id`. `false` si ese PC no anuncia "commands" (ver `feature_commands`).
+    pub fn list_commands(&self, desktop_id: String, agent_id: String, req_id: String) -> bool {
+        self.phone.list_commands(&desktop_id, agent_id, req_id)
     }
 
     /// Baja un archivo del proyecto de un agente (una ruta de la última `Changes`, de un
@@ -1025,6 +1067,7 @@ impl AticPhone {
                         listener.on_code(d, CodeEvent::FileMatches { agent_id, req_id, files, truncated })
                     }
                     PhoneEvent::CodeError { agent_id, reason } => listener.on_code(d, CodeEvent::CodeError { agent_id, reason }),
+                    PhoneEvent::Commands { req_id, commands } => listener.on_code(d, CodeEvent::Commands { req_id, commands }),
                     PhoneEvent::Actions { req_id, actions } => listener.on_actions(d, req_id, actions),
                     PhoneEvent::ActionResult { req_id, ok, result, code, message } => {
                         listener.on_action_result(d, req_id, ok, result, code, message)

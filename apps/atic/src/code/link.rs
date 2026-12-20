@@ -80,6 +80,12 @@ pub struct ChatLink {
     /// Un `code-links.json` de una versión anterior no la trae.
     #[serde(default)]
     pub activity: Option<String>,
+    /// Los comandos con «/» (nombre, descripción) que la sesión dijo tener: los de un
+    /// agente ACP, y los de Claude solo en la primera de sus conversaciones (son los mismos
+    /// para todas; así el archivo de otro proceso no se infla). Un `code-links.json` de una
+    /// versión anterior no los trae.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<(String, String)>,
 }
 
 /// Una solicitud de la conversación como la contesta el celular (`atic_sync::PermissionAsk`).
@@ -139,6 +145,7 @@ fn links_of(chats: &[Chat], active: Option<&str>, window_active: bool) -> Vec<Ch
                     workspace: (chat.workspace != super::LOOSE).then_some(chat.workspace),
                     permission: chat.permissions.first().map(super::permissions::phone_ask),
                     activity: activity.clone(),
+                    commands: if chat.acp.is_some() { chat.acp_cfg.commands.clone() } else { Vec::new() },
                 })
         })
         .collect()
@@ -190,6 +197,28 @@ pub fn take_open_request(cx: &mut App) {
             view.resume_session(session, cwd, title, window, cx);
         });
     }
+}
+
+/// Los comandos con «/» y las skills de un agente, como se los lista al celular
+/// ([`atic_sync::feature::COMMANDS`]): los que la sesión dijo tener y las skills del disco
+/// (`~/.claude/skills` y las del proyecto), sin repetir y por orden alfabético.
+pub fn slash_commands(session: &[(String, String)], project: Option<&Path>) -> Vec<atic_sync::SlashCommand> {
+    merge_commands(session, super::agent_menu::local_skills(project))
+}
+
+/// Une los comandos de la sesión con las skills: gana el de la sesión (a su descripción
+/// vacía se le presta la de la skill del mismo nombre) y el resultado queda ordenado.
+fn merge_commands(session: &[(String, String)], skills: Vec<(String, String)>) -> Vec<atic_sync::SlashCommand> {
+    let described: std::collections::HashMap<String, &str> =
+        skills.iter().filter(|(_, d)| !d.is_empty()).map(|(n, d)| (n.trim_start_matches('/').to_lowercase(), d.as_str())).collect();
+    let from_session = session.iter().map(|(name, description)| {
+        let description = if description.trim().is_empty() { described.get(&name.trim_start_matches('/').to_lowercase()).copied().unwrap_or_default() } else { description.as_str() };
+        atic_sync::SlashCommand { name: name.clone(), description: description.to_string() }
+    });
+    let from_disk = skills.iter().map(|(name, description)| atic_sync::SlashCommand { name: name.clone(), description: description.clone() });
+    let mut commands = atic_sync::clean_commands(from_session.chain(from_disk).collect());
+    commands.sort_by_key(|c| c.name.to_lowercase());
+    commands
 }
 
 /// La conversación de Atic Code de esa sesión, si la hay.
@@ -270,6 +299,10 @@ pub fn chat_links(cx: &App) -> Vec<ChatLink> {
     handle
         .read_with(cx, |view, _| {
             let mut links = links_of(&view.chats, view.active.as_deref(), view.window_active);
+            // Los comandos de Claude son los mismos en todas sus conversaciones: van en una.
+            if let Some(link) = links.iter_mut().find(|link| link.acp.is_none()) {
+                link.commands = view.commands.clone();
+            }
             for link in &mut links {
                 if let Some(chat) = view.chats.iter().find(|c| c.key == link.key) {
                     let (mode, effort) = view.mode_and_effort(chat);
@@ -1470,6 +1503,37 @@ mod tests {
         old.as_object_mut().unwrap().remove("activity");
         let read: ChatLink = serde_json::from_value(old).unwrap();
         assert!(read.activity.is_none());
+    }
+
+    #[test]
+    fn los_comandos_del_celular_unen_sesion_y_skills_sin_repetir() {
+        let pair = |name: &str, description: &str| (name.to_string(), description.to_string());
+        let session = [pair("review", ""), pair("/compact", "Compacta el contexto"), pair("zeta", "")];
+        let skills = vec![pair("impeccable", "Diseña interfaces"), pair("Review", "Revisa el diff"), pair("compact", "otra descripción")];
+        let commands = merge_commands(&session, skills);
+        let shown: Vec<(&str, &str)> = commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect();
+        // Sin repetidos ni barra, por orden alfabético; gana la sesión y su descripción
+        // vacía toma la de la skill.
+        assert_eq!(shown, vec![("compact", "Compacta el contexto"), ("impeccable", "Diseña interfaces"), ("review", "Revisa el diff"), ("zeta", "")]);
+        assert!(merge_commands(&[], Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn los_comandos_de_la_sesion_se_publican_y_un_archivo_viejo_se_lee() {
+        let mut acp = chat("c1", None, Some("thread-1"));
+        acp.acp = Some("opencode");
+        acp.acp_cfg.commands = vec![("init".into(), "Crea AGENTS.md".into())];
+        let claude = chat("c2", Some("aaa"), None);
+        let links = links_of(&[acp, claude], None, false);
+        // Los de un agente ACP van en su conversación; los de Claude los pone `chat_links`.
+        assert_eq!(link_for(&links, "thread-1").unwrap().commands, vec![("init".to_string(), "Crea AGENTS.md".to_string())]);
+        assert!(link_for(&links, "aaa").unwrap().commands.is_empty());
+        // Vacíos no se escriben, y un `code-links.json` de antes (sin `commands`) se lee.
+        let mut old = serde_json::to_value(link_for(&links, "aaa").unwrap()).unwrap();
+        assert!(old.get("commands").is_none());
+        old.as_object_mut().unwrap().remove("activity");
+        let read: ChatLink = serde_json::from_value(old).unwrap();
+        assert!(read.commands.is_empty());
     }
 
     #[test]
