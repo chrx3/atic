@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.10.0",
+      "date": "2026-12-20",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Los agentes pueden usar las herramientas de Atic: Reuniones, Tareas, Clipboard, Capturas, música, Sistema y más",
+          "en": "Agents can use Atic's tools: Meetings, Tasks, Clipboard, Screenshots, music, System and more"
+        },
+        {
+          "kind": "new",
+          "es": "Desde Atic en tu celular puedes usar las herramientas del PC, en Ajustes → PC vinculado → Acciones",
+          "en": "Atic on your phone can use your PC's tools, in Settings → Linked PC → Actions"
+        },
+        {
+          "kind": "new",
+          "es": "Botón «Mandar al celular» en Capturas, Clipboard, Reuniones y los archivos de Atic Code",
+          "en": "“Send to phone” button in Screenshots, Clipboard, Meetings and Atic Code files"
+        },
+        {
+          "kind": "new",
+          "es": "Automatizaciones en Ajustes: cuando pase algo en el PC, Atic hace una acción por ti",
+          "en": "Automations in Settings: when something happens on your PC, Atic runs an action for you"
+        },
+        {
+          "kind": "improved",
+          "es": "El menú de proyectos de Atic Code muestra todos tus proyectos, agrupados por carpeta",
+          "en": "The Atic Code project menu shows all your projects, grouped by folder"
+        },
+        {
+          "kind": "fixed",
+          "es": "En Mac, el celular ya muestra lo que escriben OpenCode y los demás agentes",
+          "en": "On Mac, your phone now shows what OpenCode and other agents write"
+        }
+      ]
+    },
+    {
       "version": "0.9.5",
       "date": "2026-12-18",
       "items": [
