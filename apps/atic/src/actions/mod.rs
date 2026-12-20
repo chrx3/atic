@@ -159,6 +159,16 @@ pub(crate) fn install_system(backend: crate::system::os::Backend) {
     system::install(backend);
 }
 
+/// Guarda el Pomodoro de la pill para sus acciones (el mismo mango).
+pub(crate) fn install_pomodoro(pomodoro: crate::pomodoro::Pomodoro) {
+    pomodoro::install(pomodoro);
+}
+
+/// Guarda el dictado de la pill para sus acciones (el mismo mango).
+pub(crate) fn install_dictation(dictation: crate::dictation::Dictation) {
+    dictation::install(dictation);
+}
+
 /// Todas las acciones de Atic, una lista por dominio. Cada herramienta suma la suya aquí.
 fn all() -> Vec<Action> {
     let mut all = Vec::new();
