@@ -604,9 +604,10 @@ mod tests {
         assert_eq!(p.tick(start + Duration::from_secs(10 * 60)), Some(Mode::Focus));
         let (_, today) = p.today();
         assert_eq!(today, Duration::from_secs(10 * 60));
-        // Parar una ronda pedida la olvida: vuelve el largo del ajuste.
-        p.start_minutes(start, 10);
-        p.stop();
-        assert_eq!(p.remaining(start), Duration::from_secs(25 * 60));
+        // Parar una ronda pedida la olvida: vuelve el largo del ajuste (en foco, 25).
+        let q = Pomodoro::default();
+        q.start_minutes(start, 10);
+        q.stop();
+        assert_eq!(q.remaining(start), Duration::from_secs(25 * 60));
     }
 }

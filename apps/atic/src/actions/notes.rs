@@ -59,10 +59,11 @@ fn campo(input: &Value, nombre: &str) -> Result<String, String> {
 
 /// El modo pedido: «replace» si no viene, «append» si así se pidió. Puro a propósito.
 fn mode_de(input: &Value) -> Result<&'static str, String> {
-    match input.get("mode").and_then(Value::as_str) {
-        None | Some("replace") => Ok("replace"),
-        Some("append") => Ok("append"),
-        Some(other) => Err(format!("«mode» debe ser «replace» o «append» (llegó «{other}»).")),
+    match input.get("mode") {
+        None | Some(Value::Null) => Ok("replace"),
+        Some(Value::String(mode)) if mode == "replace" => Ok("replace"),
+        Some(Value::String(mode)) if mode == "append" => Ok("append"),
+        Some(other) => Err(format!("«mode» debe ser «replace» o «append» (llegó {other}).")),
     }
 }
 

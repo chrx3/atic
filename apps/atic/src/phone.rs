@@ -3227,7 +3227,7 @@ mod tests {
         let list = phone_actions_from(&catalog);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "tasks.add");
-        assert_eq!(list[0].input, r#"{"required":["text"],"type":"object"}"#);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&list[0].input).unwrap(), serde_json::json!({ "type": "object", "required": ["text"] }));
         assert_eq!(list[1].id, "phone_extra.foo");
         assert!(!list[1].available);
         assert_eq!(list[1].reason.as_deref(), Some("no"));
