@@ -81,6 +81,18 @@ fn lookup(key: &'static str) -> &'static str {
     }
 }
 
+/// El texto de una clave armada al vuelo (`pill.actions.summary.<id>`), si existe: en el
+/// idioma actual o, si falta ahí, en español.
+pub fn find(key: &str) -> Option<&'static str> {
+    let tables = tables();
+    let found = if ENGLISH.load(Ordering::Relaxed) {
+        tables.en.get(key).or_else(|| tables.es.get(key))
+    } else {
+        tables.es.get(key)
+    };
+    found.map(String::as_str)
+}
+
 /// El texto de `key` en el idioma actual.
 pub fn t(key: &'static str) -> &'static str {
     lookup(key)

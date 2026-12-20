@@ -351,6 +351,36 @@ pub fn serve(registry: &Registry, path: &str, query: &HashMap<String, String>, b
 mod tests {
     use super::*;
 
+    /// Lo que el celular muestra de cada acción sale de las traducciones (`phone::for_people`):
+    /// una acción nueva sin su título, resumen o nombres de campo se vería con el texto largo
+    /// de los agentes. Las `phone.*` no se ofrecen al celular.
+    #[test]
+    fn cada_accion_tiene_su_texto_para_el_celular() {
+        let keys = |lang: &str| -> std::collections::HashSet<String> {
+            let raw = match lang {
+                "es" => include_str!("../../assets/i18n/pill.es.json"),
+                _ => include_str!("../../assets/i18n/pill.en.json"),
+            };
+            serde_json::from_str::<serde_json::Map<String, Value>>(raw).unwrap().keys().cloned().collect()
+        };
+        let (es, en) = (keys("es"), keys("en"));
+        let mut missing = Vec::new();
+        for action in all().iter().filter(|action| !action.id.starts_with("phone.")) {
+            let mut wanted = vec![format!("pill.actions.title.{}", action.id), format!("pill.actions.summary.{}", action.id)];
+            if let Some(props) = action.input.get("properties").and_then(Value::as_object) {
+                for (name, prop) in props {
+                    wanted.push(format!("pill.actions.field.{}.{name}", action.id));
+                    wanted.push(format!("pill.actions.hint.{}.{name}", action.id));
+                    for value in prop.get("enum").and_then(Value::as_array).into_iter().flatten() {
+                        wanted.push(format!("pill.actions.option.{name}.{}", value.as_str().unwrap_or_default()));
+                    }
+                }
+            }
+            missing.extend(wanted.into_iter().filter(|key| !es.contains(key) || !en.contains(key)));
+        }
+        assert!(missing.is_empty(), "faltan textos para el celular: {missing:?}");
+    }
+
     fn ok_now() -> Result<(), String> {
         Ok(())
     }

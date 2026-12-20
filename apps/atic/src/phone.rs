@@ -1630,20 +1630,58 @@ fn phone_actions_from(catalog: &serde_json::Value) -> Vec<atic_sync::ActionInfo>
             if id.starts_with("phone.") {
                 return None;
             }
+            // El celular lo lee una persona: título, resumen corto y nombres de campo de las
+            // traducciones (`pill.actions.*`), no la descripción larga que leen los agentes.
+            let text = |kind: &str| crate::i18n::find(&format!("pill.actions.{kind}.{id}"));
             Some(atic_sync::ActionInfo {
                 id: id.to_string(),
-                title: item.get("title").and_then(serde_json::Value::as_str).unwrap_or(id).to_string(),
-                description: item.get("description").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+                title: text("title").or_else(|| item.get("title").and_then(serde_json::Value::as_str)).unwrap_or(id).to_string(),
+                description: text("summary")
+                    .or_else(|| item.get("description").and_then(serde_json::Value::as_str))
+                    .unwrap_or_default()
+                    .to_string(),
                 risk: item.get("risk").and_then(serde_json::Value::as_str).unwrap_or("act").to_string(),
                 available: item.get("available").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 reason: item.get("reason").and_then(serde_json::Value::as_str).map(str::to_string),
                 input: item
                     .get("input")
-                    .map(serde_json::Value::to_string)
+                    .map(|input| for_people(id, input).to_string())
                     .unwrap_or_else(|| r#"{"type":"object","properties":{}}"#.to_string()),
             })
         })
         .collect()
+}
+
+/// El schema de entrada con lo que el celular muestra: `title` y una ayuda corta por campo
+/// (`pill.actions.field.*` y `pill.actions.hint.*`), y `x-enum-titles` para las opciones
+/// (`pill.actions.option.<campo>.<valor>`). Lo que no tiene traducción queda como está.
+fn for_people(id: &str, schema: &serde_json::Value) -> serde_json::Value {
+    let mut schema = schema.clone();
+    let Some(props) = schema.get_mut("properties").and_then(serde_json::Value::as_object_mut) else {
+        return schema;
+    };
+    for (name, prop) in props.iter_mut() {
+        let Some(prop) = prop.as_object_mut() else { continue };
+        if let Some(title) = crate::i18n::find(&format!("pill.actions.field.{id}.{name}")) {
+            prop.insert("title".into(), title.into());
+        }
+        if let Some(hint) = crate::i18n::find(&format!("pill.actions.hint.{id}.{name}")) {
+            prop.insert("description".into(), hint.into());
+        }
+        let titles: Option<Vec<serde_json::Value>> = prop.get("enum").and_then(serde_json::Value::as_array).map(|values| {
+            values
+                .iter()
+                .map(|value| {
+                    let raw = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
+                    crate::i18n::find(&format!("pill.actions.option.{name}.{raw}")).map_or(serde_json::Value::String(raw), Into::into)
+                })
+                .collect()
+        });
+        if let Some(titles) = titles {
+            prop.insert("x-enum-titles".into(), titles.into());
+        }
+    }
+    schema
 }
 
 /// Parsea el JSON de entrada que llega desde el celular (vacío o `null` valen como `{}`).
