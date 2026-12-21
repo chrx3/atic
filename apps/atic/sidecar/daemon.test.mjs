@@ -22,8 +22,16 @@ async function startDaemon(env = {}) {
     env: { ...process.env, ATIC_SIDECAR_DISCOVERY: discovery, ATIC_SIDECAR_VERSION: "v-test", ATIC_SIDECAR_PROC_ALLOW: process.execPath, ...env },
     stdio: "ignore",
   });
-  for (let i = 0; i < 200 && !existsSync(discovery); i++) await new Promise((r) => setTimeout(r, 50));
-  const found = JSON.parse(readFileSync(discovery, "utf8"));
+  // Puede existir antes de que el daemon termine de escribirlo: se reintenta hasta leerlo entero.
+  let found = null;
+  for (let i = 0; i < 200 && !found; i++) {
+    try {
+      found = JSON.parse(readFileSync(discovery, "utf8"));
+    } catch {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  if (!found) throw new Error("el daemon no dejó su archivo de descubrimiento");
   return { child, discovery, found };
 }
 
