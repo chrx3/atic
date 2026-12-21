@@ -1478,7 +1478,7 @@ pub(crate) fn received_icon(first: Option<&PathBuf>) -> &'static str {
     }
     match Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
         Some(e) if ["png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "bmp", "tiff"].contains(&e.as_str()) => "icons/image.svg",
-        Some(e) if ["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"].contains(&e.as_str()) => "icons/audio-lines.svg",
+        Some(e) if ["mp3", "wav", "m4a", "ogg", "oga", "flac", "aac", "opus", "qta", "weba", "m4b", "aiff", "caf", "amr", "wma"].contains(&e.as_str()) => "icons/audio-lines.svg",
         Some(e)
             if ["rs", "js", "ts", "tsx", "jsx", "py", "rb", "go", "java", "c", "h", "cpp", "cs", "swift", "kt", "json", "toml", "yaml", "yml", "xml", "html", "css"]
                 .contains(&e.as_str()) =>

@@ -73,8 +73,14 @@ enum Kind {
 }
 
 const IMAGE: [&str; 11] = ["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tif", "tiff", "gif", "svg"];
-const AUDIO: [&str; 9] = ["ogg", "mp3", "wav", "m4a", "aac", "flac", "opus", "aiff", "wma"];
-const VIDEO: [&str; 6] = ["mp4", "mov", "mkv", "webm", "m4v", "avi"];
+// Solo de entrada: `qta` (notas de voz del iPhone), `oga` (Telegram), `weba` (lo que graba un
+// navegador), `m4b` (podcasts y audiolibros), `amr` y `caf`. Los abre `ffmpeg`; sin él, macOS
+// pasa varios a WAV y M4A con `afconvert`.
+const AUDIO: [&str; 18] = [
+    "ogg", "oga", "mp3", "wav", "m4a", "aac", "flac", "opus", "aiff", "aif", "aifc", "wma", "qta", "weba", "m4b", "mka", "amr", "caf",
+];
+// `ts` no: chocaría con TypeScript.
+const VIDEO: [&str; 12] = ["mp4", "mov", "mkv", "webm", "m4v", "avi", "wmv", "flv", "mpg", "mpeg", "mts", "m2ts"];
 
 fn ext_of(path: &Path) -> String {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -367,6 +373,14 @@ mod tests {
         assert_eq!(labels(&paths(&["/a/voz.ogg"])), ["MP3", "WAV", "M4A", "FLAC"]);
         assert_eq!(labels(&paths(&["/a/peli.mp4"])), ["MOV", "GIF", "MP3", "WAV"]);
         assert_eq!(labels(&paths(&["/a/peli.mkv"])), ["MP4", "MOV", "GIF", "MP3", "WAV"]);
+        // Las que llegan de otras apps y equipos: Telegram, el iPhone, un navegador, una cámara.
+        for voz in ["/a/voz.oga", "/a/nota.qta", "/a/grabacion.weba", "/a/libro.m4b"] {
+            assert_eq!(labels(&paths(&[voz])), ["MP3", "WAV", "M4A", "OGG", "FLAC"], "{voz}");
+        }
+        for video in ["/a/clip.wmv", "/a/camara.MTS", "/a/viejo.mpg"] {
+            assert_eq!(labels(&paths(&[video])), ["MP4", "MOV", "GIF", "MP3", "WAV"], "{video}");
+        }
+        assert!(labels(&paths(&["/a/main.ts"])).is_empty());
     }
 
     #[test]

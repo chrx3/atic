@@ -82,8 +82,9 @@ pub fn kind_of(ext: &str) -> FileKind {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "avif" | "bmp" | "tif" | "tiff" | "svg" | "ico" => {
             FileKind::Image
         }
-        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi" | "mpeg" | "mpg" => FileKind::Video,
-        "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac" | "opus" | "mid" | "midi" => FileKind::Audio,
+        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi" | "mpeg" | "mpg" | "wmv" | "flv" | "mts" | "m2ts" | "3g2" => FileKind::Video,
+        "mp3" | "wav" | "m4a" | "ogg" | "oga" | "flac" | "aac" | "opus" | "qta" | "weba" | "m4b" | "mka" | "aiff" | "aif" | "aifc"
+        | "caf" | "amr" | "wma" | "mid" | "midi" => FileKind::Audio,
         "doc" | "docx" | "odt" | "txt" | "md" | "markdown" | "rst" | "rtf" | "pages" | "tex" | "log" => FileKind::Doc,
         "xls" | "xlsx" | "csv" | "tsv" | "numbers" | "ods" => FileKind::Sheet,
         "ppt" | "pptx" | "key" | "odp" | "pps" | "ppsx" => FileKind::Slides,

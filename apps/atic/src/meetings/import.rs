@@ -25,10 +25,13 @@ use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use crate::i18n::{t, tf};
 
 /// Lo que se acepta. Lo que symphonia no abre (Opus de WhatsApp, AAC suelto,
-/// AMR, WebM, video…) lo decodifica `ffmpeg` o, en macOS, `afconvert`.
-pub(super) const EXTENSIONS: [&str; 18] = [
-    "wav", "mp3", "m4a", "ogg", "opus", "flac", "aac", "webm", "amr", "aiff", "aif", "wma", "caf", "3gp",
-    "mp4", "mov", "m4v", "mkv",
+/// AMR, WebM, video…) lo decodifica `ffmpeg` o, en macOS, `afconvert`. `qta`: las notas de
+/// voz del iPhone (QuickTime Audio); `oga`, las de Telegram; `weba`, lo que graba un navegador;
+/// `m4b`, podcasts y audiolibros; `mts`/`m2ts`, cámaras. `ts` no: chocaría con TypeScript.
+pub(super) const EXTENSIONS: [&str; 33] = [
+    "wav", "mp3", "m4a", "ogg", "oga", "opus", "flac", "aac", "webm", "weba", "amr", "aiff", "aif", "aifc", "wma", "caf",
+    "3gp", "3g2", "qta", "m4b", "mka", "mp4", "mov", "m4v", "mkv", "avi", "wmv", "flv", "mpg", "mpeg", "mts", "m2ts",
+    "mxf",
 ];
 fn kinds() -> &'static str {
     t("pill.meetings.import.kinds")
@@ -578,11 +581,16 @@ mod tests {
         assert!(is_audio(Path::new("a/Reunión.MP3")));
         assert!(is_audio(Path::new("x.flac")));
         assert!(is_audio(Path::new("x.m4a")));
-        for ext in ["opus", "OGG", "aac", "webm", "amr", "aiff", "aif", "wma", "caf", "3gp", "mp4", "MOV", "m4v", "mkv"] {
+        for ext in [
+            "opus", "OGG", "oga", "aac", "webm", "weba", "amr", "aiff", "aif", "aifc", "wma", "caf", "3gp", "3g2", "qta", "QTA", "m4b", "mka",
+            "mp4", "MOV", "m4v", "mkv", "avi", "wmv", "flv", "mpg", "mpeg", "MTS", "m2ts", "mxf",
+        ] {
             assert!(is_audio(Path::new(&format!("nota.{ext}"))), "{ext}");
         }
         assert!(!is_audio(Path::new("x.png")));
         assert!(!is_audio(Path::new("notas.txt")));
+        // `.ts` es TypeScript casi siempre, no video de una cámara.
+        assert!(!is_audio(Path::new("main.ts")));
         assert!(!is_audio(Path::new("sin_extension")));
     }
 
@@ -640,6 +648,35 @@ mod tests {
                 .status()
                 .is_ok_and(|s| s.success())
         })
+    }
+
+    /// Una nota de voz del iPhone (`.qta`, QuickTime con AAC): la abre `ffmpeg` o `afconvert`.
+    #[test]
+    fn importa_una_nota_de_voz_qta() {
+        if !have_ffmpeg() {
+            eprintln!("sin ffmpeg: se omite");
+            return;
+        }
+        let dir = scratch("qta");
+        let wav = dir.join("tono.wav");
+        write_tone(&wav, 2);
+        let src = dir.join("Nota de voz.qta");
+        let made = ffmpeg_candidates().iter().any(|p| {
+            std::process::Command::new(p)
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&wav)
+                .args(["-c:a", "aac", "-f", "mov"])
+                .arg(&src)
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        assert!(made, "ffmpeg no armó el .qta");
+        let recordings = dir.join("recordings");
+        let db = Db::open(&dir.join("atic.db3")).unwrap();
+        let rec = import_into(&src, &recordings, &db).unwrap();
+        assert_eq!(rec.duration_secs, 2);
+        assert!(recordings.join(&rec.id).join("mic.wav").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
