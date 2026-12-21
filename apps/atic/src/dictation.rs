@@ -918,9 +918,20 @@ fn uses_wheel_fallback(cfg: &atic_core::Config) -> bool {
 /// veces. Mientras esté abierta, el atajo es de ella.
 #[cfg(target_os = "macos")]
 fn atic_running() -> bool {
-    // La app Tauri de Mac (`Atic.app`) o su `tauri dev` (`atic-desktop`).
-    let found = |args: &[&str]| std::process::Command::new("pgrep").args(args).output().is_ok_and(|o| o.status.success());
-    found(&["-f", "Atic.app/Contents/MacOS/"]) || found(&["-x", "atic-desktop"])
+    let out = std::process::Command::new("ps").args(["-Axo", "comm="]).output();
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|exe| is_tauri_atic(exe.trim())))
+}
+
+/// La app Tauri de Mac (`Atic.app`) o su `tauri dev` (`atic-desktop`). Sus vecinos en el mismo
+/// `.app` no cuentan: la pill instalada, `atic-apple` y el `atic-mcp` que abre cada sesión de
+/// agente (con uno abierto, la pill soltaba sus atajos).
+#[cfg(target_os = "macos")]
+fn is_tauri_atic(exe: &str) -> bool {
+    if exe.rsplit('/').next() == Some("atic-desktop") {
+        return true;
+    }
+    exe.split_once("Atic.app/Contents/MacOS/")
+        .is_some_and(|(_, name)| !matches!(name, "atic-pill" | "atic-mcp" | "atic-apple"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1208,6 +1219,19 @@ impl Elapsed for Instant {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn los_vecinos_de_atic_app_no_le_quitan_los_atajos_a_la_pill() {
+        use super::is_tauri_atic;
+        // Cada sesión de agente abre un `atic-mcp` desde el .app instalado: no es la app de Atic.
+        assert!(!is_tauri_atic("/Applications/Atic.app/Contents/MacOS/atic-mcp"));
+        assert!(!is_tauri_atic("/Applications/Atic.app/Contents/MacOS/atic-pill"));
+        assert!(!is_tauri_atic("/Applications/Atic.app/Contents/MacOS/atic-apple"));
+        assert!(!is_tauri_atic("/Users/x/Library/Caches/atic-gpui-target/debug/Atic Pill.app/Contents/MacOS/pill-gpui"));
+        assert!(is_tauri_atic("/Applications/Atic.app/Contents/MacOS/Atic"));
+        assert!(is_tauri_atic("/Users/x/dev/atic/target/debug/atic-desktop"));
+    }
+
     use super::*;
 
     #[test]
