@@ -1032,6 +1032,8 @@ struct Pill {
     menu_spot: (f32, f32),
     /// Se pidió el inicio en otro monitor: se abre al llegar la ventana.
     menu_pending: bool,
+    /// El inicio de pasada al dejar el cursor sobre la carita (`menu_mode.rs`).
+    menu_hover: menu_mode::MenuHover,
     /// Lo último puesto junto al ícono.
     menu_title: Option<String>,
     /// Lo que había crecido la franja de la tira al abrirse un panel
@@ -1779,6 +1781,7 @@ impl Pill {
             menu_mode: menu_mode::load(),
             menu_spot: (0.0, 0.0),
             menu_pending: false,
+            menu_hover: Default::default(),
             menu_title: None,
             notch_from_extra: 0.0,
             pomo_clock: None,
@@ -4385,9 +4388,36 @@ impl Pill {
             }
             Command::Capture => self.run_hotkey(hotkeys::Action::Capture, window, cx),
             #[cfg(target_os = "macos")]
-            Command::Panel => self.toggle_menu_panel(window, cx),
+            Command::Panel => self.menu_icon_clicked(window, cx),
             #[cfg(target_os = "macos")]
             Command::ToggleNotch => self.switch_menu_mode(window, cx),
+            // Archivos sobre el ícono de la barra de menús: sin notch es el único lugar donde
+            // soltarlos, y abre las mismas opciones que la pill (`drop_files`).
+            #[cfg(target_os = "macos")]
+            Command::DropHover(count) => self.drop_hover(count, window, cx),
+            #[cfg(target_os = "macos")]
+            Command::DropLeave => {
+                // Del ícono a la tarjeta que se abrió debajo: si el cursor llega a ella, sigue
+                // abierta (ahí también se puede soltar).
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(350)).await;
+                    let _ = this.update_in(cx, |pill, window, cx| {
+                        let now = Instant::now();
+                        let on_card = pill.cursor.is_some_and(|c| pill.panel_shape(now).is_some_and(|shape| shape.rect.contains(c, 0.0)));
+                        if !on_card {
+                            pill.drop_leave(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            #[cfg(target_os = "macos")]
+            Command::Dropped => {
+                let files = tray_icon::take_dropped();
+                if !files.is_empty() {
+                    self.drop_files(files, window, cx);
+                }
+            }
             Command::Quit => cx.quit(),
         }
     }

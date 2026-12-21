@@ -22,6 +22,85 @@ use crate::dictation::Phase;
 use crate::home_panel::{Glance, MenuStatus, TrackGlance};
 use crate::{meetings, tray, Home, NotchTool, Pill, BAND_H, MARK_GAP};
 
+/// Pasar el cursor por la carita: cuánto se queda antes de que baje el inicio, y cuánto
+/// puede andar fuera del ícono y del panel antes de que se recoja (si lo abrió el cursor).
+const HOVER_OPEN: Duration = Duration::from_millis(220);
+const HOVER_CLOSE: Duration = Duration::from_millis(350);
+
+/// El inicio de pasada: baja al dejar el cursor sobre la carita y se va al salir, salvo que
+/// lo hayas tocado (un clic, en la carita o dentro, lo deja abierto como abrirlo con clic).
+#[derive(Default)]
+pub(crate) struct MenuHover {
+    /// Desde cuándo está el cursor sobre la carita (solo si llegó de afuera).
+    since: Option<Instant>,
+    /// El cursor salió de la carita desde el último clic o apertura: puede volver a abrir.
+    armed: bool,
+    /// El inicio abierto lo bajó el cursor: se recoge solo al salir.
+    by_hover: bool,
+    /// Desde cuándo está fuera del ícono y del panel que abrió el cursor.
+    away: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HoverStep {
+    Stay,
+    Open,
+    Close,
+}
+
+impl MenuHover {
+    /// Un sondeo. `inside`: sobre el panel abierto o el vistazo a su lado; `button`: el botón
+    /// izquierdo apretado.
+    pub(crate) fn step(&mut self, now: Instant, on_icon: bool, inside: bool, button: bool, panel_open: bool) -> HoverStep {
+        if !on_icon {
+            self.since = None;
+            self.armed = true;
+        } else if self.armed && self.since.is_none() {
+            self.since = Some(now);
+        }
+        if self.by_hover {
+            if !panel_open {
+                self.by_hover = false;
+                self.away = None;
+                return HoverStep::Stay;
+            }
+            if on_icon || inside {
+                self.away = None;
+                // Lo tocaste: queda abierto, como con un clic.
+                if button && inside {
+                    self.by_hover = false;
+                }
+                return HoverStep::Stay;
+            }
+            let away = *self.away.get_or_insert(now);
+            if now.duration_since(away) >= HOVER_CLOSE {
+                self.by_hover = false;
+                self.away = None;
+                return HoverStep::Close;
+            }
+            return HoverStep::Stay;
+        }
+        if !panel_open && !button && self.since.is_some_and(|since| now.duration_since(since) >= HOVER_OPEN) {
+            self.since = None;
+            self.armed = false;
+            self.by_hover = true;
+            return HoverStep::Open;
+        }
+        HoverStep::Stay
+    }
+
+    /// Un clic en la carita. Si el cursor había bajado el inicio, el clic lo deja fijo en vez de
+    /// cerrarlo: devuelve `true` (ya atendido). Hasta salir de la carita, el cursor no reabre.
+    pub(crate) fn clicked(&mut self, panel_open: bool) -> bool {
+        self.since = None;
+        self.armed = false;
+        self.away = None;
+        let pinned = self.by_hover && panel_open;
+        self.by_hover = false;
+        pinned
+    }
+}
+
 /// Aire entre la barra de menús y el panel, y entre el panel y la pantalla.
 const DROP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
@@ -271,6 +350,25 @@ impl Pill {
         self.open_notch(NotchTool::Inicio, window, cx);
     }
 
+    /// El inicio de pasada (`MenuHover`): baja con el cursor sobre la carita y se recoge al salir.
+    fn menu_hover_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let on_icon = self.cursor.is_some_and(|c| self.over_menu_icon(c));
+        let inside = self.cursor.is_some_and(|c| self.panel_shape(now).is_some_and(|shape| shape.rect.contains(c, 0.0)) || self.tool_peek_over(c, now));
+        match self.menu_hover.step(now, on_icon, inside, crate::win::left_button_down(), self.panel_open) {
+            HoverStep::Open => self.toggle_menu_panel(window, cx),
+            HoverStep::Close => self.close_panel(true, cx),
+            HoverStep::Stay => {}
+        }
+    }
+
+    /// El clic en la carita: fija el inicio que bajó de pasada o, si no, abre o cierra.
+    pub(crate) fn menu_icon_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.menu_hover.clicked(self.panel_open) {
+            self.toggle_menu_panel(window, cx);
+        }
+    }
+
     /// En cada sondeo: el ícono al día y, con el inicio abierto, su estado.
     pub(crate) fn menu_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.menu_mode {
@@ -288,6 +386,7 @@ impl Pill {
             self.menu_pending = false;
             self.open_notch(NotchTool::Inicio, window, cx);
         }
+        self.menu_hover_tick(window, cx);
         if self.panel_open && self.notch_tool == NotchTool::Inicio {
             // El micrófono Bluetooth se pregunta en Reuniones.
             if self.studio.read(cx).stage() == meetings::Stage::Confirm {
@@ -357,6 +456,67 @@ mod tests {
     use super::*;
 
     const SCREEN: Rect = Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
+
+    fn ms(start: Instant, n: u64) -> Instant {
+        start + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn de_pasada_baja_tras_una_pausa_sobre_la_carita() {
+        let t = Instant::now();
+        let mut hover = MenuHover::default();
+        assert_eq!(hover.step(t, false, false, false, false), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 10), true, false, false, false), HoverStep::Stay);
+        // Cruzar la barra de menús rápido no lo abre.
+        assert_eq!(hover.step(ms(t, 150), true, false, false, false), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 240), true, false, false, false), HoverStep::Open);
+        // Del ícono al panel, y adentro, sigue abierto.
+        assert_eq!(hover.step(ms(t, 300), false, false, false, true), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 400), false, true, false, true), HoverStep::Stay);
+        // Afuera de los dos un rato: se recoge.
+        assert_eq!(hover.step(ms(t, 500), false, false, false, true), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 900), false, false, false, true), HoverStep::Close);
+    }
+
+    #[test]
+    fn un_clic_lo_deja_abierto() {
+        let t = Instant::now();
+        let mut hover = MenuHover::default();
+        hover.step(t, false, false, false, false);
+        hover.step(ms(t, 10), true, false, false, false);
+        assert_eq!(hover.step(ms(t, 240), true, false, false, false), HoverStep::Open);
+        // El clic en la carita con el inicio de pasada lo fija (no lo cierra).
+        assert!(hover.clicked(true));
+        assert_eq!(hover.step(ms(t, 300), false, false, false, true), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 2000), false, false, false, true), HoverStep::Stay);
+    }
+
+    #[test]
+    fn tocar_adentro_tambien_lo_fija() {
+        let t = Instant::now();
+        let mut hover = MenuHover::default();
+        hover.step(t, false, false, false, false);
+        hover.step(ms(t, 10), true, false, false, false);
+        assert_eq!(hover.step(ms(t, 240), true, false, false, false), HoverStep::Open);
+        assert_eq!(hover.step(ms(t, 400), false, true, true, true), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 2000), false, false, false, true), HoverStep::Stay);
+    }
+
+    #[test]
+    fn tras_cerrar_con_clic_no_reabre_hasta_salir() {
+        let t = Instant::now();
+        let mut hover = MenuHover::default();
+        hover.step(t, false, false, false, false);
+        hover.step(ms(t, 10), true, false, false, true);
+        // Abierto con clic: no es de pasada, el clic lo cierra (lo atiende el panel).
+        assert!(!hover.clicked(true));
+        assert_eq!(hover.step(ms(t, 600), true, false, false, false), HoverStep::Stay);
+        assert_eq!(hover.step(ms(t, 1200), true, false, false, false), HoverStep::Stay);
+        // Sale y vuelve: ahora sí.
+        hover.step(ms(t, 1300), false, false, false, false);
+        hover.step(ms(t, 1310), true, false, false, false);
+        assert_eq!(hover.step(ms(t, 1600), true, false, false, false), HoverStep::Open);
+    }
 
     #[test]
     fn la_tarjeta_va_centrada_bajo_el_icono() {

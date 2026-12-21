@@ -31,6 +31,12 @@ pub enum Command {
     Panel,
     /// Pasar al modo sin notch o volver.
     ToggleNotch,
+    /// Archivos arrastrados sobre el ícono (cuántos): como sobre la pill, «suelta aquí».
+    DropHover(usize),
+    /// Se fueron del ícono sin soltarse.
+    DropLeave,
+    /// Se soltaron sobre el ícono: las rutas esperan en `take_dropped`.
+    Dropped,
     Quit,
 }
 
@@ -52,6 +58,14 @@ const ITEMS: &[(isize, Command)] = &[
 ];
 
 static SENDER: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
+
+/// Los archivos soltados sobre el ícono, hasta que la pill los recoge.
+static DROPPED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Lo que se soltó sobre el ícono (`Command::Dropped`); queda vacío.
+pub fn take_dropped() -> Vec<std::path::PathBuf> {
+    DROPPED.lock().map(|mut files| std::mem::take(&mut *files)).unwrap_or_default()
+}
 
 /// Sin notch: el clic abre el panel y el menú queda en el clic derecho.
 static PANEL_MODE: AtomicBool = AtomicBool::new(false);
@@ -89,6 +103,12 @@ impl Installed {
         let title = NSString::from_str(&label(NOTCH_ID, None));
         unsafe {
             let _: () = msg_send![self.item(), setMenu: menu];
+            // Sin notch, pasar el cursor baja el inicio: el globito «Atic x.y» quedaba encima.
+            if let Some(button) = self.button() {
+                let version = NSString::from_str(&format!("Atic {}", env!("ATIC_VERSION")));
+                let tip: *const AnyObject = if panel { std::ptr::null() } else { Retained::as_ptr(&version) as *const AnyObject };
+                let _: () = msg_send![&button, setToolTip: tip];
+            }
             let entry = &*(self.notch_entry as *const AnyObject);
             let _: () = msg_send![entry, setTitle: &*title];
         }
@@ -197,6 +217,88 @@ define_class!(
     }
 );
 
+define_class!(
+    /// El delegado de la ventana del ícono, que recibe archivos arrastrados: sin notch no hay
+    /// pill donde soltarlos y el ícono es su lugar (con notch, también sirve). `NSWindow` le
+    /// pasa al delegado los mensajes de `NSDraggingDestination` cuando se registra para el tipo.
+    #[unsafe(super(NSObject))]
+    #[name = "AticStatusDrop"]
+    struct StatusDrop;
+
+    impl StatusDrop {
+        #[unsafe(method(draggingEntered:))]
+        fn entered(&self, info: &AnyObject) -> usize {
+            let count = dragged_paths(info).len();
+            if count == 0 {
+                return 0;
+            }
+            send(Command::DropHover(count));
+            // `NSDragOperationCopy`: el origen no mueve ni borra los archivos.
+            1
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn updated(&self, _info: &AnyObject) -> usize {
+            1
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn exited(&self, _info: Option<&AnyObject>) {
+            send(Command::DropLeave);
+        }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare(&self, _info: &AnyObject) -> Bool {
+            Bool::YES
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform(&self, info: &AnyObject) -> Bool {
+            let paths = dragged_paths(info);
+            if paths.is_empty() {
+                return Bool::NO;
+            }
+            if let Ok(mut dropped) = DROPPED.lock() {
+                *dropped = paths;
+            }
+            send(Command::Dropped);
+            Bool::YES
+        }
+    }
+);
+
+impl StatusDrop {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        // SAFETY: `init` de `NSObject`.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Las rutas que trae un arrastre (`NSFilenamesPboardType`, el mismo tipo que registra GPUI).
+fn dragged_paths(info: &AnyObject) -> Vec<std::path::PathBuf> {
+    // SAFETY: `info` es el `NSDraggingInfo` del arrastre en curso, en el hilo principal.
+    unsafe {
+        let board: Option<Retained<AnyObject>> = msg_send![info, draggingPasteboard];
+        let Some(board) = board else { return Vec::new() };
+        let kind = NSString::from_str("NSFilenamesPboardType");
+        let list: Option<Retained<AnyObject>> = msg_send![&board, propertyListForType: &*kind];
+        let Some(list) = list else { return Vec::new() };
+        let is_array: Bool = msg_send![&list, isKindOfClass: class!(NSArray)];
+        if !is_array.as_bool() {
+            return Vec::new();
+        }
+        let count: usize = msg_send![&list, count];
+        (0..count)
+            .filter_map(|index| {
+                let item: Option<Retained<AnyObject>> = msg_send![&list, objectAtIndex: index];
+                let utf8: *const std::ffi::c_char = msg_send![&item?, UTF8String];
+                (!utf8.is_null()).then(|| std::path::PathBuf::from(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()))
+            })
+            .collect()
+    }
+}
+
 impl MenuTarget {
     fn new() -> Retained<Self> {
         let this = Self::alloc().set_ivars(());
@@ -275,6 +377,18 @@ fn install() -> Result<(), String> {
             let _: () = msg_send![&button, setAction: sel!(clicked:)];
             // `NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown`.
             let _: isize = msg_send![&button, sendActionOn: (1u64 << 1) | (1u64 << 3)];
+            // Soltar archivos sobre el ícono (`StatusDrop`).
+            let window: Option<Retained<AnyObject>> = msg_send![&button, window];
+            match window {
+                Some(window) => {
+                    let types = objc2_foundation::NSArray::from_retained_slice(&[NSString::from_str("NSFilenamesPboardType")]);
+                    let _: () = msg_send![&window, registerForDraggedTypes: &*types];
+                    let drop = StatusDrop::new();
+                    let _: () = msg_send![&window, setDelegate: &*drop];
+                    std::mem::forget(drop);
+                }
+                None => tracing::warn!("barra de menús: el ícono no tiene ventana; no recibe archivos"),
+            }
         }
 
         let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
