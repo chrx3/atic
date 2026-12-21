@@ -77,6 +77,15 @@ pub enum Action {
     CopyText,
     /// Alterna el modo oscuro del sistema.
     DarkMode,
+    /// El Pomodoro y el celular, en el notch.
+    Pomodoro,
+    Phone,
+    /// macOS: el protector de pantalla; cerrar sesión, reiniciar y apagar con la pregunta de
+    /// siempre del sistema.
+    ScreenSaver,
+    LogOut,
+    Restart,
+    ShutDown,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +100,15 @@ pub enum Target {
     /// Una carpeta reciente: Enter la abre en el Finder o el Explorador;
     /// ⌘↩ / Ctrl+Enter, en el editor.
     Folder(PathBuf),
+    /// Un enlace o un programa del sistema: un panel de Ajustes del Sistema
+    /// (`x-apple.systempreferences:`, `ms-settings:`), la web, el Administrador de tareas.
+    Open(String),
+    /// Un archivo suelto de Spotlight: se abre con su programa.
+    File(PathBuf),
+    /// Una sección de los Ajustes de Atic.
+    AticSettings(crate::settings::Section),
+    /// macOS: Spotlight con este texto.
+    SystemSearch(String),
 }
 
 #[derive(Clone)]
@@ -143,6 +161,8 @@ pub fn refresh_index() {
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut items = actions_list();
+        items.extend(crate::launcher_extra::atic_settings_sections());
+        items.extend(crate::launcher_extra::settings_panes());
         items.extend(workspace_items());
         items.extend(folder_items());
         let mut apps = start_menu_apps();
@@ -194,8 +214,11 @@ fn actions_list() -> Vec<Item> {
         ("action:sys-sleep", t("pill.launcher.sleepTitle"), t("pill.launcher.sleepSub"), Action::Sleep, &["sleep", "suspender"][..]),
         ("action:sys-mute", t("pill.launcher.muteTitle"), t("pill.launcher.muteSub"), Action::Mute, &["mute", "silenciar", "unmute"][..]),
         ("action:sys-trash", t("pill.launcher.trashTitle"), t("pill.launcher.trashSub"), Action::Trash, &["trash", "papelera", "empty trash", "recycle bin"][..]),
+        ("action:pomodoro", "Pomodoro", t("pill.launcher.pomodoroSub"), Action::Pomodoro, &["concentracion", "temporizador", "foco", "focus", "timer"][..]),
+        ("action:phone", t("pill.launcher.phoneTitle"), t("pill.launcher.phoneSub"), Action::Phone, &["telefono", "iphone", "android", "movil", "phone", "mobile"][..]),
     ]
     .into_iter()
+    .chain(mac_session_actions())
     .map(|(id, title, subtitle, action, aliases)| Item {
         id: id.into(),
         title: title.into(),
@@ -206,6 +229,21 @@ fn actions_list() -> Vec<Item> {
         aliases,
     })
     .collect()
+}
+
+/// macOS: el protector de pantalla y la sesión. Cerrar sesión, reiniciar y apagar muestran la
+/// pregunta del sistema antes de hacer nada. En Windows no van: no hay esa pregunta.
+#[allow(clippy::type_complexity)]
+fn mac_session_actions() -> Vec<(&'static str, &'static str, &'static str, Action, &'static [&'static str])> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    vec![
+        ("action:sys-screensaver", t("pill.launcher.screenSaverTitle"), t("pill.launcher.screenSaverSub"), Action::ScreenSaver, &["salvapantallas", "protector", "screen saver", "screensaver"][..]),
+        ("action:sys-logout", t("pill.launcher.logOutTitle"), t("pill.launcher.askFirstSub"), Action::LogOut, &["cerrar sesion", "salir", "log out", "logout", "sign out"][..]),
+        ("action:sys-restart", t("pill.launcher.restartTitle"), t("pill.launcher.askFirstSub"), Action::Restart, &["reiniciar", "restart", "reboot"][..]),
+        ("action:sys-shutdown", t("pill.launcher.shutDownTitle"), t("pill.launcher.askFirstSub"), Action::ShutDown, &["apagar", "shut down", "shutdown", "power off"][..]),
+    ]
 }
 
 /// Una sesión nueva de Claude Code en cada espacio de Atic Code: «claude atic»
@@ -844,6 +882,19 @@ fn item_score(query: &str, item: &Item) -> Option<u32> {
     if let Target::Folder(_) = item.target {
         return score(query, &item.title).map(|s| s.saturating_sub(5));
     }
+    // Un panel del sistema: por su nombre, o por una de sus palabras («imprimir», «colas»)
+    // solo si la contiene tal cual: son muchas y el difuso las hacía salir con cualquier cosa.
+    if item.id.starts_with("pane:") {
+        let title = score(query, &item.title).map(|s| s + 10);
+        let words = (fold(query).chars().count() >= 3)
+            .then(|| item.aliases.iter().filter_map(|word| score(query, word).filter(|s| *s >= 50)).max())
+            .flatten();
+        return title.max(words);
+    }
+    // Una sección de los Ajustes de Atic, por su nombre, bajo la acción de igual nombre.
+    if let Target::AticSettings(_) = item.target {
+        return score(query, &item.title).map(|s| s + 8);
+    }
     let title = score(query, &item.title).map(|s| s + 15);
     let q = fold(query);
     let subtitle = (q.chars().count() >= 3 && fold(&item.subtitle).contains(&q)).then_some(30);
@@ -1027,6 +1078,8 @@ pub struct LauncherPanel {
     /// El esquema de la pill en Expressive (se lee en cada `render`); `None`
     /// en Atic.
     m3: Option<gpui_m3::Scheme>,
+    /// La búsqueda de archivos en curso (`search_files`); reemplazarla cancela la anterior.
+    files_task: Option<gpui::Task<()>>,
     _search_changed: Subscription,
 }
 
@@ -1081,6 +1134,7 @@ impl LauncherPanel {
             emoji_selected: 0,
             emoji_scroll: UniformListScrollHandle::new(),
             m3: None,
+            files_task: None,
             _search_changed: search_changed,
         };
         panel.refresh(cx);
@@ -1209,11 +1263,48 @@ impl LauncherPanel {
                 note: self.note_for(item, None),
                 item: item.clone(),
             }));
+            // Nada (o solo la cuenta): la web y la búsqueda del sistema en vez de «Sin resultados».
+            if hits.iter().all(|hit| matches!(hit.item.target, Target::Copy(_))) {
+                hits.extend(crate::launcher_extra::fallbacks(&query).into_iter().map(|item| Hit { item, note: "".into() }));
+            }
             hits
         };
+        self.search_files(&query, cx);
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    /// Los archivos sueltos de Spotlight (`launcher_extra::find_files`), tras una pausa al
+    /// escribir y en otro hilo: llegan después, antes de las filas de reserva. Solo macOS; en
+    /// Windows, la fila «Buscar en archivos» abre la búsqueda del Explorador.
+    fn search_files(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.files_task = None;
+        if !cfg!(target_os = "macos") || self.mode != Mode::Search || query.chars().count() < 3 {
+            return;
+        }
+        let query = query.to_string();
+        self.files_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let wanted = query.clone();
+            let files = cx.background_executor().spawn(async move { crate::launcher_extra::find_files(&wanted) }).await;
+            if files.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |panel, cx| {
+                if panel.search.read(cx).text().trim() != query {
+                    return;
+                }
+                let at = panel.hits.iter().position(|hit| hit.item.id.starts_with("fallback:")).unwrap_or(panel.hits.len());
+                let rows: Vec<Hit> = files
+                    .into_iter()
+                    .filter(|file| !panel.hits.iter().any(|hit| hit.item.id == file.id))
+                    .map(|item| Hit { item, note: t("pill.launcher.fileNote").into() })
+                    .collect();
+                panel.hits.splice(at..at, rows);
+                cx.notify();
+            });
+        }));
     }
 
     pub fn desired_height(&self) -> f32 {
@@ -1745,6 +1836,18 @@ fn row_glyph(target: &Target) -> &'static str {
         Target::Action(Action::Mute) => "icons/volume-x.svg",
         Target::Action(Action::Sleep) => "icons/coffee.svg",
         Target::Folder(_) => "icons/folder.svg",
+        Target::Action(Action::Pomodoro) => "icons/timer.svg",
+        Target::Action(Action::Phone) => "icons/smartphone.svg",
+        Target::Action(Action::ScreenSaver) => "icons/monitor.svg",
+        Target::Action(Action::LogOut) => "icons/log-out.svg",
+        Target::Action(Action::Restart) => "icons/rotate-cw.svg",
+        Target::Action(Action::ShutDown) => "icons/power.svg",
+        Target::AticSettings(_) => "icons/settings-2.svg",
+        Target::File(_) => "icons/file.svg",
+        Target::SystemSearch(_) => "icons/search.svg",
+        Target::Open(url) if url.starts_with("http") => "icons/external-link.svg",
+        Target::Open(url) if url.starts_with("search-ms:") => "icons/search.svg",
+        Target::Open(_) => "icons/sliders.svg",
         _ => "icons/circle-dot.svg",
     }
 }
@@ -2016,6 +2119,10 @@ impl Render for LauncherPanel {
             .px(px(PAD + 10.))
             .small_text(10.)
             .text_color(faint)
+            // Si no cabe, termina en «…» en vez de cortarse a media palabra.
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
             .child(if emoji_mode {
                 let name = self
                     .emoji_hits
@@ -2320,6 +2427,11 @@ pub fn system_action(action: Action) -> Result<(), String> {
             "osascript",
             &["-e", "set volume output muted (not (output muted of (get volume settings)))"],
         ),
+        Action::ScreenSaver => run("open", &["-a", "ScreenSaverEngine"]),
+        // Las preguntas de siempre de macOS («¿Seguro que quieres…?»): `logo`, `rrst`, `rsdn`.
+        Action::LogOut => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtlogo»"]),
+        Action::Restart => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtrrst»"]),
+        Action::ShutDown => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtrsdn»"]),
         Action::Trash => {
             // El Finder muestra su confirmación de siempre.
             std::thread::spawn(|| {
@@ -2355,6 +2467,26 @@ mod tests {
         assert_eq!(score("x", "Google Chrome"), None);
         // Sin tildes en ningún lado.
         assert_eq!(score("musica", "Música"), Some(100));
+    }
+
+    #[test]
+    fn impresor_encuentra_el_panel_de_impresoras_y_atajos_la_seccion_de_atic() {
+        let mut all = actions_list();
+        all.extend(crate::launcher_extra::atic_settings_sections());
+        all.extend(crate::launcher_extra::settings_panes());
+        let best = |query: &str| {
+            all.iter()
+                .filter_map(|item| item_score(query, item).map(|s| (s, item)))
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.title.cmp(&a.1.title)))
+                .map(|(_, item)| item.target.clone())
+        };
+        if cfg!(any(windows, target_os = "macos")) {
+            let printers = best("impresor");
+            assert!(matches!(&printers, Some(Target::Open(url)) if url.contains("rint")), "{printers:?}");
+        }
+        assert!(matches!(best("atajos"), Some(Target::AticSettings(crate::settings::Section::Shortcuts))));
+        // «bloquear» sigue siendo la acción, no un panel que lo nombre entre sus palabras.
+        assert!(matches!(best("bloquear"), Some(Target::Action(Action::Lock))));
     }
 
     #[test]
@@ -2526,6 +2658,29 @@ impl crate::Pill {
                 })
                 .detach();
             }
+            // Un panel del sistema, la web o un programa (`open`, `ShellExecuteW`).
+            Target::Open(url) => {
+                self.close_panel(false, cx);
+                if let Err(error) = shell_open(&url) {
+                    eprintln!("lanzador: {error}");
+                }
+            }
+            Target::File(path) => {
+                self.close_panel(false, cx);
+                if let Err(error) = crate::paths::open(&path) {
+                    eprintln!("lanzador: no se pudo abrir {}: {error}", path.display());
+                }
+            }
+            Target::AticSettings(section) => {
+                self.close_panel(false, cx);
+                crate::settings::open_at(section, cx);
+            }
+            Target::SystemSearch(query) => {
+                self.close_panel(false, cx);
+                if let Err(error) = crate::launcher_extra::spotlight(&query) {
+                    eprintln!("lanzador: {error}");
+                }
+            }
             // El Finder (`open`) o el Explorador.
             Target::Folder(path) => {
                 self.close_panel(false, cx);
@@ -2561,6 +2716,8 @@ impl crate::Pill {
                     Action::Media => self.open_notch(crate::NotchTool::Media, window, cx),
                     Action::SystemPanel => self.open_notch(crate::NotchTool::Sistema, window, cx),
                     Action::CopyText => self.start_text_select(window, cx),
+                    Action::Pomodoro => self.open_notch(crate::NotchTool::Pomodoro, window, cx),
+                    Action::Phone => self.open_notch(crate::NotchTool::Celular, window, cx),
                     system => {
                         if let Some(target) = self.paste_target.take() {
                             crate::paste::force_foreground(target);

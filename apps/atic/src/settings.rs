@@ -54,7 +54,7 @@ pub(crate) static GUIDE: crate::coach::Guide = crate::coach::Guide {
     ],
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     General,
     Appearance,
@@ -80,7 +80,7 @@ pub enum Section {
 
 impl Section {
     #[cfg(target_os = "macos")]
-    const ALL: [Section; 16] = [
+    pub(crate) const ALL: [Section; 16] = [
         Section::General,
         Section::Permissions,
         Section::Appearance,
@@ -100,7 +100,7 @@ impl Section {
     ];
 
     #[cfg(not(target_os = "macos"))]
-    const ALL: [Section; 15] = [
+    pub(crate) const ALL: [Section; 15] = [
         Section::General,
         Section::Appearance,
         Section::Pill,
@@ -118,7 +118,7 @@ impl Section {
         Section::About,
     ];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Section::General => crate::i18n::t("settings.nav.general"),
             Section::Captures => crate::i18n::t("settings.nav.captures"),

@@ -103,6 +103,7 @@ mod pill_tools;
 use pill_tools::{Layout, Page, StripId};
 mod wheel_m3;
 mod launcher;
+mod launcher_extra;
 mod local_stt;
 mod meetings;
 mod menu_mode;
