@@ -28,7 +28,13 @@ pub(crate) fn init(cx: &mut App) {
     };
 
     let build_id = dioxus_cli_config::build_id();
-    let process_id = std::process::id();
+    // dx addresses patches to the process it launched. An app that relaunches itself (Atic's
+    // pill does, to own its macOS permissions) passes the launched PID down so the child
+    // still receives them.
+    let process_id = std::env::var("GPUI_HOT_RELOAD_PID")
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(std::process::id);
     // Resolve the executable anchor on the foreground thread before any patch can load.
     let reference = subsecond::aslr_reference();
     let endpoint =

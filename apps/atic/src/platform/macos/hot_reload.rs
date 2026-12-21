@@ -7,7 +7,8 @@
 //! responsable de sí misma (`responsibility_spawnattrs_setdisclaim`, lo mismo que
 //! hace Terminal) con el mismo entorno, así que se conecta igual a `dx`. El padre
 //! la espera para que `dx` la siga viendo viva, y la hija se cierra si el padre
-//! muere (`dx` lo mata al recompilar).
+//! muere (`dx` lo mata al recompilar). La hija recibe el PID del padre en
+//! `GPUI_HOT_RELOAD_PID`: `dx` dirige los parches a ese PID.
 
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -42,6 +43,9 @@ pub fn relaunch_disclaimed() {
         })
         .collect();
     env.extend(CString::new(format!("{CHILD}=1")));
+    // `dx` manda cada parche al PID que lanzó (este padre): sin esto, la hija los descartaba
+    // y el hot reload «parchaba» sin cambiar nada (`vendor/gpui/src/hot_reload.rs`).
+    env.extend(CString::new(format!("GPUI_HOT_RELOAD_PID={}", std::process::id())));
     let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr() as *mut _).collect();
     argv.push(std::ptr::null_mut());
     let mut envp: Vec<*mut libc::c_char> = env.iter().map(|e| e.as_ptr() as *mut _).collect();
