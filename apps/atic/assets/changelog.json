@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.10.2",
+      "date": "2026-12-21",
+      "items": [
+        {
+          "kind": "new",
+          "es": "El lanzador encuentra los ajustes del sistema (prueba «impresora» o «wifi»), las páginas de Ajustes de Atic y, en Mac, tus archivos",
+          "en": "The launcher finds system settings (try “printer” or “wifi”), Atic's settings pages and, on Mac, your files"
+        },
+        {
+          "kind": "new",
+          "es": "Si el lanzador no encuentra nada, te ofrece buscarlo en la web o en tu computador",
+          "en": "When the launcher finds nothing, it offers to search the web or your computer"
+        },
+        {
+          "kind": "new",
+          "es": "Sin notch, pasa el mouse por la carita de la barra de menús para abrir el panel, y suelta archivos sobre ella para convertirlos o enviarlos",
+          "en": "Without the notch, hover the face in the menu bar to open the panel, and drop files on it to convert or send them"
+        },
+        {
+          "kind": "improved",
+          "es": "Transcribe y convierte más formatos de audio y video, incluidas las notas de voz del iPhone y los audios de Telegram",
+          "en": "Transcribe and convert more audio and video formats, including iPhone voice memos and Telegram audio"
+        },
+        {
+          "kind": "improved",
+          "es": "Atic Code más limpio: una sola señal de que el agente trabaja, una lista de chats más compacta y «Copiar» que aparece al pasar el mouse",
+          "en": "A cleaner Atic Code: one sign that the agent is working, a more compact chat list and “Copy” that shows on hover"
+        },
+        {
+          "kind": "fixed",
+          "es": "Los atajos de teclado ya no dejan de responder mientras un agente usa Atic",
+          "en": "Keyboard shortcuts no longer stop responding while an agent is using Atic"
+        }
+      ]
+    },
+    {
       "version": "0.10.1",
       "date": "2026-12-20",
       "items": [
