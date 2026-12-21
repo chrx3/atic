@@ -332,6 +332,11 @@ mod tests {
         std::fs::canonicalize(&dir).unwrap()
     }
 
+    /// La unidad para que una ruta de prueba sea absoluta: `C:` en Windows, nada en el resto.
+    fn drive() -> &'static str {
+        if cfg!(windows) { "C:" } else { "" }
+    }
+
     fn write(path: &Path, bytes: usize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, vec![7u8; bytes]).unwrap();
@@ -502,9 +507,18 @@ mod tests {
                 truncated: false,
             }),
         };
-        let home = PathBuf::from("/Users/ana");
+        // En Windows una ruta sin unidad (`/tmp/x`) no es absoluta: ahí van con `C:`.
+        let d = drive();
+        let home = PathBuf::from(format!("{d}/Users/ana"));
+        let entry = |text: &str, target: &str| {
+            let mut e = entry(&text.replace("/tmp/", &format!("{d}/tmp/")), &target.replace("/repo/", &format!("{d}/repo/")));
+            if let Some(tool) = e.tool.as_mut() {
+                tool.detail = tool.detail.as_ref().map(|t| t.replace("/tmp/", &format!("{d}/tmp/")));
+            }
+            e
+        };
         note_with("agente-1", &[entry("Mira /tmp/captura.png y ~/Descargas/../Escritorio/foto.jpg", "/repo/src/main.rs"), entry("nada", "")], Some(&home));
-        let key = |p: &str| mention_key(Path::new(p));
+        let key = |p: &str| mention_key(Path::new(&format!("{d}{p}")));
         assert!(was_mentioned("agente-1", &key("/tmp/captura.png")));
         assert!(was_mentioned("agente-1", &key("/Users/ana/Escritorio/foto.jpg")));
         assert!(was_mentioned("agente-1", &key("/repo/src/main.rs")));
@@ -516,15 +530,17 @@ mod tests {
 
     #[test]
     fn lo_nombrado_tiene_tope_por_agente_y_en_total() {
-        let text = |i: usize| AgentEntry { kind: EntryKind::Assistant, text: format!("/tmp/tope/{i}.png"), images: vec![], tool: None };
+        let d = drive();
+        let text = |i: usize| AgentEntry { kind: EntryKind::Assistant, text: format!("{d}/tmp/tope/{i}.png"), images: vec![], tool: None };
+        let key = |i: usize| mention_key(Path::new(&format!("{d}/tmp/tope/{i}.png")));
         let entries: Vec<_> = (0..MAX_MENTIONS + 5).map(text).collect();
         note_with("agente-tope", &entries, None);
-        assert!(!was_mentioned("agente-tope", "/tmp/tope/0.png"), "lo más viejo se olvida");
-        assert!(was_mentioned("agente-tope", &format!("/tmp/tope/{}.png", MAX_MENTIONS + 4)));
+        assert!(!was_mentioned("agente-tope", &key(0)), "lo más viejo se olvida");
+        assert!(was_mentioned("agente-tope", &key(MAX_MENTIONS + 4)));
         for i in 0..MAX_AGENTS + 2 {
             note_with(&format!("agente-lleno-{i}"), &[text(1)], None);
         }
-        assert!(!was_mentioned("agente-lleno-0", "/tmp/tope/1.png"));
-        assert!(was_mentioned(&format!("agente-lleno-{}", MAX_AGENTS + 1), "/tmp/tope/1.png"));
+        assert!(!was_mentioned("agente-lleno-0", &key(1)));
+        assert!(was_mentioned(&format!("agente-lleno-{}", MAX_AGENTS + 1), &key(1)));
     }
 }
