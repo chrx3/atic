@@ -1659,7 +1659,6 @@ impl CodeView {
         } else {
             chat.map(|c| c.title.clone()).unwrap_or_else(|| crate::i18n::t("pill.code.view.newConversation").into())
         };
-        let project = if loose { Some(crate::i18n::t("pill.code.view.looseChat").to_string()) } else { self.workspaces.active().map(|w| w.name.clone()) };
         let changed = self.changed_files();
         // Terminal, Vista previa, Cambios y Archivos van como íconos con su globito, en
         // todos los anchos: con texto la barra se veía cargada.
@@ -1736,7 +1735,6 @@ impl CodeView {
             .pl(px(if compact { 14. } else { 22. }))
             .child(chrome::drag_backdrop(chrome::top_inset(t().gap)))
             .child(title_el)
-            .when_some(project.filter(|_| !compact), |el, project| el.child(div().flex_none().text_color(muted()).child(project)))
             .child(div().flex_1())
             .child(chrome::no_drag(terminal))
             .when_some(native_tabs, |el, tabs| el.child(chrome::no_drag(tabs)))
@@ -1827,7 +1825,7 @@ impl CodeView {
                 )))
             })
             .child(div().flex_none().w(px(if controls { 4. } else { 10. })))
-            .when(controls, |el| el.child(controls_divider()).child(chrome::controls_colored(maximized, HEAD_H, fg(), hover_bg())));
+            .when(controls, |el| el.when(!cfg!(target_os = "macos"), |el| el.child(controls_divider())).child(chrome::controls_colored(maximized, HEAD_H, fg(), hover_bg())));
 
         // Sin conversación: la invitación a empezar (el hilo de verdad es una lista virtual,
         // `thread_list.rs`).
@@ -2251,7 +2249,7 @@ impl CodeView {
                     )
                     .child(icon_action(("pane-close", pane), "icons/x.svg", crate::i18n::t("pill.code.view.closePane"), |_, _, _| {})),
             )
-            .when(ctx.controls, |el| el.child(controls_divider()).child(chrome::controls_colored(ctx.maximized, HEAD_H, fg(), hover_bg())));
+            .when(ctx.controls, |el| el.when(!cfg!(target_os = "macos"), |el| el.child(controls_divider())).child(chrome::controls_colored(ctx.maximized, HEAD_H, fg(), hover_bg())));
         let body = match chat {
             Some(chat) => self.thread_list(chat, false, self.thread_side(&ctx), false, cx),
             None => div().pt(px(80.)).px(px(16.)).text_center().text_color(muted()).child(crate::i18n::t("pill.code.view.noChatDrag")).into_any_element(),
@@ -2513,7 +2511,7 @@ impl CodeView {
     /// (retomarlas es lo más común) y después las sugerencias. Cada tarjeta lleva una forma M3
     /// con su ícono, sobre un contenedor tonal que rota entre primario, secundario y terciario;
     /// el texto va en el color «on» de ese contenedor, así se lee en claro y en oscuro.
-    fn hero_carousel(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn hero_carousel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_m3::{Carousel, CarouselItem, Icon, Shape, ShapeName};
         let scheme = gpui_m3::Theme::of(cx).clone();
         let workspace = self.workspaces.active_id();
@@ -2527,6 +2525,31 @@ impl CodeView {
             .collect();
         recents.sort_by(|a, b| b.modified.unwrap_or(0.).total_cmp(&a.modified.unwrap_or(0.)));
         recents.truncate(4);
+        // `PILL_CODE_CHAT=1` (desarrollo): abre la conversación más reciente al arrancar, para
+        // revisar la vista del chat con capturas, sin tocar el mouse. Una sola vez por proceso.
+        if std::env::var_os("PILL_CODE_CHAT").is_some() {
+            static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let (Some(space), Some(info)) = (workspace, recents.first().cloned()) {
+                if !OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let view = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.open_session(space, info, window, cx);
+                            // `PILL_CODE_SIDE=changes|files|term`: además, ese panel abierto.
+                            let side = match std::env::var("PILL_CODE_SIDE").as_deref() {
+                                Ok("changes") => Some(super::Side::Changes),
+                                Ok("files") => Some(super::Side::Files),
+                                Ok("term") => Some(super::Side::Term),
+                                _ => None,
+                            };
+                            if side.is_some() {
+                                view.set_side(side, cx);
+                            }
+                        });
+                    });
+                }
+            }
+        }
         let tones = [
             (scheme.primary_container, scheme.on_primary_container, ShapeName::Cookie9),
             (scheme.secondary_container, scheme.on_secondary_container, ShapeName::Clover4),
@@ -2556,7 +2579,8 @@ impl CodeView {
         let mut items = Vec::new();
         for (n, info) in recents.iter().enumerate() {
             let title = if info.title.trim().is_empty() { crate::i18n::t("pill.code.view.untitled").to_string() } else { info.title.clone() };
-            let sub = info.branch.clone().map(|b| format!("{} · {b}", crate::i18n::t("pill.code.view.resume"))).unwrap_or_else(|| crate::i18n::t("pill.code.view.resume").to_string());
+            // Como en la lista: la rama principal o «HEAD» (sin rama) no dicen nada.
+            let sub = info.branch.clone().filter(|b| !matches!(b.as_str(), "main" | "master" | "HEAD")).map(|b| format!("{} · {b}", crate::i18n::t("pill.code.view.resume"))).unwrap_or_else(|| crate::i18n::t("pill.code.view.resume").to_string());
             items.push(card(n, "history", title, sub));
         }
         for (n, (icon, label, prompt)) in SUGGESTIONS.iter().enumerate() {
@@ -2564,7 +2588,8 @@ impl CodeView {
         }
         let view = cx.entity().downgrade();
         let opened: Vec<(u64, SessionInfo)> = recents.into_iter().filter_map(|info| workspace.map(|w| (w, info))).collect();
-        Carousel::multi_browse("hero-carousel").height(px(132.)).items(items).on_select(move |index, window, cx| {
+        // Más bajas: el ícono y el título bastan, el resto era aire.
+        Carousel::multi_browse("hero-carousel").height(px(110.)).items(items).on_select(move |index, window, cx| {
             let opened = opened.clone();
             let _ = view.update(cx, |view, cx| match opened.get(index) {
                 Some((workspace, info)) => view.open_session(*workspace, info.clone(), window, cx),
@@ -2635,8 +2660,8 @@ impl CodeView {
         let title = div()
             .mb(px(if m3 { 22. } else { 20. }))
             .text_center()
-            .text_size(px(if m3 { 32. } else { 26. }))
-            .line_height(px(if m3 { 40. } else { 32. }))
+            .text_size(px(if m3 { 28. } else { 26. }))
+            .line_height(px(if m3 { 36. } else { 32. }))
             .font_weight(FontWeight(if m3 { 620. } else { 600. }))
             .child(crate::i18n::t("pill.code.view.buildToday"));
         let loose = self.in_loose_chat();
@@ -3073,16 +3098,23 @@ impl CodeView {
                 let copy = text.clone();
                 div()
                     .group(group.clone())
+                    .relative()
                     .flex()
                     .flex_col()
                     .child(markdown_faded(&format!("{key}-{index}"), text, streaming, fades.clone(), self.path_lookup(streaming), cx))
                     .child(
                         div()
-                            .ml(px(-6.))
-                            .mt(px(2.))
-                            .mb(px(-4.))
                             .flex()
                             .gap(px(2.))
+                            // Sin marcar, flota al pasar el cursor (abajo a la derecha) y no
+                            // reserva una fila vacía bajo cada respuesta; marcada, queda a la vista.
+                            .map(|el| {
+                                if flagged {
+                                    el.ml(px(-6.)).mt(px(2.)).mb(px(-4.))
+                                } else {
+                                    el.invisible().group_hover(group.clone(), |el| el.visible()).absolute().right(px(0.)).bottom(px(-16.)).p(px(2.)).rounded_full().bg(t().raised).shadow(vec![gpui::BoxShadow { color: t().shadow, offset: gpui::point(px(0.), px(2.)), blur_radius: px(8.), spread_radius: px(0.), inset: false }])
+                                }
+                            })
                             .child(
                                 div().invisible().group_hover(group.clone(), |el| el.visible()).child(
                                     gpui_m3::Button::new(("copy", index), crate::i18n::t("pill.code.view.copy"))
@@ -3448,15 +3480,27 @@ impl CodeView {
             Item::Task(note) => self.task_note(key, index, note, cx),
             // Lo que escribió otra sesión (`peers.rs`).
             Item::Peer(note) => self.peer_note(chat, index, note, fresh, cx),
-            Item::Turn(summary) => div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(12.))
-                .text_color(muted())
-                .child(svg().path("icons/check.svg").size(px(12.)).text_color(faint()))
-                .child(summary.clone())
-                .into_any_element(),
+            // Solo cuánto tardó («6 min 55 s»); la velocidad y la primera respuesta, en el globito.
+            Item::Turn(summary) => {
+                let head = summary.split(" · ").next().unwrap_or(summary);
+                let shown = head
+                    .strip_suffix(" s")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|s| super::usage::duration(Some((s * 1000.) as u64)))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| head.to_string());
+                div()
+                    .id(SharedString::from(format!("turn-{key}-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(muted())
+                    .when(shown != *summary, |el| el.tooltip(crate::hover::tip_text(summary.clone().into())))
+                    .child(svg().path("icons/check.svg").size(px(12.)).text_color(faint()))
+                    .child(shown)
+                    .into_any_element()
+            }
             Item::Model(name) => model_mark(format!("model-{key}-{index}"), tf("pill.code.view.switchedTo", &[("name", &name)]), false),
             // El separador de un traspaso en el mismo chat (`transfer.rs`).
             Item::Transfer(mark) => self.transfer_mark(chat, index, mark, cx),
@@ -4181,7 +4225,8 @@ impl CodeView {
                 }),
             ))
             .when(starting && !wave && fit != Fit::Tight, |el| el.child(div().flex_none().mr(px(6.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::t("pill.code.view.connecting"))))
-            .when(self.shows_context_ring(), |el| el.child(self.context_ring(cx)))
+            // Vacío parecía un indicador de carga más: aparece cuando el contexto ya pesa.
+            .when(self.shows_context_ring() && self.active_chat().and_then(|c| c.context).is_some_and(|(used, max)| max > 0 && used as f32 / max as f32 >= 0.5), |el| el.child(self.context_ring(cx)))
             .child(mic)
             .child(div().ml(px(2.)).child(action));
         let bounds = self.composer_bounds.clone();
@@ -4237,8 +4282,9 @@ impl CodeView {
         let mode_tip = if self.current_agent().is_some() { crate::i18n::t("pill.code.view.agentModeClick") } else { crate::i18n::t("pill.code.view.permModeClick") };
         let mode = div().id("status-mode-wrap").tooltip(crate::hover::tip(mode_tip)).child(
             gpui_m3::Chip::new("status-mode", self.mode_label_now(&config))
+                // «Omitir permisos» no pinta el chip de rojo: el aviso queda en el punto (cuadrado
+                // rojo), para que no compita con lo que sí necesita atención.
                 .tone(if plan { gpui_m3::Tone::Tertiary } else { gpui_m3::Tone::Secondary })
-                .danger(mode_id == "bypassPermissions")
                 .leading(gpui_m3::MorphDot::new("mode-dot", shape).size(px(7.)).color(color))
                 .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.cycle_mode(cx))),
         );
@@ -4616,7 +4662,7 @@ impl CodeView {
                 crate::i18n::t("pill.code.view.closePanel"),
                 cx.listener(|view, _: &ClickEvent, _, cx| view.set_side(None, cx)),
             )))
-            .child(controls_divider())
+            .when(!cfg!(target_os = "macos"), |el| el.child(controls_divider()))
             .child(chrome::controls_colored(maximized, HEAD_H, fg(), hover_bg()));
         let body = match side {
             Some(Side::Diff) if self.doc.is_some() => self.doc_body().into_any_element(),
@@ -6189,8 +6235,8 @@ impl RenderOnce for AgentPresence {
                 // Atenuado a 0,65 y no menos: el texto ya es `muted` y tiene que leerse.
                 row.opacity(if dim { 0.65 } else { 1. })
                     // En la capa de indicadores (`spinners.rs`): girar no rehace el hilo.
+                    // Solo la forma animada: el botón de detener y la barra ya dicen que trabaja.
                     .child(div().size(px(28.)).flex().items_center().justify_center().child(super::spinners::slot(22.)))
-                    .child(crate::i18n::t("pill.code.view.working"))
             }
             Presence::Done { since } => {
                 let t = since.elapsed().as_secs_f32();

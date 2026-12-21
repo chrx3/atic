@@ -366,8 +366,16 @@ impl CodeView {
         let scroll = if list_mode {
             // Sin carpetas: todas las conversaciones en una lista, cada una con su proyecto arriba.
             let (list, shelves) = self.conversation_list(window, cx);
-            bottom = shelves;
-            scroll.child(section(crate::i18n::t("pill.code.sidebar.conversations"), actions)).child(list)
+            // Abiertas, las hechas siguen la lista en el mismo desplazamiento: en el pie la
+            // partían en dos. Cerradas, solo su fila queda en el pie.
+            let open = self.settled_open.contains(&ALL_KEY) || self.snoozed_open.contains(&ALL_KEY);
+            let scroll = scroll.child(section(crate::i18n::t("pill.code.sidebar.conversations"), actions)).child(list);
+            if open {
+                scroll.children(shelves)
+            } else {
+                bottom = shelves;
+                scroll
+            }
         } else {
             // Las carpetas van primero (se reordenan arrastrándolas) y debajo los proyectos
             // sueltos. Un proyecto se arrastra dentro de su lista o encima de otra carpeta
@@ -426,7 +434,8 @@ impl CodeView {
         // La elegida (conversación, Historial) es una píldora que se desliza de una fila a otra,
         // como el indicador del riel de navegación de M3; se estira en el camino y se recoge al
         // llegar. Pinta solo mientras viaja (~0,5 s) y en esta sección.
-        let fill = if list_mode { t().accent_soft } else { gpui_m3::Theme::of(cx).secondary_container };
+        // Tonal neutro también en la lista: el acento competía con tus burbujas.
+        let fill = gpui_m3::Theme::of(cx).secondary_container;
         Enter::new("side-enter")
             .from(-24., 0.)
             .apply(div(), window, cx)
@@ -1400,7 +1409,8 @@ impl CodeView {
         }
         let open = if snoozed { self.snoozed_open.contains(&key) } else { self.settled_open.contains(&key) };
         let (shelf_label, hide_label) = if snoozed { ("pill.code.sidebar.snoozedShelf", "pill.code.sidebar.snoozedHide") } else { ("pill.code.sidebar.settledShelf", "pill.code.sidebar.settledHide") };
-        let label = if open { crate::i18n::t(hide_label).to_string() } else { tf(shelf_label, &[("n", &items.len())]) };
+        // Siempre «Hechas (n)»: abierta o cerrada lo dice el chevrón, no otro texto.
+        let label = tf(shelf_label, &[("n", &items.len())]);
         let toggle = cx.listener(move |view, _: &ClickEvent, _, cx| {
             let set = if snoozed { &mut view.snoozed_open } else { &mut view.settled_open };
             if !set.remove(&key) {
@@ -1423,7 +1433,23 @@ impl CodeView {
             let chevron = gpui_m3::Icon::new("chevron-down").size(px(14.)).color(ink).rotate(turn);
             let toggle = std::rc::Rc::new(toggle);
             let key_toggle = toggle.clone();
-            let item = NavItem::new(id.clone(), label).dense(true).muted(true).focusable(false).trailing(chevron).on_click(move |e, w, cx| toggle(e, w, cx));
+            // Como los títulos de grupo («Activas», «Trabajando»): la misma letra chica y tenue,
+            // sin fondo tonal; el chevrón dice que se abre.
+            let item = div()
+                .id(id.clone())
+                .h(px(30.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(15.))
+                .cursor_pointer()
+                .hover(|el| el.bg(t().hover))
+                .type_style(type_scale::LABEL_SMALL)
+                .text_color(t().muted)
+                .child(label)
+                .child(chevron)
+                .on_click(move |e, w, cx| toggle(e, w, cx));
             let focus_id = SharedString::from(format!("{id}-focus"));
             keyboard_row(div().id(focus_id.clone()), focus_id, 17., move |e, w, cx| key_toggle(e, w, cx), window, cx).child(item).into_any_element()
         } else {
@@ -1835,18 +1861,15 @@ impl CodeView {
         let tokens = t();
         let m3 = super::view::expressive();
         let picked = on && m3;
+        // La rama solo cuando dice algo: la principal (o «HEAD», sin rama) se da por sabida.
+        let branch = branch.filter(|b| !matches!(b.as_str(), "main" | "master" | "HEAD"));
         // Las «hechas» se leen más tenues (`muted`), pero siguen contrastando.
         let done = !running && session.as_ref().is_some_and(|s| self.is_settled(&s.session_id));
-        let ink = if picked {
-            tokens.on_accent_soft
-        } else if done {
-            tokens.muted
-        } else {
-            tokens.text
-        };
-        let second = if picked { tokens.on_accent_soft } else { tokens.muted };
-        let quiet = if picked { tokens.on_accent_soft } else { tokens.muted };
-        let hot = if picked { tokens.on_accent_soft } else { tokens.accent };
+        // La elegida va sobre el tonal neutro (`secondary_container`): sus textos, los de siempre.
+        let ink = if picked || !done { tokens.text } else { tokens.muted };
+        let second = tokens.muted;
+        let quiet = tokens.muted;
+        let hot = tokens.accent;
         let name = self.project_name(workspace);
         let group = SharedString::from(format!("{id}-listed"));
         let (chip_bg, chip_fg) = if picked { (tokens.raised, tokens.text) } else { (tokens.accent_soft, tokens.on_accent_soft) };
@@ -1875,6 +1898,10 @@ impl CodeView {
         } else {
             state.label()
         };
+        // «Lista» ya leída no dice nada: se ve solo mientras no la hayas mirado.
+        let label = label.filter(|_| live || unread || !matches!(state, RowState::Done));
+        // Trabajando basta con la forma que gira (el grupo ya se llama «Trabajando»).
+        let quiet_work = running && !waiting && matches!(state, RowState::Working | RowState::Idle);
         // En espera: un ícono con su número por cosa (subagentes, tareas en segundo plano) y
         // el texto entero en el globito; «Esperando a 2 subagentes · 2 tareas…» no cabía.
         let pending = match state {
@@ -1887,13 +1914,7 @@ impl CodeView {
             // Su marca: un círculo que, mientras pide que lo mires, se vuelve otra forma de M3
             // (con resorte, de ida y de vuelta) según cómo quedó.
             let lit = live || unread;
-            let ink = if !lit {
-                second
-            } else if picked {
-                tokens.accent_soft
-            } else {
-                tokens.on_accent
-            };
+            let ink = if !lit { second } else { tokens.on_accent };
             let glyph = |icon: &'static str| gpui_m3::Icon::new(icon).size(px(9.)).color(ink).into_any_element();
             let mark = match state {
                 RowState::Done => Some((glyph("check"), ShapeName::SoftBurst)),
@@ -1902,7 +1923,9 @@ impl CodeView {
                 RowState::Waiting(_) => Some((glyph("icons/timer.svg"), ShapeName::Cookie4)),
                 RowState::Working | RowState::Idle => None,
             };
-            let mark = mark.map(|(child, other)| {
+            // Ya mirada, sin marca: el círculo gris con su ícono casi invisible era ruido; el
+            // texto («Se detuvo») ya lo dice.
+            let mark = mark.filter(|_| lit).map(|(child, other)| {
                 gpui_m3::Shape::new(ShapeName::Circle)
                     .size(px(15.))
                     .color(if lit { hot } else { second.opacity(0.18) })
@@ -1947,6 +1970,7 @@ impl CodeView {
                                 .children(count("icons/square-terminal.svg", pending.background)),
                         )
                     }
+                    None if quiet_work => el,
                     None => el.child(div().min_w(px(0.)).truncate().child(label)),
                 })
         });
@@ -2044,7 +2068,6 @@ impl CodeView {
 
     /// Pie de la barra: el perfil, Apariencia y Configuración.
     fn side_profile(&self, cx: &mut Context<Self>) -> Div {
-        let name = self.profile_name();
         div()
             .flex()
             .items_center()
@@ -2065,8 +2088,8 @@ impl CodeView {
                     .cursor_pointer()
                     .tooltip(crate::hover::tip(crate::i18n::t("pill.code.sidebar.yourProfile")))
                     .on_click(cx.listener(|view, event: &ClickEvent, window, cx| view.toggle_profile(event.position(), window, cx)))
-                    .child(self.profile_avatar("side-avatar", px(30.), cx))
-                    .child(div().min_w(px(0.)).truncate().font_weight(FontWeight::MEDIUM).child(name)),
+                    // Solo el avatar: el nombre no cabía («C…»); el globito dice que es tu perfil.
+                    .child(self.profile_avatar("side-avatar", px(30.), cx)),
             )
             .child(crate::coach::help_button(&super::view::GUIDE, px(32.)))
             .child(IconButton::new("side-style", "palette").size(px(32.)).tooltip(crate::i18n::t("pill.code.sidebar.appearance")).on_click(cx.listener(|view, event: &ClickEvent, _, cx| {

@@ -555,8 +555,9 @@ impl CodeView {
         let only_commands = running == 0 && commands > 0;
         let mut chips = Vec::new();
         // Agentes: solo el ícono; con algo corriendo, el número al lado.
-        if self.configs.status_shown("agents") {
-            let count = if only_commands { commands } else { running };
+        // Solo con algo corriendo (o su panel abierto): quieto era un ícono más sin nombre.
+        let count = if only_commands { commands } else { running };
+        if self.configs.status_shown("agents") && (count > 0 || self.pop == Some(Pop::Agents)) {
             let icon: AnyElement = Icon::new(if only_commands { "terminal" } else { "layers" }).size(px(16.)).color(if count > 0 { scheme.primary } else { scheme.on_surface_variant }).into_any_element();
             let tip = if count > 0 {
                 if only_commands {
@@ -601,7 +602,7 @@ impl CodeView {
             let percent = alert.percent.round();
             let ring = Ring::new("rate-ring", (percent as f32 / 100.).clamp(0., 1.)).size(px(15.)).stroke(2.5).into_any_element();
             let on_click = cx.listener(|view, _: &ClickEvent, _, cx| view.toggle_pop(Pop::Usage, cx));
-            chips.push(icon_chip("rate-chip", ring, Some(format!("{percent}%")), self.pop == Some(Pop::Usage), format!("{} · {percent}% · {tip}", alert.label), on_click, cx));
+            chips.push(icon_chip("rate-chip", ring, Some(format!("{} {percent}%", alert.label.split(" (").next().unwrap_or(&alert.label))), self.pop == Some(Pop::Usage), format!("{} · {percent}% · {tip}", alert.label), on_click, cx));
         }
         chips
     }

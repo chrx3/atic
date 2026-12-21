@@ -37,9 +37,9 @@ const MINIMAP_MIN: usize = 2;
 const BAR_W: f32 = 12.;
 const THUMB_MIN: f32 = 28.;
 /// El margen mínimo a los lados para que el minimapa no pise el texto.
-const MINIMAP_SIDE: f32 = 20.;
+const MINIMAP_SIDE: f32 = 32.;
 /// Lo que pide cada marca del minimapa; con muchas, se reparten el alto que haya.
-const MARK_H: f32 = 10.;
+const MARK_H: f32 = 14.;
 /// El aire arriba y abajo de la franja del minimapa, y el de la píldora que envuelve las marcas.
 const RAIL_PAD_Y: f32 = 24.;
 const PILL_PAD_Y: f32 = 6.;
@@ -384,6 +384,8 @@ impl CodeView {
                     .relative()
                     .flex_1()
                     .min_h(px(3.))
+                    // Más ancha que la raya: se atina sin apuntar al píxel.
+                    .min_w(px(20.))
                     .flex()
                     .items_center()
                     .justify_start()
@@ -1371,10 +1373,10 @@ mod minimap_tests {
 
     #[test]
     fn la_columna_de_marcas_queda_centrada_entre_las_flechas() {
-        // Cuatro marcas caben: la columna mide 40 y queda al centro.
+        // Cuatro marcas caben: la columna mide lo que piden y queda al centro.
         let (top, column) = marks_column(400., 4, false);
-        assert_eq!(column, 40.);
-        assert_eq!(top, RAIL_PAD_Y + (400. - 2. * RAIL_PAD_Y - 40. - 2. * PILL_PAD_Y - 2. * STEP_H) / 2. + PILL_PAD_Y + STEP_H);
+        assert_eq!(column, 4. * MARK_H);
+        assert_eq!(top, RAIL_PAD_Y + (400. - 2. * RAIL_PAD_Y - 4. * MARK_H - 2. * PILL_PAD_Y - 2. * STEP_H) / 2. + PILL_PAD_Y + STEP_H);
         // Con muchas, se reparten lo que cabe.
         let (_, column) = marks_column(400., 500, true);
         assert_eq!(column, 400. - 2. * RAIL_PAD_Y - 2. * PILL_PAD_Y - 2. * STEP_H - END_H);
