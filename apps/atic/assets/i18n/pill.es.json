@@ -2062,6 +2062,7 @@
  "pill.code.sidebar.settledHide": "Ocultar hechas",
  "pill.code.sidebar.settledShelf": "Hechas ({n})",
  "pill.code.sidebar.settledToast": "Conversación hecha: queda en «Hechas»",
+ "pill.code.sidebar.shelfMore": "Ver más ({n})",
  "pill.code.sidebar.sidebarTip": "Barra lateral (Ctrl+B)",
  "pill.code.sidebar.snoozeDay": "Posponer 1 día",
  "pill.code.sidebar.snoozeHour": "Posponer 1 hora",

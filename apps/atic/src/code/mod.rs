@@ -1093,6 +1093,8 @@ pub struct CodeView {
     settled_open: HashSet<u64>,
     /// Lo mismo para la repisa «Pospuestas».
     snoozed_open: HashSet<u64>,
+    /// De cada repisa abierta (su clave y si es «Pospuestas»): cuándo se abrió y cuánto muestra.
+    shelf_views: HashMap<(u64, bool), sidebar::ShelfView>,
     /// El scroll de la barra y la cabecera pegada de una repisa abierta (`shelf_float.rs`).
     side_floats: shelf_float::SideFloats,
     /// Al arrastrar una conversación por la barra: la fila sobre la que está y si cae antes
@@ -1914,6 +1916,7 @@ impl CodeView {
             loose_all: false,
             settled_open: HashSet::new(),
             snoozed_open: HashSet::new(),
+            shelf_views: HashMap::new(),
             side_floats: Default::default(),
             side_drop: None,
             undo: None,
