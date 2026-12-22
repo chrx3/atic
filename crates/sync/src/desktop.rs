@@ -286,6 +286,9 @@ struct Shared {
     /// Los audios en curso, por equipo: al apagar [`feature::MIC`] o revocar se
     /// cierra la conexión (y uno nuevo reemplaza al anterior).
     audios: Mutex<HashMap<EndpointId, (u64, Connection)>>,
+    /// Las pantallas del PC que se están viendo, por token: al apagar
+    /// [`feature::SCREEN_OUT`] o revocar se cierra la conexión.
+    screens: Mutex<HashMap<u64, (EndpointId, Connection)>>,
     /// Tokens de sesión para no borrar el reemplazo al terminar uno viejo.
     tokens: AtomicU64,
     /// Los archivos de proyecto que cada celular puede pedir, por agente ([`check_fetch`]).
@@ -298,6 +301,21 @@ struct Shared {
 }
 
 impl Shared {
+    /// Corta las pantallas del PC en curso: las de `device`, o todas.
+    fn cut_screens(&self, device: Option<EndpointId>, code: u32, reason: &[u8]) {
+        let mut cuts = Vec::new();
+        self.screens.lock_or_recover().retain(|_, (id, conn)| {
+            let cut = device.is_none_or(|d| d == *id);
+            if cut {
+                cuts.push(conn.clone());
+            }
+            !cut
+        });
+        for conn in cuts {
+            conn.close(code.into(), reason);
+        }
+    }
+
     /// El token vale una sola vez y solo dentro de su plazo.
     fn take_pairing(&self, token: &str) -> bool {
         let mut slot = self.pairing.lock_or_recover();
@@ -378,6 +396,7 @@ impl Desktop {
             audio: Mutex::new(None),
             cameras: Arc::new(Mutex::new(HashMap::new())),
             audios: Mutex::new(HashMap::new()),
+            screens: Mutex::new(HashMap::new()),
             tokens: AtomicU64::new(1),
             offered: Mutex::new(HashMap::new()),
             file_answers: Default::default(),
@@ -399,18 +418,19 @@ impl Desktop {
     /// A los celulares conectados que lo entienden ([`feature::ACCESS`]) se les
     /// avisa al tiro: no hace falta reconectar para usar lo recién prendido.
     pub fn enable(&self, features: Vec<String>, inbox: Option<PathBuf>) {
-        let (changed, camera_off, mic_off) = {
+        let (changed, camera_off, mic_off, screen_off) = {
             let mut current = self.shared.features.lock_or_recover();
             let was = current.clone();
             let changed = *current != features;
             *current = features.clone();
             let camera_off = was.iter().any(|f| f == feature::CAMERA) && !features.iter().any(|f| f == feature::CAMERA);
             let mic_off = was.iter().any(|f| f == feature::MIC) && !features.iter().any(|f| f == feature::MIC);
-            (changed, camera_off, mic_off)
+            let screen_off = was.iter().any(|f| f == feature::SCREEN_OUT) && !features.iter().any(|f| f == feature::SCREEN_OUT);
+            (changed, camera_off, mic_off, screen_off)
         };
         *self.shared.inbox.lock_or_recover() = inbox;
-        // Apagar cámara o micrófono corta lo que venga en curso: el video de
-        // cámara recibe `Stop` y el audio se cierra. La pantalla sigue su curso.
+        // Apagar cámara, micrófono o ver este PC corta lo que venga en curso: el
+        // video de cámara recibe `Stop`; el audio y la pantalla se cierran.
         if camera_off {
             let cuts: Vec<_> = self.shared.cameras.lock_or_recover().drain().map(|(_, (_, tx))| tx).collect();
             for tx in cuts.into_iter().filter_map(|tx| tx.upgrade()) {
@@ -422,6 +442,9 @@ impl Desktop {
             for conn in cuts {
                 conn.close(0u32.into(), b"mic off");
             }
+        }
+        if screen_off {
+            self.shared.cut_screens(None, 0, b"screen off");
         }
         if !changed {
             return;
@@ -1025,6 +1048,8 @@ impl Desktop {
         if let Some(tx) = camera.and_then(|(_, tx)| tx.upgrade()) {
             let _ = tx.send(crate::video::VideoControl::Stop);
         }
+        // Y la pantalla de este PC, que va por su propia conexión.
+        self.shared.cut_screens(Some(id), CLOSE_REVOKED, b"revoked");
         if let Some((_, conn)) = self.shared.audios.lock_or_recover().remove(&id) {
             conn.close(CLOSE_REVOKED.into(), b"revoked");
         }
@@ -1047,6 +1072,19 @@ impl Desktop {
         self.accept_task.abort();
         self.endpoint.close().await;
     }
+}
+
+/// `handler`, anotando antes la conexión para poder cortarla. Se vuelve a mirar el permiso
+/// ya anotada: si lo quitaron entre medio, o la corta quien lo quitó o se rechaza aquí.
+fn cuttable_screen(shared: Arc<Shared>, conn: Connection, token: u64, handler: Arc<crate::video::ScreenHandler>) -> Arc<crate::video::ScreenHandler> {
+    let device = conn.remote_id();
+    Arc::new(move |request| {
+        shared.screens.lock_or_recover().insert(token, (device, conn.clone()));
+        if !shared.is_trusted(&device) || !shared.enabled(feature::SCREEN_OUT) {
+            return Err("Compartir la pantalla del PC está apagado en Ajustes de Atic.".into());
+        }
+        handler(request)
+    })
 }
 
 async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
@@ -1106,6 +1144,8 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                 let share = shared.screen.lock_or_recover().clone();
                 let camera = shared.camera.lock_or_recover().clone();
                 // El celular que dibuja el puntero aparte lo quiere fuera de los cuadros.
+                let token = shared.tokens.fetch_add(1, Ordering::Relaxed);
+                let watched = (shared.clone(), conn.clone());
                 let draw_cursor = !shared.phone_features.lock_or_recover().get(&device).is_some_and(|fs| fs.iter().any(|f| f == feature::SCREEN_CURSOR));
                 let video = crate::video::DesktopVideo {
                     show: allowed(feature::SCREEN, "La pantalla del celular está apagada en Ajustes de Atic.").and_then(|()| show.ok_or_else(not_ready)),
@@ -1117,12 +1157,15 @@ async fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
                         Arc::new(move || shared.is_trusted(&device) && shared.enabled(feature::CAMERA))
                     },
                     camera_token: shared.tokens.fetch_add(1, Ordering::Relaxed),
-                    share: allowed(feature::SCREEN_OUT, "Compartir la pantalla del PC está apagado en Ajustes de Atic.").and_then(|()| share.ok_or_else(not_ready)),
+                    share: allowed(feature::SCREEN_OUT, "Compartir la pantalla del PC está apagado en Ajustes de Atic.")
+                        .and_then(|()| share.ok_or_else(not_ready))
+                        .map(move |handler| cuttable_screen(watched.0, watched.1, token, handler)),
                     draw_cursor,
                 };
                 if let Err(e) = crate::video::serve_desktop(conn, video).await {
                     debug!("video de {device} terminó: {e:#}");
                 }
+                shared.screens.lock_or_recover().remove(&token);
                 return;
             }
             if let Err(e) = serve(conn, shared.clone()).await {

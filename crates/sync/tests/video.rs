@@ -174,3 +174,41 @@ async fn muchos_cuadros_llegan_en_orden() {
         assert_eq!(frame.pts_us, i * 33_333);
     }
 }
+
+/// Quitarle el acceso a un celular corta la pantalla que ya estaba mirando: va por su propia
+/// conexión y antes seguía hasta que él la cerraba.
+#[tokio::test(flavor = "multi_thread")]
+async fn revocar_o_apagar_el_control_corta_la_pantalla_en_curso() {
+    for revoke in [true, false] {
+        let (desktop, phone, desktop_id) = paired(true).await;
+        let (_frames_tx, frames) = tokio::sync::mpsc::channel(4);
+        let frames = std::sync::Mutex::new(Some(frames));
+        let (asked_tx, mut asked) = unbounded_channel();
+        let device = Arc::new(Mutex::new(String::new()));
+        let who = device.clone();
+        desktop.on_screen_request(move |request| {
+            *who.lock().unwrap() = request.device_id.clone();
+            let (control, mut rx) = unbounded_channel();
+            let asked_tx = asked_tx.clone();
+            tokio::spawn(async move {
+                while let Some(c) = rx.recv().await {
+                    let _ = asked_tx.send(c);
+                }
+            });
+            Ok(ScreenSource { frames: frames.lock().unwrap().take().expect("un solo pedido"), control, max_bitrate: 4_000_000, monitors: vec![], monitor: 0 })
+        });
+        let _view = phone.watch_screen(&desktop_id, 1600, None, |_, _| {}, |_| {}, |_| {}).expect("el PC comparte su pantalla");
+        next(&mut asked, "keyframe", |c| *c == VideoControl::RequestKeyframe).await;
+        if revoke {
+            let id = device.lock().unwrap().clone();
+            desktop.revoke(&id).unwrap();
+        } else {
+            // Otra opción no la corta; apagar esta, sí.
+            desktop.enable(vec![feature::SCREEN_OUT.to_string()], None);
+            assert!(tokio::time::timeout(Duration::from_millis(300), asked.recv()).await.is_err());
+            desktop.enable(vec![feature::SCREEN.to_string()], None);
+        }
+        // Sin esperar a que el celular cierre (la vista sigue viva).
+        tokio::time::timeout(Duration::from_secs(5), next(&mut asked, "parar", |c| *c == VideoControl::Stop)).await.expect("se corta al tiro");
+    }
+}

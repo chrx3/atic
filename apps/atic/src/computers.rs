@@ -313,6 +313,18 @@ impl Prefs {
         self.screen.get(id).copied().unwrap_or_default()
     }
 
+    /// Borra todo lo elegido para `id`, también sus permisos de ver y controlar esta
+    /// pantalla: si se vuelve a vincular, parte de cero.
+    fn forget(&mut self, id: &str) {
+        self.sides.remove(id);
+        self.clipboard_with.remove(id);
+        self.shares.retain(|s| s != id);
+        self.layout3.devices.retain(|d| d.id != id);
+        self.phone_rects.remove(id);
+        self.screen.remove(id);
+        self.screen_control.remove(id);
+    }
+
     /// Elige si `id` puede ver esta pantalla. Con `Never` también se le
     /// apaga el control: sin ver, no puede controlar.
     fn set_screen_access(&mut self, id: &str, access: ScreenAccess) {
@@ -2894,13 +2906,7 @@ pub fn forget(id: &str) {
         set_notice(Some(Notice::Error(format!("{error:#}"))));
         return;
     }
-    edit_prefs(|prefs| {
-        prefs.sides.remove(id);
-        prefs.clipboard_with.remove(id);
-        prefs.shares.retain(|s| s != id);
-        prefs.layout3.devices.retain(|d| d.id != id);
-        prefs.phone_rects.remove(id);
-    });
+    edit_prefs(|prefs| prefs.forget(id));
 }
 
 pub fn set_clipboard(on: bool) {
@@ -3242,6 +3248,21 @@ mod tests {
         prefs.set_screen_access("a", ScreenAccess::Never);
         assert_eq!(prefs.screen_access("a"), ScreenAccess::Never);
         assert!(!prefs.screen_control.contains("a"));
+    }
+
+    #[test]
+    fn olvidar_un_equipo_le_quita_la_pantalla_y_el_control() {
+        let mut prefs = Prefs::default();
+        for id in ["a", "b"] {
+            prefs.set_screen_access(id, ScreenAccess::Always);
+            prefs.screen_control.insert(id.into());
+        }
+        prefs.forget("a");
+        assert_eq!(prefs.screen_access("a"), ScreenAccess::Ask);
+        assert!(!prefs.screen_control.contains("a"));
+        // El otro queda igual.
+        assert_eq!(prefs.screen_access("b"), ScreenAccess::Always);
+        assert!(prefs.screen_control.contains("b"));
     }
 
     #[test]
