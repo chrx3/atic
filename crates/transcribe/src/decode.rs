@@ -13,35 +13,126 @@ const DICTATION_FRAME_SAMPLES: usize = (WHISPER_RATE as usize) / 50;
 /// consonantes. La transcripción de reuniones no aplica este recorte.
 const DICTATION_PADDING_SAMPLES: usize = (WHISPER_RATE as usize * 400) / 1_000;
 
+/// Cuadros que se mezclan y remuestrean de una vez (~0,3 s a 48 kHz).
+const BLOCK_FRAMES: usize = 16_384;
+
 /// Carga un WAV (cualquier formato/canales/rate) como mono f32 a 16 kHz.
+///
+/// Mezcla y remuestrea por bloques mientras lee: tener la pista entera
+/// entrelazada, en mono y remuestreada a la vez pedía unos 2 GB por hora.
 pub fn load_wav_mono_16k(path: &Path) -> Result<Vec<f32>> {
+    load_wav_in_blocks(path, BLOCK_FRAMES)
+}
+
+fn load_wav_in_blocks(path: &Path, block_frames: usize) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     let channels = spec.channels.max(1) as usize;
+    let out = BlockResampler::new(spec.sample_rate.max(1), WHISPER_RATE, reader.duration() as usize);
 
     // Muestras interleaved como f32 en [-1, 1], sea cual sea el formato origen.
-    let interleaved: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
+    Ok(match spec.sample_format {
+        hound::SampleFormat::Float => {
+            let samples = reader.samples::<f32>().map(|s| s.unwrap_or(0.0));
+            downmix_in_blocks(samples, channels, block_frames, out)
+        }
         hound::SampleFormat::Int => {
             let scale = (1i64 << (spec.bits_per_sample - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.unwrap_or(0) as f32 / scale)
-                .collect()
+            let samples = reader.samples::<i32>().map(|s| s.unwrap_or(0) as f32 / scale);
+            downmix_in_blocks(samples, channels, block_frames, out)
         }
-    };
+    })
+}
 
-    // Downmix a mono promediando los canales de cada frame.
-    let mono: Vec<f32> = if channels <= 1 {
-        interleaved
-    } else {
-        interleaved
-            .chunks(channels)
-            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
-            .collect()
-    };
+/// Downmix a mono promediando los canales de cada frame, entregando de a
+/// `block_frames` al remuestreo.
+fn downmix_in_blocks(
+    samples: impl Iterator<Item = f32>,
+    channels: usize,
+    block_frames: usize,
+    mut out: BlockResampler,
+) -> Vec<f32> {
+    let mut block = Vec::with_capacity(block_frames);
+    let (mut sum, mut filled) = (0.0f32, 0usize);
+    for sample in samples {
+        sum += sample;
+        filled += 1;
+        if filled == channels {
+            block.push(sum / filled as f32);
+            (sum, filled) = (0.0, 0);
+            if block.len() >= block_frames {
+                out.push(&block);
+                block.clear();
+            }
+        }
+    }
+    // Un último frame incompleto se promedia con lo que alcanzó a traer.
+    if filled > 0 {
+        block.push(sum / filled as f32);
+    }
+    out.push(&block);
+    out.finish()
+}
 
-    Ok(resample_linear(&mono, spec.sample_rate, WHISPER_RATE))
+/// [`resample_linear`] por partes: entrega lo mismo que sobre la señal entera,
+/// guardando solo la última muestra de un bloque para el siguiente.
+struct BlockResampler {
+    ratio: f64,
+    /// Misma frecuencia de entrada y salida: se copia tal cual.
+    copy: bool,
+    /// Muestras de entrada recibidas.
+    seen: usize,
+    last: f32,
+    out: Vec<f32>,
+}
+
+impl BlockResampler {
+    fn new(in_rate: u32, out_rate: u32, expected_input: usize) -> Self {
+        let ratio = out_rate as f64 / in_rate as f64;
+        Self {
+            ratio,
+            copy: in_rate == out_rate,
+            seen: 0,
+            last: 0.0,
+            out: Vec::with_capacity((expected_input as f64 * ratio).round() as usize + 1),
+        }
+    }
+
+    fn push(&mut self, block: &[f32]) {
+        let Some(&last) = block.last() else {
+            return;
+        };
+        let start = self.seen;
+        self.seen += block.len();
+        if self.copy {
+            self.out.extend_from_slice(block);
+            return;
+        }
+        loop {
+            let src = self.out.len() as f64 / self.ratio;
+            let idx = src.floor() as usize;
+            // La vecina derecha todavía no llega: sigue con el próximo bloque.
+            if idx + 1 >= self.seen {
+                break;
+            }
+            let frac = (src - idx as f64) as f32;
+            // Antes de este bloque solo puede caer la última del anterior.
+            let a = if idx < start { self.last } else { block[idx - start] };
+            let b = block[idx + 1 - start];
+            self.out.push(a + (b - a) * frac);
+        }
+        self.last = last;
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        if !self.copy {
+            // Lo que falta cae sobre la última muestra; al bajar mucho la
+            // frecuencia también puede sobrar una.
+            let len = (self.seen as f64 * self.ratio).round() as usize;
+            self.out.resize(len, self.last);
+        }
+        self.out
+    }
 }
 
 /// Downmix interleaved → mono y resample a 16 kHz (formato Whisper).
@@ -161,6 +252,68 @@ pub(crate) fn has_speech_activity(samples: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Escribe un WAV con una señal conocida y devuelve sus muestras como f32,
+    /// para compararlo con el camino que procesa la señal entera.
+    fn signal_wav(path: &Path, frames: usize, channels: u16, rate: u32, float: bool) -> Vec<f32> {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: if float { 32 } else { 16 },
+            sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        let mut samples = Vec::new();
+        for i in 0..frames * channels as usize {
+            let value = (i as f32 * 0.37).sin() * 0.8;
+            if float {
+                writer.write_sample(value).unwrap();
+                samples.push(value);
+            } else {
+                let int = (value * i16::MAX as f32) as i16;
+                writer.write_sample(int).unwrap();
+                samples.push(int as f32 / 32_768.0);
+            }
+        }
+        writer.finalize().unwrap();
+        samples
+    }
+
+    fn temp_wav(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("atic-decode-{name}-{}.wav", std::process::id()))
+    }
+
+    #[test]
+    fn por_bloques_sale_igual_que_entero() {
+        let path = temp_wav("bloques");
+        for float in [true, false] {
+            for channels in [1u16, 2] {
+                for rate in [8_000u32, 16_000, 44_100, 48_000, 96_000] {
+                    // Vacío, menos de un bloque, justo, y sin calzar.
+                    for frames in [0usize, 1, 2, 6, 7, 8, 14, 26, 1_003] {
+                        let interleaved = signal_wav(&path, frames, channels, rate, float);
+                        let whole = pcm_to_mono_16k(&interleaved, channels, rate);
+                        for block in [1usize, 7, 64] {
+                            assert_eq!(
+                                load_wav_in_blocks(&path, block).unwrap(),
+                                whole,
+                                "float={float} canales={channels} rate={rate} frames={frames} bloque={block}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn carga_mas_de_un_bloque_completo() {
+        let path = temp_wav("largo");
+        let interleaved = signal_wav(&path, BLOCK_FRAMES * 2 + 123, 2, 48_000, false);
+        assert_eq!(load_wav_mono_16k(&path).unwrap(), pcm_to_mono_16k(&interleaved, 2, 48_000));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn resample_identity() {

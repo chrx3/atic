@@ -125,12 +125,7 @@ impl Summarizer for ClaudeSummarizer {
             self.english,
         );
         if truncated {
-            // Mejor un resumen cortado y avisado que uno que parece completo.
-            summary.body.push_str(if self.english {
-                "\n\n(The summary was cut short: the model reached its maximum length.)"
-            } else {
-                "\n\n(El resumen quedó cortado: el modelo llegó a su largo máximo.)"
-            });
+            push_truncated_notice(&mut summary, self.english);
         }
         Ok(summary)
     }
@@ -213,6 +208,15 @@ fn retry_wait(err: &SummarizeError, attempt: u32) -> Option<u64> {
         SummarizeError::Http(e) if !e.is_builder() && !e.is_status() => Some(backoff),
         _ => None,
     }
+}
+
+/// Mejor un resumen cortado y avisado que uno que parece completo.
+pub(crate) fn push_truncated_notice(summary: &mut Summary, english: bool) {
+    summary.body.push_str(if english {
+        "\n\n(The summary was cut short: the model reached its maximum length.)"
+    } else {
+        "\n\n(El resumen quedó cortado: el modelo llegó a su largo máximo.)"
+    });
 }
 
 pub(crate) fn build_summary(
