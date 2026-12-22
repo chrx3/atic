@@ -380,26 +380,15 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     if repo.join(".gitmodules").is_file() {
         notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
     }
-    // El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
-    // preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
-    // en el encargo; el fallo queda en el log.
-    let (env_extra, setup_note, setup_skipped) = match super::worktree_env::plan_env(&repo, &creado.path) {
-        Err(error) => return Err(error),
-        Ok(plan) => {
-            let report = super::worktree_env::prepare(&creado.path, &plan);
-            if report.setup_ok {
-                for note in &report.notes {
-                    tracing::info!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
-                }
-            } else {
-                for note in &report.notes {
-                    tracing::warn!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
-                }
-            }
-            notes.extend(report.notes);
-            (report.extra_env, report.child_note, report.setup_skipped)
+    let env = match prepare_env(&repo, &creado.path) {
+        Ok(env) => env,
+        // Sin hijo que la use, la carpeta y la rama recién creadas quedarían de huérfanas.
+        Err(error) => {
+            discard_fresh(&repo, &creado.path, &branch);
+            return Err(error);
         }
     };
+    notes.extend(env.notes);
     Ok(BuildOutcome::Worktree(WorktreeBuilt {
         subdir: subdir_of(&req.parent_cwd, &repo),
         child: ChildWorktree {
@@ -410,12 +399,49 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
             owns: req.owns.clone(),
             keep: req.keep,
             integrate: req.integrate,
-            env_extra,
-            setup_note,
-            setup_skipped,
+            env_extra: env.env_extra,
+            setup_note: env.setup_note,
+            setup_skipped: env.setup_skipped,
         },
         notes,
     }))
+}
+
+/// Lo que dejó preparar el entorno de un worktree.
+struct PreparedEnv {
+    env_extra: Vec<(String, String)>,
+    setup_note: String,
+    setup_skipped: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
+/// preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
+/// en el encargo; el fallo queda en el log. Solo es error un plan que no vale.
+fn prepare_env(repo: &Path, path: &Path) -> Result<PreparedEnv, String> {
+    let plan = super::worktree_env::plan_env(repo, path)?;
+    let report = super::worktree_env::prepare(path, &plan);
+    for note in &report.notes {
+        if report.setup_ok {
+            tracing::info!("atic code: entorno del worktree «{}»: {note}", path.display());
+        } else {
+            tracing::warn!("atic code: entorno del worktree «{}»: {note}", path.display());
+        }
+    }
+    Ok(PreparedEnv { env_extra: report.extra_env, setup_note: report.child_note, setup_skipped: report.setup_skipped, notes: report.notes })
+}
+
+/// Quita un worktree y una rama que se acaban de crear y nadie usó. La rama no
+/// tiene commits propios, así que borrarla a la fuerza no pierde nada (con
+/// `-d` quedaría si partió de una base que no está en el checkout).
+fn discard_fresh(repo: &Path, path: &Path, branch: &str) {
+    if let Err(error) = worktrees::remove_worktree(repo, path, false) {
+        tracing::warn!("atic code: no pude quitar el worktree a medias «{}»: {error}", path.display());
+        return;
+    }
+    if let Err(error) = worktrees::delete_branch(repo, branch, true) {
+        tracing::warn!("atic code: no pude borrar la rama a medias «{branch}»: {error}");
+    }
 }
 
 /// La carpeta `dir` relativa a la raíz `repo` (vacía si es la raíz o no está dentro).
@@ -1594,6 +1620,23 @@ mod tests {
         // No se borró nada: el archivo sigue.
         assert!(dir.join("mio.txt").is_file(), "lo ocupado no se toca");
         let _ = std::fs::remove_dir_all(&dir);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn si_el_entorno_no_vale_no_quedan_ni_carpeta_ni_rama() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(".atic/worktree.json"), "{ esto no es json").unwrap();
+        let req = request(&repo, "roto");
+        let rama = worktrees::branch_name(&req.parent_key, &req.child_key, &req.label);
+        let error = build_blocking(&req).expect_err("el archivo no vale");
+        assert!(error.contains("worktree.json"), "{error}");
+        assert!(!worktrees::branch_exists(&repo, &rama).unwrap(), "quedó la rama");
+        assert_eq!(worktrees::list_worktrees(&repo).unwrap().len(), 1, "quedó el worktree");
         limpiar_repo(&repo);
     }
 
