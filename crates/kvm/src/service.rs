@@ -301,6 +301,8 @@ pub const SCREEN_ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(3);
 /// Cuántas respuestas del receptor de un envío esperan su turno, como mucho.
 const XFER_REPLIES: usize = 16;
+/// Cuántos mensajes leídos de la sesión esperan su turno, como mucho.
+const SESSION_QUEUE: usize = 8;
 /// Con el cursor en el otro, cada cuánto se le pregunta si sigue ahí, y
 /// cuánto sin oír nada antes de devolverle el mouse y el teclado a este.
 const PING_EVERY: Duration = Duration::from_secs(1);
@@ -3170,6 +3172,20 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let mut last_approach: Option<(Side, f64, f32)> = None;
     let mut local_use = shared.local_use.subscribe();
     let mut control_changed = shared.screen_control_watch.subscribe();
+    // La sesión se lee en su propia tarea: `read_msg` usa `read_exact`, que no
+    // aguanta que lo corten a medias (cuando otra rama del `select!` gana, los
+    // bytes ya leídos se pierden y la sesión queda desfasada). El canal sí se
+    // puede cancelar sin perder nada.
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(SESSION_QUEUE);
+    let reader = tokio::spawn(async move {
+        loop {
+            let got = read_msg(&mut recv).await;
+            let last = !matches!(got, Ok(Some(_)));
+            if incoming_tx.send(got).await.is_err() || last {
+                return;
+            }
+        }
+    });
     enum Step {
         Incoming(Incoming),
         LocalUse,
@@ -3182,10 +3198,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
         // aviso que llega entre mensajes queda marcado en el `watch` para la
         // próxima vuelta en vez de perderse.
         let step = tokio::select! {
-            got = read_msg(&mut recv) => match got {
-                Ok(Some(incoming)) => Step::Incoming(incoming),
-                Ok(None) => Step::End,
-                Err(e) => {
+            got = incoming_rx.recv() => match got {
+                Some(Ok(Some(incoming))) => Step::Incoming(incoming),
+                Some(Ok(None)) | None => Step::End,
+                Some(Err(e)) => {
                     tracing::debug!("la sesión con {name} terminó: {e:#}");
                     Step::End
                 }
@@ -3446,6 +3462,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
             *blocked = None;
         }
     }
+    reader.abort();
     receiver.abort();
     bi_receiver.abort();
     if let Some(pinger) = pinger {
@@ -5082,6 +5099,33 @@ pub(crate) mod tests {
     /// Las pruebas de archivos comparten la variable de entorno de las
     /// Descargas (`ATIC_KVM_DOWNLOADS`): se toman de a una.
     pub(crate) static ARCHIVOS_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Un mensaje que llega a pedazos no se pierde aunque entremedio haya uso
+    /// local (o cambie el control): la sesión sigue en su sitio.
+    #[tokio::test]
+    async fn un_mensaje_a_medias_sobrevive_al_uso_local() {
+        let base = std::env::temp_dir().join(format!("atic-kvm-reader-{}", std::process::id()));
+        let (pc, _pc_rx, mac, mut mac_rx) = vinculados(&base).await;
+        // La sesión a mano, para escribir en ella byte por byte.
+        let mut session = pc.node().connect(mac.id(), hello(&pc.shared, mac.id())).await.unwrap();
+        next(&mut mac_rx, |e| matches!(e, Event::Connected { .. })).await;
+
+        let frame = encode_frame(&Msg::Ask { what: Access::Control }).unwrap();
+        for cut in [2, 7] {
+            session.send.write_all(&frame[..cut]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            mac.shared.local_use.send_modify(|n| *n += 1);
+            mac.shared.screen_control_watch.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            session.send.write_all(&frame[cut..]).await.unwrap();
+            next(&mut mac_rx, |e| matches!(e, Event::AccessAsked { .. })).await;
+        }
+
+        session.conn.close(0u32.into(), b"");
+        pc.stop();
+        mac.stop();
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     /// El PC se vincula con el Mac y comparte con él (a su derecha): los dos
     /// quedan conectados y el Mac se entera de que el PC está a su izquierda.
