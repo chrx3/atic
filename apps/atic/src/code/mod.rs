@@ -1070,6 +1070,8 @@ pub struct CodeView {
     redraw_due: Option<std::time::Instant>,
     /// Qué pidió redibujar (`note_frame`).
     redraws: RedrawLog,
+    /// En qué cuenta apareció cada sesión sin una anotada (`saved_account`).
+    holdings: accounts::Holdings,
     /// El menú abierto y dónde se pidió.
     menu: Option<(Menu, Point<Pixels>)>,
     /// El selector de «Elegir otro proveedor» de una tarjeta de fallo: qué
@@ -1954,6 +1956,7 @@ impl CodeView {
             stream_redraw_pending: false,
             redraw_due: None,
             redraws: RedrawLog::default(),
+            holdings: Default::default(),
             close_confirm: false,
             closing: false,
             menu: None,
@@ -2397,6 +2400,7 @@ impl CodeView {
                 // La sesión ya tiene id: queda anotada con su cuenta para retomarla igual.
                 if let Some(session) = session_now {
                     self.configs.set_session_account(&session, account.as_deref());
+                    self.holdings.forget(&session);
                     if !self.note_transfer_session(&key) {
                         self.sync_tag(&key);
                     }
@@ -3147,7 +3151,7 @@ impl CodeView {
         self.configs
             .account_for_session(session)
             .map(str::to_string)
-            .or_else(|| accounts::account_holding(provider, session, &accounts::session_homes(provider, &self.configs.accounts)))
+            .or_else(|| self.holdings.find(provider, session, accounts::session_homes(provider, &self.configs.accounts)))
     }
 
     /// La cuenta que rige `chat`, la haya fijado ya o no (`accounts::effective`).
@@ -4630,6 +4634,7 @@ impl CodeView {
                     if let Some(session) = chat.listed_session().map(str::to_string) {
                         let account = chat.account.clone();
                         view.configs.set_session_account(&session, account.as_deref());
+                        view.holdings.forget(&session);
                     }
                     // OpenCode, Cursor y Grok no tienen cómo listar sus conversaciones: las anota Atic.
                     if let (Some(cli), Some(session)) = (chat.acp.filter(|cli| *cli != "codex"), chat.acp_session.as_deref()) {

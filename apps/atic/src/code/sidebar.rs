@@ -2957,7 +2957,9 @@ impl CodeView {
             if self.rename_field.read(cx).is_focused(window) {
                 self.rename_had_focus = true;
             } else if self.rename_had_focus {
-                self.commit_rename(cx);
+                // Fuera del dibujado: guardar el nombre puede buscar en disco la cuenta de la sesión.
+                self.rename_had_focus = false;
+                cx.defer_in(window, |view, _, cx| view.commit_rename(cx));
             }
         }
         if self.renaming_space.is_some() || self.renaming_group.is_some() {
