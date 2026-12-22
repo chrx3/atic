@@ -76,7 +76,7 @@ fn downmix_in_blocks(
 
 /// [`resample_linear`] por partes: entrega lo mismo que sobre la señal entera,
 /// guardando solo la última muestra de un bloque para el siguiente.
-struct BlockResampler {
+pub(crate) struct BlockResampler {
     ratio: f64,
     /// Misma frecuencia de entrada y salida: se copia tal cual.
     copy: bool,
@@ -84,10 +84,12 @@ struct BlockResampler {
     seen: usize,
     last: f32,
     out: Vec<f32>,
+    /// Muestras de salida ya entregadas con [`BlockResampler::drain_ready`].
+    drained: usize,
 }
 
 impl BlockResampler {
-    fn new(in_rate: u32, out_rate: u32, expected_input: usize) -> Self {
+    pub(crate) fn new(in_rate: u32, out_rate: u32, expected_input: usize) -> Self {
         let ratio = out_rate as f64 / in_rate as f64;
         Self {
             ratio,
@@ -95,10 +97,11 @@ impl BlockResampler {
             seen: 0,
             last: 0.0,
             out: Vec::with_capacity((expected_input as f64 * ratio).round() as usize + 1),
+            drained: 0,
         }
     }
 
-    fn push(&mut self, block: &[f32]) {
+    pub(crate) fn push(&mut self, block: &[f32]) {
         let Some(&last) = block.last() else {
             return;
         };
@@ -109,7 +112,7 @@ impl BlockResampler {
             return;
         }
         loop {
-            let src = self.out.len() as f64 / self.ratio;
+            let src = (self.drained + self.out.len()) as f64 / self.ratio;
             let idx = src.floor() as usize;
             // La vecina derecha todavía no llega: sigue con el próximo bloque.
             if idx + 1 >= self.seen {
@@ -124,12 +127,23 @@ impl BlockResampler {
         self.last = last;
     }
 
-    fn finish(mut self) -> Vec<f32> {
+    /// Entrega lo ya calculado y lo suelta, para no juntar la pista entera.
+    /// Se queda con la última muestra: al terminar puede sobrar.
+    pub(crate) fn drain_ready(&mut self, sink: impl FnOnce(&[f32]) -> Result<()>) -> Result<()> {
+        let ready = self.out.len().saturating_sub(1);
+        sink(&self.out[..ready])?;
+        self.out.drain(..ready);
+        self.drained += ready;
+        Ok(())
+    }
+
+    /// Lo que falta por entregar (todo, si no se usó `drain_ready`).
+    pub(crate) fn finish(mut self) -> Vec<f32> {
         if !self.copy {
             // Lo que falta cae sobre la última muestra; al bajar mucho la
             // frecuencia también puede sobrar una.
             let len = (self.seen as f64 * self.ratio).round() as usize;
-            self.out.resize(len, self.last);
+            self.out.resize(len.saturating_sub(self.drained), self.last);
         }
         self.out
     }
@@ -305,6 +319,32 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entregar_de_a_poco_sale_igual_que_entero() {
+        // A 96 y 192 kHz sobra a veces una muestra al final: no puede haberse entregado ya.
+        for rate in [8_000u32, 16_000, 44_100, 48_000, 96_000, 192_000] {
+            for frames in [0usize, 1, 2, 7, 8, 14, 26, 50, 1_003] {
+                let input: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.37).sin()).collect();
+                let whole = resample_linear(&input, rate, WHISPER_RATE);
+                for block in [1usize, 2, 7, 64] {
+                    let mut resampler = BlockResampler::new(rate, WHISPER_RATE, 0);
+                    let mut out = Vec::new();
+                    for part in input.chunks(block) {
+                        resampler.push(part);
+                        resampler
+                            .drain_ready(|ready| {
+                                out.extend_from_slice(ready);
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    out.extend(resampler.finish());
+                    assert_eq!(out, whole, "rate={rate} frames={frames} bloque={block}");
+                }
+            }
+        }
     }
 
     #[test]

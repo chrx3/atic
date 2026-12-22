@@ -136,6 +136,10 @@ fn external_to_wav(src: &Path, tmp: &Path) -> Result<(), String> {
 fn convert_to_wav(src: &Path, dest_wav: &Path) -> Result<i64, String> {
     let native = match atic_transcribe::import_audio_to_wav(src, dest_wav) {
         Ok(secs) => return Ok(secs),
+        // Con otro lector saldría igual de largo: no se convierte aparte.
+        Err(atic_transcribe::TranscribeError::AudioTooLong) => {
+            return Err(t("pill.meetings.import.tooLong").into())
+        }
         Err(e) => e.to_string(),
     };
     let tmp = dest_wav.with_extension("convert.wav");

@@ -2804,6 +2804,7 @@
  "pill.meetings.import.prompt": "Importar",
  "pill.meetings.import.saveFailed": "No se pudo guardar «{name}» en la lista: {error}",
  "pill.meetings.import.theFile": "el archivo",
+  "pill.meetings.import.tooLong": "el audio es demasiado largo (más de 37 horas)",
  "pill.meetings.listFailed": "No se pudo leer la lista: {error}",
  "pill.meetings.live.noKey": "Sin subtítulos: falta la llave de Groq en Ajustes.",
  "pill.meetings.live.noModel": "Sin subtítulos: falta bajar el modelo local en Ajustes.",
