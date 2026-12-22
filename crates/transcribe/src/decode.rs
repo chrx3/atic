@@ -1,9 +1,11 @@
-//! Decodificación de WAV al formato que espera Whisper: mono, f32, 16 kHz.
+//! Decodificación de una pista (WAV o FLAC) al formato que espera Whisper: mono,
+//! f32, 16 kHz.
 
 use std::borrow::Cow;
 use std::path::Path;
 
 use crate::error::Result;
+use crate::track::{is_flac, TrackReader};
 
 /// Frecuencia de muestreo requerida por Whisper.
 pub const WHISPER_RATE: u32 = 16_000;
@@ -17,12 +19,44 @@ const DICTATION_PADDING_SAMPLES: usize = (WHISPER_RATE as usize * 400) / 1_000;
 /// Cuadros que se mezclan y remuestrean de una vez (~0,3 s a 48 kHz).
 const BLOCK_FRAMES: usize = 16_384;
 
-/// Carga un WAV (cualquier formato/canales/rate) como mono f32 a 16 kHz.
+/// Carga un WAV (cualquier formato/canales/rate) o el FLAC de una pista como
+/// mono f32 a 16 kHz. Los dos entregan las mismas muestras.
 ///
 /// Mezcla y remuestrea por bloques mientras lee: tener la pista entera
 /// entrelazada, en mono y remuestreada a la vez pedía unos 2 GB por hora.
 pub fn load_wav_mono_16k(path: &Path) -> Result<Vec<f32>> {
+    if is_flac(path) {
+        return load_flac_in_blocks(path, BLOCK_FRAMES);
+    }
     load_wav_in_blocks(path, BLOCK_FRAMES)
+}
+
+fn load_flac_in_blocks(path: &Path, block_frames: usize) -> Result<Vec<f32>> {
+    let mut reader = TrackReader::open(path)?;
+    let channels = usize::from(reader.channels());
+    let out = BlockResampler::new(reader.sample_rate().max(1), WHISPER_RATE, reader.frames() as usize);
+    let (mut chunk, mut at, mut failed) = (Vec::new(), 0, None);
+    let samples = std::iter::from_fn(|| {
+        if at == chunk.len() {
+            at = 0;
+            match reader.read(&mut chunk) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    failed = Some(error);
+                    return None;
+                }
+            }
+        }
+        at += 1;
+        Some(chunk[at - 1])
+    });
+    let out = downmix_in_blocks(samples, channels, block_frames, out);
+    // Un FLAC dañado no se transcribe a medias como si estuviera entero.
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(out),
+    }
 }
 
 fn load_wav_in_blocks(path: &Path, block_frames: usize) -> Result<Vec<f32>> {
@@ -48,9 +82,9 @@ fn load_wav_in_blocks(path: &Path, block_frames: usize) -> Result<Vec<f32>> {
 /// Cuántas muestras entrega [`load_wav_mono_16k`], leyendo solo el encabezado:
 /// para medir el avance de varias pistas sin tenerlas cargadas.
 pub fn wav_len_16k(path: &Path) -> Result<usize> {
-    let reader = hound::WavReader::open(path)?;
-    let ratio = WHISPER_RATE as f64 / reader.spec().sample_rate.max(1) as f64;
-    Ok((reader.duration() as f64 * ratio).round() as usize)
+    let reader = TrackReader::open(path)?;
+    let ratio = WHISPER_RATE as f64 / reader.sample_rate().max(1) as f64;
+    Ok((reader.frames() as f64 * ratio).round() as usize)
 }
 
 /// Downmix a mono promediando los canales de cada frame, entregando de a

@@ -127,7 +127,8 @@ pub fn inventory(db: &Db, dirs: &AppDirs, scope: Scope) -> Result<Vec<Item>> {
             tracing::warn!(id = %recording.id, "reunión con un id que no se puede pasar a otro equipo");
             continue;
         }
-        let files = folder_files(&dirs.recording_dir(&recording.id))?;
+        let mut files = folder_files(&dirs.recording_dir(&recording.id))?;
+        drop_twins(&mut files);
         let phone_id = phones.get(&recording.id).filter(|id| is_phone_id(id)).cloned();
         let mut item = Item { kind: Kind::Meeting, recording, files, phone_id };
         if scope == Scope::TextOnly {
@@ -143,6 +144,30 @@ pub fn inventory(db: &Db, dirs: &AppDirs, scope: Scope) -> Result<Vec<Item>> {
 pub(crate) fn drop_audio(item: &mut Item) {
     let tracks = [item.recording.mic_path.take(), item.recording.system_path.take()];
     item.files.retain(|file| !is_audio(&file.name) && !tracks.iter().flatten().any(|track| *track == file.name));
+}
+
+/// Las pistas de una reunión se graban en WAV y después se comprimen a FLAC: con
+/// cualquiera de los dos nombres son la misma. El otro nombre de `name`, si es una.
+pub(crate) fn track_twin(name: &str) -> Option<&'static str> {
+    match name {
+        "mic.wav" => Some("mic.flac"),
+        "mic.flac" => Some("mic.wav"),
+        "system.wav" => Some("system.flac"),
+        "system.flac" => Some("system.wav"),
+        _ => None,
+    }
+}
+
+/// Si en `dir` está la pista `name` en su otro formato.
+fn has_twin(dir: &Path, name: &str) -> bool {
+    track_twin(name).is_some_and(|twin| std::fs::symlink_metadata(dir.join(twin)).is_ok())
+}
+
+/// Si quedaron las dos formas de una pista (un corte al comprimirla), viaja solo
+/// el WAV: es el que manda.
+fn drop_twins(files: &mut Vec<FileInfo>) {
+    let waves: Vec<&str> = files.iter().filter(|f| f.name.ends_with(".wav")).filter_map(|f| track_twin(&f.name)).collect();
+    files.retain(|file| !waves.contains(&file.name.as_str()));
 }
 
 /// Todo lo elegido: las reuniones y un [`Item`] por cada clase de datos que tenga algo.
@@ -196,8 +221,16 @@ pub fn wanted(db: &Db, dirs: &AppDirs, items: &[Item]) -> Result<Vec<Want>> {
         let files: Vec<String> = item
             .files
             .iter()
-            .filter(|file| is_transferable(&file.name) && names.insert(file.name.to_lowercase()))
-            .filter(|file| known.is_none() || std::fs::symlink_metadata(dir.join(&file.name)).is_err())
+            // La misma pista no se pide dos veces, venga o esté en el formato que sea.
+            .filter(|file| {
+                is_transferable(&file.name)
+                    && track_twin(&file.name).is_none_or(|twin| !names.contains(twin))
+                    && names.insert(file.name.to_lowercase())
+            })
+            .filter(|file| {
+                known.is_none()
+                    || (std::fs::symlink_metadata(dir.join(&file.name)).is_err() && !has_twin(&dir, &file.name))
+            })
             .map(|file| file.name.clone())
             .collect();
         // Sin archivos que traer, todavía puede faltar anotar el id del celular.
@@ -287,6 +320,8 @@ pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) 
             // Ya está: no se reemplaza.
             Ok(meta) if meta.is_file() => continue,
             Ok(_) => return Err(invalid("archivo", name)),
+            // Ya está, en el otro formato.
+            Err(error) if error.kind() == ErrorKind::NotFound && has_twin(&dir, name) => continue,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -320,7 +355,12 @@ pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) 
             return Ok(Imported::Added);
         }
         // A una que ya estaba solo se le anotan las pistas que no tenía.
-        let here = |track: &Option<String>| track.clone().filter(|name| is_transferable(name) && dir.join(name).is_file());
+        let here = |track: &Option<String>| {
+            track.clone().filter(|name| {
+                is_transferable(name)
+                    && (dir.join(name).is_file() || track_twin(name).is_some_and(|twin| dir.join(twin).is_file()))
+            })
+        };
         let filled = db.fill_recording_tracks(
             id,
             here(&item.recording.mic_path).as_deref(),
@@ -609,7 +649,10 @@ mod tests {
             rec.title = format!("Reunión {id}");
             rec.duration_secs = 1234;
             rec.status = RecordingStatus::Summarized;
-            let has = |name: &str| files.iter().any(|(n, _)| *n == name).then(|| name.to_string());
+            // La fila dice `mic.wav` aunque la pista esté comprimida.
+            let has = |name: &str| {
+                files.iter().any(|(n, _)| *n == name || Some(*n) == track_twin(name)).then(|| name.to_string())
+            };
             rec.mic_path = has("mic.wav");
             rec.system_path = has("system.wav");
             self.db.insert_recording(&rec).unwrap();
@@ -739,6 +782,50 @@ mod tests {
         assert_eq!(got.system_path.as_deref(), Some("system.wav"));
         assert_eq!(to.read("aaaa-1", "system.wav").as_deref(), Some("audio-sistema"));
         assert!(wanted(&to.db, &to.dirs, &full).unwrap().is_empty());
+    }
+
+    #[test]
+    fn la_pista_en_flac_y_en_wav_es_la_misma() {
+        let flac = [("mic.flac", "comprimido"), ("system.flac", "comprimido 2"), ("transcript.json", "{}")];
+        let wav = [("mic.wav", "audio-mic"), ("system.wav", "audio-sistema"), ("transcript.json", "{}")];
+        for (theirs, mine) in [(flac, wav), (wav, flac)] {
+            let (from, to) = (Side::new(), Side::new());
+            from.add("aaaa-1", &theirs);
+            to.add("aaaa-1", &mine);
+            let items = inventory(&from.db, &from.dirs, Scope::Full).unwrap();
+            assert!(wanted(&to.db, &to.dirs, &items).unwrap().is_empty());
+            // Aunque se haya pedido antes de que aquí estuviera la pista.
+            let want = Want { id: "aaaa-1".into(), files: vec![theirs[0].0.into()] };
+            let staged = send(&from, &to, &items, &want);
+            assert_eq!(import(&to.db, &to.dirs, &items[0], &want, &staged).unwrap(), Imported::AlreadyThere);
+            assert_eq!(to.read("aaaa-1", theirs[0].0), None);
+            assert_eq!(to.read("aaaa-1", mine[0].0).as_deref(), Some(mine[0].1));
+        }
+    }
+
+    #[test]
+    fn una_reunion_comprimida_llega_con_su_fila_y_sus_pistas() {
+        let (from, to) = (Side::new(), Side::new());
+        from.add("aaaa-1", &[("mic.wav", "audio-mic"), ("transcript.json", "{}")]);
+        // Comprimida después de anotada: la fila sigue diciendo mic.wav.
+        std::fs::remove_file(from.dirs.recording_dir("aaaa-1").join("mic.wav")).unwrap();
+        from.write("aaaa-1", "mic.flac", "comprimido");
+
+        // Primero el texto y después el audio: la fila se entera de la pista.
+        assert_eq!(migrate(&from, &to, Scope::TextOnly), [Imported::Added]);
+        assert!(to.row("aaaa-1").unwrap().mic_path.is_none());
+        assert_eq!(migrate(&from, &to, Scope::Full), [Imported::Completed]);
+        assert_eq!(to.row("aaaa-1").unwrap().mic_path.as_deref(), Some("mic.wav"));
+        assert_eq!(to.read("aaaa-1", "mic.flac").as_deref(), Some("comprimido"));
+    }
+
+    #[test]
+    fn si_quedaron_las_dos_formas_viaja_solo_el_wav() {
+        let from = Side::new();
+        from.add("aaaa-1", &[("mic.wav", "audio"), ("mic.flac", "a medias"), ("system.flac", "comprimido")]);
+        let items = inventory(&from.db, &from.dirs, Scope::Full).unwrap();
+        let names: Vec<_> = items[0].files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["mic.wav", "system.flac"]);
     }
 
     #[test]
