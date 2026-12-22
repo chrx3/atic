@@ -1366,7 +1366,7 @@ mod tests {
     fn item(id: &str, files: &[(&str, u64)]) -> Item {
         let mut recording = Recording::new(chrono::Utc::now());
         recording.id = id.to_string();
-        Item { recording, files: files.iter().map(|(name, size)| FileInfo { name: name.to_string(), size: *size }).collect() }
+        Item { kind: Default::default(), phone_id: None, recording, files: files.iter().map(|(name, size)| FileInfo { name: name.to_string(), size: *size }).collect() }
     }
 
     /// Lo que falta: la reunión entera.

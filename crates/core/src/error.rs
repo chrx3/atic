@@ -23,6 +23,9 @@ pub enum Error {
 
     #[error("error del llavero: {0}")]
     Secret(String),
+
+    #[error("{0}")]
+    Backup(#[from] crate::backup::Problem),
 }
 
 impl Error {
@@ -62,6 +65,13 @@ impl Error {
                     "Recording not found.".into()
                 } else {
                     "Grabación no encontrada.".into()
+                }
+            }
+            Self::Backup(problem) => {
+                if en {
+                    problem.to_en().into()
+                } else {
+                    self.to_string()
                 }
             }
             Self::Secret(err) => {
