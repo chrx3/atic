@@ -192,14 +192,9 @@ impl MicNoiseProcessor {
         }
     }
 
-    /// Especificación WAV de salida (siempre mono float32 al rate del dispositivo).
+    /// Especificación WAV de salida (siempre mono al rate del dispositivo).
     pub fn out_spec(&self) -> hound::WavSpec {
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: self.in_rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        }
+        crate::pcm16_spec(1, self.in_rate)
     }
 
     /// Procesa un buffer interleaved del dispositivo y devuelve mono filtrado

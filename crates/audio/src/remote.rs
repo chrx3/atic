@@ -67,15 +67,14 @@
 //! el monitor parten con el buffer limpio al adjuntarse.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::{
-    spawn_writer, AudioError, AudioTapChunk, CaptureEvent, CaptureTrack, InputDeviceInfo,
-    LevelMeter, NoiseLevel, Stage, TimedBuffer,
+    pcm16_spec, spawn_writer, AudioError, AudioTapChunk, CaptureEvent, CaptureTrack,
+    InputDeviceInfo, LevelMeter, NoiseLevel, Stage, TimedBuffer, TrackFile,
 };
 use crate::noise::MicNoiseProcessor;
 use std::sync::mpsc::SyncSender;
@@ -980,7 +979,7 @@ impl Drop for RemoteStreamGuard {
 /// nadie le roba paquetes a la sesión activa.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_remote_mic(
-    path: &Path,
+    file: TrackFile,
     meter: LevelMeter,
     events: std::sync::mpsc::Sender<CaptureEvent>,
     noise_suppression: &str,
@@ -988,8 +987,8 @@ pub(crate) fn start_remote_mic(
     requested_id: &str,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
     origin: Instant,
-    english: bool,
 ) -> Result<(RemoteStreamGuard, crate::TrackWriter, String), AudioError> {
+    let english = file.english;
     let inner =
         lookup(remote_id).ok_or_else(|| AudioError::InputDeviceNotFound(requested_id.to_string()))?;
     let name = inner.name.clone();
@@ -1003,12 +1002,6 @@ pub(crate) fn start_remote_mic(
     tracing::info!(%name, "usando micrófono remoto");
 
     let (tx, rx) = std::sync::mpsc::channel::<TimedBuffer>();
-    let spec = hound::WavSpec {
-        channels: CHANNELS,
-        sample_rate: SAMPLE_RATE,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
     let writer = if let Some(noise_level) = NoiseLevel::parse(noise_suppression) {
         let proc = MicNoiseProcessor::new(CHANNELS, SAMPLE_RATE, noise_level);
         tracing::info!(
@@ -1018,7 +1011,7 @@ pub(crate) fn start_remote_mic(
             "supresión de ruido activa en micrófono remoto"
         );
         spawn_writer(
-            path.to_path_buf(),
+            file,
             proc.out_spec(),
             SAMPLE_RATE,
             CHANNELS,
@@ -1028,8 +1021,8 @@ pub(crate) fn start_remote_mic(
         )
     } else {
         spawn_writer(
-            path.to_path_buf(),
-            spec,
+            file,
+            pcm16_spec(CHANNELS, SAMPLE_RATE),
             SAMPLE_RATE,
             CHANNELS,
             Stage::Plain,
@@ -1820,6 +1813,15 @@ mod tests {
         got
     }
 
+    fn read_samples(
+        reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+    ) -> Vec<f32> {
+        reader
+            .into_samples::<i16>()
+            .map(|s| f32::from(s.unwrap()) / 32768.0)
+            .collect()
+    }
+
     fn temp_wav(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "atic-audio-remote-{tag}-{}",
@@ -1871,9 +1873,8 @@ mod tests {
         assert!(summary.mic_written);
 
         let reader = hound::WavReader::open(&mic_path).unwrap();
-        assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
-        assert_eq!(reader.spec().channels, CHANNELS);
-        let samples: Vec<f32> = reader.into_samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(reader.spec(), pcm16_spec(CHANNELS, SAMPLE_RATE));
+        let samples = read_samples(reader);
         let first_tone = samples
             .iter()
             .position(|s| s.abs() > 0.05)
@@ -1955,7 +1956,7 @@ mod tests {
         assert_eq!(later_errors, 0);
 
         let reader = hound::WavReader::open(&mic_path).unwrap();
-        let samples: Vec<f32> = reader.into_samples::<f32>().map(Result::unwrap).collect();
+        let samples = read_samples(reader);
         assert!(samples.iter().any(|s| s.abs() > 0.05), "hay tono en el WAV");
         let _ = std::fs::remove_dir_all(mic_path.parent().unwrap());
     }
