@@ -1,5 +1,6 @@
 //! Decodificación de WAV al formato que espera Whisper: mono, f32, 16 kHz.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::error::Result;
@@ -160,14 +161,20 @@ impl BlockResampler {
 /// Downmix interleaved → mono y resample a 16 kHz (formato Whisper).
 pub fn pcm_to_mono_16k(interleaved: &[f32], channels: u16, sample_rate: u32) -> Vec<f32> {
     let ch = channels.max(1) as usize;
-    let mono: Vec<f32> = if ch <= 1 {
-        interleaved.to_vec()
+    // Mono no se duplica antes de remuestrear (el live pasa por aquí a cada rato).
+    let mono: Cow<'_, [f32]> = if ch <= 1 {
+        Cow::Borrowed(interleaved)
     } else {
-        interleaved
-            .chunks(ch)
-            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
-            .collect()
+        Cow::Owned(
+            interleaved
+                .chunks(ch)
+                .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
+                .collect(),
+        )
     };
+    if sample_rate.max(1) == WHISPER_RATE {
+        return mono.into_owned();
+    }
     resample_linear(&mono, sample_rate.max(1), WHISPER_RATE)
 }
 
