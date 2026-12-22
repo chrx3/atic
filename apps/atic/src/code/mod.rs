@@ -714,8 +714,6 @@ fn compact_when_idle(p: &CompactProbe, after: std::time::Duration) -> bool {
         && context_is_big(p.context)
 }
 
-/// Las abiertas que pasaron `after` sin usarse y se pueden cerrar, salvo las
-/// que están a la vista (`shown`). `live` es como en `idle_to_close`.
 /// Cuánto se ve de una conversación, para saber cuándo redibujar por sus eventos.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Seen {
@@ -810,6 +808,8 @@ impl RedrawLog {
     }
 }
 
+/// Las abiertas que pasaron `after` sin usarse y se pueden cerrar, salvo las
+/// que están a la vista (`shown`). `live` es como en `idle_to_close`.
 fn idle_expired(live: &[(String, std::time::Instant, bool)], shown: &[String], now: std::time::Instant, after: std::time::Duration) -> Vec<String> {
     live.iter()
         .filter(|(key, used, closable)| *closable && !shown.contains(key) && now.saturating_duration_since(*used) >= after)
