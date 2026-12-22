@@ -362,7 +362,7 @@ impl Target {
             | Msg::Control { .. }
             | Msg::Ask { .. }
             | Msg::Grants { .. }
-            | Msg::Blocked { .. } => {}
+            | Msg::Blocked { .. } | Msg::Migrate { .. } => {}
         }
         None
     }

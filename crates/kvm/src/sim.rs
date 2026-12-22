@@ -1284,6 +1284,8 @@ async fn tarea_eventos(service: Arc<Service>, mut rx: tmpsc::UnboundedReceiver<E
             Event::ClipDelivered { seq, id } => println!("Lo copiado (n.º {seq}) llegó a «{}».", nombre_de(&service, &id)),
             // El simulado nunca arrastra archivos: no hay ganchos de mouse.
             Event::DragArmed { .. } | Event::DragDisarmed => {}
+            // El simulado no pasa reuniones.
+            Event::Migrate { .. } | Event::MigrateItemReceived { .. } | Event::MigrateProgress { .. } | Event::MigrateItemSent { .. } | Event::MigrateItemFailed { .. } => {}
             Event::Error(e) => println!("{e}"),
             Event::ScreenAsked { ask, id, name } => {
                 let modo = estado.lock().unwrap_or_else(|e| e.into_inner()).aceptar;

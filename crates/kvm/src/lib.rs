@@ -45,6 +45,6 @@ pub mod target;
 pub use layout::{Rect, Screens, Side};
 pub use iroh::EndpointId;
 pub use link::{PairingState, Peer};
-pub use proto::{Access, Button, ControlState, Msg, Os, YieldReason};
+pub use proto::{Access, Button, ControlState, MigrateMsg, Msg, Os, YieldReason, CAP_MIGRATE};
 pub use service::{Event, LinkQuality, Placement, ReturnReason, Route, ScreenInput, Service, Share, VirtualDevice, VirtualInput};
 pub use clip::{ClipEntry, ClipItemKind, ClipKind};

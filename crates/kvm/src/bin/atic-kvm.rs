@@ -215,6 +215,10 @@ async fn run_forever(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Even
             Event::ClipDelivered { seq, id } => println!("← lo copiado {seq} llegó a «{}»", name_of(&id)),
             Event::DragArmed { name, count, .. } => println!("→ arrastre armado hacia «{name}»: {count} archivo(s) al soltar"),
             Event::DragDisarmed => println!("← arrastre desarmado"),
+            // Este ejecutable de prueba no pasa reuniones.
+            Event::Migrate { name, .. } => println!("«{name}» habla de un traspaso de reuniones (este ejecutable de prueba no las recibe)"),
+            Event::MigrateItemReceived { .. } | Event::MigrateProgress { .. } | Event::MigrateItemSent { .. } => {}
+            Event::MigrateItemFailed { reason, .. } => println!("No se pudo pasar una reunión: {reason}"),
             Event::Blocked { name, reason, here, .. } => match (reason, here) {
                 (Some(reason), true) => println!("el sistema no deja mover el mouse aquí ({reason:?})"),
                 (Some(reason), false) => println!("{name}: el sistema no deja mover el mouse allá ({reason:?})"),
