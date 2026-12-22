@@ -26,13 +26,13 @@
         },
         {
           "kind": "improved",
-          "es": "En Reuniones lo que importas queda arriba, puedes ordenar la lista y cada fila muestra de qué se trata",
-          "en": "In Meetings, what you import shows up on top, you can sort the list and each row shows what it's about"
+          "es": "En Reuniones ordenas la lista, buscas por fecha, llegas directo a la frase y eliges varias para transcribirlas, exportarlas o eliminarlas",
+          "en": "In Meetings you can sort the list, search by date, jump straight to the phrase, and select several to transcribe, export or delete"
         },
         {
-          "kind": "new",
-          "es": "En Reuniones buscas por fecha, llegas directo a la frase y eliges varias para transcribirlas, exportarlas o eliminarlas",
-          "en": "In Meetings you can search by date, jump straight to the phrase, and select several to transcribe, export or delete"
+          "kind": "fixed",
+          "es": "Tus grabaciones se guardan aunque salgas de Atic grabando la pantalla, y te avisa si se corta el micrófono o se llena el disco",
+          "en": "Your recordings are saved even if you quit Atic while recording the screen, and it tells you if the microphone drops or the disk fills up"
         }
       ]
     },
