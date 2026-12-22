@@ -7,7 +7,8 @@
 //! dispositivos de Reuniones) y comparten con el video el reloj de la
 //! grabación: pausar es dejar de contar, sin cortar nada. Al terminar, el
 //! audio se junta con el video sin volver a codificar la imagen
-//! (`atic_capture::stream::mux_pcm`).
+//! (`atic_capture::stream::mux_pcm`). El intermedio es un `.mov` por fragmentos,
+//! que se puede abrir aunque Atic se caiga grabando.
 //!
 //! La pill queda fuera del video salvo que se pida (`show_pill`): se excluyen
 //! las ventanas de Atic del filtro de ScreenCaptureKit.
@@ -87,7 +88,7 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, show_pill: 
         }
     });
     let now = clock.clone();
-    let recorder = match ScreenRecorder::start(region, &temp.join("video.mp4"), !show_pill, show_cursor, Box::new(move || now.now())) {
+    let recorder = match ScreenRecorder::start(region, &temp.join("video.mov"), !show_pill, show_cursor, Box::new(move || now.now())) {
         Ok(recorder) => recorder,
         Err(error) => {
             if let Some(audio) = audio {
@@ -232,7 +233,7 @@ fn save(
     temp: &Path,
     audio_unavailable: bool,
 ) -> Result<Option<Saved>, String> {
-    let video = temp.join("video.mp4");
+    let video = temp.join("video.mov");
     let recorded = recorder.finish(duration);
     let mixed = audio.map(|audio| audio.finish(duration));
     // Si el escritor falló, lo que alcanzó a dejar en el temporal se intenta guardar igual.
@@ -269,7 +270,7 @@ fn save(
         }
         Some(Ok(None)) | None => {}
     }
-    move_file(&video, path).map_err(|error| match &failed {
+    atic_capture::stream::remux(&video, path).map_err(|error| match &failed {
         Some(cause) => format!("{cause} · {error}"),
         None => error,
     })?;
@@ -290,16 +291,6 @@ fn keep_audio(mixed: &Mixed, video: &Path) -> Option<PathBuf> {
             None
         }
     }
-}
-
-/// Mueve el temporal a su lugar; si están en discos distintos, lo copia.
-fn move_file(from: &Path, to: &Path) -> Result<(), String> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(from, to).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(from);
-    Ok(())
 }
 
 /// La zona grabada ahora, como miniatura (el video termina donde se paró).

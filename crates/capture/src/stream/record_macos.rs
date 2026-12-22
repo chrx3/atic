@@ -8,6 +8,10 @@
 //! El audio va aparte (`atic-audio`, la mezcla de micrófono y sistema): al terminar,
 //! [`mux_pcm`] lo junta con el video sin volver a codificar la imagen.
 //!
+//! Lo que se graba es un `.mov` por fragmentos: si el proceso muere o el escritor falla
+//! a media grabación, lo escrito hasta el último fragmento se puede abrir igual. El MP4
+//! final sale de [`mux_pcm`] o, sin audio, de [`remux`].
+//!
 //! AVFoundation va por `msg_send` (es poco); los tipos de CoreMedia y CoreVideo
 //! llevan su codificación para que objc2 los verifique en debug.
 
@@ -65,6 +69,9 @@ const PCM_FLAGS: u32 = 4 | 8;
 const WRITER_WRITING: isize = 1;
 const WRITER_COMPLETED: isize = 2;
 const WRITER_FAILED: isize = 3;
+/// Cada cuánto se cierra un fragmento del intermedio: es lo que se pierde, a lo más, si
+/// el proceso muere.
+const FRAGMENT: Duration = Duration::from_secs(2);
 /// `AVAssetReaderStatusReading`.
 const READER_READING: isize = 1;
 const READER_FAILED: isize = 3;
@@ -78,6 +85,7 @@ extern "C" {
     static AVMediaTypeVideo: CFStringRef;
     static AVMediaTypeAudio: CFStringRef;
     static AVFileTypeMPEG4: CFStringRef;
+    static AVFileTypeQuickTimeMovie: CFStringRef;
     static AVVideoCodecKey: CFStringRef;
     static AVVideoCodecTypeH264: CFStringRef;
     static AVVideoCodecTypeHEVC: CFStringRef;
@@ -408,7 +416,7 @@ unsafe impl Send for ScreenRecorder {}
 
 impl ScreenRecorder {
     /// Empieza a grabar `region` (en puntos, coordenadas globales con el origen arriba a
-    /// la izquierda, como CoreGraphics) a `path` (MP4). Con
+    /// la izquierda, como CoreGraphics) a `path` (un `.mov` intermedio; ver [`remux`]). Con
     /// `exclude_self`, las ventanas de esta app no salen en el video.
     pub fn start(region: Rect, path: &Path, exclude_self: bool, show_cursor: bool, stamp: Stamp) -> Result<Self, String> {
         if !available!(macos = 13.0) {
@@ -542,7 +550,7 @@ impl ScreenRecorder {
 
     /// Para y cierra el video, que dura `duration` (el último cuadro se estira hasta ahí).
     /// `Ok(false)` si no alcanzó a llegar ningún cuadro (no queda archivo). Con `Err`, el
-    /// archivo se deja como está.
+    /// archivo se deja como está: sus fragmentos ya escritos se pueden rescatar.
     pub fn finish(mut self, duration: Duration) -> Result<bool, String> {
         self.stop_capture();
         let mut w = self.shared.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -647,8 +655,9 @@ fn create_writer(path: &Path, width: u32, height: u32, hevc: bool) -> Result<Wri
     unsafe {
         let mut error: *mut AnyObject = std::ptr::null_mut();
         let writer: Option<Retained<AnyObject>> =
-            msg_send![class(c"AVAssetWriter")?, assetWriterWithURL: &*url, fileType: ns(AVFileTypeMPEG4), error: &mut error];
+            msg_send![class(c"AVAssetWriter")?, assetWriterWithURL: &*url, fileType: ns(AVFileTypeQuickTimeMovie), error: &mut error];
         let writer = writer.ok_or_else(|| format!("AVAssetWriter: {}", error_text(error)))?;
+        let _: () = msg_send![&writer, setMovieFragmentInterval: time(FRAGMENT)];
         let input: Retained<AnyObject> =
             msg_send![class(c"AVAssetWriterInput")?, assetWriterInputWithMediaType: ns(AVMediaTypeVideo), outputSettings: as_object(&settings)];
         let _: () = msg_send![&input, setExpectsMediaDataInRealTime: Bool::YES];
@@ -703,10 +712,28 @@ fn audio_block(rate: u32) -> u64 {
 /// Si el escritor se traba, se reintenta una vez desde cero (un tropiezo del
 /// equipo suele pasar a la segunda); los demás errores no mejoran repitiendo y salen tal cual.
 pub fn mux_pcm(video: &Path, pcm: &Path, frames: u64, rate: u32, out: &Path) -> Result<(), String> {
-    let attempt = || objc2::rc::autoreleasepool(|_| unsafe { mux_inner(video, pcm, frames, rate, out) });
+    mux(video, Some(Pcm { path: pcm, frames, rate }), out)
+}
+
+/// `video` (el `.mov` de [`ScreenRecorder`], entero o cortado) como MP4 en `out`, sin
+/// audio y sin volver a codificar la imagen.
+pub fn remux(video: &Path, out: &Path) -> Result<(), String> {
+    mux(video, None, out)
+}
+
+/// La pista de audio que entra a `mux_inner`.
+#[derive(Clone, Copy)]
+struct Pcm<'a> {
+    path: &'a Path,
+    frames: u64,
+    rate: u32,
+}
+
+fn mux(video: &Path, pcm: Option<Pcm>, out: &Path) -> Result<(), String> {
+    let attempt = || objc2::rc::autoreleasepool(|_| unsafe { mux_inner(video, pcm, out) });
     match attempt() {
         Err(first) if is_stall(&first) => {
-            tracing::warn!(error = %first, "grabar: el escritor se trabó al juntar el audio; se reintenta");
+            tracing::warn!(error = %first, "grabar: el escritor se trabó al armar el MP4; se reintenta");
             std::thread::sleep(Duration::from_secs(1));
             let _ = std::fs::remove_file(out);
             attempt().map_err(|second| format!("{second} (primer intento: {first})"))
@@ -723,9 +750,13 @@ fn is_stall(error: &str) -> bool {
 
 /// SAFETY: objetos de AVFoundation y CoreMedia creados y usados aquí; cada muestra
 /// copiada del lector se suelta después de escribirla.
-unsafe fn mux_inner(video: &Path, pcm: &Path, frames: u64, rate: u32, out: &Path) -> Result<(), String> {
+unsafe fn mux_inner(video: &Path, pcm: Option<Pcm>, out: &Path) -> Result<(), String> {
     const FRAME_BYTES: usize = 4;
-    let mut raw = BufReader::new(File::open(pcm).map_err(|e| e.to_string())?);
+    let mut raw = match pcm {
+        Some(pcm) => Some(BufReader::new(File::open(pcm.path).map_err(|e| e.to_string())?)),
+        None => None,
+    };
+    let (frames, rate) = pcm.map_or((0, 48_000), |pcm| (pcm.frames, pcm.rate));
     let none: *const AnyObject = std::ptr::null();
 
     // El video, tal cual.
@@ -769,7 +800,7 @@ unsafe fn mux_inner(video: &Path, pcm: &Path, frames: u64, rate: u32, out: &Path
         outputSettings: as_object(&aac),
         sourceFormatHint: pcm_format
     ];
-    for input in [&video_in, &audio_in] {
+    for input in std::iter::once(&video_in).chain(pcm.map(|_| &audio_in)) {
         let _: () = msg_send![&**input, setExpectsMediaDataInRealTime: Bool::NO];
         let can: Bool = msg_send![&writer, canAddInput: &**input];
         if !can.as_bool() {
@@ -832,7 +863,7 @@ unsafe fn mux_inner(video: &Path, pcm: &Path, frames: u64, rate: u32, out: &Path
     let mut bytes = vec![0u8; block as usize * FRAME_BYTES];
     let mut written = 0u64;
     let mut pending = next_video()?;
-    let (mut video_done, mut audio_done) = (false, false);
+    let (mut video_done, mut audio_done) = (false, pcm.is_none());
     // Se escribe lo que el escritor pida: él intercala y frena la pista que se
     // adelanta. Esperar una pista en particular lo trababa.
     let result = (|| -> Result<(), String> {
@@ -860,7 +891,8 @@ unsafe fn mux_inner(video: &Path, pcm: &Path, frames: u64, rate: u32, out: &Path
                 if written < frames {
                     let n = (frames - written).min(block);
                     let chunk = &mut bytes[..n as usize * FRAME_BYTES];
-                    let got = read_up_to(&mut raw, chunk).map_err(|e| e.to_string())?;
+                    let Some(raw) = raw.as_mut() else { return Err("falta el audio".into()) };
+                    let got = read_up_to(raw, chunk).map_err(|e| e.to_string())?;
                     chunk[got..].fill(0);
                     let pts = CMTime { value: written as i64, timescale: rate as i32, flags: CMTimeFlags::Valid, epoch: 0 };
                     let sample = pcm_sample(chunk, n, pcm_format, pts)?;
@@ -1024,7 +1056,7 @@ fn graba_y_junta_de_verdad() {
     }
     let dir = std::env::temp_dir().join("atic-grabar-prueba");
     std::fs::create_dir_all(&dir).unwrap();
-    let video = dir.join("video.mp4");
+    let video = dir.join("video.mov");
     let started = Instant::now();
     let recorder = ScreenRecorder::start(Rect::new(0, 0, 800, 500), &video, true, true, Box::new(move || Some(started.elapsed()))).expect("empieza");
     std::thread::sleep(Duration::from_secs(6));
@@ -1045,9 +1077,128 @@ fn graba_y_junta_de_verdad() {
     eprintln!("{}", out.display());
 }
 
+/// Cuadros sintéticos a un escritor de verdad, sin capturar la pantalla.
 #[cfg(test)]
 mod pruebas_de_corte {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreate(allocator: *const c_void, width: usize, height: usize, format: u32, attributes: *const c_void, out: *mut *mut CVBuffer) -> i32;
+    }
+
+    struct Fake {
+        shared: Shared,
+        /// El reloj de la grabación, en milisegundos.
+        clock: Arc<AtomicU64>,
+        video: std::path::PathBuf,
+        out: std::path::PathBuf,
+    }
+
+    fn fake(name: &str) -> Fake {
+        let dir = std::env::temp_dir().join(format!("atic-grabar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mov");
+        let writer = create_writer(&video, 320, 240, false).unwrap();
+        let clock = Arc::new(AtomicU64::new(0));
+        let now = clock.clone();
+        let shared = Shared { writer: Mutex::new(writer), stamp: Box::new(move || Some(Duration::from_millis(now.load(Ordering::Relaxed)))) };
+        Fake { shared, clock, video, out: dir.join("final.mp4") }
+    }
+
+    impl Fake {
+        fn push_at(&self, millis: u64) {
+            self.clock.store(millis, Ordering::Relaxed);
+            let mut pixels: *mut CVBuffer = std::ptr::null_mut();
+            // SAFETY: un búfer NV12 nuevo, con +1; el contenido da lo mismo.
+            let status = unsafe { CVPixelBufferCreate(std::ptr::null(), 320, 240, NV12, std::ptr::null(), &mut pixels) };
+            assert_eq!(status, 0);
+            let _released = Released(pixels as *const c_void);
+            self.shared.push(pixels);
+        }
+
+        /// `seconds` de video a 30 cuadros por segundo.
+        fn record(&self, seconds: u64) {
+            for frame in 1..=seconds * 30 {
+                self.push_at(frame * 1000 / 30);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        /// El MP4 que sale del intermedio: cuánto dura.
+        fn remuxed(&self) -> f64 {
+            remux(&self.video, &self.out).expect("pasa a MP4");
+            let (duration, size) = super::super::video_info(&self.out).expect("se puede abrir");
+            assert_eq!((size.0 as u32, size.1 as u32), (320, 240));
+            duration
+        }
+    }
+
+    #[test]
+    fn el_video_terminado_pasa_a_mp4_sin_audio() {
+        let fake = fake("entero");
+        fake.record(3);
+        {
+            let w = fake.shared.writer.lock().unwrap();
+            // SAFETY: cerrar la entrada y esperar al escritor.
+            unsafe {
+                let _: () = msg_send![&*w.input.0, markAsFinished];
+                finish_writing(&w.writer.0).unwrap();
+            }
+        }
+        let duration = fake.remuxed();
+        assert!((2.5..=3.2).contains(&duration), "{duration}");
+    }
+
+    #[test]
+    fn si_el_proceso_muere_lo_grabado_se_puede_rescatar() {
+        let fake = fake("muerto");
+        fake.record(7);
+        // Como si el proceso muriera: el escritor nunca se cierra ni se cancela.
+        let copy = fake.video.with_file_name("copia.mov");
+        std::fs::copy(&fake.video, &copy).unwrap();
+        remux(&copy, &fake.out).expect("lo escrito se abre");
+        let (duration, _) = super::super::video_info(&fake.out).unwrap();
+        assert!(duration >= 2.0, "{duration}");
+        std::mem::forget(fake.shared);
+    }
+
+    #[test]
+    fn un_cuadro_rechazado_corta_la_grabacion_y_conserva_el_video() {
+        let fake = fake("rechazo");
+        fake.record(5);
+        assert!(fake.shared.cut().is_none());
+        // Una marca hacia atrás: AVAssetWriter la rechaza y queda fallado.
+        fake.shared.writer.lock().unwrap().last = None;
+        fake.push_at(1000);
+        let since = Instant::now();
+        let cut = loop {
+            if let Some(cut) = fake.shared.cut() {
+                break cut;
+            }
+            assert!(since.elapsed() < Duration::from_secs(5), "el escritor no avisó el fallo");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!cut.reason.is_empty());
+        assert!(cut.clamp(Duration::from_secs(60)) <= Duration::from_secs(5));
+        let duration = fake.remuxed();
+        assert!(duration >= 2.0, "{duration}");
+    }
+
+    #[test]
+    fn el_primer_motivo_del_corte_es_el_que_vale() {
+        let fake = fake("motivo");
+        fake.clock.store(1500, Ordering::Relaxed);
+        fake.shared.stopped("se desconectó la pantalla".into());
+        fake.clock.store(9000, Ordering::Relaxed);
+        fake.shared.stopped("otra cosa".into());
+        let cut = fake.shared.cut().unwrap();
+        assert_eq!(cut.reason, "se desconectó la pantalla");
+        assert_eq!(cut.at, Some(Duration::from_millis(1500)));
+    }
 
     #[test]
     fn la_duracion_no_pasa_del_corte() {
