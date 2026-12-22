@@ -2395,6 +2395,16 @@ pub fn system_action(action: Action) -> Result<(), String> {
         let status = std::process::Command::new(program).args(args).status().map_err(|e| e.to_string())?;
         status.success().then_some(()).ok_or_else(|| format!("{program} terminó con {status}"))
     }
+    // AppleScript en otro hilo: la primera vez macOS pide permiso y `osascript` no
+    // termina hasta que se responde; en el principal, la pill quedaba pegada.
+    fn script(source: &'static str) -> Result<(), String> {
+        std::thread::spawn(move || {
+            if let Err(error) = run("osascript", &["-e", source]) {
+                tracing::warn!(script = source, %error, "no se pudo correr la acción del sistema");
+            }
+        });
+        Ok(())
+    }
     match action {
         // `SACLockScreenImmediate` es lo que hace el menú  → Bloquear pantalla.
         // Es privado: se carga al usarlo.
@@ -2416,28 +2426,15 @@ pub fn system_action(action: Action) -> Result<(), String> {
             }
         }
         Action::Sleep => run("pmset", &["sleepnow"]),
-        Action::DarkMode => run(
-            "osascript",
-            &["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"],
-        ),
-        Action::Mute => run(
-            "osascript",
-            &["-e", "set volume output muted (not (output muted of (get volume settings)))"],
-        ),
+        Action::DarkMode => script("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"),
+        Action::Mute => script("set volume output muted (not (output muted of (get volume settings)))"),
         Action::ScreenSaver => run("open", &["-a", "ScreenSaverEngine"]),
         // Las preguntas de siempre de macOS («¿Seguro que quieres…?»): `logo`, `rrst`, `rsdn`.
-        Action::LogOut => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtlogo»"]),
-        Action::Restart => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtrrst»"]),
-        Action::ShutDown => run("osascript", &["-e", "tell application \"loginwindow\" to «event aevtrsdn»"]),
-        Action::Trash => {
-            // El Finder muestra su confirmación de siempre.
-            std::thread::spawn(|| {
-                let _ = std::process::Command::new("osascript")
-                    .args(["-e", "tell application \"Finder\" to empty trash"])
-                    .status();
-            });
-            Ok(())
-        }
+        Action::LogOut => script("tell application \"loginwindow\" to «event aevtlogo»"),
+        Action::Restart => script("tell application \"loginwindow\" to «event aevtrrst»"),
+        Action::ShutDown => script("tell application \"loginwindow\" to «event aevtrsdn»"),
+        // El Finder muestra su confirmación de siempre.
+        Action::Trash => script("tell application \"Finder\" to empty trash"),
         _ => Ok(()),
     }
 }
