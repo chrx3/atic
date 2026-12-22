@@ -54,7 +54,9 @@ impl RecordingStatus {
 /// Una sesión de grabación con sus dos pistas (micrófono y sistema).
 ///
 /// `mic_path` y `system_path` son rutas relativas a la carpeta de la
-/// grabación (`recordings/<id>/`), por ejemplo `"mic.wav"`.
+/// grabación (`recordings/<id>/`), por ejemplo `"mic.wav"`. Dicen que la pista
+/// existe, no en qué formato está: después de transcribir puede quedar como
+/// `mic.flac` sin que la fila cambie (ver `atic_transcribe::track::track_path`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recording {
     pub id: String,

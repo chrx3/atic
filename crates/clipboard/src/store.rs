@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::{ClipboardItem, HISTORY_FILE, MAX_ITEMS};
+use crate::db::{Query, Removed, Stats, Store, DAY_MS, DB_FILE};
+use crate::{now_ms, ClipboardItem};
 
 /// Una captura recién copiada al portapapeles, esperando que el watcher la vea.
 ///
@@ -35,10 +36,10 @@ impl PendingCapture {
     }
 }
 
-/// El historial en memoria, compartido entre el watcher y quien lo muestra.
-#[derive(Default)]
+/// El historial del watcher y del celular: la base y lo que solo vale mientras
+/// la app corre. Quien solo muestra abre su propio `Store`.
 pub struct History {
-    pub items: Vec<ClipboardItem>,
+    store: Store,
     pub last_fingerprint: Option<String>,
     /// Evita re-capturar lo que nosotros mismos pegamos.
     pub suppress_until: Option<SystemTime>,
@@ -48,15 +49,20 @@ pub struct History {
     /// La captura que acabamos de poner en el portapapeles, para que el watcher
     /// la reconozca como tal en vez de grabar una copia paralela.
     pub pending_capture: Option<PendingCapture>,
+    /// El plazo vigente (0: nunca), para no traer del celular lo ya vencido.
+    retention_days: u32,
+    on_removed: Option<OnRemoved>,
 }
+
+type OnRemoved = Box<dyn Fn(&[Removed]) + Send>;
 
 impl History {
     /// El historial guardado en `dir`.
     pub fn load(dir: &Path) -> Self {
-        let items = load_history(dir);
-        let last = items.first().map(|i| i.fingerprint.clone());
+        let store = open_or_recover(dir);
+        let last = store.latest().map(|item| item.fingerprint);
         Self {
-            items,
+            store,
             last_fingerprint: last,
             suppress_until: None,
             // Las capturas descartadas sí sobreviven al reinicio: el PNG sigue en
@@ -64,19 +70,41 @@ impl History {
             // en cada arranque.
             deleted_fingerprints: load_dismissed_captures(dir),
             pending_capture: None,
+            retention_days: 0,
+            on_removed: None,
         }
     }
 
-    pub fn push_item(&mut self, dir: &Path, mut item: ClipboardItem) {
-        if self.deleted_fingerprints.contains(&item.fingerprint) {
-            return;
-        }
-        if self
-            .last_fingerprint
-            .as_ref()
-            .is_some_and(|f| f == &item.fingerprint)
+    /// Avisa de cada ítem que sale del historial (borrado, vencido o vaciado).
+    pub fn on_removed(&mut self, hook: impl Fn(&[Removed]) + Send + 'static) {
+        self.on_removed = Some(Box::new(hook));
+    }
+
+    /// El más nuevo.
+    pub fn latest(&self) -> Option<ClipboardItem> {
+        self.store.latest()
+    }
+
+    /// El ítem con ese id o, si no está, con ese contenido.
+    pub fn find(&self, id: &str, fingerprint: Option<&str>) -> Option<ClipboardItem> {
+        self.store.get(id).or_else(|| self.store.by_fingerprint(fingerprint?))
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.store.stats()
+    }
+
+    /// Suma lo recién copiado; si ya estaba, lo sube. `true` si quedó arriba
+    /// como algo nuevo. El PNG que el watcher escribió para algo que no entra
+    /// se borra (nunca el del ítem que ya estaba).
+    pub fn push_item(&mut self, dir: &Path, mut item: ClipboardItem) -> bool {
+        let existing = self.store.by_fingerprint(&item.fingerprint);
+        let kept = existing.as_ref().and_then(|existing| existing.image_path.as_deref());
+        if self.deleted_fingerprints.contains(&item.fingerprint)
+            || self.last_fingerprint.as_ref() == Some(&item.fingerprint)
         {
-            return;
+            discard_image(dir, &item, kept);
+            return false;
         }
         // Contenido nuevo distinto al borrado: ya se puede volver a capturar
         // el mismo fingerprint si el usuario lo copia otra vez más adelante.
@@ -88,121 +116,177 @@ impl History {
         // siguiente copia de cualquier cosa y después reaparecía sola.
         self.deleted_fingerprints
             .retain(|f| f.starts_with("capture:"));
-        if let Some(idx) = self
-            .items
-            .iter()
-            .position(|existing| existing.fingerprint == item.fingerprint)
-        {
-            let mut existing = self.items.remove(idx);
-            existing.created_at_ms = item.created_at_ms;
-            existing.pinned = existing.pinned || item.pinned;
-            self.last_fingerprint = Some(existing.fingerprint.clone());
-            self.items.insert(0, existing);
-            save_history(dir, &self.items);
-            return;
-        }
-
-        self.last_fingerprint = Some(item.fingerprint.clone());
-        if item.source.is_empty() {
-            item.source = "watcher".into();
-        }
-        self.items.insert(0, item);
-        self.prune(dir);
-        save_history(dir, &self.items);
-    }
-
-    pub fn prune(&mut self, dir: &Path) {
-        while self.items.len() > MAX_ITEMS {
-            let remove_idx = self
-                .items
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, item)| !item.pinned)
-                .map(|(i, _)| i)
-                .unwrap_or(self.items.len() - 1);
-            let removed = self.items.remove(remove_idx);
-            if let Some(path) = removed.image_path {
-                let p = PathBuf::from(path);
-                if p.starts_with(dir) {
-                    let _ = std::fs::remove_file(p);
+        let was_on_top = self.store.latest().is_some_and(|top| top.fingerprint == item.fingerprint);
+        let stored = match &existing {
+            Some(existing) => {
+                // Si el archivo del que ya estaba se perdió, sirve el recién escrito.
+                let lost = existing.image_path.as_deref().is_some_and(|path| !Path::new(path).is_file());
+                let replacement = item.image_path.as_deref().filter(|_| lost);
+                if !lost {
+                    discard_image(dir, &item, kept);
                 }
+                self.store.bump(&existing.id, item.created_at_ms, existing.pinned || item.pinned, replacement)
             }
+            None => {
+                if item.source.is_empty() {
+                    item.source = "watcher".into();
+                }
+                self.store.insert(&item).map(|_| ())
+            }
+        };
+        if let Err(error) = stored {
+            tracing::warn!(%error, "portapapeles: no se pudo guardar lo copiado");
+            if existing.is_none() {
+                discard_image(dir, &item, None);
+            }
+            return false;
         }
+        self.last_fingerprint = Some(item.fingerprint);
+        !was_on_top
     }
 
-    /// Fija o suelta un ítem y lo guarda. `false` si no está.
-    pub fn set_pinned(&mut self, dir: &Path, id: &str, pinned: bool) -> bool {
-        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
-            return false;
-        };
-        item.pinned = pinned;
-        save_history(dir, &self.items);
-        true
+    /// Fija o suelta un ítem. `false` si no está.
+    pub fn set_pinned(&mut self, _dir: &Path, id: &str, pinned: bool) -> bool {
+        self.store.set_pinned(id, pinned).unwrap_or_else(|error| {
+            tracing::warn!(%error, "portapapeles: no se pudo fijar");
+            false
+        })
     }
 
     /// Saca un ítem: no vuelve aunque siga en el portapapeles, y su PNG (si es
     /// del historial) se borra. `None` si no está.
     pub fn delete(&mut self, dir: &Path, id: &str) -> Option<ClipboardItem> {
-        let idx = self.items.iter().position(|item| item.id == id)?;
-        let removed = self.items.remove(idx);
-        self.deleted_fingerprints.insert(removed.fingerprint.clone());
-        if removed.fingerprint.starts_with("capture:") {
+        let item = self.store.get(id)?;
+        self.forget_by_hand(dir, std::slice::from_ref(&item));
+        Some(item)
+    }
+
+    /// Borra por id lo que se borró en el celular. Devuelve cuántos.
+    pub fn delete_ids(&mut self, dir: &Path, ids: &[String]) -> usize {
+        let items: Vec<_> = ids.iter().filter_map(|id| self.store.get(id)).collect();
+        self.forget_by_hand(dir, &items)
+    }
+
+    fn forget_by_hand(&mut self, dir: &Path, items: &[ClipboardItem]) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+        let mut captures = false;
+        for item in items {
+            self.deleted_fingerprints.insert(item.fingerprint.clone());
+            captures |= item.fingerprint.starts_with("capture:");
+        }
+        if captures {
             save_dismissed_captures(dir, &self.deleted_fingerprints);
         }
         // Evita carrera con la vuelta inmediata del watcher.
         self.suppress_until = Some(SystemTime::now() + Duration::from_millis(1200));
-        if let Some(path) = &removed.image_path {
-            let path = PathBuf::from(path);
+        let count = self.remove(
+            dir,
+            items
+                .iter()
+                .map(|item| Removed {
+                    id: item.id.clone(),
+                    image_path: item.image_path.clone(),
+                    fingerprint: item.fingerprint.clone(),
+                })
+                .collect(),
+        );
+        if items.iter().any(|item| self.last_fingerprint.as_ref() == Some(&item.fingerprint)) {
+            self.last_fingerprint = self.store.latest().map(|item| item.fingerprint);
+        }
+        count
+    }
+
+    fn remove(&mut self, dir: &Path, removed: Vec<Removed>) -> usize {
+        if removed.is_empty() {
+            return 0;
+        }
+        if let Err(error) = self.store.remove(&removed) {
+            tracing::warn!(%error, "portapapeles: no se pudo borrar del historial");
+            return 0;
+        }
+        for path in removed.iter().filter_map(|item| item.image_path.as_deref()) {
+            let path = Path::new(path);
             if path.starts_with(dir) {
                 let _ = std::fs::remove_file(path);
             }
         }
-        if self.last_fingerprint.as_deref() == Some(&removed.fingerprint) {
-            self.last_fingerprint = self.items.first().map(|i| i.fingerprint.clone());
+        if let Some(hook) = &self.on_removed {
+            hook(&removed);
         }
-        save_history(dir, &self.items);
-        Some(removed)
+        removed.len()
+    }
+
+    /// Aplica «borrar lo copiado después de `days` días» (0: nunca). Lo fijado
+    /// se queda. Devuelve cuántos se borraron.
+    pub fn apply_retention(&mut self, dir: &Path, days: u32) -> usize {
+        self.retention_days = days;
+        if days == 0 {
+            return 0;
+        }
+        self.purge(dir, retention_cutoff(days, now_ms()))
+    }
+
+    /// Vacía el historial; lo fijado se queda. Devuelve cuántos se borraron.
+    pub fn clear(&mut self, dir: &Path) -> usize {
+        self.purge(dir, u64::MAX)
+    }
+
+    /// `last_fingerprint` no se toca: lo vencido o vaciado que siga en el
+    /// portapapeles no vuelve a entrar.
+    fn purge(&mut self, dir: &Path, before: u64) -> usize {
+        match self.store.unpinned_before(before) {
+            Ok(removed) => self.remove(dir, removed),
+            Err(error) => {
+                tracing::warn!(%error, "portapapeles: no se pudo mirar lo vencido");
+                0
+            }
+        }
     }
 
     /// Textos e imágenes, fijados primero y después del más nuevo al más
     /// viejo (lo que se le muestra al celular).
     pub fn recent(&self, limit: usize) -> Vec<ClipboardItem> {
-        let mut items: Vec<ClipboardItem> = self
-            .items
-            .iter()
-            .filter(|i| match i.kind {
-                crate::ClipboardKind::Text => i.text.is_some(),
-                crate::ClipboardKind::Image => i.image_path.is_some(),
-            })
-            .cloned()
-            .collect();
-        items.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.created_at_ms.cmp(&a.created_at_ms)));
-        items.truncate(limit);
+        let query = Query { pinned_first: true, ..Query::default() };
+        let mut items = Vec::new();
+        if limit == 0 {
+            return items;
+        }
+        let read = self.store.scan(&query, |item| {
+            let usable = match item.kind {
+                crate::ClipboardKind::Text => item.text.is_some(),
+                crate::ClipboardKind::Image => item.image_path.is_some(),
+            };
+            if usable {
+                items.push(item);
+            }
+            items.len() < limit
+        });
+        if let Err(error) = read {
+            tracing::warn!(%error, "portapapeles: no se pudo leer el historial");
+        }
         items
     }
 
     /// Un texto que trae el celular, con su id. `false` si ya estaba.
-    pub fn import_text(&mut self, dir: &Path, id: &str, text: &str, created_at_ms: u64, pinned: bool) -> bool {
+    pub fn import_text(&mut self, _dir: &Path, id: &str, text: &str, created_at_ms: u64, pinned: bool) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return false;
         }
-        self.insert_imported(
-            dir,
-            ClipboardItem {
-                id: id.to_string(),
-                kind: crate::ClipboardKind::Text,
-                preview: trimmed.chars().take(120).collect(),
-                text: Some(trimmed.to_string()),
-                image_path: None,
-                created_at_ms,
-                pinned,
-                fingerprint: crate::fingerprint_text(trimmed),
-                source: "phone".into(),
-                source_app: None,
-            },
-        )
+        self.insert_imported(ClipboardItem {
+            id: id.to_string(),
+            kind: crate::ClipboardKind::Text,
+            preview: trimmed.chars().take(120).collect(),
+            text: Some(trimmed.to_string()),
+            image_path: None,
+            created_at_ms,
+            pinned,
+            fingerprint: crate::fingerprint_text(trimmed),
+            source: "phone".into(),
+            source_app: None,
+        })
     }
 
     /// Una imagen que trae el celular (PNG o JPEG), guardada como PNG en
@@ -219,7 +303,7 @@ impl History {
         let rgba = image::load_from_memory(data).map_err(|e| e.to_string())?.to_rgba8();
         let (w, h) = (rgba.width() as usize, rgba.height() as usize);
         let fingerprint = crate::fingerprint_image(rgba.as_raw(), w, h);
-        if self.items.iter().any(|i| i.id == id || i.fingerprint == fingerprint) {
+        if self.find(id, Some(&fingerprint)).is_some() {
             return Ok(false);
         }
         let png = crate::encode_png_rgba(rgba.as_raw(), w, h)?;
@@ -228,76 +312,88 @@ impl History {
         }
         let path = dir.join(format!("img-{id}.png"));
         std::fs::write(&path, &png).map_err(|e| e.to_string())?;
-        let added = self.insert_imported(
-            dir,
-            ClipboardItem {
-                id: id.to_string(),
-                kind: crate::ClipboardKind::Image,
-                preview: label(w, h),
-                text: None,
-                image_path: Some(path.to_string_lossy().into_owned()),
-                created_at_ms,
-                pinned,
-                fingerprint,
-                source: "phone".into(),
-                source_app: None,
-            },
-        );
+        let added = self.insert_imported(ClipboardItem {
+            id: id.to_string(),
+            kind: crate::ClipboardKind::Image,
+            preview: label(w, h),
+            text: None,
+            image_path: Some(path.to_string_lossy().into_owned()),
+            created_at_ms,
+            pinned,
+            fingerprint,
+            source: "phone".into(),
+            source_app: None,
+        });
         if !added {
             let _ = std::fs::remove_file(&path);
         }
         Ok(added)
     }
 
-    /// Borra por id lo que se borró en el celular. Devuelve cuántos.
-    pub fn delete_ids(&mut self, dir: &Path, ids: &[String]) -> usize {
-        ids.iter().filter(|id| self.delete(dir, id).is_some()).count()
-    }
-
     /// Suma al historial un ítem que trae el celular (de otro PC o del propio
     /// celular) con su id, sin tocar el portapapeles del sistema. Va en su lugar
-    /// por fecha, no arriba de todo. `false` si ya estaba (por id o por contenido).
-    pub fn insert_imported(&mut self, dir: &Path, item: ClipboardItem) -> bool {
-        if self.deleted_fingerprints.contains(&item.fingerprint)
-            || self
-                .items
-                .iter()
-                .any(|i| i.id == item.id || i.fingerprint == item.fingerprint)
+    /// por fecha, no arriba de todo. `false` si ya estaba (por id o por
+    /// contenido), si aquí se borró o si ya venció.
+    fn insert_imported(&mut self, item: ClipboardItem) -> bool {
+        let expired = !item.pinned
+            && self.retention_days > 0
+            && item.created_at_ms < retention_cutoff(self.retention_days, now_ms());
+        if expired
+            || self.deleted_fingerprints.contains(&item.fingerprint)
+            || self.find(&item.id, Some(&item.fingerprint)).is_some()
+            || self.store.was_deleted(&item)
         {
             return false;
         }
-        let at = self
-            .items
-            .iter()
-            .position(|i| i.created_at_ms < item.created_at_ms)
-            .unwrap_or(self.items.len());
-        self.items.insert(at, item);
-        self.prune(dir);
-        save_history(dir, &self.items);
-        true
+        self.store.insert(&item).unwrap_or_else(|error| {
+            tracing::warn!(%error, "portapapeles: no se pudo sumar lo del celular");
+            false
+        })
     }
 }
 
-fn history_path(dir: &Path) -> PathBuf {
-    dir.join(HISTORY_FILE)
+/// Lo copiado antes de este momento vence con un plazo de `days` días.
+pub fn retention_cutoff(days: u32, now: u64) -> u64 {
+    now.saturating_sub(u64::from(days) * DAY_MS)
 }
 
-pub fn load_history(dir: &Path) -> Vec<ClipboardItem> {
-    let path = history_path(dir);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+/// El PNG recién escrito de algo que no entra al historial; `keep` es el del
+/// ítem que ya estaba y no se toca.
+fn discard_image(dir: &Path, item: &ClipboardItem, keep: Option<&str>) {
+    let Some(path) = item.image_path.as_deref().filter(|path| keep != Some(path)) else {
+        return;
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let path = Path::new(path);
+    let ours = path.starts_with(dir)
+        && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("img-"));
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
-/// Atómica: el historial se reescribe entero con cada copia —cada 450 ms hay
-/// una oportunidad de morir a mitad—, y `load_history` ante un JSON roto
-/// devuelve una lista vacía, o sea que un truncado se vería como «se borró
-/// todo» y no como un error.
-pub fn save_history(dir: &Path, items: &[ClipboardItem]) {
-    if let Ok(raw) = serde_json::to_string_pretty(items) {
-        let _ = atic_core::write_atomic_str(&history_path(dir), &raw);
+/// La base de `dir`. Una dañada se aparta (no se borra) y se parte de nuevo con
+/// lo que haya en `history.json`; si ni así, en memoria hasta el próximo arranque.
+fn open_or_recover(dir: &Path) -> Store {
+    let error = match Store::open(dir) {
+        Ok(store) => return store,
+        Err(error) => error,
+    };
+    tracing::error!(%error, "portapapeles: no se pudo abrir el historial");
+    let damaged = matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    );
+    if damaged {
+        let db = dir.join(DB_FILE);
+        if std::fs::rename(&db, dir.join(format!("{DB_FILE}.roto-{}", now_ms()))).is_ok() {
+            let _ = std::fs::remove_file(dir.join(format!("{DB_FILE}-wal")));
+            let _ = std::fs::remove_file(dir.join(format!("{DB_FILE}-shm")));
+            if let Ok(store) = Store::open(dir) {
+                return store;
+            }
+        }
     }
+    Store::memory(dir).expect("una base en memoria siempre abre")
 }
 
 fn dismissed_path(dir: &Path) -> PathBuf {
@@ -306,10 +402,10 @@ fn dismissed_path(dir: &Path) -> PathBuf {
 
 /// Capturas que el usuario sacó del historial, entre arranques.
 ///
-/// Va aparte de `history.json` porque no es una lista de ítems sino de
-/// ausencias: el PNG sigue existiendo en la carpeta de capturas —es del gestor
-/// de capturas, el clipboard no debe borrarlo— y el backfill lo encontraría de
-/// nuevo en cada listado.
+/// Va aparte porque no es una lista de ítems sino de ausencias: el PNG sigue
+/// existiendo en la carpeta de capturas —es del gestor de capturas, el
+/// clipboard no debe borrarlo— y el backfill lo encontraría de nuevo en cada
+/// listado.
 pub fn load_dismissed_captures(dir: &Path) -> HashSet<String> {
     std::fs::read_to_string(dismissed_path(dir))
         .ok()
@@ -328,134 +424,5 @@ pub fn save_dismissed_captures(dir: &Path, fingerprints: &HashSet<String>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{fingerprint_text, ClipboardKind};
-
-    fn pending(width: usize, height: usize, age: Duration) -> PendingCapture {
-        PendingCapture {
-            fingerprint: "capture:test.png".into(),
-            width,
-            height,
-            at: SystemTime::now() - age,
-        }
-    }
-
-    #[test]
-    fn pending_fresco_del_mismo_tamano_se_reconoce() {
-        let p = pending(805, 38, Duration::from_millis(200));
-        assert!(p.matches(805, 38));
-    }
-
-    #[test]
-    fn pending_no_traga_otro_tamano() {
-        let p = pending(805, 38, Duration::from_millis(200));
-        assert!(!p.matches(1920, 1080));
-    }
-
-    #[test]
-    fn pending_caduca_a_los_diez_segundos() {
-        let p = pending(805, 38, Duration::from_secs(11));
-        assert!(!p.is_fresh());
-        assert!(!p.matches(805, 38));
-    }
-
-    fn text(content: &str, at: u64) -> ClipboardItem {
-        ClipboardItem {
-            id: format!("id-{content}"),
-            kind: ClipboardKind::Text,
-            preview: content.into(),
-            text: Some(content.into()),
-            image_path: None,
-            created_at_ms: at,
-            pinned: false,
-            fingerprint: fingerprint_text(content),
-            source: String::new(),
-            source_app: None,
-        }
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("atic-clipboard-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn lo_repetido_sube_sin_duplicarse_y_se_guarda() {
-        let dir = temp_dir("repetido");
-        let mut history = History::default();
-        history.push_item(&dir, text("a", 1));
-        history.push_item(&dir, text("b", 2));
-        history.push_item(&dir, text("a", 3));
-        let order: Vec<_> = history.items.iter().map(|i| i.preview.as_str()).collect();
-        assert_eq!(order, ["a", "b"]);
-        assert_eq!(history.items[0].created_at_ms, 3);
-        assert_eq!(History::load(&dir).items.len(), 2);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn lo_borrado_no_vuelve_hasta_copiar_otra_cosa() {
-        let dir = temp_dir("borrado");
-        let mut history = History::default();
-        history.deleted_fingerprints.insert(fingerprint_text("x"));
-        history.push_item(&dir, text("x", 1));
-        assert!(history.items.is_empty());
-        history.push_item(&dir, text("y", 2));
-        history.push_item(&dir, text("x", 3));
-        assert_eq!(history.items.len(), 2);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn fijar_y_borrar_quedan_guardados() {
-        let dir = temp_dir("fijar-borrar");
-        let mut history = History::default();
-        history.push_item(&dir, text("a", 1));
-        history.push_item(&dir, text("b", 2));
-        assert!(history.set_pinned(&dir, "id-a", true));
-        assert!(!history.set_pinned(&dir, "no-existe", true));
-        assert!(History::load(&dir).items.iter().any(|i| i.id == "id-a" && i.pinned));
-
-        assert!(history.delete(&dir, "id-b").is_some());
-        assert!(history.delete(&dir, "id-b").is_none());
-        assert_eq!(History::load(&dir).items.len(), 1);
-        // Lo borrado no vuelve aunque siga en el portapapeles.
-        history.suppress_until = None;
-        history.push_item(&dir, text("b", 3));
-        assert_eq!(history.items.len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn lo_del_celular_entra_por_id_y_se_borra_por_id() {
-        let dir = temp_dir("celular");
-        let mut history = History::default();
-        assert!(history.import_text(&dir, "c1", " hola ", 5, true));
-        assert!(!history.import_text(&dir, "c1", "hola", 5, true));
-        assert!(!history.import_text(&dir, "c2", "   ", 6, false));
-        history.push_item(&dir, text("pc", 10));
-        let recent = history.recent(10);
-        assert_eq!(recent[0].id, "c1", "lo fijado va primero");
-        assert_eq!(history.delete_ids(&dir, &["c1".into(), "no-existe".into()]), 1);
-        assert_eq!(History::load(&dir).items.len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn el_tope_respeta_los_fijados() {
-        let dir = temp_dir("tope");
-        let mut history = History::default();
-        let mut pinned = text("fijado", 0);
-        pinned.pinned = true;
-        history.push_item(&dir, pinned);
-        for n in 1..=MAX_ITEMS as u64 + 5 {
-            history.push_item(&dir, text(&n.to_string(), n));
-        }
-        assert_eq!(history.items.len(), MAX_ITEMS);
-        assert!(history.items.iter().any(|i| i.pinned));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+#[path = "store_tests.rs"]
+mod tests;

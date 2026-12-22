@@ -77,8 +77,9 @@ pub(crate) fn audio_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// `mic.wav` → `mic.groq-partial.json`.
-fn partial_path(wav: &Path) -> PathBuf {
+/// `mic.wav` (o `mic.flac`) → `mic.groq-partial.json`: comprimir la pista no
+/// pierde el avance.
+pub(crate) fn partial_path(wav: &Path) -> PathBuf {
     wav.with_extension("groq-partial.json")
 }
 

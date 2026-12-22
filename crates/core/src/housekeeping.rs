@@ -4,11 +4,48 @@
 //! el otro transcribe, le «repararía» un trabajo que sigue en curso.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
-use crate::{AppDirs, Db, Recording, RecordingStatus, Summary, Transcript};
+use crate::{AppDirs, Db, MutexExt, Recording, RecordingStatus, Summary, Transcript};
+
+/// Cuántos están usando las pistas de audio ahora.
+static HOLDS: AtomicUsize = AtomicUsize::new(0);
+/// Tomado mientras se comprime una pista.
+static COMPRESSING: Mutex<()> = Mutex::new(());
+
+/// Quien lee pistas de reuniones por un rato (transcribir, copiar a otro disco)
+/// las retiene: mientras tanto no se comprimen, así no cambian de nombre a mitad
+/// de camino.
+#[must_use]
+pub struct TracksHold(());
+
+/// Retiene las pistas. Si hay una comprimiéndose, espera a que suelte: quien la
+/// comprime ve [`tracks_held`] y corta.
+pub fn hold_tracks() -> TracksHold {
+    HOLDS.fetch_add(1, Ordering::SeqCst);
+    drop(COMPRESSING.lock_or_recover());
+    TracksHold(())
+}
+
+impl Drop for TracksHold {
+    fn drop(&mut self) {
+        HOLDS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn tracks_held() -> bool {
+    HOLDS.load(Ordering::SeqCst) > 0
+}
+
+/// El turno para comprimir una pista, de a una; `None` si están retenidas.
+pub fn compress_turn() -> Option<MutexGuard<'static, ()>> {
+    let turn = COMPRESSING.lock_or_recover();
+    (!tracks_held()).then_some(turn)
+}
 
 /// Repara estados transitorios huérfanos tras un cierre abrupto.
 ///
@@ -197,6 +234,14 @@ fn directory_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn con_las_pistas_retenidas_no_hay_turno_para_comprimir() {
+        let hold = hold_tracks();
+        assert!(tracks_held());
+        assert!(compress_turn().is_none());
+        drop(hold);
+    }
 
     #[test]
     fn counts_nested_files_without_following_unknown_entries() {

@@ -379,6 +379,10 @@ pub struct Config {
     pub capture_shelf_timeout_seconds: u32,
     /// Horas que se conservan las capturas antes de borrarse. `0` = sin límite.
     pub capture_retention_hours: u32,
+    /// Días que se conserva lo copiado antes de borrarse solo (lo fijado nunca). `0` = sin límite.
+    pub clipboard_retention_days: u32,
+    /// Comprimir solo, y sin pérdida, el audio de las reuniones y las imágenes guardadas.
+    pub compress_storage: bool,
     /// Incluir el cursor del sistema en las capturas.
     pub capture_include_cursor: bool,
     /// Acción al hacer clic en la miniatura: `preview` (abrir imagen) |
@@ -519,6 +523,8 @@ impl Default for Config {
             capture_shelf_side: "right".to_string(),
             capture_shelf_timeout_seconds: 20,
             capture_retention_hours: 24,
+            clipboard_retention_days: 0,
+            compress_storage: true,
             capture_include_cursor: false,
             capture_click_action: "preview".to_string(),
             ui_theme: "system".to_string(),
@@ -627,6 +633,8 @@ struct ConfigFile {
     capture_shelf_side: Option<String>,
     capture_shelf_timeout_seconds: Option<u32>,
     capture_retention_hours: Option<u32>,
+    clipboard_retention_days: Option<u32>,
+    compress_storage: Option<bool>,
     capture_include_cursor: Option<bool>,
     capture_click_action: Option<String>,
     ui_theme: Option<String>,
@@ -760,6 +768,8 @@ impl Default for ConfigFile {
             capture_shelf_side: None,
             capture_shelf_timeout_seconds: None,
             capture_retention_hours: None,
+            clipboard_retention_days: None,
+            compress_storage: None,
             capture_include_cursor: None,
             capture_click_action: None,
             ui_theme: None,
@@ -1032,6 +1042,8 @@ impl From<ConfigFile> for Config {
             },
             capture_shelf_timeout_seconds: f.capture_shelf_timeout_seconds.unwrap_or(20),
             capture_retention_hours: f.capture_retention_hours.unwrap_or(24),
+            clipboard_retention_days: f.clipboard_retention_days.unwrap_or(0),
+            compress_storage: f.compress_storage.unwrap_or(true),
             capture_include_cursor: f.capture_include_cursor.unwrap_or(false),
             capture_click_action: match f.capture_click_action.as_deref() {
                 Some("location") => "location".into(),

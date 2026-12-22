@@ -64,6 +64,7 @@ mod mac_smoke;
 mod general_settings;
 mod geometry;
 mod star;
+mod storage_saver;
 mod strip_geometry;
 #[cfg(all(test, target_os = "macos"))]
 mod frames;
@@ -1522,9 +1523,12 @@ impl Pill {
             pill.save_screen_recording_on_quit();
             // Una copia a medias se cancela ordenada: al repetirla, sigue donde quedó.
             backup::quit();
+            // Lo que se está comprimiendo corta sin dejar nada a medias.
+            storage_saver::stop();
             async {}
         })
         .detach();
+        storage_saver::watch(cx);
         let subscriptions = vec![
             cx.subscribe(&meetings_notch, |pill, _, event: &meetings::MeetingsNotchEvent, cx| match event {
                 meetings::MeetingsNotchEvent::Close => pill.close_panel(true, cx),
@@ -1875,7 +1879,10 @@ impl Pill {
 
         // `PILL_OPEN=clipboard` abre el panel al arrancar: para revisar el
         // diseño con una captura sin tener que mover el mouse.
-        let open_on_start = std::env::var("PILL_OPEN").ok();
+        let open_on_start = std::env::var("PILL_OPEN")
+            .ok()
+            // `PILL_CLIP_DEMO=muchos` (solo en debug): el panel con datos falsos.
+            .or_else(|| history::demo_dir().map(|_| "clipboard".to_string()));
         let notch_on_start = open_on_start.as_deref().and_then(notch_tool_named);
         // `PILL_OPEN_SEQ=clipboard,textos,cerrar`: abre esas herramientas una
         // tras otra con el notch abierto (cada `PILL_OPEN_STEP_MS`, 1500 por
@@ -9169,6 +9176,7 @@ fn main() {
         clipboard_owner::start();
         paste_queue::start();
         housekeeping::spawn();
+        storage_saver::start();
     }
     // El hub (acciones y delegación para `atic-mcp`) vive lo que la pill, con Atic Code abierto o no.
     code::hub::start();
@@ -9349,6 +9357,10 @@ fn main() {
         if matches!(std::env::var("PILL_OPEN").as_deref(), Ok("settings" | "appearance")) {
             settings::open(cx);
         }
+        // `PILL_CLIP_DEMO=ajustes` (solo en debug): Ajustes en Portapapeles.
+        if cfg!(debug_assertions) && std::env::var("PILL_CLIP_DEMO").as_deref() == Ok("ajustes") {
+            settings::open_at(settings::Section::Clipboard, cx);
+        }
         // `PILL_OPEN=equipos`: «Mis equipos» con el primero abierto; `equipos:ver` además
         // abre la pantalla del equipo simulado (nunca la de uno de verdad).
         if let Some(what) = std::env::var("PILL_OPEN").ok().filter(|v| v.starts_with("equipos")) {
@@ -9373,6 +9385,12 @@ fn main() {
         // `PILL_BACKUP_DEMO` (solo en debug): la copia en carpeta, en General.
         if backup::demo().is_some() {
             settings::open_at(settings::Section::General, cx);
+        }
+        // `PILL_SAVER_DEMO` (solo en debug): el ahorro de espacio, en Reuniones o en General.
+        match storage_saver::demo() {
+            Some(storage_saver::Demo::Settings) => settings::open_at(settings::Section::General, cx),
+            Some(_) => meetings::show(cx),
+            None => {}
         }
         // `PILL_OPEN=meetings`: Reuniones al arrancar, para revisarla con una captura.
         if std::env::var("PILL_OPEN").as_deref() == Ok("meetings") {

@@ -6,10 +6,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use atic_core::{AppDirs, Config, SecretKind};
-use gpui::{div, prelude::*, App, ClickEvent, Context, Entity, SharedString, Window};
+use gpui::{div, prelude::*, px, App, ClickEvent, Context, Entity, SharedString, Window};
+use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
 use crate::backup_ui::SaveDialog;
 use crate::i18n::{t, tf};
+use crate::migrate_ui::size_text;
+use crate::storage_saver::{self, Usage};
 use crate::meetings::settings::{button, card, heading, row, save_config, segmented, switch, ConfigPane};
 
 /// Lo que comparten las tres: dónde está `config.json` y lo último leído.
@@ -46,12 +49,17 @@ pub struct GeneralPane {
     shared: Shared,
     /// «Guardar una copia», mientras se elige qué llevar (`backup_ui.rs`).
     pub(crate) save_dialog: Option<SaveDialog>,
-    /// Lo último visto de la copia, los ajustes que llegan y el traspaso.
-    seen: (u64, u64, bool),
+    /// Lo último visto de la copia, los ajustes que llegan, el traspaso y el
+    /// ahorro de espacio.
+    seen: (u64, u64, bool, u64),
+    /// Cuánto ocupa cada cosa (`None` mientras se mide) y lo ahorrado que
+    /// había al medirlo.
+    usage: Option<Usage>,
+    measured: Option<u64>,
 }
 
-fn watched() -> (u64, u64, bool) {
-    (crate::backup::version(), crate::migrate::settings_version(), crate::migrate::busy())
+fn watched() -> (u64, u64, bool, u64) {
+    (crate::backup::version(), crate::migrate::settings_version(), crate::migrate::busy(), storage_saver::version())
 }
 
 config_pane!(GeneralPane);
@@ -69,7 +77,8 @@ pub fn general_pane(cx: &mut App) -> Option<Entity<GeneralPane>> {
             }
         })
         .detach();
-        let mut pane = GeneralPane { shared, save_dialog: None, seen: watched() };
+        let mut pane = GeneralPane { shared, save_dialog: None, seen: watched(), usage: None, measured: None };
+        pane.measure(cx);
         if crate::backup::demo() == Some(crate::backup::Demo::Save) {
             pane.open_save(cx);
         }
@@ -114,9 +123,17 @@ impl Render for GeneralPane {
         // En la demo, la copia va arriba de todo para verla sin desplazarse.
         let backup = self.backup_section(cx);
         let (top, bottom) = if crate::backup::demo().is_some() { (Some(backup), None) } else { (None, Some(backup)) };
+        // Igual con el espacio (`PILL_SAVER_DEMO=ajustes`).
+        let space = self.space_section(cx);
+        let (space_top, space) = if storage_saver::demo() == Some(storage_saver::Demo::Settings) {
+            (Some(space), None)
+        } else {
+            (None, Some(space))
+        };
         div()
             .flex()
             .flex_col()
+            .children(space_top)
             .children(top)
             .child(self.welcome(welcome, cx))
             .child(heading(t("settings.language.label")))
@@ -203,6 +220,7 @@ impl Render for GeneralPane {
                         }),
                     )),
             )
+            .children(space)
             .children(bottom)
     }
 }
@@ -220,7 +238,70 @@ impl GeneralPane {
             }
         }
         self.seen = now;
+        // Terminada una tanda que ahorró algo, las carpetas pesan otra cosa.
+        let snapshot = storage_saver::snapshot();
+        if snapshot.progress.is_none() && self.measured != Some(snapshot.saved) {
+            self.measure(cx);
+        }
         cx.notify();
+    }
+
+    /// Mide las carpetas en un hilo: nunca al dibujar.
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        self.measured = Some(storage_saver::snapshot().saved);
+        cx.spawn(async move |pane, cx| {
+            let usage = cx.background_spawn(async { storage_saver::measure() }).await;
+            let _ = pane.update(cx, |pane: &mut GeneralPane, cx| {
+                pane.usage = Some(usage);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// «Espacio»: cuánto ocupa cada cosa, cuánto se ha ahorrado y el ahorro
+    /// automático (`storage_saver.rs`).
+    fn space_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.shared.cfg.compress_storage;
+        let snapshot = storage_saver::snapshot();
+        let size = |pick: fn(&Usage) -> u64| -> SharedString {
+            self.usage.as_ref().map_or_else(|| "…".into(), |usage| size_text(pick(usage)).into())
+        };
+        let value = |text: SharedString| {
+            div().flex_none().type_style(type_scale::LABEL_LARGE).text_color(crate::theme::hsla(crate::theme::MUTED)).child(text)
+        };
+        let saving = match snapshot.progress {
+            Some(progress) if progress.paused => t("pill.storage.paused").to_string(),
+            Some(progress) => {
+                let pct = (storage_saver::plan::fraction(progress.done, progress.total) * 100.) as u32;
+                tf("pill.storage.progress", &[("pct", &pct)])
+            }
+            None => String::new(),
+        };
+        let usage = card()
+            .child(row(t("pill.storage.useMeetings"), "", value(size(|u| u.meetings))))
+            .child(row(t("pill.storage.useCaptures"), "", value(size(|u| u.captures))))
+            .child(row(t("pill.storage.useClipboard"), "", value(size(|u| u.clipboard))))
+            .child(row(t("pill.storage.useVideos"), t("pill.storage.useVideosHint"), value(size(|u| u.videos))))
+            .child(row(t("pill.storage.savedSoFar"), saving, value(size_text(snapshot.saved).into())));
+        div()
+            .flex()
+            .flex_col()
+            .child(heading(t("pill.storage.title")))
+            .child(usage)
+            .child(div().h(px(8.)))
+            .child(card().child(row(
+                t("pill.storage.auto"),
+                t("pill.storage.autoHint"),
+                switch(
+                    "general-compress",
+                    on,
+                    cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                        pane.edit_config(cx, |cfg| cfg.compress_storage = !on);
+                        storage_saver::nudge();
+                    }),
+                ),
+            )))
     }
 
     /// La bienvenida de la primera vez (`onboarding.rs`): para terminarla o

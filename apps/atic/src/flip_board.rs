@@ -4168,11 +4168,9 @@ impl PaperView {
     fn load_drawer(&mut self) {
         self.drawer_items = match self.drawer_tab {
             DrawerTab::Clip => crate::history::dir()
-                .and_then(|dir| crate::history::load_if_changed(&dir, None))
-                .map(|(_, entries)| entries)
+                .map(|dir| crate::history::latest(&dir, 40))
                 .unwrap_or_default()
                 .iter()
-                .take(40)
                 .filter_map(|entry| match &entry.content {
                     crate::clipboard::Content::Text(text) => Some(DrawerItem::Text {
                         label: entry.preview.clone(),

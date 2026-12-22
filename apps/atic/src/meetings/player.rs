@@ -1,18 +1,17 @@
-//! El motor del reproductor de Reuniones: las dos pistas WAV de una grabación
-//! (micrófono y sistema), mezcladas o por separado, por la salida de audio
-//! por defecto.
+//! El motor del reproductor de Reuniones: las dos pistas de una grabación
+//! (micrófono y sistema, en WAV o FLAC), mezcladas o por separado, por la
+//! salida de audio por defecto.
 //!
-//! Un hilo propio decodifica con `hound` en trozos (una hora de audio no se
-//! carga entera) y deja ~150 ms listos en un búfer; el callback de `cpal` solo
+//! Un hilo propio decodifica en trozos (`atic_transcribe::track::TrackReader`:
+//! una hora de audio no se carga entera) y deja ~150 ms listos en un búfer; el callback de `cpal` solo
 //! copia de ahí, sin tocar disco. La posición que suena se publica en un
 //! atómico: la UI la lee cuando quiere, sin mensajes de ida y vuelta.
 //!
 //! El dispositivo se abre al reproducir y se suelta al detener (cambio de
 //! reunión) o al soltar el `Player` (cerrar la ventana).
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -20,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use atic_transcribe::track::{current_path, TrackReader};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::stretch::{self, Stretch};
@@ -52,12 +52,12 @@ pub struct Files {
 
 impl Files {
     /// Las rutas de `Recording` son relativas a su carpeta; las que no están
-    /// en disco no cuentan (una importación suele traer solo micrófono).
+    /// en disco no cuentan (una importación suele traer solo micrófono). Una
+    /// pista comprimida se sigue llamando `mic.wav` en la fila.
     pub fn resolve(dir: &Path, mic: Option<&str>, system: Option<&str>) -> Self {
         let find = |name: Option<&str>| {
             name.filter(|n| !n.trim().is_empty())
-                .map(|n| dir.join(n))
-                .filter(|p| p.is_file())
+                .and_then(|n| current_path(&dir.join(n)))
         };
         Self { mic: find(mic), system: find(system) }
     }
@@ -104,6 +104,23 @@ impl Files {
         }
         out
     }
+}
+
+/// Las pistas que cada reproductor tiene cargadas (por su `Shared`): el ahorro
+/// de espacio no las toca.
+static LOADED: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+
+fn note_loaded(owner: &Arc<Shared>, paths: &[PathBuf]) {
+    let owner = Arc::as_ptr(owner) as usize;
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.retain(|(of, _)| *of != owner);
+    loaded.extend(paths.iter().map(|path| (owner, path.clone())));
+}
+
+/// ¿Algún reproductor tiene cargada esta pista, en el formato que sea?
+pub(crate) fn in_use(track: &Path) -> bool {
+    let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.iter().any(|(_, path)| path.parent() == track.parent() && path.file_stem() == track.file_stem())
 }
 
 // --- Lógica pura: canales, mezcla, remuestreo, picos -------------------------------
@@ -263,46 +280,47 @@ pub fn bucket(peaks: &[f32], n: usize) -> Vec<f32> {
         .collect()
 }
 
-// --- Lectura de WAV ----------------------------------------------------------------
+// --- Lectura de las pistas ---------------------------------------------------------
 
-type Reader = hound::WavReader<BufReader<File>>;
+/// Donde está la pista: pudo comprimirse desde que se armó la lista.
+fn located(path: &Path) -> Cow<'_, Path> {
+    match current_path(path) {
+        Some(found) if found != path => Cow::Owned(found),
+        _ => Cow::Borrowed(path),
+    }
+}
 
 /// Una pista abierta: lee en trozos y entrega cuadros estéreo.
 struct Source {
-    reader: Reader,
+    reader: TrackReader,
     channels: usize,
     rate: u32,
-    float: bool,
-    scale: f32,
+    chunk: Vec<f32>,
     pending: VecDeque<Frame>,
     eof: bool,
     resampler: Linear,
 }
 
-const CHUNK_FRAMES: usize = 2048;
-
 impl Source {
     fn open(path: &Path, out_rate: u32) -> anyhow::Result<Self> {
-        let reader = hound::WavReader::open(path)?;
-        let spec = reader.spec();
+        let reader = TrackReader::open(&located(path))?;
         Ok(Self {
-            channels: spec.channels.max(1) as usize,
-            rate: spec.sample_rate,
-            float: spec.sample_format == hound::SampleFormat::Float,
-            scale: 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32,
-            reader,
-            pending: VecDeque::with_capacity(CHUNK_FRAMES),
+            channels: usize::from(reader.channels()),
+            rate: reader.sample_rate(),
+            chunk: Vec::new(),
+            pending: VecDeque::new(),
             eof: false,
-            resampler: Linear::new(spec.sample_rate, out_rate),
+            resampler: Linear::new(reader.sample_rate(), out_rate),
+            reader,
         })
     }
 
     fn duration_ms(&self) -> u64 {
-        self.reader.duration() as u64 * 1000 / self.rate.max(1) as u64
+        self.reader.frames() * 1000 / self.rate.max(1) as u64
     }
 
     fn seek(&mut self, ms: u64) {
-        let frame = (ms * self.rate as u64 / 1000).min(self.reader.duration() as u64) as u32;
+        let frame = (ms * self.rate as u64 / 1000).min(self.reader.frames());
         self.pending.clear();
         self.resampler.reset();
         self.eof = self.reader.seek(frame).is_err();
@@ -310,10 +328,10 @@ impl Source {
 
     /// El próximo cuadro ya a la tasa de salida.
     fn next(&mut self) -> Option<Frame> {
-        let Self { reader, channels, float, scale, pending, eof, resampler, .. } = self;
+        let Self { reader, channels, chunk, pending, eof, resampler, .. } = self;
         resampler.next(|| {
             if pending.is_empty() && !*eof {
-                *eof = refill(reader, *channels, *float, *scale, pending);
+                *eof = refill(reader, *channels, chunk, pending);
             }
             pending.pop_front()
         })
@@ -321,61 +339,29 @@ impl Source {
 }
 
 /// Lee un trozo de la pista a `pending`; `true` si se acabó.
-fn refill(reader: &mut Reader, ch: usize, float: bool, scale: f32, pending: &mut VecDeque<Frame>) -> bool {
-    let mut buf = Vec::with_capacity(ch);
-    macro_rules! read {
-        ($ty:ty, $conv:expr) => {{
-            let mut samples = reader.samples::<$ty>();
-            for _ in 0..CHUNK_FRAMES {
-                buf.clear();
-                for _ in 0..ch {
-                    match samples.next() {
-                        Some(Ok(s)) => buf.push($conv(s)),
-                        _ => return true,
-                    }
-                }
-                pending.push_back(to_stereo(&buf));
-            }
-            false
-        }};
+fn refill(reader: &mut TrackReader, ch: usize, chunk: &mut Vec<f32>, pending: &mut VecDeque<Frame>) -> bool {
+    if !matches!(reader.read(chunk), Ok(true)) {
+        return true;
     }
-    if float {
-        read!(f32, |s: f32| s)
-    } else {
-        read!(i32, |s: i32| s as f32 * scale)
-    }
+    pending.extend(chunk.chunks_exact(ch.max(1)).map(to_stereo));
+    false
 }
 
 /// Lee una pista entera para la onda, sin guardarla: solo los máximos.
 pub fn track_peaks(path: &Path, total_secs: f64) -> anyhow::Result<(Vec<f32>, f64)> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-    let ch = spec.channels.max(1) as usize;
-    let rate = spec.sample_rate.max(1) as f64;
-    let secs = reader.duration() as f64 / rate;
+    let mut reader = TrackReader::open(&located(path))?;
+    let ch = usize::from(reader.channels()).max(1);
+    let rate = reader.sample_rate().max(1) as f64;
+    let secs = reader.frames() as f64 / rate;
     let total = if total_secs > 0.0 { total_secs } else { secs };
     let mut peaks = vec![0.0f32; PEAK_BARS];
-    let scale = 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
     let mut frame = 0u64;
-    let mut acc = 0.0f32;
-    let mut n = 0usize;
-    let mut push = |v: f32, peaks: &mut Vec<f32>| {
-        acc += v;
-        n += 1;
-        if n == ch {
-            add_peak(peaks, frame as f64 / rate, total, (acc / ch as f32).abs());
+    let mut chunk = Vec::new();
+    while reader.read(&mut chunk)? {
+        for samples in chunk.chunks_exact(ch) {
+            let value = (samples.iter().sum::<f32>() / ch as f32).abs();
+            add_peak(&mut peaks, frame as f64 / rate, total, value);
             frame += 1;
-            acc = 0.0;
-            n = 0;
-        }
-    };
-    if spec.sample_format == hound::SampleFormat::Float {
-        for s in reader.samples::<f32>() {
-            push(s?, &mut peaks);
-        }
-    } else {
-        for s in reader.samples::<i32>() {
-            push(s? as f32 * scale, &mut peaks);
         }
     }
     Ok((peaks, secs))
@@ -385,8 +371,8 @@ pub fn track_peaks(path: &Path, total_secs: f64) -> anyhow::Result<(Vec<f32>, f6
 pub fn duration_ms(paths: &[PathBuf]) -> u64 {
     paths
         .iter()
-        .filter_map(|p| hound::WavReader::open(p).ok())
-        .map(|r| r.duration() as u64 * 1000 / r.spec().sample_rate.max(1) as u64)
+        .filter_map(|p| TrackReader::open(&located(p)).ok())
+        .map(|r| r.frames() * 1000 / r.sample_rate().max(1) as u64)
         .max()
         .unwrap_or(0)
 }
@@ -504,6 +490,7 @@ impl Player {
         if let Ok(mut slot) = self.shared.error.lock() {
             *slot = None;
         }
+        note_loaded(&self.shared, &paths);
         self.send(Cmd::Load { paths, at_ms, play });
     }
 
@@ -540,6 +527,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        note_loaded(&self.shared, &[]);
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.pos_ms.store(0, Ordering::Relaxed);
         self.shared.duration_ms.store(0, Ordering::Relaxed);
@@ -569,6 +557,7 @@ impl Drop for Player {
     /// Cerrar la ventana suelta el dispositivo: sin el canal el hilo termina
     /// y se lleva el stream.
     fn drop(&mut self) {
+        note_loaded(&self.shared, &[]);
         self.tx = None;
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -988,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn lee_un_wav_y_salta() {
+    fn lee_un_wav_y_salta_tambien_comprimido() {
         let dir = std::env::temp_dir().join(format!("atic-player-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tono.wav");
@@ -1017,6 +1006,21 @@ mod tests {
         assert_eq!(secs, 2.0);
         assert_eq!(peaks[0], 0.0);
         assert!((peaks[PEAK_BARS - 1] - 0.5).abs() < 1e-3);
+        assert_eq!(duration_ms(&[path.clone()]), 2_000);
+
+        // Comprimida, con la ruta de antes sigue sonando igual.
+        drop(source);
+        atic_transcribe::track::compress(&path, &|| true).unwrap().expect("convenía");
+        assert!(!path.exists());
+        let files = Files::resolve(&dir, Some("tono.wav"), None);
+        assert_eq!(files.mic, Some(dir.join("tono.flac")));
+        let mut source = Source::open(&path, 16_000).unwrap();
+        assert_eq!(source.duration_ms(), 2_000);
+        source.seek(1_500);
+        let frame = source.next().unwrap();
+        assert!((frame[0] - 0.5).abs() < 1e-3 && frame[0] == frame[1]);
+        assert_eq!(std::iter::from_fn(|| source.next()).count() + 1, 8_000);
+        assert_eq!(track_peaks(&path, 0.0).unwrap(), (peaks, secs));
         assert_eq!(duration_ms(&[path.clone()]), 2_000);
         let _ = std::fs::remove_dir_all(&dir);
     }

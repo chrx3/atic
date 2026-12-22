@@ -1,13 +1,14 @@
 //! Lo que Atic hace al arrancar y, con `native_pill`, le toca a la pill:
 //! reparar grabaciones que quedaron a medio transcribir o resumir, y borrar
 //! las grabaciones y capturas viejas según Ajustes. En un hilo aparte: toca
-//! el disco y la base.
+//! el disco y la base. (El audio lo comprime `storage_saver`.)
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use atic_core::{housekeeping, AppDirs, Config, Db, Recording, RecordingStatus};
+use atic_transcribe::track::{track_path, TrackReader};
 use chrono::{DateTime, Local, Utc};
 
 use crate::i18n::{t, tf};
@@ -52,14 +53,13 @@ fn run() {
             "limpieza automática de capturas"
         );
     }
-    if skipped.is_empty() {
-        return;
-    }
     // Al reabrir Atic justo después de una caída, el audio todavía es "reciente".
-    std::thread::sleep(SETTLED + Duration::from_secs(5));
-    match Db::open(&dirs.db_path()) {
-        Ok(db) => recover_skipped(&db, &dirs.recordings_dir(), &skipped, SystemTime::now()),
-        Err(error) => tracing::warn!(%error, "no se abrió la base para recuperar grabaciones"),
+    if !skipped.is_empty() {
+        std::thread::sleep(SETTLED + Duration::from_secs(5));
+        match Db::open(&dirs.db_path()) {
+            Ok(db) => recover_skipped(&db, &dirs.recordings_dir(), &skipped, SystemTime::now()),
+            Err(error) => tracing::warn!(%error, "no se abrió la base para recuperar grabaciones"),
+        }
     }
 }
 
@@ -67,11 +67,11 @@ fn run() {
 /// (una reunión del celular que se importa al arrancar), no de una caída.
 const SETTLED: Duration = Duration::from_secs(120);
 
-/// Largo y fecha de cada pista (`mic.wav`, `system.wav`), si existe.
-type TrackStamps = [Option<(u64, Option<SystemTime>)>; 2];
+/// Largo y fecha de cada pista, en cualquiera de sus formatos, si existe.
+type TrackStamps = [Option<(u64, Option<SystemTime>)>; 4];
 
 fn track_stamps(dir: &Path) -> TrackStamps {
-    ["mic.wav", "system.wav"]
+    ["mic.wav", "system.wav", "mic.flac", "system.flac"]
         .map(|name| std::fs::metadata(dir.join(name)).ok().map(|meta| (meta.len(), meta.modified().ok())))
 }
 
@@ -164,34 +164,41 @@ fn cut_recording(dir: &Path, id: String, now: SystemTime) -> Option<Recording> {
     }
     let mut secs = 0.0f64;
     let mut created: Option<SystemTime> = None;
-    let mut track = |name: &str| -> bool {
-        let path = dir.join(name);
+    let mut track = |stem: &str| -> bool {
+        let Some(path) = track_path(dir, stem) else {
+            return false;
+        };
         let Ok(meta) = std::fs::metadata(&path) else {
             return false;
         };
-        if let Err(error) = atic_audio::repair_wav_header(&path) {
-            tracing::warn!(%error, path = %path.display(), "no se pudo reparar el WAV cortado");
-            return false;
+        let wav = path.extension().is_some_and(|ext| ext == "wav");
+        if wav {
+            if let Err(error) = atic_audio::repair_wav_header(&path) {
+                tracing::warn!(%error, path = %path.display(), "no se pudo reparar el WAV cortado");
+                return false;
+            }
         }
-        let Ok(reader) = hound::WavReader::open(&path) else {
+        let Ok(reader) = TrackReader::open(&path) else {
             return false;
         };
-        let spec = reader.spec();
-        let frames = f64::from(reader.duration());
-        if frames == 0.0 || spec.sample_rate == 0 {
+        let (frames, rate) = (reader.frames(), reader.sample_rate());
+        if frames == 0 || rate == 0 {
             return false;
         }
-        secs = secs.max(frames / f64::from(spec.sample_rate));
-        // Se crea al empezar a grabar: es la hora de inicio.
-        let born = meta.created().ok().or_else(|| meta.modified().ok().map(|m| m - Duration::from_secs_f64(frames / f64::from(spec.sample_rate))));
+        let length = frames as f64 / f64::from(rate);
+        secs = secs.max(length);
+        // El WAV se crea al empezar a grabar: es la hora de inicio. Al comprimirlo
+        // se conserva la fecha de modificación, no la de creación.
+        let from_end = || meta.modified().ok().map(|m| m - Duration::from_secs_f64(length));
+        let born = if wav { meta.created().ok().or_else(from_end) } else { from_end() };
         created = match (created, born) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         true
     };
-    let mic = track("mic.wav");
-    let system = track("system.wav");
+    let mic = track("mic");
+    let system = track("system");
     if !mic && !system {
         return None;
     }
@@ -241,6 +248,29 @@ mod tests {
         assert_eq!(rec.mic_path.as_deref(), Some("mic.wav"));
         assert_eq!(rec.system_path, None);
         assert_eq!(rec.status, RecordingStatus::Recorded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recupera_una_que_quedo_comprimida_y_sin_fila() {
+        let dir = std::env::temp_dir().join(format!("atic-comprimida-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mic = dir.join("mic.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&mic, spec).unwrap();
+        for _ in 0..48_000 {
+            writer.write_sample(100i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options().write(true).open(&mic).unwrap().set_modified(old).unwrap();
+        assert!(atic_transcribe::track::compress(&mic, &|| true).unwrap().is_some());
+
+        let rec = cut_recording(&dir, "r2".into(), SystemTime::now()).expect("la recupera");
+        assert_eq!(rec.duration_secs, 3);
+        assert_eq!(rec.mic_path.as_deref(), Some("mic.wav"));
+        let started = DateTime::<Utc>::from(old - Duration::from_secs(3));
+        assert!((rec.started_at - started).num_seconds() == 0, "{} != {started}", rec.started_at);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
