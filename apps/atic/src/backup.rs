@@ -868,10 +868,13 @@ mod tests {
     #[test]
     fn la_copia_va_en_su_propia_carpeta_o_se_suma_a_la_elegida() {
         let owner = |dir: &Path| -> Option<String> {
-            match dir.to_str()? {
-                "/disco/mia" => Some("Mac".to_string()),
-                "/otro/Atic copia 2026-12-22" => Some("PC".to_string()),
-                _ => None,
+            // Como rutas y no como texto: en Windows `join` pone `\`.
+            if dir == Path::new("/disco/mia") {
+                Some("Mac".to_string())
+            } else if dir == Path::new("/otro/Atic copia 2026-12-22") {
+                Some("PC".to_string())
+            } else {
+                None
             }
         };
         let at = |chosen: &str| target(Path::new(chosen), "Atic copia 2026-12-22", "Mac", &owner);
