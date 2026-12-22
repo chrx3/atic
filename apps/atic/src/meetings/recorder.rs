@@ -835,7 +835,7 @@ impl Studio {
                 // grabadora, como Atic al detener (`auto_transcribe_after_recording`).
                 let window_open = cx.windows().iter().any(|w| w.downcast::<MeetingsView>().is_some());
                 if !window_open && self.auto_transcribe() {
-                    self.run(Job::Transcribe, saved.id.clone(), cx);
+                    self.run(Job::Transcribe, saved.id.clone(), false, cx);
                 }
                 cx.emit(StudioEvent::Saved(saved.id));
             }
@@ -859,30 +859,41 @@ impl Studio {
 
     /// Transcribir una reunión desde la pill.
     pub fn transcribe(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run(Job::Transcribe, id, cx);
+        self.run(Job::Transcribe, id, true, cx);
+    }
+
+    /// Lo importado con la ventana cerrada: la transcribe la grabadora, para que
+    /// la pill muestre el avance.
+    pub(super) fn transcribe_imported(&mut self, id: String, cx: &mut Context<Self>) {
+        self.run(Job::Transcribe, id, false, cx);
     }
 
     /// Resumir una reunión desde la pill, con la plantilla por omisión.
     pub fn summarize(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run(Job::Summarize, id, cx);
+        self.run(Job::Summarize, id, true, cx);
     }
 
-    fn run(&mut self, job: Job, id: String, cx: &mut Context<Self>) {
+    /// `manual`: la pidió el usuario (en la cola de transcripción va primero).
+    fn run(&mut self, job: Job, id: String, manual: bool, cx: &mut Context<Self>) {
         let Some(paths) = self.paths.clone() else {
             return;
         };
         if self.jobs.contains_key(&id) {
+            if manual {
+                pipeline::hurry(&id);
+            }
             return;
         }
         let mut rx = match job {
-            Job::Transcribe => pipeline::transcribe(paths, id.clone()),
+            Job::Transcribe if manual => pipeline::transcribe(paths, id.clone()),
+            Job::Transcribe => pipeline::transcribe_auto(paths, id.clone()),
             Job::Summarize => pipeline::summarize(paths, id.clone(), SummaryTemplate::SummaryKeyPoints),
         };
         self.jobs.insert(id.clone(), (job, 0.0));
         cx.notify();
         cx.spawn(async move |this, cx| {
             while let Some(update) = rx.next().await {
-                let done = matches!(update, Update::Done(_));
+                let done = matches!(update, Update::Done(_) | Update::Dropped);
                 let alive = this
                     .update(cx, |studio, cx| {
                         match &update {
@@ -892,6 +903,10 @@ impl Studio {
                                 }
                             }
                             Update::Started => studio.refresh_recent(),
+                            Update::Dropped => {
+                                studio.jobs.remove(&id);
+                                studio.refresh_recent();
+                            }
                             Update::Done(result) => {
                                 studio.jobs.remove(&id);
                                 if let Err(failure) = result {
@@ -954,6 +969,8 @@ impl MeetingsView {
             }
         })
         .detach();
+        self.install_imports(cx);
+        self.follow_transcriptions(cx);
     }
 
     fn can_record(&self, cx: &App) -> bool {
@@ -983,7 +1000,7 @@ impl MeetingsView {
         // cerrada), no se lanza otra vez.
         let busy = self.studio.read(cx).job(id).is_some();
         if auto && !busy {
-            self.start_transcribe(id.to_string(), cx);
+            self.start_transcribe_auto(id.to_string(), cx);
         }
     }
 

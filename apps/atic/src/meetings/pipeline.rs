@@ -7,9 +7,9 @@
 //! Todo lee la configuración y la base en cada llamada (como `data`): Atic
 //! puede cambiarlas mientras esta ventana está abierta.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 
 use atic_core::{secrets, Config, RecordingStatus, SecretKind, Speaker, Summary, Transcript};
@@ -24,6 +24,7 @@ use super::text;
 use crate::i18n::{t, tf};
 
 /// Lo que va llegando de un trabajo largo.
+#[derive(Clone)]
 pub enum Update {
     /// La base ya dice «Transcribiendo»/«Resumiendo»: hay que releer la lista.
     Started,
@@ -35,6 +36,9 @@ pub enum Update {
     Delta(String),
     /// El final, siempre el último.
     Done(Result<Option<Summary>, Failure>),
+    /// La transcripción salió de la cola sin correr (se borró la reunión): no
+    /// llega `Done`.
+    Dropped,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,18 +234,234 @@ impl Drop for Claim {
     }
 }
 
-/// Corre un trabajo y siempre termina con su `Done`: si entra en pánico, la
-/// ventana no se queda esperando con «Transcribiendo…».
-fn finish<T>(tx: &UnboundedSender<Update>, job: impl FnOnce() -> Result<T, Failure>, done: impl FnOnce(T) -> Option<Summary>) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+/// Corre un trabajo sin dejar escapar un pánico: quien espera siempre recibe su
+/// `Done` y la ventana no se queda con «Transcribiendo…».
+fn caught<T>(job: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
         .unwrap_or_else(|_| Err(fail(t("pill.meetings.pipeline.crashed"))))
-        .map(done);
-    let _ = tx.unbounded_send(Update::Done(result));
+}
+
+// --- Cola de transcripción -------------------------------------------------------
+
+/// Cuántas transcripciones corren a la vez en toda la app.
+const MAX_TRANSCRIPTIONS: usize = 2;
+
+/// Las transcripciones que esperan y las que corren. Pura: lo que acompaña a
+/// cada una (`T`) y los hilos van aparte. Las pedidas a mano van antes que las
+/// automáticas; entre iguales, por orden de llegada.
+struct Queue<T> {
+    waiting: VecDeque<Waiting<T>>,
+    running: HashMap<String, T>,
+}
+
+struct Waiting<T> {
+    id: String,
+    item: T,
+    manual: bool,
+    /// Eliminada con «Deshacer» a la vista: no parte mientras tanto.
+    shelved: bool,
+}
+
+impl<T: Clone> Queue<T> {
+    fn new() -> Self {
+        Self { waiting: VecDeque::new(), running: HashMap::new() }
+    }
+
+    /// Entra a la cola, o devuelve lo que ya tenía si está esperando o
+    /// corriendo: la misma reunión no se transcribe dos veces.
+    fn push(&mut self, id: &str, manual: bool, item: impl FnOnce() -> T) -> T {
+        if let Some(item) = self.get(id) {
+            if manual {
+                self.hurry(id);
+            }
+            return item;
+        }
+        let item = item();
+        self.insert(Waiting { id: id.to_string(), item: item.clone(), manual, shelved: false });
+        item
+    }
+
+    fn insert(&mut self, entry: Waiting<T>) {
+        let at = if entry.manual {
+            self.waiting.iter().position(|w| !w.manual).unwrap_or(self.waiting.len())
+        } else {
+            self.waiting.len()
+        };
+        self.waiting.insert(at, entry);
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.waiting.iter().position(|w| w.id == id)
+    }
+
+    fn get(&self, id: &str) -> Option<T> {
+        self.running.get(id).or_else(|| self.waiting.iter().find(|w| w.id == id).map(|w| &w.item)).cloned()
+    }
+
+    /// Una automática que el usuario pide a mano pasa adelante.
+    fn hurry(&mut self, id: &str) {
+        let Some(at) = self.position(id).filter(|&at| !self.waiting[at].manual) else {
+            return;
+        };
+        if let Some(mut entry) = self.waiting.remove(at) {
+            entry.manual = true;
+            self.insert(entry);
+        }
+    }
+
+    fn shelve(&mut self, id: &str, shelved: bool) {
+        if let Some(at) = self.position(id) {
+            self.waiting[at].shelved = shelved;
+        }
+    }
+
+    /// La que parte ahora, si queda cupo.
+    fn start(&mut self, cap: usize) -> Option<(String, T)> {
+        if self.running.len() >= cap {
+            return None;
+        }
+        let at = self.waiting.iter().position(|w| !w.shelved)?;
+        let Waiting { id, item, .. } = self.waiting.remove(at)?;
+        self.running.insert(id.clone(), item.clone());
+        Some((id, item))
+    }
+
+    /// Terminó (bien, mal o con pánico): deja su cupo.
+    fn release(&mut self, id: &str) {
+        self.running.remove(id);
+    }
+
+    /// Saca una que todavía espera.
+    fn remove(&mut self, id: &str) -> Option<T> {
+        let at = self.position(id)?;
+        self.waiting.remove(at).map(|w| w.item)
+    }
+
+    fn is_waiting(&self, id: &str) -> bool {
+        self.position(id).is_some()
+    }
+
+    fn can_hurry(&self, id: &str) -> bool {
+        self.position(id).is_some_and(|at| !self.waiting[at].manual)
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.running.keys().cloned().chain(self.waiting.iter().map(|w| w.id.clone())).collect()
+    }
+}
+
+/// Una transcripción en la cola y quienes esperan sus avisos.
+struct Ticket {
+    paths: Paths,
+    listeners: Mutex<Listeners>,
+}
+
+#[derive(Default)]
+struct Listeners {
+    senders: Vec<UnboundedSender<Update>>,
+    /// Lo último, para quien llega a mitad de camino.
+    started: bool,
+    progress: Option<f32>,
+}
+
+impl Ticket {
+    fn listeners(&self) -> MutexGuard<'_, Listeners> {
+        self.listeners.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn listen(&self) -> UnboundedReceiver<Update> {
+        let (tx, rx) = unbounded();
+        let mut listeners = self.listeners();
+        if listeners.started {
+            let _ = tx.unbounded_send(Update::Started);
+        }
+        if let Some(progress) = listeners.progress {
+            let _ = tx.unbounded_send(Update::Progress(progress));
+        }
+        listeners.senders.push(tx);
+        rx
+    }
+
+    fn tell(&self, update: Update) {
+        let mut listeners = self.listeners();
+        match &update {
+            Update::Started => listeners.started = true,
+            Update::Progress(p) => listeners.progress = Some(*p),
+            _ => {}
+        }
+        listeners.senders.retain(|tx| tx.unbounded_send(update.clone()).is_ok());
+    }
+}
+
+static QUEUE: LazyLock<Mutex<Queue<Arc<Ticket>>>> = LazyLock::new(|| Mutex::new(Queue::new()));
+
+fn queue() -> MutexGuard<'static, Queue<Arc<Ticket>>> {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lanza las que quepan.
+fn pump() {
+    loop {
+        let Some((id, ticket)) = queue().start(MAX_TRANSCRIPTIONS) else {
+            return;
+        };
+        thread::spawn(move || {
+            let slot = Slot(id);
+            let result = caught(|| run_transcribe(&ticket.paths, &slot.0, &ticket)).map(|()| None);
+            // Primero el cupo: quien reaccione al `Done` ya no la ve en la cola.
+            drop(slot);
+            ticket.tell(Update::Done(result));
+        });
+    }
+}
+
+/// El cupo de una transcripción. Se devuelve al soltarlo, pase lo que pase.
+struct Slot(String);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        queue().release(&self.0);
+        pump();
+    }
 }
 
 /// ¿Espera su turno para transcribirse?
-pub(super) fn queued(_id: &str) -> bool {
-    false
+pub(super) fn queued(id: &str) -> bool {
+    queue().is_waiting(id)
+}
+
+/// ¿Espera y todavía se puede pasar adelante?
+pub(super) fn can_hurry(id: &str) -> bool {
+    queue().can_hurry(id)
+}
+
+pub(super) fn hurry(id: &str) {
+    queue().hurry(id);
+}
+
+/// Las que corren y las que esperan.
+pub(super) fn transcriptions() -> Vec<String> {
+    queue().ids()
+}
+
+/// Los avisos de una que ya está en la cola o corriendo.
+pub(super) fn follow(id: &str) -> Option<UnboundedReceiver<Update>> {
+    queue().get(id).map(|ticket| ticket.listen())
+}
+
+/// Mientras se puede deshacer una eliminación, su transcripción no parte.
+pub(super) fn shelve(id: &str, shelved: bool) {
+    queue().shelve(id, shelved);
+    if !shelved {
+        pump();
+    }
+}
+
+fn unqueue(id: &str) {
+    let ticket = queue().remove(id);
+    if let Some(ticket) = ticket {
+        ticket.tell(Update::Dropped);
+    }
 }
 
 /// ¿Hay un trabajo de Atic en curso según la base? Sirve para no ofrecer
@@ -257,9 +477,24 @@ pub fn busy(status: RecordingStatus) -> bool {
 /// local de Atic no está en la pill: `meeting_backend = "local"` va con Groq
 /// en Windows y con la voz de macOS en Mac, o la primera grabación fallaría
 /// sin remedio.
+///
+/// Pasa por la cola (a lo más [`MAX_TRANSCRIPTIONS`] a la vez). Esta es la que
+/// pide el usuario: va antes que las automáticas.
 pub fn transcribe(paths: Paths, id: String) -> UnboundedReceiver<Update> {
-    let (tx, rx) = unbounded();
-    thread::spawn(move || finish(&tx, || run_transcribe(&paths, &id, &tx), |()| None));
+    enqueue(paths, id, true)
+}
+
+/// La que se lanza sola al grabar o importar: espera su turno.
+pub fn transcribe_auto(paths: Paths, id: String) -> UnboundedReceiver<Update> {
+    enqueue(paths, id, false)
+}
+
+fn enqueue(paths: Paths, id: String, manual: bool) -> UnboundedReceiver<Update> {
+    let rx = {
+        let mut queue = queue();
+        queue.push(&id, manual, || Arc::new(Ticket { paths, listeners: Mutex::default() })).listen()
+    };
+    pump();
     rx
 }
 
@@ -274,7 +509,7 @@ fn groq_key() -> Result<String, Failure> {
 fn run_transcribe(
     paths: &Paths,
     id: &str,
-    tx: &UnboundedSender<Update>,
+    ticket: &Arc<Ticket>,
 ) -> Result<(), Failure> {
     let _claim = Claim::take(paths, id)?;
     let cfg = Config::load(&paths.config_path());
@@ -311,15 +546,15 @@ fn run_transcribe(
 
     db.update_status(id, RecordingStatus::Transcribing).map_err(|e| fail(e.to_string()))?;
     drop(db);
-    let _ = tx.unbounded_send(Update::Started);
+    ticket.tell(Update::Started);
 
     let last = AtomicI32::new(-1);
-    let progress_tx = tx.clone();
+    let progress_ticket = ticket.clone();
     let on_progress = move |p: f32| {
         // Un aviso por punto porcentual: Groq manda muchos más.
         let pct = (p * 100.0) as i32;
         if last.swap(pct, Ordering::Relaxed) != pct {
-            let _ = progress_tx.unbounded_send(Update::Progress(p.clamp(0.0, 1.0)));
+            progress_ticket.tell(Update::Progress(p.clamp(0.0, 1.0)));
         }
     };
     let language = cfg.whisper_language();
@@ -582,7 +817,10 @@ impl From<SummaryTemplate> for SummaryRequest {
 pub fn summarize(paths: Paths, id: String, request: impl Into<SummaryRequest>) -> UnboundedReceiver<Update> {
     let (tx, rx) = unbounded();
     let request = request.into();
-    thread::spawn(move || finish(&tx, || run_summarize(&paths, &id, &request, &tx), Some));
+    thread::spawn(move || {
+        let result = caught(|| run_summarize(&paths, &id, &request, &tx)).map(Some);
+        let _ = tx.unbounded_send(Update::Done(result));
+    });
     rx
 }
 
@@ -895,7 +1133,10 @@ pub fn delete(paths: &Paths, id: &str) -> Result<(), String> {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| tf("pill.meetings.pipeline.deleteFolderFailed", &[("error", &e)]))?;
     }
-    db.delete_recording(&rec.id).map_err(|e| e.to_string())
+    db.delete_recording(&rec.id).map_err(|e| e.to_string())?;
+    // Si esperaba su turno para transcribirse, ya no lo espera.
+    unqueue(&rec.id);
+    Ok(())
 }
 
 // --- Correo ---------------------------------------------------------------------
@@ -1012,6 +1253,66 @@ mod tests {
         assert_eq!(t.language.as_deref(), Some("es"));
     }
 
+    /// Una cola con un número como lo que acompaña a cada una.
+    fn cola(entradas: &[(&str, bool)]) -> Queue<usize> {
+        let mut queue = Queue::new();
+        for (n, (id, manual)) in entradas.iter().enumerate() {
+            queue.push(id, *manual, || n);
+        }
+        queue
+    }
+
+    fn partir(queue: &mut Queue<usize>, cap: usize) -> Vec<String> {
+        std::iter::from_fn(|| queue.start(cap).map(|(id, _)| id)).collect()
+    }
+
+    #[test]
+    fn la_cola_respeta_el_tope_y_el_orden_de_llegada() {
+        let mut queue = cola(&[("a", false), ("b", false), ("c", false), ("d", false)]);
+        assert_eq!(partir(&mut queue, 2), ["a", "b"]);
+        assert!(queue.is_waiting("c") && !queue.is_waiting("a"));
+        queue.release("a");
+        assert_eq!(partir(&mut queue, 2), ["c"]);
+    }
+
+    #[test]
+    fn lo_pedido_a_mano_va_primero() {
+        let mut queue = cola(&[("a", false), ("b", false), ("m1", true), ("m2", true)]);
+        assert_eq!(partir(&mut queue, 10), ["m1", "m2", "a", "b"]);
+        // Una automática que se pide a mano pasa adelante, sin duplicarse.
+        let mut queue = cola(&[("a", false), ("b", false), ("c", false)]);
+        assert!(queue.can_hurry("c"));
+        assert_eq!(queue.push("c", true, || 99), 2);
+        assert!(!queue.can_hurry("c"));
+        assert_eq!(partir(&mut queue, 10), ["c", "a", "b"]);
+        // Pedir de nuevo una que corre no la vuelve a encolar.
+        assert_eq!(queue.push("c", true, || 99), 2);
+        assert!(!queue.is_waiting("c"));
+    }
+
+    #[test]
+    fn borrar_saca_de_la_cola_y_un_fallo_libera_el_cupo() {
+        let mut queue = cola(&[("a", false), ("b", false), ("c", false)]);
+        assert_eq!(partir(&mut queue, 1), ["a"]);
+        assert_eq!(queue.remove("b"), Some(1));
+        // La que corre no se saca así.
+        assert_eq!(queue.remove("a"), None);
+        queue.release("a");
+        assert_eq!(partir(&mut queue, 1), ["c"]);
+        assert!(queue.ids() == ["c"]);
+    }
+
+    #[test]
+    fn una_apartada_espera_sin_tapar_a_las_demas() {
+        let mut queue = cola(&[("a", false), ("b", false)]);
+        queue.shelve("a", true);
+        assert_eq!(partir(&mut queue, 1), ["b"]);
+        queue.release("b");
+        assert!(partir(&mut queue, 1).is_empty());
+        queue.shelve("a", false);
+        assert_eq!(partir(&mut queue, 1), ["a"]);
+    }
+
     #[test]
     fn estados_al_terminar() {
         use RecordingStatus::*;
@@ -1126,6 +1427,7 @@ mod tests {
                     Update::Progress(_) => progress += 1,
                     Update::Stage(s) => println!("etapa: {}", s.label()),
                     Update::Delta(_) => deltas += 1,
+                    Update::Dropped => panic!("salió de la cola"),
                     Update::Done(r) => {
                         println!("avances: {progress}, trozos: {deltas}");
                         return r;

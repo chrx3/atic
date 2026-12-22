@@ -6,16 +6,22 @@
 //! se transcribe y resume con el mismo flujo. Portado de `import.rs` de Atic;
 //! la conversión (`atic_transcribe::import_audio_to_wav`) va en un hilo.
 //!
+//! El trabajo es de la app y no de la ventana (`ImportJobs`, un global como la
+//! grabadora): de a un archivo, por tandas, y sigue aunque la ventana se
+//! cierre. La ventana solo lo dibuja y elige la primera reunión que llega.
+//!
 //! El velo de «Suelta para importar» se funde al entrar y al salir con
 //! animaciones de una vez: quieto no pide cuadros.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use atic_core::{Db, Recording, RecordingStatus};
 use chrono::{DateTime, Utc};
 use gpui::{
-    canvas, div, prelude::*, px, svg, Animation, AnimationExt, AnyElement, ClickEvent, Context,
-    DispatchPhase, ElementId, ExternalPaths, FileDropEvent, FontWeight, PathPromptOptions,
+    canvas, div, prelude::*, px, svg, Animation, AnimationExt, AnyElement, App, ClickEvent,
+    Context, DispatchPhase, ElementId, Entity, EventEmitter, ExternalPaths, FileDropEvent,
+    FontWeight, Global, PathPromptOptions,
 };
 
 use super::data::Paths;
@@ -154,6 +160,7 @@ fn convert_to_wav(src: &Path, dest_wav: &Path) -> Result<i64, String> {
 
 /// Convierte `src` en una grabación nueva dentro de `recordings_dir` y la
 /// guarda en `db`. Si algo falla no queda ni la carpeta ni la fila.
+#[cfg(test)]
 pub(super) fn import_into(src: &Path, recordings_dir: &Path, db: &Db) -> Result<Recording, String> {
     import_as(src, recordings_dir, db, title_for(src), started_at(src))
 }
@@ -161,9 +168,18 @@ pub(super) fn import_into(src: &Path, recordings_dir: &Path, db: &Db) -> Result<
 /// Lo mismo, con el título y la hora que se sepan por otro lado (una reunión
 /// del celular trae los suyos).
 pub(super) fn import_as(src: &Path, recordings_dir: &Path, db: &Db, title: Option<String>, started: DateTime<Utc>) -> Result<Recording, String> {
+    import_checked(src, recordings_dir, db, title, started).map_err(|failed| failed.message)
+}
+
+/// [`import_as`] con el motivo aparte, para la lista de errores de una tanda.
+fn import_checked(src: &Path, recordings_dir: &Path, db: &Db, title: Option<String>, started: DateTime<Utc>) -> Result<Recording, Failed> {
     let name = file_name(src);
+    let failed = |reason: String, message: String| Failed { name: name.clone(), reason, message };
     if !src.is_file() {
-        return Err(tf("pill.meetings.import.notFound", &[("name", &name)]));
+        return Err(failed(
+            t("pill.meetings.import.reasonNotFound").into(),
+            tf("pill.meetings.import.notFound", &[("name", &name)]),
+        ));
     }
     let mut rec = Recording::new(started);
     rec.added_at = Some(Utc::now());
@@ -171,34 +187,254 @@ pub(super) fn import_as(src: &Path, recordings_dir: &Path, db: &Db, title: Optio
         rec.title = title;
     }
     let dir = recordings_dir.join(&rec.id);
-    std::fs::create_dir_all(&dir).map_err(|e| tf("pill.meetings.import.mkdirFailed", &[("error", &e)]))?;
-    let undo = |error: String| {
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        let message = tf("pill.meetings.import.mkdirFailed", &[("error", &e)]);
+        failed(message.clone(), message)
+    })?;
+    let undo = |reason: String, message: String| {
         let _ = std::fs::remove_dir_all(&dir);
-        error
+        failed(reason, message)
     };
-    let secs = convert_to_wav(src, &dir.join("mic.wav"))
-        .map_err(|e| undo(tf("pill.meetings.import.importFailed", &[("name", &name), ("error", &e)])))?;
+    let secs = convert_to_wav(src, &dir.join("mic.wav")).map_err(|e| {
+        let message = tf("pill.meetings.import.importFailed", &[("name", &name), ("error", &e)]);
+        undo(e, message)
+    })?;
     rec.duration_secs = secs.max(0);
     rec.mic_path = Some("mic.wav".into());
     rec.system_path = None;
     rec.status = RecordingStatus::Recorded;
-    db.insert_recording(&rec)
-        .map_err(|e| undo(tf("pill.meetings.import.saveFailed", &[("name", &name), ("error", &e)])))?;
+    db.insert_recording(&rec).map_err(|e| {
+        let message = tf("pill.meetings.import.saveFailed", &[("name", &name), ("error", &e)]);
+        undo(e.to_string(), message)
+    })?;
     Ok(rec)
 }
 
-fn import(paths: &Paths, src: &Path) -> Result<Recording, String> {
-    let db = paths.db().map_err(|e| tf("pill.meetings.import.dbFailed", &[("error", &e)]))?;
-    import_into(src, &paths.recordings_dir(), &db)
+/// Un archivo de la tanda. Un pánico al decodificar cuenta como su error: no
+/// deja la tanda pegada.
+fn import(paths: &Paths, src: &Path) -> Result<Recording, Failed> {
+    let run = || {
+        let db = paths.db().map_err(|e| {
+            let message = tf("pill.meetings.import.dbFailed", &[("error", &e)]);
+            Failed { name: file_name(src), reason: message.clone(), message }
+        })?;
+        import_checked(src, &paths.recordings_dir(), &db, title_for(src), started_at(src))
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let name = file_name(src);
+        let reason = t("pill.meetings.pipeline.crashed").to_string();
+        let message = tf("pill.meetings.import.importFailed", &[("name", &name), ("error", &reason)]);
+        Err(Failed { name, reason, message })
+    })
 }
 
-// --- Estado ------------------------------------------------------------------------
+// --- La tanda ----------------------------------------------------------------------
 
-/// Un archivo que se está convirtiendo.
-struct Pending {
-    key: u64,
-    title: String,
+/// Un archivo que no entró.
+#[derive(Clone)]
+struct Failed {
+    name: String,
+    /// Sin el nombre, para la lista de errores.
+    reason: String,
+    /// La frase completa, para cuando es el único archivo.
+    message: String,
 }
+
+/// Lo que se soltó de una vez (más lo que se suma mientras se importa). Pura.
+#[derive(Default)]
+struct Batch {
+    /// Audios por importar, hechos incluidos.
+    audio: usize,
+    /// Audios ya intentados.
+    done: usize,
+    /// Los que ni se intentan porque no son audio.
+    rejected: usize,
+    imported: usize,
+    failures: Vec<Failed>,
+    cancelled: bool,
+}
+
+/// Lo que dice la tarjeta.
+#[derive(Debug, PartialEq, Eq)]
+enum Card {
+    Hidden,
+    /// `at`: el número del archivo en curso.
+    Importing { at: usize, of: usize, cancelling: bool },
+    Done(usize),
+    /// El único archivo de la tanda no entró.
+    Error(String),
+    Errors { failed: usize, of: usize },
+}
+
+impl Batch {
+    fn running(&self) -> bool {
+        self.done < self.audio
+    }
+
+    /// Suma archivos: a la tanda en curso o, si ya terminó, a una nueva.
+    fn add(&mut self, audio: usize, rejected: Vec<Failed>) {
+        if !self.running() {
+            *self = Self::default();
+        }
+        self.audio += audio;
+        self.rejected += rejected.len();
+        self.failures.extend(rejected);
+        self.cancelled &= audio == 0;
+    }
+
+    /// `true` si es la primera de la tanda que llega.
+    fn succeed(&mut self) -> bool {
+        self.done += 1;
+        self.imported += 1;
+        self.imported == 1
+    }
+
+    fn fail(&mut self, failed: Failed) {
+        self.done += 1;
+        self.failures.push(failed);
+    }
+
+    /// Se descartan `dropped` que no habían partido; el de ahora termina.
+    fn cancel(&mut self, dropped: usize) {
+        self.audio = self.audio.saturating_sub(dropped);
+        self.cancelled = true;
+    }
+
+    fn card(&self) -> Card {
+        if self.running() {
+            return Card::Importing { at: self.done + 1, of: self.audio, cancelling: self.cancelled };
+        }
+        let of = self.audio + self.rejected;
+        match self.failures.first() {
+            Some(only) if of == 1 => Card::Error(only.message.clone()),
+            Some(_) => Card::Errors { failed: self.failures.len(), of },
+            None if of > 1 && self.imported > 0 => Card::Done(self.imported),
+            None => Card::Hidden,
+        }
+    }
+}
+
+/// Lo que llega se elige solo si es la primera de la tanda y no se está
+/// escuchando nada ni escribiendo un nombre.
+fn should_select(first: bool, playing: bool, editing_title: bool) -> bool {
+    first && !playing && !editing_title
+}
+
+// --- El trabajo, de la app ---------------------------------------------------------
+
+/// La cola de archivos por importar.
+pub(super) struct ImportJobs {
+    queue: VecDeque<(Paths, PathBuf)>,
+    batch: Batch,
+    /// El archivo que se está convirtiendo.
+    current: String,
+    working: bool,
+}
+
+/// Entró una reunión. `first`: la primera de su tanda.
+pub(super) struct Imported {
+    id: String,
+    first: bool,
+}
+
+impl EventEmitter<Imported> for ImportJobs {}
+
+struct GlobalImports(Entity<ImportJobs>);
+
+impl Global for GlobalImports {}
+
+/// Las importaciones de la app; se crean la primera vez que alguien las pide.
+pub(super) fn jobs(cx: &mut App) -> Entity<ImportJobs> {
+    if let Some(global) = cx.try_global::<GlobalImports>() {
+        return global.0.clone();
+    }
+    let entity = cx.new(|_| ImportJobs { queue: VecDeque::new(), batch: Batch::default(), current: String::new(), working: false });
+    cx.set_global(GlobalImports(entity.clone()));
+    entity
+}
+
+impl ImportJobs {
+    pub(super) fn busy(&self) -> bool {
+        self.batch.running()
+    }
+
+    fn add(&mut self, paths: &Paths, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (audio, other): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_audio(p));
+        if audio.is_empty() && other.is_empty() {
+            return;
+        }
+        let rejected = other
+            .iter()
+            .map(|p| {
+                let name = file_name(p);
+                let message = tf("pill.meetings.import.notAudio", &[("name", &name), ("kinds", &kinds())]);
+                Failed { name, reason: t("pill.meetings.import.reasonNotAudio").into(), message }
+            })
+            .collect();
+        self.batch.add(audio.len(), rejected);
+        self.queue.extend(audio.into_iter().map(|file| (paths.clone(), file)));
+        if !self.working && !self.queue.is_empty() {
+            self.run(cx);
+        }
+        cx.notify();
+    }
+
+    /// De a uno, en orden, fuera del hilo de UI.
+    fn run(&mut self, cx: &mut Context<Self>) {
+        self.working = true;
+        cx.spawn(async move |this, cx| loop {
+            let next = this.update(cx, |jobs, cx| {
+                let next = jobs.queue.pop_front();
+                match &next {
+                    Some((_, file)) => jobs.current = file_name(file),
+                    None => jobs.working = false,
+                }
+                cx.notify();
+                next
+            });
+            let Ok(Some((paths, file))) = next else {
+                return;
+            };
+            let config = paths.config_path();
+            let result = cx.background_spawn(async move { import(&paths, &file) }).await;
+            if this.update(cx, |jobs, cx| jobs.finished(result, &config, cx)).is_err() {
+                return;
+            }
+        })
+        .detach();
+    }
+
+    fn finished(&mut self, result: Result<Recording, Failed>, config: &Path, cx: &mut Context<Self>) {
+        match result {
+            Ok(rec) => {
+                let first = self.batch.succeed();
+                // Con la ventana abierta, ella la transcribe (con su avance a la
+                // vista); si no, la grabadora, como al detener una grabación.
+                let window_open = cx.windows().iter().any(|w| w.downcast::<MeetingsView>().is_some());
+                if !window_open && atic_core::Config::load(config).auto_transcribe_after_recording {
+                    let studio = super::recorder::studio(cx);
+                    studio.update(cx, |studio, cx| studio.transcribe_imported(rec.id.clone(), cx));
+                }
+                cx.emit(Imported { id: rec.id, first });
+            }
+            Err(failed) => self.batch.fail(failed),
+        }
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.batch.cancel(self.queue.len());
+        self.queue.clear();
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.batch = Batch::default();
+        cx.notify();
+    }
+}
+
+// --- En la ventana -----------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Veil {
@@ -212,9 +448,11 @@ enum Veil {
 
 #[derive(Default)]
 pub(super) struct Imports {
-    pending: Vec<Pending>,
-    error: Option<String>,
-    next: u64,
+    jobs: Option<Entity<ImportJobs>>,
+    /// Copia de `ImportJobs::busy`, para preguntarlo sin `cx`.
+    busy: bool,
+    /// «Ver detalle» de los errores está desplegado.
+    detail: bool,
     veil: Veil,
     /// Sube con cada entrada y salida: las animaciones y el temporizador de
     /// salida son de una pasada en particular.
@@ -223,7 +461,7 @@ pub(super) struct Imports {
 
 impl Imports {
     pub(super) fn busy(&self) -> bool {
-        !self.pending.is_empty()
+        self.busy
     }
 }
 
@@ -237,59 +475,61 @@ impl MeetingsView {
         self.import_paths().is_some()
     }
 
-    /// Importa los archivos de a uno, en orden, fuera del hilo de UI.
-    pub(super) fn import_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(paths) = self.import_paths() else {
-            return;
-        };
-        let (audio, other): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_audio(p));
-        self.imports.error = other
-            .first()
-            .map(|p| tf("pill.meetings.import.notAudio", &[("name", &file_name(p)), ("kinds", &kinds())]));
-        if audio.is_empty() {
+    /// La ventana se engancha a las importaciones de la app: las dibuja y, al
+    /// llegar una reunión, relee la lista.
+    pub(super) fn install_imports(&mut self, cx: &mut Context<Self>) {
+        let jobs = jobs(cx);
+        self.imports.busy = jobs.read(cx).busy();
+        cx.observe(&jobs, |view, jobs, cx| {
+            view.imports.busy = jobs.read(cx).busy();
             cx.notify();
-            return;
-        }
-        // Lo importado tiene que verse: una búsqueda a medias lo escondería.
-        self.clear_search_text(cx);
-        let mut jobs = Vec::with_capacity(audio.len());
-        for file in audio {
-            let key = self.imports.next;
-            self.imports.next += 1;
-            self.imports.pending.push(Pending {
-                key,
-                title: title_for(&file).unwrap_or_else(|| file_name(&file)),
-            });
-            jobs.push((key, file));
-        }
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            for (key, file) in jobs {
-                let paths = paths.clone();
-                let result = cx.background_spawn(async move { import(&paths, &file) }).await;
-                if this.update(cx, |v, cx| v.import_done(key, result, cx)).is_err() {
-                    return;
-                }
-            }
         })
         .detach();
+        cx.subscribe(&jobs, |view, _, event: &Imported, cx| view.imported(&event.id, event.first, cx)).detach();
+        self.imports.jobs = Some(jobs);
     }
 
-    fn import_done(&mut self, key: u64, result: Result<Recording, String>, cx: &mut Context<Self>) {
-        self.imports.pending.retain(|p| p.key != key);
-        match result {
-            Ok(rec) => {
-                self.reload(cx);
-                // Se elige y, si así está configurado, se transcribe al tiro:
-                // lo mismo que al terminar de grabar.
-                self.after_recording(&rec.id, cx);
-                if let Some(ix) = self.items.iter().position(|r| r.id == rec.id) {
-                    self.reveal_row(ix, true);
-                }
-            }
-            Err(error) => self.imports.error = Some(error),
+    pub(super) fn import_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (Some(paths), Some(jobs)) = (self.import_paths(), self.imports.jobs.clone()) else {
+            return;
+        };
+        // Lo importado tiene que verse: una búsqueda a medias lo escondería.
+        if files.iter().any(|p| is_audio(p)) {
+            self.clear_search_text(cx);
         }
+        self.imports.detail = false;
+        jobs.update(cx, |jobs, cx| jobs.add(&paths, files, cx));
+        self.imports.busy = jobs.read(cx).busy();
         cx.notify();
+    }
+
+    fn imported(&mut self, id: &str, first: bool, cx: &mut Context<Self>) {
+        let select = should_select(first, self.audio_playing(), self.ops.editing_title());
+        self.reload_in_place(cx);
+        if select {
+            if let Some(ix) = self.index_of(id) {
+                self.select(ix, cx);
+                self.reveal_row(ix, true);
+            }
+        }
+        // Lo mismo que al terminar de grabar, pero esperando su turno.
+        let auto = self.import_paths().is_some_and(|p| atic_core::Config::load(&p.config_path()).auto_transcribe_after_recording);
+        if auto && self.studio.read(cx).job(id).is_none() {
+            self.start_transcribe_auto(id.to_string(), cx);
+        }
+    }
+
+    /// Relee la lista sin mover la pestaña ni el scroll de lo que se está
+    /// viendo, aunque haya cambiado de lugar.
+    pub(super) fn reload_in_place(&mut self, cx: &mut Context<Self>) {
+        let before = self.detail.as_ref().map(|d| (d.id.clone(), self.tab, self.detail_scroll.offset()));
+        self.reload(cx);
+        if let Some((id, tab, offset)) = before {
+            if self.detail.as_ref().is_some_and(|d| d.id == id) {
+                self.tab = tab;
+                self.detail_scroll.set_offset(offset);
+            }
+        }
     }
 
     /// «Importar audio…»: el selector de archivos del sistema.
@@ -418,54 +658,87 @@ impl MeetingsView {
 
     // --- Filas -------------------------------------------------------------------
 
-    /// Lo que se está importando y el último error, arriba de la lista.
+    /// La tanda de importación, en una sola tarjeta arriba de la lista.
     pub(super) fn import_rows(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.imports.pending.is_empty() && self.imports.error.is_none() {
+        let jobs = self.imports.jobs.as_ref()?.read(cx);
+        let card = jobs.batch.card();
+        if card == Card::Hidden {
             return None;
         }
-        let mut column = div().flex_none().px(px(8.)).pt(px(8.)).flex().flex_col().gap(px(2.));
-        for pending in &self.imports.pending {
-            column = column.child(
-                div()
-                    .px(px(12.))
-                    .py(px(11.))
-                    // Expressive: como una fila de la lista (radio M), en el escalón de
-                    // superficie de arriba en vez de una opacidad suelta.
-                    .map(|el| match crate::theme::expressive() {
-                        Some(t) => el.rounded(gpui_m3::theme::corner::M).bg(t.control),
-                        None => el.rounded(px(R_ITEM)).bg(hsla(SURFACE_ON).opacity(0.5)),
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .truncate()
-                            .type_style(type_scale::TITLE_SMALL)
-                            .child(pending.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .type_style(type_scale::BODY_SMALL)
-                            .text_color(hsla(MUTED))
-                            .child(t("pill.meetings.import.importing"))
-                            .child(div().flex_1())
-                            .child(super::actions::pulse_dot(super::AMBER)),
-                    ),
-            );
-        }
-        if let Some(error) = &self.imports.error {
-            column = column.child(
-                div()
-                    .pl(px(12.))
-                    .pr(px(4.))
-                    .py(px(4.))
-                    .flex()
+        let current = jobs.current.clone();
+        let waiting = !jobs.queue.is_empty();
+        let failures = match card {
+            Card::Errors { .. } if self.imports.detail => jobs.batch.failures.clone(),
+            _ => Vec::new(),
+        };
+
+        // Expressive: como una fila de la lista (radio M), en el escalón de
+        // superficie de arriba en vez de una opacidad suelta.
+        let surface = div().flex().flex_col().gap(px(6.)).pl(px(12.)).pr(px(8.)).py(px(8.)).map(|el| {
+            match crate::theme::expressive() {
+                Some(t) => el.rounded(gpui_m3::theme::corner::M).bg(t.control),
+                None => el.rounded(px(R_ITEM)).bg(hsla(SURFACE_ON).opacity(0.5)),
+            }
+        });
+        let title = |text: String| div().flex_1().min_w_0().type_style(type_scale::TITLE_SMALL).child(text);
+        let row = || div().flex().items_center().gap(px(8.));
+        let close = |cx: &mut Context<Self>| {
+            super::close_button(
+                "import-close",
+                t("page.common.close"),
+                cx.listener(|v, _: &ClickEvent, _, cx| {
+                    if let Some(jobs) = v.imports.jobs.clone() {
+                        jobs.update(cx, |jobs, cx| jobs.dismiss(cx));
+                    }
+                }),
+            )
+        };
+
+        let content = match card {
+            Card::Hidden => return None,
+            Card::Importing { at, of, cancelling } => {
+                let label = if cancelling {
+                    t("pill.meetings.import.cancelling").to_string()
+                } else if of > 1 {
+                    tf("pill.meetings.import.importingOf", &[("at", &at), ("of", &of)])
+                } else {
+                    t("pill.meetings.import.importing").to_string()
+                };
+                let mut head = row().min_h(px(32.)).child(title(label));
+                if waiting {
+                    head = head.child(
+                        gpui_m3::Button::new("import-cancel", t("pill.meetings.import.cancel"))
+                            .text()
+                            .size(gpui_m3::ButtonSize::Small)
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                if let Some(jobs) = v.imports.jobs.clone() {
+                                    jobs.update(cx, |jobs, cx| jobs.cancel(cx));
+                                }
+                            })),
+                    );
+                } else if of == 1 {
+                    head = head.child(super::actions::pulse_dot(super::AMBER));
+                }
+                let mut content = surface.child(head).child(
+                    div().truncate().type_style(type_scale::BODY_SMALL).text_color(hsla(MUTED)).child(current),
+                );
+                if of > 1 {
+                    let fraction = (at - 1) as f32 / of as f32;
+                    content = content.child(gpui_m3::LinearProgress::new("import-progress", fraction).height(px(4.)));
+                }
+                content
+            }
+            Card::Done(count) => {
+                let label = if count == 1 {
+                    t("pill.meetings.import.doneOne").to_string()
+                } else {
+                    tf("pill.meetings.import.done", &[("n", &count)])
+                };
+                surface.child(row().child(title(label)).child(close(cx)))
+            }
+            Card::Error(message) => surface.child(
+                row()
                     .items_start()
-                    .gap(px(8.))
                     .child(
                         div()
                             .flex_1()
@@ -473,19 +746,48 @@ impl MeetingsView {
                             .pt(px(5.))
                             .type_style(type_scale::BODY_SMALL)
                             .text_color(hsla(RED))
-                            .child(error.clone()),
+                            .child(message),
                     )
-                    .child(super::close_button(
-                        "import-error-close",
-                        t("page.common.close"),
-                        cx.listener(|v, _: &ClickEvent, _, cx| {
-                            v.imports.error = None;
-                            cx.notify();
-                        }),
-                    )),
-            );
-        }
-        Some(column.into_any_element())
+                    .child(close(cx)),
+            ),
+            Card::Errors { failed, of } => {
+                let key = if failed == 1 { "pill.meetings.import.failedOne" } else { "pill.meetings.import.failed" };
+                let toggle = if self.imports.detail { "pill.meetings.import.hideDetail" } else { "pill.meetings.import.showDetail" };
+                let mut content = surface
+                    .child(row().child(title(tf(key, &[("n", &failed), ("of", &of)])).text_color(hsla(RED))).child(close(cx)))
+                    .child(
+                        div().flex().child(
+                            gpui_m3::Button::new("import-detail", t(toggle))
+                                .text()
+                                .size(gpui_m3::ButtonSize::Small)
+                                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                    v.imports.detail = !v.imports.detail;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                if self.imports.detail {
+                    let list = div()
+                        .id("import-errors")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(failures.into_iter().map(|failed| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().type_style(type_scale::LABEL_MEDIUM).child(failed.name))
+                                .child(div().type_style(type_scale::BODY_SMALL).text_color(hsla(MUTED)).child(failed.reason))
+                        }));
+                    content = content.child(list);
+                }
+                content
+            }
+        };
+        Some(div().flex_none().px(px(8.)).pt(px(8.)).child(content).into_any_element())
     }
 
     /// «Importar audio…» bajo la invitación de la lista vacía.
@@ -597,6 +899,67 @@ mod tests {
         // `.ts` es TypeScript casi siempre, no video de una cámara.
         assert!(!is_audio(Path::new("main.ts")));
         assert!(!is_audio(Path::new("sin_extension")));
+    }
+
+    fn failed(name: &str) -> Failed {
+        Failed { name: name.into(), reason: "motivo".into(), message: format!("No se pudo importar «{name}»") }
+    }
+
+    #[test]
+    fn la_tanda_cuenta_avance_y_suma_lo_que_llega_despues() {
+        let mut batch = Batch::default();
+        batch.add(3, Vec::new());
+        assert_eq!(batch.card(), Card::Importing { at: 1, of: 3, cancelling: false });
+        assert!(batch.succeed());
+        batch.add(2, Vec::new());
+        assert_eq!(batch.card(), Card::Importing { at: 2, of: 5, cancelling: false });
+        for _ in 0..4 {
+            assert!(!batch.succeed());
+        }
+        assert_eq!(batch.card(), Card::Done(5));
+        // Terminada, lo siguiente es otra tanda (y vuelve a haber «primera»).
+        batch.add(1, Vec::new());
+        assert_eq!(batch.card(), Card::Importing { at: 1, of: 1, cancelling: false });
+        assert!(batch.succeed());
+        // Con un solo archivo no hay resumen.
+        assert_eq!(batch.card(), Card::Hidden);
+    }
+
+    #[test]
+    fn la_tanda_resume_sus_errores() {
+        let mut batch = Batch::default();
+        batch.add(0, vec![failed("notas.txt")]);
+        assert_eq!(batch.card(), Card::Error("No se pudo importar «notas.txt»".into()));
+        assert!(!batch.running());
+
+        batch.add(4, vec![failed("foto.png")]);
+        assert_eq!(batch.card(), Card::Importing { at: 1, of: 4, cancelling: false });
+        batch.fail(failed("roto.mp3"));
+        batch.succeed();
+        batch.succeed();
+        batch.succeed();
+        assert_eq!(batch.card(), Card::Errors { failed: 2, of: 5 });
+        assert_eq!(batch.failures.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["foto.png", "roto.mp3"]);
+    }
+
+    #[test]
+    fn cancelar_termina_el_actual_y_descarta_el_resto() {
+        let mut batch = Batch::default();
+        batch.add(12, Vec::new());
+        batch.succeed();
+        batch.succeed();
+        batch.cancel(9);
+        assert_eq!(batch.card(), Card::Importing { at: 3, of: 3, cancelling: true });
+        batch.succeed();
+        assert_eq!(batch.card(), Card::Done(3));
+    }
+
+    #[test]
+    fn elige_solo_la_primera_y_sin_interrumpir() {
+        assert!(should_select(true, false, false));
+        assert!(!should_select(false, false, false));
+        assert!(!should_select(true, true, false));
+        assert!(!should_select(true, false, true));
     }
 
     #[test]

@@ -227,6 +227,7 @@ impl Drop for PendingDelete {
     fn drop(&mut self) {
         if let Some(paths) = self.paths.take() {
             if let Err(error) = pipeline::delete(&paths, &self.id) {
+                pipeline::shelve(&self.id, false);
                 eprintln!("reuniones: no se pudo eliminar {} al cerrar: {error}", self.id);
             }
         }
@@ -325,6 +326,11 @@ impl Ops {
     pub(super) fn is_silent(&self, id: &str) -> bool {
         self.silent.contains(id)
     }
+
+    /// Hay un nombre a medio escribir: nada cambia la reunión elegida.
+    pub(super) fn editing_title(&self) -> bool {
+        self.rename.is_some()
+    }
 }
 
 /// Lo que hace falta para exportar: las rutas (se lee en el hilo) o, con los
@@ -367,21 +373,48 @@ impl MeetingsView {
         self.selected.and_then(|ix| self.items.get(ix))
     }
 
-    /// Transcribe una reunión (con Groq). Lo usa también quien acaba de
-    /// grabar, para seguir de corrido.
+    /// Transcribe una reunión porque el usuario lo pide: si esperaba su turno,
+    /// pasa adelante.
     pub fn start_transcribe(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.ops.jobs.contains_key(&id) {
+            pipeline::hurry(&id);
+            cx.notify();
+            return;
+        }
+        self.transcribe_with(id, pipeline::transcribe, cx);
+    }
+
+    /// La que parte sola al terminar de grabar o importar: espera su turno.
+    pub(super) fn start_transcribe_auto(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.ops.jobs.contains_key(&id) {
+            self.transcribe_with(id, pipeline::transcribe_auto, cx);
+        }
+    }
+
+    fn transcribe_with(&mut self, id: String, start: fn(Paths, String) -> UnboundedReceiver<Update>, cx: &mut Context<Self>) {
         let Some(paths) = self.paths() else {
             return;
         };
-        if self.ops.jobs.contains_key(&id) {
-            return;
-        }
         self.ops.failures.remove(&id);
         self.ops.groq_guide = None;
         self.ops.jobs.insert(id.clone(), Running::new(Job::Transcribe));
-        let rx = pipeline::transcribe(paths, id.clone());
+        let rx = start(paths, id.clone());
         self.drive(id, rx, cx);
         cx.notify();
+    }
+
+    /// Al abrir la ventana: las transcripciones que ya corren o esperan se
+    /// siguen aquí, con su avance.
+    pub(super) fn follow_transcriptions(&mut self, cx: &mut Context<Self>) {
+        for id in pipeline::transcriptions() {
+            if self.ops.jobs.contains_key(&id) {
+                continue;
+            }
+            if let Some(rx) = pipeline::follow(&id) {
+                self.ops.jobs.insert(id.clone(), Running::new(Job::Transcribe));
+                self.drive(id, rx, cx);
+            }
+        }
     }
 
     /// Abre el editor del prompt en la pestaña del resumen, en el que está
@@ -433,7 +466,7 @@ impl MeetingsView {
     fn drive(&mut self, id: String, mut rx: UnboundedReceiver<Update>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             while let Some(update) = rx.next().await {
-                let done = matches!(update, Update::Done(_));
+                let done = matches!(update, Update::Done(_) | Update::Dropped);
                 if this.update(cx, |view, cx| view.apply(&id, update, cx)).is_err() || done {
                     break;
                 }
@@ -444,7 +477,10 @@ impl MeetingsView {
 
     fn apply(&mut self, id: &str, update: Update, cx: &mut Context<Self>) {
         match update {
-            Update::Started => self.reload(cx),
+            Update::Started => self.reload_in_place(cx),
+            Update::Dropped => {
+                self.ops.jobs.remove(id);
+            }
             Update::Progress(p) => {
                 if let Some(run) = self.ops.jobs.get_mut(id) {
                     run.progress = p;
@@ -469,7 +505,7 @@ impl MeetingsView {
                 if let (Err(failure), Some(job)) = (result, job) {
                     self.ops.failures.insert(id.to_string(), Failed { job, failure });
                 }
-                self.reload(cx);
+                self.reload_in_place(cx);
             }
         }
         cx.notify();
@@ -627,7 +663,8 @@ impl MeetingsView {
                 }
                 if writable {
                     items.push(entry("more-folder", Some("icons/folder.svg"), t("page.meetings.openFolder"), None, Cmd::Folder));
-                    if !running && !outside_busy {
+                    // Una que solo espera su turno se puede eliminar: sale de la cola.
+                    if (!running || pipeline::queued(&rec.id)) && !outside_busy {
                         items.push(entry("more-delete", Some("icons/trash.svg"), t("pill.meetings.actions.delete"), Some(key_delete()), Cmd::Delete(rec.id.clone())));
                     }
                 }
@@ -912,6 +949,8 @@ impl MeetingsView {
         self.ops.delete_seq += 1;
         let seq = self.ops.delete_seq;
         self.ops.pending_delete = Some(PendingDelete { id: id.clone(), seq, since: Instant::now(), paths: Some(paths) });
+        // Si esperaba su turno, no parte mientras se pueda deshacer.
+        pipeline::shelve(&id, true);
         if self.ops.rename.as_ref().is_some_and(|(r, _)| *r == id) {
             self.ops.rename = None;
         }
@@ -974,7 +1013,10 @@ impl MeetingsView {
                         }
                     }
                     // Vuelve a la lista, con el porqué.
-                    Err(error) => view.fail_notice(&id, tf("pill.meetings.actions.deleteFailed", &[("error", &error)]), cx),
+                    Err(error) => {
+                        pipeline::shelve(&id, false);
+                        view.fail_notice(&id, tf("pill.meetings.actions.deleteFailed", &[("error", &error)]), cx);
+                    }
                 }
                 view.reload(cx);
             });
@@ -991,6 +1033,7 @@ impl MeetingsView {
             return;
         };
         let id = pending.cancel();
+        pipeline::shelve(&id, false);
         self.reload(cx);
         if let Some(ix) = self.items.iter().position(|r| r.id == id) {
             if self.selected != Some(ix) {
@@ -1013,7 +1056,8 @@ impl MeetingsView {
 
     fn recorder_busy_with_selected(&self) -> bool {
         // Un trabajo en curso escribiría en una carpeta que se va a borrar.
-        self.selected_rec().is_some_and(|r| self.ops.jobs.contains_key(&r.id) || pipeline::busy(r.status))
+        self.selected_rec()
+            .is_some_and(|r| (self.ops.jobs.contains_key(&r.id) && !pipeline::queued(&r.id)) || pipeline::busy(r.status))
     }
 
     /// Las acciones de teclado de eliminar y deshacer, en la raíz de la ventana.
@@ -1570,7 +1614,15 @@ impl MeetingsView {
 
         // 2 px: centrada con la línea del título (32 px), no con su borde.
         let mut row = div().mt(px(2.)).flex().flex_none().flex_wrap().items_center().gap(px(6.));
-        if let Some(run) = running {
+        if pipeline::queued(&id) {
+            row = row.child(queued_pill());
+            if writable && pipeline::can_hurry(&id) {
+                let id = id.clone();
+                row = row.child(ghost_pill("meeting-hurry", t("pill.meetings.queue.first"), cx.listener(
+                    move |v, _: &ClickEvent, _, cx| v.start_transcribe(id.clone(), cx),
+                )));
+            }
+        } else if let Some(run) = running {
             row = row.child(progress_pill(run));
         } else if writable && !outside_busy {
             if !detail.has_transcript && has_audio {
@@ -2211,6 +2263,22 @@ impl RenderOnce for Countdown {
         }
         div().h_full().rounded_full().bg(hsla(TEXT).opacity(0.32)).w(gpui::relative(left))
     }
+}
+
+/// La píldora de la que espera su turno para transcribirse: quieta, sin
+/// indicador que gire.
+fn queued_pill() -> AnyElement {
+    div()
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .bg(hsla(ITEM))
+        .type_style(type_scale::LABEL_MEDIUM)
+        .text_color(hsla(MUTED))
+        .child(t("pill.meetings.queue.waiting"))
+        .into_any_element()
 }
 
 fn progress_pill(run: &Running) -> AnyElement {

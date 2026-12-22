@@ -270,16 +270,13 @@ pub(crate) fn is_audio_name(path: &std::path::Path) -> bool {
 /// Si la ventana está abierta, relee la lista: llegaron reuniones de otro equipo.
 pub(crate) fn reload_if_open(cx: &mut App) {
     if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<MeetingsView>()) {
-        let _ = handle.update(cx, |view, _, cx| view.reload(cx));
+        let _ = handle.update(cx, |view, _, cx| view.reload_in_place(cx));
     }
 }
 
 /// ¿Se está importando un audio? (Para que el ahorro de espacio espere.)
 pub(crate) fn importing(cx: &mut App) -> bool {
-    cx.windows()
-        .into_iter()
-        .filter_map(|w| w.downcast::<MeetingsView>())
-        .any(|handle| handle.read(cx).is_ok_and(|view| view.imports.busy()))
+    import::jobs(cx).read(cx).busy()
 }
 
 /// Muestra la ventana con esa reunión elegida.
