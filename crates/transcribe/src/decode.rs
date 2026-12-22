@@ -44,6 +44,14 @@ fn load_wav_in_blocks(path: &Path, block_frames: usize) -> Result<Vec<f32>> {
     })
 }
 
+/// Cuántas muestras entrega [`load_wav_mono_16k`], leyendo solo el encabezado:
+/// para medir el avance de varias pistas sin tenerlas cargadas.
+pub fn wav_len_16k(path: &Path) -> Result<usize> {
+    let reader = hound::WavReader::open(path)?;
+    let ratio = WHISPER_RATE as f64 / reader.spec().sample_rate.max(1) as f64;
+    Ok((reader.duration() as f64 * ratio).round() as usize)
+}
+
 /// Downmix a mono promediando los canales de cada frame, entregando de a
 /// `block_frames` al remuestreo.
 fn downmix_in_blocks(
@@ -314,6 +322,7 @@ mod tests {
                                 "float={float} canales={channels} rate={rate} frames={frames} bloque={block}"
                             );
                         }
+                        assert_eq!(wav_len_16k(&path).unwrap(), whole.len(), "rate={rate} frames={frames}");
                     }
                 }
             }
