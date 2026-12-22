@@ -88,7 +88,21 @@ pub struct SetupCmd {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// La carpeta tal como la pide el proyecto, relativa al worktree y vacía si es
+    /// la raíz: es igual en todos los hijos, así que vale para la aprobación.
+    pub dir: String,
     pub timeout: Duration,
+}
+
+impl SetupCmd {
+    /// Como se muestra para aprobarlo: el comando y, si no es en la raíz, dónde corre.
+    pub fn label(&self) -> String {
+        if self.dir.is_empty() {
+            self.run.clone()
+        } else {
+            format!("{} (en {})", self.run, self.dir)
+        }
+    }
 }
 
 /// Un enlace o copia: de dónde (en el repo) a dónde (en el worktree), con el
@@ -156,8 +170,8 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Hash estable del `setup` normalizado (el texto y el tiempo máximo de cada
-/// comando): si el proyecto lo cambia (p. ej. un `git pull`), la aprobación
+/// Hash estable del `setup` normalizado (el texto, el tiempo máximo y la carpeta
+/// de cada comando): si el proyecto lo cambia (p. ej. un `git pull`), la aprobación
 /// vieja deja de valer y se vuelve a pedir.
 pub fn setup_fingerprint(setup: &[SetupCmd]) -> u64 {
     let mut normalizado = String::new();
@@ -165,6 +179,11 @@ pub fn setup_fingerprint(setup: &[SetupCmd]) -> u64 {
         normalizado.push_str(cmd.run.trim());
         normalizado.push('\0');
         normalizado.push_str(&cmd.timeout.as_secs().to_string());
+        // En la raíz no se agrega nada: las aprobaciones ya guardadas siguen valiendo.
+        if !cmd.dir.is_empty() {
+            normalizado.push('\0');
+            normalizado.push_str(&cmd.dir);
+        }
         normalizado.push('\n');
     }
     fnv1a64(normalizado.as_bytes())
@@ -293,7 +312,15 @@ fn plan_from_file(path: &Path, repo: &Path, worktree: &Path, plan: &mut EnvPlan)
             split_argv(&run).map_err(|error| format!("«{CONFIG_FILE}» trae un `setup[{n}]` que no entiendo: {error}"))?;
         let cwd = check_inside(&cwd_text, worktree, "el `cwd` del `setup`")
             .map_err(|error| format!("«{CONFIG_FILE}» `setup[{n}]`: {error}"))?;
-        plan.setup.push(SetupCmd { run: run.trim().to_string(), program, args, cwd, timeout: Duration::from_secs(timeout_s.max(1)) });
+        let dir = Path::new(cwd_text.trim())
+            .components()
+            .filter_map(|parte| match parte {
+                Component::Normal(nombre) => Some(nombre.to_string_lossy()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        plan.setup.push(SetupCmd { run: run.trim().to_string(), program, args, cwd, dir, timeout: Duration::from_secs(timeout_s.max(1)) });
     }
     for (n, entry) in conf.link.iter().enumerate() {
         let from =
@@ -480,7 +507,7 @@ pub fn prepare(worktree: &Path, plan: &EnvPlan) -> EnvReport {
     }
     if !plan.setup.is_empty() {
         if !setup_is_trusted(&plan.repo, &plan.setup) {
-            let comandos: Vec<String> = plan.setup.iter().map(|cmd| cmd.run.clone()).collect();
+            let comandos: Vec<String> = plan.setup.iter().map(SetupCmd::label).collect();
             let lista = comandos.join(", ");
             let note = format!("el `setup` quedó sin ejecutar (falta tu aprobación en su tarjeta): {lista}");
             report.setup_ok = false;
@@ -1146,6 +1173,26 @@ mod tests {
         let otro = plan_env(&repo, &wt).expect("vale");
         assert_ne!(setup_fingerprint(&uno.setup), setup_fingerprint(&otro.setup));
         assert_eq!(setup_fingerprint(&uno.setup), setup_fingerprint(&uno.setup));
+        let _ = std::fs::remove_dir_all(root_de(&repo));
+    }
+
+    #[test]
+    fn la_carpeta_del_setup_cuenta_para_la_aprobacion() {
+        let (repo, wt) = base("cwd");
+        let (otro_wt, sub) = (wt.join("../wt2"), "paquete");
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::create_dir_all(wt.join(sub)).unwrap();
+        std::fs::create_dir_all(otro_wt.join(sub)).unwrap();
+        let plan = |wt: &Path, cwd: &str| {
+            std::fs::write(repo.join(CONFIG_FILE), format!(r#"{{"setup": [{{"run": "make", "cwd": "{cwd}"}}]}}"#)).unwrap();
+            plan_env(&repo, wt).expect("vale").setup
+        };
+        let raiz = plan(&wt, ".");
+        let dentro = plan(&wt, sub);
+        assert_ne!(setup_fingerprint(&raiz), setup_fingerprint(&dentro));
+        assert_eq!((raiz[0].label(), dentro[0].label()), ("make".to_string(), format!("make (en {sub})")));
+        // La misma carpeta en el worktree de otro hijo no pide aprobar de nuevo.
+        assert_eq!(setup_fingerprint(&dentro), setup_fingerprint(&plan(&otro_wt, &format!("./{sub}"))));
         let _ = std::fs::remove_dir_all(root_de(&repo));
     }
 

@@ -2476,6 +2476,7 @@
  "pill.code.worktree.setupApprovedOk": "Setup aprobado y ejecutado: {detail}",
  "pill.code.worktree.setupApprovedFail": "Setup aprobado, pero falló: {detail}",
  "pill.code.worktree.setupNoPlan": "No se pudo leer el entorno: {error}",
+ "pill.code.worktree.setupChanged": "El setup cambió desde que lo viste: revisa la tarjeta y aprueba de nuevo",
  "pill.code.vscode.invalid": "No es un workspace válido: {error}",
  "pill.code.vscode.missing": "No se encontró: {names}",
  "pill.code.vscode.noFolders": "El workspace no tiene carpetas",

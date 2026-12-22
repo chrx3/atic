@@ -2476,6 +2476,7 @@
  "pill.code.worktree.setupApprovedOk": "Setup approved and ran: {detail}",
  "pill.code.worktree.setupApprovedFail": "Setup approved, but it failed: {detail}",
  "pill.code.worktree.setupNoPlan": "Couldn't read the environment: {error}",
+ "pill.code.worktree.setupChanged": "The setup changed since you saw it: check the card and approve again",
  "pill.code.vscode.invalid": "Not a valid workspace: {error}",
  "pill.code.vscode.missing": "Not found: {names}",
  "pill.code.vscode.noFolders": "The workspace has no folders",
