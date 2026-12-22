@@ -64,6 +64,7 @@ mod mac_smoke;
 mod general_settings;
 mod geometry;
 mod star;
+mod storage_saver;
 mod strip_geometry;
 #[cfg(all(test, target_os = "macos"))]
 mod frames;
@@ -1522,9 +1523,12 @@ impl Pill {
             pill.save_screen_recording_on_quit();
             // Una copia a medias se cancela ordenada: al repetirla, sigue donde quedó.
             backup::quit();
+            // Lo que se está comprimiendo corta sin dejar nada a medias.
+            storage_saver::stop();
             async {}
         })
         .detach();
+        storage_saver::watch(cx);
         let subscriptions = vec![
             cx.subscribe(&meetings_notch, |pill, _, event: &meetings::MeetingsNotchEvent, cx| match event {
                 meetings::MeetingsNotchEvent::Close => pill.close_panel(true, cx),
@@ -9169,6 +9173,7 @@ fn main() {
         clipboard_owner::start();
         paste_queue::start();
         housekeeping::spawn();
+        storage_saver::start();
     }
     // El hub (acciones y delegación para `atic-mcp`) vive lo que la pill, con Atic Code abierto o no.
     code::hub::start();
@@ -9373,6 +9378,12 @@ fn main() {
         // `PILL_BACKUP_DEMO` (solo en debug): la copia en carpeta, en General.
         if backup::demo().is_some() {
             settings::open_at(settings::Section::General, cx);
+        }
+        // `PILL_SAVER_DEMO` (solo en debug): el ahorro de espacio, en Reuniones o en General.
+        match storage_saver::demo() {
+            Some(storage_saver::Demo::Settings) => settings::open_at(settings::Section::General, cx),
+            Some(_) => meetings::show(cx),
+            None => {}
         }
         // `PILL_OPEN=meetings`: Reuniones al arrancar, para revisarla con una captura.
         if std::env::var("PILL_OPEN").as_deref() == Ok("meetings") {

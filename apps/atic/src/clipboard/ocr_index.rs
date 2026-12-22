@@ -254,7 +254,7 @@ fn fit(width: u32, height: u32) -> (u32, u32) {
 
 /// Que el OCR no le quite tiempo a lo que el usuario está haciendo.
 #[cfg(target_os = "macos")]
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
     }
@@ -267,7 +267,7 @@ fn lower_priority() {
 }
 
 #[cfg(windows)]
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: solo cambia la prioridad del hilo actual.
     unsafe {
