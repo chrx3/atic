@@ -33,7 +33,7 @@ pub enum Task {
 }
 
 /// Por qué no se pudo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// Hay un traspaso andando.
     Busy,
@@ -49,6 +49,22 @@ pub enum Reason {
     Import,
     /// No se pudo apagar la limpieza automática que borraría lo que llega.
     Cleanup,
+    /// Lo que explica `atic_core`: la copia quedó a medias, no hay espacio, se
+    /// desconectó el disco…
+    Core(String),
+}
+
+/// El mensaje de `atic_core`, ya en el idioma de la app; de un error del sistema no,
+/// que viene sin contexto: ahí vale `or`.
+fn explained(error: &atic_core::Error, or: Reason) -> Reason {
+    match error {
+        atic_core::Error::Io(_) => or,
+        other => {
+            let message = other.to_ui(crate::i18n::english());
+            let mut chars = message.chars();
+            Reason::Core(chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default())
+        }
+    }
 }
 
 /// Una copia leída, antes de traerla.
@@ -483,7 +499,7 @@ fn write(ticket: &Ticket, selection: Selection, folder: &Path) -> Result<Stage, 
     };
     let summary = disk::export(&db, &dirs, &selection, &computer, &dest, &mut report).map_err(|error| {
         tracing::warn!(%error, "copia: no se pudo escribir");
-        Reason::Write
+        explained(&error, Reason::Write)
     })?;
     Ok(done(summary, Some(dest)))
 }
@@ -498,7 +514,7 @@ fn shortage(free: Option<u64>, bytes: u64) -> u64 {
 fn read(folder: PathBuf) -> Result<Review, Reason> {
     let backup = disk::open(&folder).map_err(|error| {
         tracing::warn!(%error, "copia: la carpeta no se pudo leer como copia");
-        Reason::NotACopy
+        explained(&error, Reason::NotACopy)
     })?;
     if backup.items.is_empty() {
         return Err(Reason::Empty);
@@ -523,23 +539,23 @@ fn read(folder: PathBuf) -> Result<Review, Reason> {
     Ok(review)
 }
 
-/// Las pasadas en que se trae, con lo que toma cada una: los textos y el tablero
-/// piden sus candados, y así no quedan tomados mientras entra el audio. Los
-/// ajustes al final.
-fn passes(selection: &Selection) -> Vec<(Kind, Selection)> {
-    let none = Selection { meetings: None, captures: false, texts: false, board: false, settings: false };
-    [
-        (Kind::Meeting, Selection { meetings: selection.meetings, captures: selection.captures, ..none }),
-        (Kind::Texts, Selection { texts: selection.texts, ..none }),
-        (Kind::Board, Selection { board: selection.board, ..none }),
-        (Kind::Settings, Selection { settings: selection.settings, ..none }),
-    ]
-    .into_iter()
-    .filter(|(_, pass)| *pass != none)
-    .collect()
+/// Lo que se trae, en orden: se va de a una cosa, para saber cuál entró, cuál ya
+/// estaba y cuál falló, y para que los textos y el tablero tomen sus candados solo
+/// lo que dura lo suyo. Los ajustes al final.
+fn turns<'a>(items: &'a [Item], want: &'a [Want]) -> Vec<(&'a Item, &'a Want)> {
+    let mut turns: Vec<(&Item, &Want)> =
+        want.iter().filter_map(|asked| items.iter().find(|item| item.recording.id == asked.id).map(|item| (item, asked))).collect();
+    turns.sort_by_key(|(item, _)| match item.kind {
+        Kind::Meeting => 0,
+        Kind::Captures => 1,
+        Kind::Texts => 2,
+        Kind::Board => 3,
+        Kind::Settings => 4,
+    });
+    turns
 }
 
-/// El avance de una pasada (`part`) dentro del total.
+/// El avance de lo que se está trayendo (`part`) dentro del total.
 fn offset(base: Progress, part: Progress) -> Progress {
     Progress {
         done: base.done.saturating_add(part.done).min(base.total),
@@ -555,48 +571,53 @@ fn bring(ticket: &Ticket, review: &Review) -> Result<Stage, Reason> {
     if !migrate::protect(&dirs, items, &want) {
         return Err(Reason::Cleanup);
     }
-    let mut base = Progress { done: 0, total: want.len(), bytes: 0, total_bytes: atic_core::migrate::wanted_bytes(items, &want) };
+    let turns = turns(items, &want);
+    let mut base = Progress { done: 0, total: turns.len(), bytes: 0, total_bytes: atic_core::migrate::wanted_bytes(items, &want) };
     change(|work| work.progress(ticket.run, base));
     let (mut summary, mut moved, mut board_skipped) = (Summary::default(), Tally::default(), false);
-    let mut broke = 0;
-    let passes = passes(&review.selection);
-    let count = passes.len();
-    for (kind, pass) in passes {
-        let mine = chosen(items, &want, &pass);
-        if mine.is_empty() {
-            continue;
-        }
+    // Lo que corta todo: se desconectó el disco, no queda espacio…
+    let mut why = None;
+    for (item, asked) in turns {
         if ticket.cancelled() {
             summary.cancelled = true;
             break;
         }
+        let one = Backup { items: vec![item.clone()], created_at: review.backup.created_at, computer: review.backup.computer.clone() };
+        let (item, asked) = (std::slice::from_ref(item), std::slice::from_ref(asked));
         let mut report = |part: Progress| {
             change(|work| work.progress(ticket.run, offset(base, part)));
             !ticket.cancelled()
         };
-        let result = migrate::guarded(kind, || {
-            disk::import(&db, &dirs, &review.dir, &review.backup, &pass, &mut report).map_err(|error| error.to_string())
+        let result = migrate::guarded(item[0].kind, || {
+            disk::import(&db, &dirs, &review.dir, &one, &review.selection, &mut report).map_err(|error| {
+                why = Some(explained(&error, Reason::Import));
+                error.to_string()
+            })
         });
         match result {
             Ok(part) => {
                 summary.passed += part.passed;
                 summary.already += part.already;
                 summary.failed += part.failed;
-                moved.merge(Tally::wanted(items, &mine));
+                if part.passed > 0 {
+                    moved.merge(Tally::wanted(item, asked));
+                }
                 if part.cancelled {
                     summary.cancelled = true;
                     break;
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, ?kind, "copia: no se pudo traer una parte");
-                summary.failed += mine.len();
-                board_skipped |= kind == Kind::Board;
-                broke += 1;
+                tracing::warn!(%error, kind = ?item[0].kind, "copia: no se pudo traer");
+                summary.failed += 1;
+                board_skipped |= item[0].kind == Kind::Board;
+                if matches!(why, Some(Reason::Core(_))) {
+                    break;
+                }
             }
         }
-        base.done += mine.len();
-        base.bytes = base.bytes.saturating_add(atic_core::migrate::wanted_bytes(items, &mine));
+        base.done += 1;
+        base.bytes = base.bytes.saturating_add(atic_core::migrate::wanted_bytes(item, asked));
     }
     if review.selection.settings {
         // Los ajustes que llegan pueden volver a prender la limpieza que se apagó.
@@ -604,11 +625,12 @@ fn bring(ticket: &Ticket, review: &Review) -> Result<Stage, Reason> {
         migrate::settings_changed();
     }
     migrate::mark_imported();
-    // No entró nada y todo falló: se dice como fallo.
-    if broke > 0 && broke == count && !board_skipped {
-        return Err(Reason::Import);
+    match why {
+        Some(why @ Reason::Core(_)) => Err(why),
+        // No entró nada y todo falló: se dice como fallo.
+        Some(why) if summary.passed == 0 && summary.already == 0 && !board_skipped => Err(why),
+        _ => Ok(Stage::Done { task: Task::Load, moved, summary, board_skipped, folder: None }),
     }
-    Ok(Stage::Done { task: Task::Load, moved, summary, board_skipped, folder: None })
 }
 
 // --- Revisión sin otra copia --------------------------------------------------------
@@ -790,13 +812,12 @@ mod tests {
     }
 
     #[test]
-    fn los_textos_y_el_tablero_van_en_pasadas_aparte_y_los_ajustes_al_final() {
-        let kinds: Vec<Kind> = passes(&migrate::everything()).into_iter().map(|(kind, _)| kind).collect();
-        assert_eq!(kinds, [Kind::Meeting, Kind::Texts, Kind::Board, Kind::Settings]);
-        let only = Selection { meetings: None, captures: true, texts: false, board: false, settings: false };
-        let got = passes(&only);
-        assert_eq!(got.len(), 1);
-        assert!(got[0].1 == only);
+    fn se_trae_de_a_una_cosa_con_los_ajustes_al_final() {
+        let review = review();
+        let want: Vec<Want> = review.want.iter().rev().cloned().collect();
+        let kinds: Vec<Kind> = turns(&review.backup.items, &want).iter().map(|(item, _)| item.kind).collect();
+        assert_eq!(kinds.len(), want.len());
+        assert_eq!(&kinds[kinds.len() - 4..], [Kind::Captures, Kind::Texts, Kind::Board, Kind::Settings]);
         let base = Progress { done: 2, total: 5, bytes: 10, total_bytes: 40 };
         let part = Progress { done: 9, total: 9, bytes: 5, total_bytes: 5 };
         assert_eq!(offset(base, part), Progress { done: 5, total: 5, bytes: 15, total_bytes: 40 });

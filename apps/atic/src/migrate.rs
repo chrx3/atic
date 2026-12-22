@@ -1136,9 +1136,12 @@ pub(crate) fn mark_imported() {
 /// Los restos de un traspaso cortado, salvo que haya uno recibiendo.
 fn clean() {
     let _disk = DISK.lock_or_recover();
-    if MACHINE.lock_or_recover().receiving() {
+    // Tampoco a media preparación o envío: ahí está lo armado para mandar.
+    let machine = MACHINE.lock_or_recover();
+    if machine.receiving() || machine.busy() {
         return;
     }
+    drop(machine);
     match AppDirs::new() {
         Ok(dirs) => atic_core::migrate::clean_staging(&dirs),
         Err(error) => tracing::warn!(%error, "traspaso: sin carpeta de datos"),

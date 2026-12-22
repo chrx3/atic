@@ -164,6 +164,7 @@ pub fn card(stage: &Stage, now: DateTime<Utc>) -> Card<Action> {
                 Reason::Write => t("pill.backup.reasonWrite").to_string(),
                 Reason::Import => t("pill.backup.reasonImport").to_string(),
                 Reason::Cleanup => t("pill.backup.reasonCleanup").to_string(),
+                Reason::Core(message) => message.clone(),
             }));
             card.actions.push(Action::Dismiss);
         }

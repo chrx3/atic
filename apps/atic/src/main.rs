@@ -4524,6 +4524,10 @@ impl Pill {
     /// «Guardar», la tira ya queda así.
     fn layout_changed(&mut self, layout: Layout, cx: &mut Context<Self>) {
         pill_tools::save(&layout);
+        self.show_layout(layout, cx);
+    }
+
+    fn show_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
         self.layout = layout;
         // Si ya no hay nada en «Más», el segundo paso no tiene a quién mostrar.
         if !pill_tools::more_open(&self.layout) && self.strip_page == Page::More {
@@ -5740,6 +5744,8 @@ impl Pill {
             cx.defer(|cx| meetings::reload_if_open(cx));
             self.snippets.update(cx, |_, cx| cx.notify());
             theme::mark_changed();
+            // La tira que llegó: si no, la de memoria pisaría `tools.json` al próximo cambio.
+            self.show_layout(pill_tools::load(), cx);
         }
         // Llegaron archivos arrastrados al borde: se abre Computadores con la
         // entrada nueva resaltada. No interrumpe una herramienta fijada o que
