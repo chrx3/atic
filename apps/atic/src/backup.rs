@@ -421,16 +421,17 @@ pub fn quit() {
     }
 }
 
+/// Si se llama como las carpetas que crea «Guardar una copia».
+fn named_as_copy(dir: &Path) -> bool {
+    dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("Atic copia ") || n.starts_with("Atic copy "))
+}
+
 /// Dónde se escribe: la carpeta elegida si ya es una copia; si no, «`name`» adentro,
 /// sin meterse en la de otro equipo. `owner`: de quién es la copia que hay en una
 /// carpeta, si hay.
 fn target(chosen: &Path, name: &str, computer: &str, owner: impl Fn(&Path) -> Option<String>) -> PathBuf {
-    let named = chosen
-        .file_name()
-        .and_then(|n| n.to_str())
-        // Una copia cortada puede no leerse todavía: se reconoce por el nombre.
-        .is_some_and(|n| n.starts_with("Atic copia ") || n.starts_with("Atic copy "));
-    if named || owner(chosen).is_some() {
+    // Una copia cortada puede no leerse todavía: se reconoce por el nombre.
+    if named_as_copy(chosen) || owner(chosen).is_some() {
         return chosen.to_path_buf();
     }
     let mut dir = chosen.join(name);
@@ -511,8 +512,29 @@ fn shortage(free: Option<u64>, bytes: u64) -> u64 {
     }
 }
 
+/// La copia más nueva que haya directamente dentro de `folder`: es fácil elegir el
+/// disco en vez de la carpeta «Atic copia…».
+fn copy_inside(folder: &Path) -> Option<(PathBuf, Backup)> {
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| named_as_copy(path))
+        .filter_map(|path| disk::open(&path).ok().map(|backup| (path, backup)))
+        .max_by_key(|(_, backup)| backup.created_at)
+}
+
 fn read(folder: PathBuf) -> Result<Review, Reason> {
-    let backup = disk::open(&folder).map_err(|error| {
+    let mut folder = folder;
+    let opened = disk::open(&folder).or_else(|error| match error {
+        atic_core::Error::Backup(disk::Problem::NotACopy) => {
+            let (inside, backup) = copy_inside(&folder).ok_or(error)?;
+            folder = inside;
+            Ok(backup)
+        }
+        other => Err(other),
+    });
+    let backup = opened.map_err(|error| {
         tracing::warn!(%error, "copia: la carpeta no se pudo leer como copia");
         explained(&error, Reason::NotACopy)
     })?;
@@ -809,6 +831,26 @@ mod tests {
         assert!(!some.checks.expiring_captures && some.checks.board_open);
         review.free = Some(0);
         assert!(review.ask(now).checks.missing > 0);
+    }
+
+    #[test]
+    fn si_se_elige_el_disco_se_encuentra_la_copia_que_tiene() {
+        let disk_dir = std::env::temp_dir().join(format!("atic-disco-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&disk_dir);
+        let put = |name: &str, day: &str| {
+            let dir = disk_dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = format!(r#"{{"format":1,"created_at":"{day}T10:00:00Z","computer":"A","items":[]}}"#);
+            std::fs::write(dir.join("atic-copia.json"), raw).unwrap();
+        };
+        assert!(copy_inside(&disk_dir).is_none());
+        put("Atic copia 2026-12-20", "2026-12-20");
+        put("Atic copy 2026-12-22", "2026-12-22");
+        put("Otra carpeta", "2026-12-23");
+        std::fs::create_dir_all(disk_dir.join("Atic copia rota")).unwrap();
+        let found = copy_inside(&disk_dir).unwrap().0;
+        let _ = std::fs::remove_dir_all(&disk_dir);
+        assert!(found.ends_with("Atic copy 2026-12-22"));
     }
 
     #[test]
