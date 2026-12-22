@@ -1074,6 +1074,13 @@ impl From<ConfigFile> for Config {
     }
 }
 
+/// Si un `config.json` con este contenido se leería. Con un solo campo de otro tipo,
+/// [`Config::load`] lo descarta entero: antes de escribir algo que viene de otro equipo
+/// se pregunta aquí.
+pub(crate) fn file_parses(value: &serde_json::Value) -> bool {
+    ConfigFile::deserialize(value).is_ok()
+}
+
 impl Config {
     /// Idioma de interfaz efectivo (`es` o `en`).
     pub fn resolved_ui_language(&self) -> String {

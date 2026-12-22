@@ -6,10 +6,20 @@
 //! reemplaza ningún archivo. Título, fecha y duración viven en la base y no en
 //! la carpeta, así que cada reunión viaja con su fila.
 //!
-//! Lo que viene de la red (ids, nombres, tamaños) no es confiable: se revisa
-//! antes de tocar el disco, y nada se escribe fuera de `recordings/`.
+//! Los demás datos (capturas, textos, tablero y ajustes) viajan igual, como un
+//! [`Item`] por clase con un id reservado: ver `migrate/data.rs` y
+//! `migrate/settings.rs`.
+//!
+//! Lo que viene de la red o de una carpeta (ids, nombres, tamaños, JSON) no es
+//! confiable: se revisa antes de tocar el disco, y nada se escribe fuera de la
+//! carpeta de datos.
 
-use std::collections::{HashMap, HashSet};
+mod data;
+mod settings;
+
+pub(crate) use data::{allowed_name, captures_id, fold_previous, same_content};
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -56,6 +66,13 @@ pub struct Item {
     pub phone_id: Option<String>,
 }
 
+/// Los ids reservados para lo que no es una reunión. Las capturas se parten en
+/// varios: `atic-capturas`, `atic-capturas-2`…
+const CAPTURES_ID: &str = "atic-capturas";
+const TEXTS_ID: &str = "atic-textos";
+const BOARD_ID: &str = "atic-tablero";
+const SETTINGS_ID: &str = "atic-ajustes";
+
 /// Lo que la persona eligió llevar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -96,29 +113,51 @@ pub enum Imported {
 
 /// Las reuniones de este equipo, para ofrecérselas al otro.
 pub fn inventory(db: &Db, dirs: &AppDirs, scope: Scope) -> Result<Vec<Item>> {
+    // De id de reunión a id del celular.
+    let phones: HashMap<String, String> = match phone_index(dirs) {
+        Ok(index) => index.into_iter().map(|(phone, meeting)| (meeting, phone)).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "no se leyó phone-meetings.json");
+            HashMap::new()
+        }
+    };
     let mut items = Vec::new();
-    for mut recording in db.list_recordings()? {
-        if !is_safe_id(&recording.id) {
+    for recording in db.list_recordings()? {
+        if !is_safe_id(&recording.id) || reserved_kind(&recording.id).is_some() {
             tracing::warn!(id = %recording.id, "reunión con un id que no se puede pasar a otro equipo");
             continue;
         }
-        let mut files = folder_files(&dirs.recording_dir(&recording.id))?;
+        let files = folder_files(&dirs.recording_dir(&recording.id))?;
+        let phone_id = phones.get(&recording.id).filter(|id| is_phone_id(id)).cloned();
+        let mut item = Item { kind: Kind::Meeting, recording, files, phone_id };
         if scope == Scope::TextOnly {
-            let tracks = [recording.mic_path.take(), recording.system_path.take()];
-            files.retain(|file| !is_audio(&file.name) && !tracks.iter().flatten().any(|track| *track == file.name));
+            drop_audio(&mut item);
         }
-        recording.status = settled(recording.status);
-        items.push(Item { kind: Kind::Meeting, recording, files, phone_id: None });
+        item.recording.status = settled(item.recording.status);
+        items.push(item);
     }
     Ok(items)
 }
 
+/// Deja una reunión sin su audio ni las pistas de su fila.
+pub(crate) fn drop_audio(item: &mut Item) {
+    let tracks = [item.recording.mic_path.take(), item.recording.system_path.take()];
+    item.files.retain(|file| !is_audio(&file.name) && !tracks.iter().flatten().any(|track| *track == file.name));
+}
+
 /// Todo lo elegido: las reuniones y un [`Item`] por cada clase de datos que tenga algo.
 pub fn inventory_all(db: &Db, dirs: &AppDirs, selection: &Selection) -> Result<Vec<Item>> {
-    match selection.meetings {
-        Some(scope) => inventory(db, dirs, scope),
-        None => Ok(Vec::new()),
-    }
+    inventory_into(db, dirs, selection, &outbox_dir(dirs))
+}
+
+/// [`inventory_all`] dejando lo que hay que armar en `out`.
+pub(crate) fn inventory_into(db: &Db, dirs: &AppDirs, selection: &Selection, out: &Path) -> Result<Vec<Item>> {
+    let mut items = match selection.meetings {
+        Some(scope) => inventory(db, dirs, scope)?,
+        None => Vec::new(),
+    };
+    items.extend(data::inventory(dirs, selection, out)?);
+    Ok(items)
 }
 
 /// Lo que pesa todo lo ofrecido.
@@ -132,11 +171,19 @@ pub fn total_bytes(items: &[Item]) -> u64 {
 /// una que ya está, solo lo que le falte, así se puede pasar primero el texto y
 /// después el audio. Lo que no se pueda escribir aquí se deja fuera.
 pub fn wanted(db: &Db, dirs: &AppDirs, items: &[Item]) -> Result<Vec<Want>> {
+    let phones = phone_index(dirs).ok();
     let mut seen = HashSet::new();
     let mut want = Vec::new();
     for item in items {
         let id = &item.recording.id;
-        if !is_safe_id(id) || !seen.insert(id.to_ascii_lowercase()) {
+        if !is_valid_item(item) || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        if item.kind != Kind::Meeting {
+            let files = data::wanted(dirs, item);
+            if !files.is_empty() {
+                want.push(Want { id: id.clone(), files });
+            }
             continue;
         }
         let known = db.find_recording_id(id)?;
@@ -153,7 +200,10 @@ pub fn wanted(db: &Db, dirs: &AppDirs, items: &[Item]) -> Result<Vec<Want>> {
             .filter(|file| known.is_none() || std::fs::symlink_metadata(dir.join(&file.name)).is_err())
             .map(|file| file.name.clone())
             .collect();
-        if known.is_some() && files.is_empty() {
+        // Sin archivos que traer, todavía puede faltar anotar el id del celular.
+        let new_phone = item.phone_id.as_ref().filter(|phone| is_phone_id(phone));
+        let new_phone = new_phone.zip(phones.as_ref()).is_some_and(|(phone, index)| !index.contains_key(phone));
+        if known.is_some() && files.is_empty() && !new_phone {
             continue;
         }
         want.push(Want { id: id.clone(), files });
@@ -180,15 +230,18 @@ pub fn wanted_bytes(items: &[Item], want: &[Want]) -> u64 {
 pub fn sources(dirs: &AppDirs, items: &[Item], want: &Want) -> Result<Vec<PathBuf>> {
     let item = items
         .iter()
-        .find(|item| item.recording.id == want.id && is_safe_id(&want.id))
+        .find(|item| item.recording.id == want.id && is_valid_item(item))
         .ok_or_else(|| invalid("id", &want.id))?;
-    let dir = dirs.recording_dir(&item.recording.id);
+    let dir = match item.kind {
+        Kind::Meeting => dirs.recording_dir(&item.recording.id),
+        _ => data::source_dir(dirs, item, &outbox_dir(dirs))?,
+    };
     let mut seen = HashSet::new();
     want.files
         .iter()
         .filter(|name| seen.insert(name.to_lowercase()))
         .map(|name| {
-            if !is_transferable(name) || !item.files.iter().any(|file| file.name == *name) {
+            if !data::allowed_name(item.kind, name) || !item.files.iter().any(|file| file.name == *name) {
                 return Err(invalid("archivo", name));
             }
             let path = dir.join(name);
@@ -208,8 +261,11 @@ pub fn sources(dirs: &AppDirs, items: &[Item], want: &Want) -> Result<Vec<PathBu
 /// audio y sin fila la recuperaría el arranque con un título genérico.
 pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) -> Result<Imported> {
     let id = item.recording.id.as_str();
-    if !is_safe_id(id) || want.id != id {
+    if !is_valid_item(item) || want.id != id {
         return Err(invalid("id", id));
+    }
+    if item.kind != Kind::Meeting {
+        return data::import(dirs, item, want, staged);
     }
     let known = db.find_recording_id(id)?;
     if known.as_deref().is_some_and(|known| known != id) {
@@ -294,7 +350,69 @@ pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) 
             let _ = std::fs::remove_dir(&dir);
         }
     }
-    result
+    let imported = result?;
+    // La reunión ya entró: no anotar el id del celular no la deshace.
+    match add_phone_id(dirs, item.phone_id.as_deref(), id) {
+        Ok(true) if imported == Imported::AlreadyThere => Ok(Imported::Completed),
+        Ok(_) => Ok(imported),
+        Err(error) => {
+            tracing::warn!(%error, "no se anotó el id del celular");
+            Ok(imported)
+        }
+    }
+}
+
+/// Las reuniones que vinieron del celular: de su id allá al id de aquí.
+fn phone_index(dirs: &AppDirs) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(dirs.data_dir().join("phone-meetings.json")) {
+        Ok(raw) => Ok(serde_json::from_slice(&raw)?),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_phone_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 200 && !id.contains(char::is_control)
+}
+
+/// Suma el id del celular sin pisar lo anotado; `true` si era nuevo.
+fn add_phone_id(dirs: &AppDirs, phone: Option<&str>, meeting: &str) -> Result<bool> {
+    let Some(phone) = phone.filter(|phone| is_phone_id(phone)) else {
+        return Ok(false);
+    };
+    let mut index = phone_index(dirs)?;
+    if index.contains_key(phone) {
+        return Ok(false);
+    }
+    index.insert(phone.to_string(), meeting.to_string());
+    let raw = serde_json::to_vec_pretty(&index)?;
+    crate::write_atomic(&dirs.data_dir().join("phone-meetings.json"), &raw)?;
+    Ok(true)
+}
+
+/// De qué clase es un id reservado; `None` si puede ser de una reunión.
+fn reserved_kind(id: &str) -> Option<Kind> {
+    let id = id.to_ascii_lowercase();
+    let part = id
+        .strip_prefix(CAPTURES_ID)
+        .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+    match id.as_str() {
+        _ if part => Some(Kind::Captures),
+        TEXTS_ID => Some(Kind::Texts),
+        BOARD_ID => Some(Kind::Board),
+        SETTINGS_ID => Some(Kind::Settings),
+        _ => None,
+    }
+}
+
+/// El id tiene que ser el de su clase: una reunión no usa los reservados, y lo
+/// demás solo el suyo.
+pub(crate) fn is_valid_item(item: &Item) -> bool {
+    let id = item.recording.id.as_str();
+    match item.kind {
+        Kind::Meeting => is_safe_id(id) && reserved_kind(id).is_none(),
+        kind => reserved_kind(id) == Some(kind) && id.chars().all(|c| !c.is_ascii_uppercase()),
+    }
 }
 
 /// Dónde se juntan los archivos mientras llegan. Fuera de `recordings/`, para
@@ -303,10 +421,35 @@ pub fn staging_dir(dirs: &AppDirs) -> PathBuf {
     dirs.data_dir().join("migration-inbox")
 }
 
+/// Donde el que manda deja lo que arma para la oferta (los JSON ya filtrados).
+fn outbox_dir(dirs: &AppDirs) -> PathBuf {
+    dirs.data_dir().join("migration-outbox")
+}
+
+/// Las carpetas de paso de una copia en carpeta (`backup.rs`), una por proceso
+/// y uso: limpiar un traspaso por red no le quita la suya.
+pub(crate) fn copy_scratch(dirs: &AppDirs) -> PathBuf {
+    dirs.data_dir().join("migration-copy").join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()))
+}
+
 /// Borra los restos de un traspaso cortado.
 pub fn clean_staging(dirs: &AppDirs) {
-    let dir = staging_dir(dirs);
-    match std::fs::remove_dir_all(&dir) {
+    remove_leftovers(&staging_dir(dirs));
+    remove_leftovers(&outbox_dir(dirs));
+    // Lo de una copia en carpeta solo si quedó de un proceso anterior.
+    let mine = format!("{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(dirs.data_dir().join("migration-copy")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&mine) {
+            remove_leftovers(&entry.path());
+        }
+    }
+}
+
+fn remove_leftovers(dir: &Path) {
+    match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => tracing::warn!(%error, path = %dir.display(), "no se pudo limpiar el traspaso cortado"),
@@ -319,7 +462,7 @@ pub fn retention_would_delete(items: &[Item], days: u32, now: DateTime<Utc>) -> 
     let Some(cutoff) = crate::housekeeping::retention_cutoff(days, now) else {
         return 0;
     };
-    items.iter().filter(|item| item.recording.started_at < cutoff).count()
+    items.iter().filter(|item| item.kind == Kind::Meeting && item.recording.started_at < cutoff).count()
 }
 
 /// Un estado en curso no viaja: en el otro equipo no hay quién lo avance.
