@@ -547,6 +547,9 @@ struct Session {
     newer_protocol: AtomicU64,
     /// Con qué código salió un proceso del daemon, si lo dijo.
     exit_code: Mutex<Option<i64>>,
+    /// Cuántas veces se apretó Detener. Un mensaje recuerda el número con que salió: si
+    /// cambió mientras la sesión abría, ya no se envía (`cancelled_since`).
+    cancels: AtomicU64,
     /// Se cerró a propósito (`kill`): su salida no es un fallo que explicar.
     killed: AtomicBool,
     /// El proceso cerró su salida: terminó, aunque el sistema todavía no diga con qué código.
@@ -581,6 +584,7 @@ impl Session {
             diag_mark: AtomicU64::new(0),
             newer_protocol: AtomicU64::new(0),
             exit_code: Mutex::new(None),
+            cancels: AtomicU64::new(0),
             killed: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             no_images: AtomicBool::new(false),
@@ -1027,6 +1031,32 @@ impl Session {
         }
     }
 
+    /// Se apretó Detener después de que saliera el mensaje que anotó `mark`.
+    fn cancelled_since(&self, mark: u64) -> bool {
+        self.cancels.load(Ordering::SeqCst) != mark
+    }
+
+    /// Como `wait_open`, para un mensaje: también deja de esperar si lo detuvieron.
+    fn wait_open_for(&self, mark: u64) -> Option<String> {
+        let deadline = Instant::now() + START_TIMEOUT;
+        while !self.cancelled_since(mark) {
+            if let Some(id) = self.session_id.lock_or_recover().clone() {
+                return Some(id);
+            }
+            if self.failed.load(Ordering::Relaxed) || !self.alive() || Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// El cierre de un turno que se detuvo antes de llegar al agente.
+    fn end_cancelled(&self) {
+        let events = self.translate.lock_or_recover().end_turn(&json!({ "stopReason": "cancelled" }), None);
+        self.send_all(events);
+    }
+
     /// Dirigir el turno en curso (solo Codex, con `turn/steer`): el eco y el turno
     /// los maneja `codex_steer`. Sin sesión, error (la vista lo encola).
     fn steer(self: &Arc<Self>, params: &Value) -> Result<(), String> {
@@ -1063,13 +1093,21 @@ impl Session {
         let mark = self.diag.lock_or_recover().mark();
         self.diag_mark.store(mark, Ordering::Relaxed);
         self.translate.lock_or_recover().begin_turn();
+        // Aquí y no en el hilo: un Detener que llegue enseguida cuenta para este mensaje.
+        let cancel_mark = self.cancels.load(Ordering::SeqCst);
         if self.agent.codex {
-            self.codex_prompt(text, images);
+            self.codex_prompt(text, images, cancel_mark);
             return Ok(());
         }
         let session = self.clone();
         std::thread::spawn(move || {
-            let reply = match session.wait_open() {
+            let opened = session.wait_open_for(cancel_mark);
+            if session.cancelled_since(cancel_mark) {
+                // Detenido mientras abría: el agente no llega a recibir el mensaje.
+                session.end_cancelled();
+                return;
+            }
+            let reply = match opened {
                 Some(id) => {
                     // Lo que el agente acepta se sabe al abrir: si no recibe imágenes, se avisa.
                     let images = if !images.is_empty() && session.no_images.load(Ordering::Relaxed) {
@@ -1080,7 +1118,14 @@ impl Session {
                     };
                     let prompt = prompt_blocks(&text, &images, &roots, |path| path.is_file());
                     match session.request("session/prompt", json!({ "sessionId": id, "prompt": prompt })) {
-                        Ok(receiver) => receiver.recv().unwrap_or_else(|_| Err(json!({ "message": tr("pill.code.acp.stopped") }))),
+                        Ok(receiver) => {
+                            // Un Detener justo antes de este envío le llegó al agente sin turno
+                            // que cortar: se repite.
+                            if session.cancelled_since(cancel_mark) {
+                                let _ = session.write(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": id } }));
+                            }
+                            receiver.recv().unwrap_or_else(|_| Err(json!({ "message": tr("pill.code.acp.stopped") })))
+                        }
                         Err(error) => Err(json!({ "message": error })),
                     }
                 }
@@ -1102,6 +1147,8 @@ impl Session {
 
     /// Detener: `session/cancel` y los permisos pendientes, cancelados.
     fn cancel(&self) {
+        // Antes de mirar la sesión: lo que esperaba que abriera ya no sale.
+        self.cancels.fetch_add(1, Ordering::SeqCst);
         if self.agent.codex {
             return self.codex_cancel();
         }
@@ -2525,6 +2572,32 @@ mod tests {
         // Cerrada a propósito, no hay nada que explicar.
         session.kill();
         assert_eq!(session.explain("boom".into()), "boom");
+    }
+
+    /// Detener mientras la sesión abre: el mensaje no llega al agente, y el siguiente sí.
+    #[test]
+    fn detener_mientras_abre_no_manda_el_mensaje() {
+        for cli in ["grok", "codex"] {
+            let session = Session::new(agent(cli).unwrap(), "c", mpsc::unbounded().0, true);
+            let closed = |session: &Arc<Session>| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while session.translate.lock().unwrap().started.is_some() {
+                    assert!(Instant::now() < deadline, "{cli}: el turno no se cerró");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            session.prompt(&json!({ "text": "borra todo" })).unwrap();
+            session.cancel();
+            // Se cierra sin esperar a que abra; y si abre después, tampoco sale.
+            closed(&session);
+            *session.session_id.lock().unwrap() = Some("s1".into());
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(session.next.load(Ordering::Relaxed), 0, "{cli}: no se pidió nada");
+            // El Detener de antes no se traga el próximo mensaje.
+            session.prompt(&json!({ "text": "hola" })).unwrap();
+            closed(&session);
+            assert_eq!(session.next.load(Ordering::Relaxed), 1, "{cli}: este sí sale");
+        }
     }
 
     #[test]

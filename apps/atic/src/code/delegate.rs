@@ -1563,6 +1563,16 @@ fn overlap_warnings(chats: &[Chat], queued: &[(String, String)], parent: &str, o
     child_worktree::overlap_notes(owns, &siblings)
 }
 
+/// Los hijos de `parent` que esperan cupo en la cola.
+fn queued_of(chats: &[Chat], queued: &[(String, String)], parent: &str) -> Vec<String> {
+    queued
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| chats.iter().any(|c| c.key == **key && c.delegation.as_ref().is_some_and(|d| d.parent == parent)))
+        .cloned()
+        .collect()
+}
+
 // --- Atic Code ---------------------------------------------------------------------------
 
 /// Lo pedido a `/v1/worktrees`: qué sesiones mostrar. Vacío = todas las que delegué.
@@ -4015,9 +4025,14 @@ impl CodeView {
         self.configs.orchestrator_decides && self.chats.iter().any(|c| c.key == key && c.delegation.as_ref().is_some_and(|d| !d.external))
     }
 
-    /// Se detuvo `parent`: sus hijos que trabajan también se detienen, y ninguno lo
-    /// despierta después (el usuario cortó ese turno). Sigue con los nietos.
+    /// Se detuvo `parent`: sus hijos que trabajan también se detienen, los que esperaban en
+    /// la cola ya no arrancan, y ninguno lo despierta después (el usuario cortó ese turno).
+    /// Sigue con los nietos.
     pub(super) fn interrupt_children(&mut self, parent: &str, cx: &mut Context<Self>) {
+        // Antes de interrumpir: el cupo que deja un hijo haría arrancar al siguiente.
+        for key in queued_of(&self.chats, &self.queued_children, parent) {
+            self.drop_queued(&key);
+        }
         let working: Vec<String> = self
             .chats
             .iter_mut()
@@ -4388,6 +4403,19 @@ mod tests {
         assert_eq!(ceiling, "default");
         assert_eq!(capped_acp_mode("codex", Some("full-access"), &[], &ceiling).as_deref(), Some("read-only"));
         assert!(!parent_may_allow(None, "Bash", false));
+    }
+
+    #[test]
+    fn detener_al_padre_saca_de_la_cola_solo_a_sus_hijos() {
+        let child = |key: &str, parent: &str| {
+            let mut chat = Chat::new(key.into(), 7, PathBuf::from("."));
+            chat.delegation = Delegation::from_tag(&json!({ "parent": parent, "root": parent, "depth": 1, "backend": "claude", "external": false }));
+            chat
+        };
+        let chats = vec![child("c2", "c1"), child("c3", "c1"), child("c4", "c9"), child("c5", "c1")];
+        let queue: Vec<(String, String)> = ["c3", "c4", "c5"].map(|key| (key.to_string(), "encargo".to_string())).into();
+        assert_eq!(queued_of(&chats, &queue, "c1"), vec!["c3", "c5"]);
+        assert_eq!(queued_of(&chats, &queue, "c9"), vec!["c4"]);
     }
 
     #[test]

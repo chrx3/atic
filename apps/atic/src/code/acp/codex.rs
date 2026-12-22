@@ -699,12 +699,19 @@ impl Session {
 
     /// Un mensaje: `turn/start` con el modelo, el razonamiento y, si cambió, el modo. El
     /// fin del turno llega aparte (`turn/completed`).
-    pub(super) fn codex_prompt(self: &Arc<Self>, text: String, images: Vec<Value>) {
+    /// `cancel_mark`: los Detener que había al salir el mensaje (`Session::cancelled_since`).
+    pub(super) fn codex_prompt(self: &Arc<Self>, text: String, images: Vec<Value>, cancel_mark: u64) {
         let input = prompt_input(&text, &images);
         let slash = text.clone();
         let session = self.clone();
         std::thread::spawn(move || {
-            let Some(thread) = session.wait_open() else {
+            let opened = session.wait_open_for(cancel_mark);
+            if session.cancelled_since(cancel_mark) {
+                // Detenido mientras abría: Codex no llega a recibir el mensaje.
+                session.end_cancelled();
+                return;
+            }
+            let Some(thread) = opened else {
                 let error = tf("pill.code.acpCodex.openFailed", &[("name", &session.agent.name)]);
                 let events = session.translate.lock_or_recover().end_turn(&Value::Null, Some(error));
                 session.send_all(events);
@@ -734,7 +741,13 @@ impl Session {
                 Err(error) => Err(json!({ "message": error })),
             };
             match reply {
-                Ok(result) => turn_accepted(&mut session.codex.lock_or_recover(), &result),
+                Ok(result) => {
+                    turn_accepted(&mut session.codex.lock_or_recover(), &result);
+                    // Detenido entre `turn/start` y su respuesta: recién ahora se sabe qué turno cortar.
+                    if session.cancelled_since(cancel_mark) {
+                        session.codex_cancel();
+                    }
+                }
                 Err(error) => {
                     turn_lost(&mut session.codex.lock_or_recover());
                     // Antes de tomar el traductor: `failure_text` puede esperar un momento
@@ -752,6 +765,7 @@ impl Session {
     /// entra cae a la cola de la conversación con `steer_failed`, sin perderse.
     /// Sin turno conocido, sale como un mensaje normal.
     pub(super) fn codex_steer(self: Arc<Self>, text: String, images: Vec<Value>) {
+        let cancel_mark = self.cancels.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let Some(thread) = self.wait_open() else {
                 // La sesión se cayó entre el envío y ahora: a la cola (la vista la
@@ -765,7 +779,7 @@ impl Session {
                 // (su eco crea la burbuja, como en el dirigido).
                 self.emit("user", steer_echo(&text, &images));
                 self.translate.lock_or_recover().begin_turn();
-                self.codex_prompt(text, images);
+                self.codex_prompt(text, images, cancel_mark);
                 return;
             };
             // Lo que abre un turno propio (`/compact`, `/review`) no se dirige:
