@@ -10,6 +10,7 @@ pub mod error;
 pub mod fs_atomic;
 pub mod housekeeping;
 pub mod locale;
+pub mod migrate;
 pub mod models;
 pub mod paths;
 pub mod secrets;
