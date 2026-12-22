@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -460,7 +461,7 @@ pub fn prepare(worktree: &Path, plan: &EnvPlan) -> EnvReport {
     let mut report = EnvReport { extra_env: plan.extra_env.clone(), setup_ok: true, ..Default::default() };
     let mut problemas: Vec<String> = Vec::new();
     for pair in &plan.links {
-        match make_link(pair) {
+        match make_link(pair).and_then(|note| ignore_link(pair).map(|()| note)) {
             Ok(note) => report.notes.push(note),
             Err(error) => {
                 problemas.push(error.clone());
@@ -556,6 +557,64 @@ fn make_link(pair: &LinkPair) -> Result<String, String> {
     }
 }
 
+/// Que git siga ignorando en el worktree lo que ignora en el repo. Un `.gitignore` con
+/// `node_modules/` (con la barra) solo vale para carpetas: el enlace quedaría sin ignorar,
+/// entraría al commit del hijo y, al fusionar, git reemplazaría la carpeta de verdad por un
+/// enlace a sí misma. Se anota en el `info/exclude` del repo, que no se sube. Si no se puede
+/// anotar, el enlace se quita. Lo que el repo no ignora no se toca: ahí git se niega a pisarlo.
+fn ignore_link(pair: &LinkPair) -> Result<(), String> {
+    let is_link = std::fs::symlink_metadata(&pair.to).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_link || !git_ignores(&pair.from) || git_ignores(&pair.to) {
+        return Ok(());
+    }
+    exclude_path(&pair.to).map_err(|error| {
+        let _ = std::fs::remove_file(&pair.to);
+        format!("no enlacé `{}`: git lo subiría con el trabajo del hijo ({error})", pair.entry)
+    })
+}
+
+/// Corre git en la carpeta de `path`; `None` si no salió bien.
+fn git_beside(path: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(path.parent()?).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn git_ignores(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| git_beside(path, &["check-ignore", "-q", "--", name]).is_some())
+}
+
+/// Agrega `path` al `info/exclude` de su repo (uno solo para todos sus worktrees).
+fn exclude_path(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or("nombre ilegible")?;
+    let prefix = git_beside(path, &["rev-parse", "--show-prefix"]).ok_or("git no respondió")?;
+    let file = git_beside(path, &["rev-parse", "--git-path", "info/exclude"]).ok_or("git no respondió")?;
+    let file = path.parent().unwrap_or(path).join(file);
+    // Los comodines del nombre van literales.
+    let mut line = String::from("/");
+    for letter in format!("{prefix}{name}").chars() {
+        if matches!(letter, '*' | '?' | '[' | '\\') {
+            line.push('\\');
+        }
+        line.push(letter);
+    }
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let gap = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|error| error.to_string())?;
+    out.write_all(format!("{gap}{line}\n").as_bytes()).map_err(|error| error.to_string())?;
+    if git_ignores(path) { Ok(()) } else { Err("sigue sin ignorarse".to_string()) }
+}
+
 #[cfg(unix)]
 fn symlink(from: &Path, to: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(from, to)
@@ -615,7 +674,7 @@ fn run_timeout(program: &str, args: &[String], cwd: &Path, env: &[(String, Strin
     let log_path =
         std::env::temp_dir().join(format!("atic-setup-{}-{}.log", std::process::id(), LOG_N.fetch_add(1, Ordering::Relaxed)));
     let log = std::fs::File::create(&log_path).map_err(|error| format!("no pude crear el log temporal: {error}"))?;
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())))
@@ -714,6 +773,41 @@ mod tests {
           "copy": [".env.local"],
           "env": {"SALIDA": "${WORKTREE}/dist", "RAIZ": "${REPO}"}
         }"#
+    }
+
+    /// El caso que se comía el `node_modules` de verdad: enlace, commit del hijo y fusión.
+    #[cfg(unix)]
+    #[test]
+    fn fusionar_un_hijo_no_reemplaza_la_carpeta_enlazada() {
+        let root = temporal("fusion");
+        let (repo, wt) = (root.join("repo"), root.join("wt"));
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/real.txt"), "real").unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "hijo", wt.to_str().unwrap()]);
+
+        let pair = LinkPair { entry: "node_modules".into(), from: repo.join("node_modules"), to: wt.join("node_modules") };
+        make_link(&pair).unwrap();
+        ignore_link(&pair).unwrap();
+        assert!(wt.join("node_modules/real.txt").is_file(), "el hijo ve la carpeta");
+        std::fs::write(wt.join("nuevo.txt"), "x").unwrap();
+        worktrees::commit_all(&wt, "trabajo").unwrap();
+        git(&repo, &["merge", "-q", "--no-edit", "hijo"]);
+
+        assert!(repo.join("nuevo.txt").is_file());
+        assert!(!std::fs::symlink_metadata(repo.join("node_modules")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(repo.join("node_modules/real.txt")).unwrap(), "real");
+        // Otra vez no agrega la línea de nuevo.
+        ignore_link(&pair).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap().matches("/node_modules").count(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
