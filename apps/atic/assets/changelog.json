@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.10.3",
+      "date": "2026-12-22",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Pasa tus reuniones, con audio o solo los textos, a otro de tus equipos desde Mis equipos; nada se borra donde estaban",
+          "en": "Move your meetings, with audio or text only, to another of your computers from My devices; nothing is deleted where they were"
+        }
+      ]
+    },
+    {
       "version": "0.10.2",
       "date": "2026-12-21",
       "items": [

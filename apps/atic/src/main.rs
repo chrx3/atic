@@ -28,6 +28,8 @@ mod color;
 mod computers;
 mod computers_notch;
 mod computers_settings;
+mod migrate;
+mod migrate_ui;
 mod layout_canvas;
 mod cross_overlay;
 #[cfg(target_os = "macos")]
@@ -1495,6 +1497,8 @@ impl Pill {
         let phone = phone::start(media.clone());
         // El mouse y el teclado compartidos con otro computador, si ya hay vinculados.
         computers::start();
+        // Los restos de un traspaso de reuniones cortado.
+        migrate::startup();
         let dict_watch = dictation::Watch::spawn();
         let hotkeys = hotkeys::spawn(dict_watch.clone());
         // Agentes lleva un mini reproductor al pie con lo mismo que suena.
@@ -5719,6 +5723,18 @@ impl Pill {
         if computers::take_screen_ask() {
             self.open_computers(window, cx);
         }
+        // Otro equipo quiere pasar sus reuniones: igual, para contestar.
+        if migrate::take_ask() {
+            self.open_computers(window, cx);
+        }
+        // Entraron reuniones: la lista y las recientes se releen.
+        if migrate::take_imported() {
+            self.studio.update(cx, |studio, cx| {
+                studio.refresh_recent();
+                cx.notify();
+            });
+            cx.defer(|cx| meetings::reload_if_open(cx));
+        }
         // Llegaron archivos arrastrados al borde: se abre Computadores con la
         // entrada nueva resaltada. No interrumpe una herramienta fijada o que
         // retiene el notch (ahí basta el aviso del tab y la lista).
@@ -9337,6 +9353,10 @@ fn main() {
                 })
                 .detach();
             }
+        }
+        // `PILL_MIGRATE_DEMO` (solo en debug): el traspaso de reuniones con datos falsos.
+        if migrate::demo().is_some() {
+            settings::open_at(settings::Section::Computers, cx);
         }
         // `PILL_OPEN=meetings`: Reuniones al arrancar, para revisarla con una captura.
         if std::env::var("PILL_OPEN").as_deref() == Ok("meetings") {

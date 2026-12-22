@@ -33,10 +33,10 @@ use crate::phone_setup::{chip, header, ink, Ink, HEADER_H};
 
 /// Los márgenes de las filas, como los de «Vincular y permisos». El alto de
 /// los títulos de sección es el del dibujo (`phone_setup::header`).
-const SIDE_PAD: f32 = 8.0;
+pub(crate) const SIDE_PAD: f32 = 8.0;
 /// El margen de arriba de las tarjetas con aire (`mt`): adentro van con
 /// `h - 2 * CARD_MT`, así que aportan `H - CARD_MT` al alto total.
-const CARD_MT: f32 = 3.0;
+pub(crate) const CARD_MT: f32 = 3.0;
 /// El encabezado de «Mis equipos»: título, conteo y el botón «Pausar».
 const PANEL_HEADER_H: f32 = 36.0;
 const NOTE_H: f32 = 34.0;
@@ -120,7 +120,7 @@ impl ComputersNotch {
         Self { status: computers::status(), visible: false, received_press: None, received_dragged: false }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.status = computers::status();
         cx.notify();
     }
@@ -140,10 +140,13 @@ impl ComputersNotch {
         self.visible
     }
 
-    /// Con un código a la vista o un pedido de pantalla esperando respuesta el
-    /// notch no se cierra al hacer clic fuera: hay que atenderlo aquí.
+    /// Con un código a la vista, un pedido de pantalla o reuniones que esperan
+    /// respuesta el notch no se cierra al hacer clic fuera: hay que atenderlo aquí.
     pub fn holds_open(&self) -> bool {
-        self.status.pair_code.is_some() || !self.status.screen_asks.is_empty()
+        let meetings_ask = self.status.migration.as_ref().is_some_and(|view| {
+            view.role == crate::migrate::Role::Receiving && view.state == crate::migrate::State::Waiting
+        });
+        self.status.pair_code.is_some() || !self.status.screen_asks.is_empty() || meetings_ask
     }
 
     /// Lo que mide todo, sin la franja ni el pie del panel. Cada sumando es
@@ -159,6 +162,9 @@ impl ComputersNotch {
             h += WATCHING_H - CARD_MT + s.watchers.len() as f32 * GRANTS_H;
         }
         h += s.screen_asks.len() as f32 * (SCREEN_ASK_H - CARD_MT);
+        if let Some(view) = &s.migration {
+            h += crate::migrate_ui::notch_height(view);
+        }
         if s.pair_code.is_some() {
             h += CODE_H - CARD_MT;
         }
@@ -1583,6 +1589,9 @@ impl Render for ComputersNotch {
         for ask in &status.screen_asks {
             body = body.child(self.screen_ask(ask, c, cx));
         }
+        if let Some(view) = &status.migration {
+            body = body.child(crate::migrate_ui::notch_card(view, c, cx));
+        }
         if let Some((name, code)) = &status.pair_code {
             body = body.child(self.pair_code(name, code, c));
         }
@@ -1731,6 +1740,7 @@ mod tests {
             rtt_ms: Some(12),
             last_seen: None,
             connecting: false,
+            migrate: false,
         }
     }
 

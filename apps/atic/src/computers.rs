@@ -31,7 +31,7 @@ use atic_core::{AppDirs, MutexExt};
 use atic_kvm::files::Purpose;
 use atic_kvm::invite::InviteCode;
 use atic_kvm::layout::{to_side, DeviceRect, Layout3};
-use atic_kvm::{Access, ControlState, EndpointId, Event, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Side};
+use atic_kvm::{Access, ControlState, EndpointId, Event, MigrateMsg, Os, PairingState, Placement, Rect, ReturnReason, ScreenInput, Service, Side};
 use atic_sync::video::{ScreenInfo, VideoControl, VideoFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -391,6 +391,8 @@ pub struct PeerRow {
     pub last_seen: Option<SystemTime>,
     /// Se está intentando conectar ahora: el punto de estado pulsa.
     pub connecting: bool,
+    /// Conectado y con un Atic que sabe recibir reuniones.
+    pub migrate: bool,
 }
 
 /// Qué pasó hace poco entre este equipo y otro (solo en memoria).
@@ -664,6 +666,8 @@ pub struct Status {
     /// Una entrada del historial se está volviendo a copiar ahora (en segundo
     /// plano): su fila se muestra apretada apenas se toca, antes del aviso.
     pub clip_recopying: Option<u64>,
+    /// El traspaso de reuniones a la vista (`migrate.rs`).
+    pub migration: Option<crate::migrate::View>,
 }
 
 /// Dónde y cuándo cruzó el cursor por última vez: sale del aviso de kvm justo
@@ -952,7 +956,7 @@ pub fn mb_text(size: usize) -> String {
     decimal_text(size as f64 / (1024.0 * 1024.0))
 }
 
-fn decimal_text(value: f64) -> String {
+pub(crate) fn decimal_text(value: f64) -> String {
     let text = format!("{value:.1}");
     if english() {
         text
@@ -975,10 +979,15 @@ pub fn speed_text(bps: u64) -> String {
 /// Lo que falta, en palabras cortas: «quedan 2 min». Sin velocidad medida o
 /// sin nada que falte, nada (la tarjeta dice «calculando…»).
 pub fn eta_text(t: &Transfer) -> Option<String> {
-    if t.bps == 0 || t.have >= t.total {
+    eta_for(t.have, t.total, t.bps)
+}
+
+/// Como [`eta_text`], para lo que no es un envío de la lista (el traspaso de reuniones).
+pub fn eta_for(have: u64, total: u64, bps: u64) -> Option<String> {
+    if bps == 0 || have >= total {
         return None;
     }
-    let secs = (t.total - t.have).div_ceil(t.bps);
+    let secs = (total - have).div_ceil(bps);
     let (one, many, n) = if secs < 60 {
         ("pill.devices.panel.xferEtaSecond", "pill.devices.panel.xferEtaSeconds", secs)
     } else if secs < 3_600 {
@@ -1201,6 +1210,8 @@ impl Live {
                 let kind = match purpose {
                     Purpose::Drop => NoteKind::Downloaded,
                     Purpose::Clipboard => NoteKind::FilesReady,
+                    // Las reuniones que se traspasan tienen su propia tarjeta.
+                    Purpose::Migration => return,
                 };
                 let said = Said { count: paths.len(), path: paths.first().cloned(), ..Said::new(kind, name) };
                 self.arrived(*id, said, now);
@@ -1414,6 +1425,7 @@ pub(crate) fn virtual_left(id: EndpointId, reason: ReturnReason) {
 
 /// Al salir: el cursor vuelve a este equipo y se cortan las sesiones avisando.
 pub fn stop() {
+    crate::migrate::stopping();
     if let Some(running) = RUNNING.lock_or_recover().take() {
         shutdown(running);
     }
@@ -1599,12 +1611,14 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
             }
             Event::Connected { id, name } => {
                 tracing::info!("computadores: «{name}» conectado");
+                crate::migrate::connected(&id.to_string());
                 STATE.lock_or_recover().connecting.remove(&id.to_string());
                 let key = id.to_string();
                 edit_prefs(|prefs| prefs.touch_seen(&key));
             }
             Event::Disconnected { id, name } => {
                 tracing::info!("computadores: «{name}» se desconectó");
+                crate::migrate::disconnected(&id.to_string());
                 SCREEN_CONTROL_STATES.lock_or_recover().remove(&id.to_string());
                 let mut state = STATE.lock_or_recover();
                 state.connecting.remove(&id.to_string());
@@ -1941,6 +1955,19 @@ async fn handle_events(service: Arc<Service>, mut rx: mpsc::UnboundedReceiver<Ev
                         }
                     }
                 }
+            }
+            // Pasar las reuniones: lo lleva `migrate.rs`, que hace lo de disco en sus hilos.
+            Event::Migrate { id, name, msg } => crate::migrate::message(&id.to_string(), &name, msg),
+            Event::MigrateItemReceived { id, session, item, dir } => {
+                crate::migrate::item_received(&id.to_string(), session, &item, dir);
+            }
+            Event::MigrateProgress { id, session, item, outgoing, have, total, bps } => {
+                crate::migrate::progress(&id.to_string(), session, &item, outgoing, have, total, bps);
+            }
+            Event::MigrateItemSent { id, session, item } => crate::migrate::item_sent(&id.to_string(), session, &item),
+            Event::MigrateItemFailed { id, session, item, outgoing, reason } => {
+                tracing::warn!(%reason, "computadores: una reunión no pasó");
+                crate::migrate::item_failed(&id.to_string(), session, &item, outgoing, &reason);
             }
             Event::Blocked { name, reason, here, .. } => {
                 let mut blocked = BLOCKED.lock_or_recover();
@@ -2293,6 +2320,30 @@ pub fn send_files(id: &str, paths: Vec<PathBuf>) -> bool {
     true
 }
 
+/// Si `id` está conectado y sabe recibir reuniones.
+pub(crate) fn migrate_capable(id: &str) -> bool {
+    let Ok(peer) = id.parse::<EndpointId>() else { return false };
+    with_service(|service| service.migrate_capable(&peer)).unwrap_or(false)
+}
+
+/// Un aviso del traspaso de reuniones; `false` si no salió.
+pub(crate) fn migrate_send(id: &str, msg: MigrateMsg) -> bool {
+    let Ok(peer) = id.parse::<EndpointId>() else { return false };
+    with_service(|service| service.migrate_send(&peer, msg)).unwrap_or(false)
+}
+
+/// Abre (`Some`) o cierra la puerta a las reuniones que manda `id`.
+pub(crate) fn migrate_accept(id: &str, session: u64, dir: Option<PathBuf>) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    with_service(|service| service.migrate_accept(peer, session, dir));
+}
+
+/// Manda los archivos de una reunión; van en fila, de a una.
+pub(crate) fn migrate_files(id: &str, session: u64, item: String, paths: Vec<PathBuf>) {
+    let Ok(peer) = id.parse::<EndpointId>() else { return };
+    with_service(|service| service.migrate_files(peer, session, item, paths));
+}
+
 /// Cancela el envío `xfer` (el botón de su tarjeta en el notch).
 pub fn cancel_transfer(xfer: u64) {
     with_service(|service| service.cancel_files(xfer));
@@ -2424,6 +2475,7 @@ pub fn status() -> Status {
                             rtt_ms: quality.and_then(|q| q.rtt_ms),
                             last_seen: prefs.last_seen_at(&key),
                             connecting: connecting.contains(&key),
+                            migrate: service.migrate_capable(&id),
                         }
                     })
                     .collect();
@@ -2441,6 +2493,7 @@ pub fn status() -> Status {
         }
     };
     let watchers = watchers();
+    let migration = crate::migrate::view();
     let mut state = STATE.lock_or_recover();
     // Los pedidos que pasaron el plazo ya no se muestran.
     state.screen_asks.retain(|(_, at)| at.elapsed() < atic_kvm::service::SCREEN_ASK_TIMEOUT);
@@ -2458,7 +2511,7 @@ pub fn status() -> Status {
         mac: peers.iter().find(|p| p.name == state.live.crossed_peer).map(|p| p.mac).unwrap_or(true),
         ..crossed
     });
-    Status {
+    let status = Status {
         enabled: running || starting || prefs.enabled == Some(true),
         paused: prefs.paused(),
         running,
@@ -2499,7 +2552,41 @@ pub fn status() -> Status {
             count: *count,
         }),
         clip_recopying: state.clip_recopying,
+        migration,
+    };
+    drop(state);
+    demo_status(status)
+}
+
+/// Con `PILL_MIGRATE_DEMO` (solo en debug): un equipo de mentira conectado,
+/// para revisar el traspaso de reuniones sin un segundo equipo.
+fn demo_status(mut status: Status) -> Status {
+    if crate::migrate::demo().is_none() {
+        return status;
     }
+    status.enabled = true;
+    status.paused = false;
+    status.running = true;
+    status.starting = false;
+    status.peers = vec![PeerRow {
+        id: crate::migrate::DEMO_PEER.into(),
+        name: crate::migrate::DEMO_NAME.into(),
+        mac: false,
+        connected: true,
+        side: Some(Side::Right),
+        claim: None,
+        sharing: false,
+        screen: false,
+        screen_access: ScreenAccess::Ask,
+        screen_control: false,
+        can_control: false,
+        route: Some(Route::Direct),
+        rtt_ms: Some(4),
+        last_seen: None,
+        connecting: false,
+        migrate: true,
+    }];
+    status
 }
 
 /// Prende o apaga todo (el interruptor de la sección).
@@ -2515,6 +2602,8 @@ pub fn set_enabled(on: bool) {
         return;
     }
     PAIR_ON_START.store(false, Ordering::SeqCst);
+    // Antes de soltar el servicio: al otro todavía se le puede avisar.
+    crate::migrate::stopping();
     let running = RUNNING.lock_or_recover().take();
     // Sin servicio no hay cruce: el overlay se cierra en el sondeo.
     CROSS_DIRTY.store(true, Ordering::SeqCst);
@@ -2902,6 +2991,7 @@ pub fn use_claim(id: &str) {
 /// Deja de aceptar a `id` (hay que volver a vincularse).
 pub fn forget(id: &str) {
     let Ok(peer) = id.parse::<EndpointId>() else { return };
+    crate::migrate::forgot(id);
     if let Some(Err(error)) = with_service(|service| service.forget(&peer)) {
         set_notice(Some(Notice::Error(format!("{error:#}"))));
         return;
@@ -3311,6 +3401,7 @@ mod tests {
             rtt_ms: None,
             last_seen: None,
             connecting: false,
+            migrate: false,
         }
     }
 

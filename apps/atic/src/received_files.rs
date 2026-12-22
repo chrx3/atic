@@ -133,6 +133,8 @@ pub fn subtitle(file: &ReceivedFile) -> String {
     let key = match file.purpose {
         Purpose::Drop => "pill.kvm.receivedViaDrop",
         Purpose::Clipboard => "pill.kvm.receivedViaClipboard",
+        // Las reuniones traspasadas no entran a esta lista.
+        Purpose::Migration => "pill.kvm.receivedViaDrop",
     };
     tf(key, &[("peer", &file.peer), ("ago", &ago(file.at_millis))])
 }

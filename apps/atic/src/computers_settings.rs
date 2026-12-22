@@ -13,6 +13,7 @@ use gpui::{canvas, div, prelude::*, px, svg, App, ClickEvent, ClipboardItem, Con
 
 use crate::anim::{cubic_bezier, segment};
 use crate::computers::{self, Notice, PairWindow, PeerRow, Route, ScreenAccess, ScreenAsk, Status};
+use crate::migrate_ui;
 use atic_kvm::invite::InviteCode;
 use crate::received_files::{self, ReceivedFile};
 use crate::hover::HoverExt;
@@ -105,6 +106,8 @@ pub struct ComputersPane {
     /// El estado del lienzo de pantallas (`layout_canvas.rs`): un solo
     /// acordeón abierto a la vez, así que un solo estado alcanza.
     canvas_state: Rc<RefCell<crate::layout_canvas::CanvasState>>,
+    /// Antes de pasar las reuniones: cuántas son y con o sin audio.
+    migrate_dialog: Option<migrate_ui::Dialog>,
 }
 
 pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
@@ -126,7 +129,7 @@ pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
         .detach();
         let code = cx.new(|cx| TextInput::new("000000", hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let peer_id = cx.new(|cx| TextInput::new(t("pill.kvm.idPlaceholder"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
-        ComputersPane {
+        let mut pane = ComputersPane {
             status: computers::status(),
             code,
             peer_id,
@@ -140,7 +143,13 @@ pub fn computers_pane(cx: &mut App) -> Entity<ComputersPane> {
             show_add: true,
             acc_heights: std::array::from_fn(|_| Rc::default()),
             canvas_state: Rc::new(RefCell::new(crate::layout_canvas::CanvasState::default())),
+            migrate_dialog: None,
+        };
+        // Con `PILL_MIGRATE_DEMO=mandar`, el diálogo ya abierto para revisarlo.
+        if crate::migrate::demo() == Some(crate::migrate::Demo::Send) {
+            pane.open_migrate(crate::migrate::DEMO_PEER.into(), crate::migrate::DEMO_NAME.into(), cx);
         }
+        pane
     })
 }
 
@@ -149,6 +158,52 @@ impl ComputersPane {
     /// guardar un orden nuevo, sin esperar al sondeo del segundo).
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.status = computers::status();
+        cx.notify();
+    }
+
+    /// «Pasar mis reuniones»: abre el diálogo y las cuenta aparte.
+    pub(crate) fn open_migrate(&mut self, peer: String, name: String, cx: &mut Context<Self>) {
+        self.migrate_dialog = Some(migrate_ui::Dialog { peer: peer.clone(), name, preview: None, text_only: false });
+        cx.spawn(async move |pane, cx| {
+            let preview = cx.background_spawn(async { crate::migrate::preview() }).await;
+            let preview = preview.map_err(|error| tracing::warn!(%error, "traspaso: no se pudieron contar las reuniones"));
+            let _ = pane.update(cx, |pane: &mut ComputersPane, cx| {
+                if let Some(dialog) = pane.migrate_dialog.as_mut().filter(|dialog| dialog.peer == peer) {
+                    dialog.preview = Some(preview);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn close_migrate(&mut self, cx: &mut Context<Self>) {
+        self.migrate_dialog = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_migrate_text_only(&mut self, text_only: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.migrate_dialog.as_mut() {
+            dialog.text_only = text_only;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn send_migrate(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.migrate_dialog.take() else { return };
+        let scope = if dialog.text_only { atic_core::migrate::Scope::TextOnly } else { atic_core::migrate::Scope::Full };
+        crate::migrate::start(&dialog.peer, &dialog.name, scope);
+        self.refresh(cx);
+    }
+
+    /// «Desvincular este equipo» desde el resumen del traspaso: deja puesta la
+    /// misma confirmación de «Olvidar» al fondo de su acordeón.
+    pub(crate) fn arm_forget(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.open_peer.as_deref() != Some(id) {
+            self.toggle_peer(id, cx);
+        }
+        self.forget_armed = Some(id.to_string());
         cx.notify();
     }
 
@@ -738,6 +793,8 @@ impl ComputersPane {
                         ))),
                 );
             }
+            // Pasar las reuniones a este equipo, o cómo va.
+            body = body.children(migrate_ui::peer_section(peer, self.status.migration.as_ref(), self.migrate_dialog.as_ref(), cx));
             body = body.child(self.forget_area(index, peer, scheme, window, cx));
             // Medir el alto natural (el marco de `dictation_settings`): de ahí
             // sale el alto que anima el acordeón en el cuadro siguiente.
@@ -1188,6 +1245,16 @@ impl Render for ComputersPane {
         }
         for ask in &status.screen_asks {
             body = body.child(div().pt(px(12.)).child(self.screen_ask(ask, cx)));
+        }
+        // El traspaso de reuniones va arriba (lo que llega, sobre todo), salvo que
+        // ya se vea en el acordeón abierto del equipo al que se mandan.
+        if let Some(view) = status.migration.as_ref().filter(|view| {
+            let inside = view.role == crate::migrate::Role::Sending
+                && self.open_peer.as_deref() == Some(view.peer.as_str())
+                && status.peers.iter().any(|peer| peer.id == view.peer);
+            !inside
+        }) {
+            body = body.child(div().pt(px(12.)).child(card().child(migrate_ui::pane_block(view, cx))));
         }
 
         // El resto, atenuado en pausa pero legible: a 0,8 el texto secundario

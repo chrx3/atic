@@ -439,6 +439,11 @@ fn volume(path: &str) -> Option<Disk> {
     }
 }
 
+/// Lo libre para algo que la persona pidió (cuenta lo que macOS puede purgar).
+pub(super) fn free_space(path: &std::path::Path) -> Option<u64> {
+    volume(path.to_str()?).map(|disk| disk.free)
+}
+
 /// El disco del sistema y los que están en `/Volumes` (sin el alias del
 /// mismo disco del sistema, ni imágenes de instaladores ocultas).
 fn disks() -> Vec<Disk> {

@@ -255,6 +255,14 @@ fn net_totals() -> Option<(u64, u64)> {
     }
 }
 
+/// Lo libre para este usuario en el disco donde está `path`.
+pub(super) fn free_space(path: &std::path::Path) -> Option<u64> {
+    let root = wide_z(path.to_str()?);
+    let mut free = 0u64;
+    // SAFETY: `root` vive hasta el final y termina en 0; el contador es local.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), None, None) }.ok().map(|()| free)
+}
+
 /// Las unidades fijas y extraíbles con espacio: la del sistema primero, hasta 4.
 fn disks() -> Vec<Disk> {
     let system = std::env::var("SystemDrive")

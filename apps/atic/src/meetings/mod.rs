@@ -265,6 +265,13 @@ pub(crate) fn is_audio_name(path: &std::path::Path) -> bool {
     import::is_audio(path)
 }
 
+/// Si la ventana está abierta, relee la lista: llegaron reuniones de otro equipo.
+pub(crate) fn reload_if_open(cx: &mut App) {
+    if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<MeetingsView>()) {
+        let _ = handle.update(cx, |view, _, cx| view.reload(cx));
+    }
+}
+
 /// Muestra la ventana con esa reunión elegida.
 pub fn show_meeting(id: String, cx: &mut App) {
     show(cx);
