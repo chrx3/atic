@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use crate::{AppDirs, Db, Recording, RecordingStatus, Summary, Transcript};
@@ -71,18 +71,24 @@ pub struct RetentionCleanupResult {
     pub errors: Vec<String>,
 }
 
+/// Antes de qué momento borra la retención de `days` días (con tope de diez
+/// años); `None` si no borra nada.
+pub(crate) fn retention_cutoff(days: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let days = days.min(3_650);
+    (days > 0).then(|| now - Duration::days(i64::from(days)))
+}
+
 /// Las grabaciones de más de `days` días (con tope de diez años).
 pub fn retention_preview(db: &Db, dirs: &AppDirs, days: u32) -> Result<RetentionPreview, String> {
     let days = days.min(3_650);
-    if days == 0 {
+    let Some(cutoff) = retention_cutoff(days, Utc::now()) else {
         return Ok(RetentionPreview {
             days,
             count: 0,
             bytes: 0,
             items: Vec::new(),
         });
-    }
-    let cutoff = Utc::now() - Duration::days(i64::from(days));
+    };
     let recordings = db.list_recordings().map_err(|error| error.to_string())?;
     let mut items = Vec::new();
     let mut bytes = 0u64;

@@ -31,6 +31,13 @@ impl AppDirs {
         Ok(this)
     }
 
+    /// Datos en una carpeta cualquiera, para las pruebas.
+    #[cfg(test)]
+    pub(crate) fn at(data_dir: PathBuf) -> Self {
+        let db_path = data_dir.join("atic.db3");
+        Self { data_dir, db_path }
+    }
+
     /// Raíz de datos (útil para diagnósticos).
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()

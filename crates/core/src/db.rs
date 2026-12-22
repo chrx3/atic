@@ -272,6 +272,35 @@ impl Db {
         Ok(())
     }
 
+    /// El id guardado que calza con `id` sin distinguir mayúsculas (el exacto
+    /// primero): en Windows y macOS comparten carpeta.
+    pub fn find_recording_id(&self, id: &str) -> Result<Option<String>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT id FROM recordings WHERE id = ?1 COLLATE NOCASE ORDER BY id = ?1 DESC LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Anota las pistas que la grabación no tenía, sin cambiar las que ya
+    /// tiene. `true` si anotó alguna.
+    pub fn fill_recording_tracks(&self, id: &str, mic: Option<&str>, system: Option<&str>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE recordings SET
+               mic_path    = COALESCE(NULLIF(mic_path, ''), ?2),
+               system_path = COALESCE(NULLIF(system_path, ''), ?3)
+             WHERE id = ?1
+               AND ((COALESCE(mic_path, '') = '' AND ?2 IS NOT NULL)
+                 OR (COALESCE(system_path, '') = '' AND ?3 IS NOT NULL))",
+            params![id, mic, system],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_recording(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
