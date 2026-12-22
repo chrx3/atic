@@ -21,7 +21,7 @@ static POLICY: AtomicIsize = AtomicIsize::new(-1);
 static BADGE: AtomicU8 = AtomicU8::new(255);
 
 /// Qué ventana está adelante, para la insignia del ícono.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Badge {
     None = 0,
     Code = 1,
@@ -29,27 +29,30 @@ enum Badge {
     Settings = 3,
 }
 
-/// Revisa cada segundo si hay ventanas normales y ajusta el Dock.
+/// Revisa cada segundo si hay ventanas normales y ajusta el Dock. Solo lee lo que
+/// AppKit ya sabe en el proceso: nada le pregunta a WindowServer en reposo.
 pub fn start() {
     // `Atic Code.app`: una app normal con su ícono fijo, el de Atic con la insignia
-    // del código. Se pone en el sondeo, no aquí: el ícono puesto antes de que
-    // termine de arrancar se pierde.
-    let code_app = super::is_code_app();
-    if !code_app {
-        super::main_thread::run(|| apply(ACCESSORY));
-    }
-    let _ = std::thread::Builder::new().name("dock".into()).spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        super::main_thread::run(move || {
-            if code_app {
+    // del código. Se pone una vez y un segundo después, no aquí: el ícono puesto
+    // antes de que termine de arrancar se pierde.
+    if super::is_code_app() {
+        let _ = std::thread::Builder::new().name("dock".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            super::main_thread::run(|| {
                 apply(REGULAR);
                 apply_badge(Badge::Code);
-                return;
-            }
-            let open = normal_window_open();
-            apply(if open { REGULAR } else { ACCESSORY });
-            if open {
-                apply_badge(front_badge());
+            });
+        });
+        return;
+    }
+    super::main_thread::run(|| apply(ACCESSORY));
+    let _ = std::thread::Builder::new().name("dock".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        super::main_thread::run(|| {
+            let windows = normal_windows();
+            apply(if windows.is_empty() { ACCESSORY } else { REGULAR });
+            if !windows.is_empty() {
+                apply_badge(front_badge(&windows));
             }
         });
     });
@@ -82,19 +85,24 @@ fn apply(policy: isize) {
     }
 }
 
-/// Una ventana con título visible que no es el overlay ni su vidrio.
-fn normal_window_open() -> bool {
+/// Las ventanas con título visibles (ni el overlay ni su vidrio).
+fn normal_windows() -> Vec<Retained<AnyObject>> {
     // SAFETY: en el hilo principal; solo se leen las ventanas.
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         let windows: Retained<NSArray<AnyObject>> = msg_send![&app, windows];
-        windows.iter().any(|window| {
-            let visible: Bool = msg_send![&*window, isVisible];
-            let mask: usize = msg_send![&*window, styleMask];
-            let main: Bool = msg_send![&*window, canBecomeMainWindow];
-            // `NSWindowStyleMaskTitled`.
-            visible.as_bool() && mask & 1 != 0 && main.as_bool()
-        })
+        windows.iter().filter(|window| is_normal(window)).collect()
+    }
+}
+
+fn is_normal(window: &AnyObject) -> bool {
+    // SAFETY: en el hilo principal; solo se lee la ventana.
+    unsafe {
+        let visible: Bool = msg_send![window, isVisible];
+        let mask: usize = msg_send![window, styleMask];
+        let main: Bool = msg_send![window, canBecomeMainWindow];
+        // `NSWindowStyleMaskTitled`.
+        visible.as_bool() && mask & 1 != 0 && main.as_bool()
     }
 }
 
@@ -116,28 +124,36 @@ fn set_icon() {
     }
 }
 
-/// La ventana normal más adelante de la pill, según su título.
-fn front_badge() -> Badge {
-    // SAFETY: en el hilo principal; solo se leen las ventanas.
-    let title = unsafe {
+/// La insignia de la ventana de adelante. Se mira la principal (`mainWindow`) y no
+/// `orderedWindows`, que consulta a WindowServer en cada llamada.
+fn front_badge(windows: &[Retained<AnyObject>]) -> Badge {
+    // SAFETY: en el hilo principal; solo se lee la ventana.
+    let main: Option<Retained<AnyObject>> = unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
-        let windows: Retained<NSArray<AnyObject>> = msg_send![&app, orderedWindows];
-        windows.iter().find_map(|window| {
-            let visible: Bool = msg_send![&*window, isVisible];
-            let mask: usize = msg_send![&*window, styleMask];
-            let main: Bool = msg_send![&*window, canBecomeMainWindow];
-            if !(visible.as_bool() && mask & 1 != 0 && main.as_bool()) {
-                return None;
-            }
-            let title: Option<Retained<NSString>> = msg_send![&*window, title];
-            Some(title.map(|t| t.to_string()).unwrap_or_default())
-        })
+        msg_send![&app, mainWindow]
     };
-    match title.as_deref() {
+    let main = main.filter(|window| is_normal(window)).map(|window| badge_of(&window));
+    let open: Vec<Badge> = windows.iter().map(|window| badge_of(window)).collect();
+    choose_badge(main, BADGE.load(Ordering::Relaxed), &open)
+}
+
+/// Con la app inactiva no hay ventana principal: se queda la insignia puesta
+/// (`shown`) mientras su ventana siga abierta y, si no, la de cualquiera.
+fn choose_badge(main: Option<Badge>, shown: u8, open: &[Badge]) -> Badge {
+    main.or_else(|| open.iter().copied().find(|badge| *badge as u8 == shown))
+        .or_else(|| open.first().copied())
+        .unwrap_or(Badge::None)
+}
+
+fn badge_of(window: &AnyObject) -> Badge {
+    // SAFETY: en el hilo principal; solo se lee la ventana.
+    let title: Option<Retained<NSString>> = unsafe { msg_send![window, title] };
+    let title = title.map(|t| t.to_string()).unwrap_or_default();
+    match title.as_str() {
         // La de Atic Code lleva delante el proyecto («atic — Atic Code»).
-        Some(t) if t.ends_with("Atic Code") => Badge::Code,
-        Some(t) if t == crate::i18n::t("pill.meetings.windowTitle") => Badge::Meetings,
-        Some(t) if t == crate::i18n::t("pill.settings.windowTitle") => Badge::Settings,
+        t if t.ends_with("Atic Code") => Badge::Code,
+        t if t == crate::i18n::t("pill.meetings.windowTitle") => Badge::Meetings,
+        t if t == crate::i18n::t("pill.settings.windowTitle") => Badge::Settings,
         _ => Badge::None,
     }
 }
@@ -215,4 +231,26 @@ unsafe fn badged_icon(symbol: &str) -> Option<Retained<AnyObject>> {
     let _: () = msg_send![&sym, drawInRect: at, fromRect: zero, operation: 2usize, fraction: 1.0f64];
     let _: () = msg_send![&out, unlockFocus];
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_badge, Badge};
+
+    #[test]
+    fn la_insignia_sigue_a_la_ventana_principal() {
+        let open = [Badge::Code, Badge::Settings];
+        assert_eq!(choose_badge(Some(Badge::Settings), Badge::Code as u8, &open), Badge::Settings);
+    }
+
+    #[test]
+    fn con_la_app_inactiva_se_conserva_mientras_su_ventana_siga() {
+        let open = [Badge::Code, Badge::Settings];
+        assert_eq!(choose_badge(None, Badge::Settings as u8, &open), Badge::Settings);
+        // Se cerró Ajustes: la de una que sigue abierta.
+        assert_eq!(choose_badge(None, Badge::Settings as u8, &[Badge::Meetings]), Badge::Meetings);
+        // Recién entrada al Dock (255) y sin ventana principal.
+        assert_eq!(choose_badge(None, 255, &open), Badge::Code);
+        assert_eq!(choose_badge(None, 255, &[]), Badge::None);
+    }
 }
