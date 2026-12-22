@@ -33,6 +33,19 @@ pub(crate) mod space_win;
 #[cfg(windows)]
 mod win;
 
+/// Lo libre en el disco donde está `path`, si el sistema lo dice.
+pub(crate) fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return mac::free_space(path);
+    #[cfg(windows)]
+    return win::free_space(path);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
