@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{self, GROQ_TPM_FALLBACK};
-use crate::claude::build_summary;
+use crate::claude::{build_summary, push_truncated_notice};
 use crate::error::{Result, SummarizeError};
 use crate::prompts::{self, SummaryTemplate};
 use crate::thinking::{strip_thinking_blocks, ThinkingFilter};
@@ -120,7 +120,7 @@ impl Summarizer for OpenAiCompatSummarizer {
         let chars = plain.chars().count();
 
         // Groq: si ya se ve que no cabe, no gastes el minuto en un 413.
-        let raw = if let Some(limit) = self.known_tpm_limit() {
+        let (raw, truncated) = if let Some(limit) = self.known_tpm_limit() {
             if !chunk::source_fits(chars, limit, max_out) {
                 tracing::info!(
                     provider = %self.provider_id,
@@ -148,13 +148,17 @@ impl Summarizer for OpenAiCompatSummarizer {
             self.chat_or_parts(&mut run, &plain, template, meeting_title, max_out, on_delta)?
         };
 
-        Ok(build_summary(
+        let mut summary = build_summary(
             template,
             meeting_title,
             &self.provider_id,
             &raw,
             self.english,
-        ))
+        );
+        if truncated {
+            push_truncated_notice(&mut summary, self.english);
+        }
+        Ok(summary)
     }
 }
 
@@ -246,7 +250,7 @@ impl OpenAiCompatSummarizer {
         meeting_title: &str,
         max_out: u32,
         on_delta: &mut dyn FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let user = prompts::user_prompt_custom(template, self.instructions.as_deref(), meeting_title, plain, self.english);
         match self.chat(run.ep, &user, max_out, on_delta) {
             Ok(raw) => Ok(raw),
@@ -273,7 +277,7 @@ impl OpenAiCompatSummarizer {
         meeting_title: &str,
         tpm_limit: u32,
         on_delta: &mut dyn FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let budget = chunk::chunk_char_budget(tpm_limit, self.map_out());
         let mut parts = chunk::split_plain(plain, budget);
         if parts.len() == 1 {
@@ -320,7 +324,12 @@ impl OpenAiCompatSummarizer {
     ) -> Result<String> {
         let prompt = prompts::map_chunk_prompt(index, of, part, self.english);
         match self.chat(run.ep, &prompt, self.map_out(), &mut |_| {}) {
-            Ok(note) => Ok(note),
+            Ok((note, truncated)) => {
+                if truncated {
+                    tracing::warn!(provider = %self.provider_id, index, of, "resumen: las notas de una parte quedaron cortadas");
+                }
+                Ok(note)
+            }
             Err(err) if err.is_too_large() && depth < 4 => {
                 self.wait_after_too_large(run, &err, index as u32, of as u32);
                 let limit = err.tpm_limit().unwrap_or(tpm_limit);
@@ -350,7 +359,7 @@ impl OpenAiCompatSummarizer {
         meeting_title: &str,
         depth: u8,
         on_delta: &mut dyn FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let source = prompts::reduce_source(&notes, self.english);
         let user = prompts::user_prompt_custom(template, self.instructions.as_deref(), meeting_title, &source, self.english);
         match self.chat(run.ep, &user, self.max_out(), on_delta) {
@@ -361,10 +370,10 @@ impl OpenAiCompatSummarizer {
                 let mid = notes.len() / 2;
                 let left: Vec<String> = notes[..mid].to_vec();
                 let right: Vec<String> = notes[mid..].to_vec();
-                let left =
+                let (left, _) =
                     self.reduce_notes(run, left, template, meeting_title, depth + 1, &mut |_| {})?;
                 self.pace_between_calls(run, n, n);
-                let right =
+                let (right, _) =
                     self.reduce_notes(run, right, template, meeting_title, depth + 1, &mut |_| {})?;
                 self.pace_between_calls(run, n, n);
                 self.reduce_notes(
@@ -390,7 +399,7 @@ impl OpenAiCompatSummarizer {
         user: &str,
         max_tokens: u32,
         on_delta: &mut dyn FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         let mut last_rate: Option<u64> = None;
         for attempt in 0..3 {
             if let Some(secs) = last_rate.take() {
@@ -415,7 +424,7 @@ impl OpenAiCompatSummarizer {
         user: &str,
         max_tokens: u32,
         on_delta: &mut dyn FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         // MiniMax-M3 mete reasoning en `content` por defecto; lo desactivamos.
         let thinking = if self.provider_id == "minimax" {
             Some(ThinkingParam { kind: "disabled" })
@@ -453,48 +462,7 @@ impl OpenAiCompatSummarizer {
             return Err(SummarizeError::from_http(status, &text, &self.model));
         }
 
-        let mut raw = String::new();
-        let mut filter = ThinkingFilter::new();
-        let reader = BufReader::new(response);
-        for line in reader.lines() {
-            let line = line.map_err(|e| SummarizeError::BadResponse(e.to_string()))?;
-            let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
-                continue;
-            };
-            if data.trim() == "[DONE]" {
-                break;
-            }
-            let Ok(chunk) = serde_json::from_str::<SseChunk>(data) else {
-                continue;
-            };
-            if let Some(err) = chunk.error {
-                let msg = err
-                    .message
-                    .unwrap_or_else(|| "error del proveedor OpenAI-compatible".into());
-                return Err(SummarizeError::BadResponse(msg));
-            }
-            if let Some(choices) = chunk.choices {
-                for choice in choices {
-                    if let Some(delta) = choice.delta {
-                        // Ignorar reasoning_content si el proveedor lo separa.
-                        if let Some(text) = delta.content {
-                            if !text.is_empty() {
-                                let visible = filter.push(&text);
-                                if !visible.is_empty() {
-                                    raw.push_str(&visible);
-                                    on_delta(&visible);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let tail = filter.finish();
-        if !tail.is_empty() {
-            raw.push_str(&tail);
-            on_delta(&tail);
-        }
+        let (raw, truncated) = read_stream(BufReader::new(response), on_delta)?;
 
         let raw = strip_thinking_blocks(&raw);
         if raw.is_empty() {
@@ -504,8 +472,57 @@ impl OpenAiCompatSummarizer {
                 "el modelo no devolvió texto (solo razonamiento interno)".into()
             }));
         }
-        Ok(raw)
+        Ok((raw, truncated))
     }
+}
+
+/// El SSE de `/chat/completions`: el texto visible y si el modelo lo cortó
+/// por llegar al tope de salida.
+fn read_stream(reader: impl BufRead, on_delta: &mut dyn FnMut(&str)) -> Result<(String, bool)> {
+    let mut raw = String::new();
+    let mut truncated = false;
+    let mut filter = ThinkingFilter::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| SummarizeError::BadResponse(e.to_string()))?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        if data.trim() == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<SseChunk>(data) else {
+            continue;
+        };
+        if let Some(err) = chunk.error {
+            let msg = err
+                .message
+                .unwrap_or_else(|| "error del proveedor OpenAI-compatible".into());
+            return Err(SummarizeError::BadResponse(msg));
+        }
+        if let Some(choices) = chunk.choices {
+            for choice in choices {
+                truncated |= choice.finish_reason.as_deref() == Some("length");
+                if let Some(delta) = choice.delta {
+                    // Ignorar reasoning_content si el proveedor lo separa.
+                    if let Some(text) = delta.content {
+                        if !text.is_empty() {
+                            let visible = filter.push(&text);
+                            if !visible.is_empty() {
+                                raw.push_str(&visible);
+                                on_delta(&visible);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tail = filter.finish();
+    if !tail.is_empty() {
+        raw.push_str(&tail);
+        on_delta(&tail);
+    }
+    Ok((raw, truncated))
 }
 
 #[derive(Serialize)]
@@ -548,6 +565,7 @@ struct SseChunk {
 #[derive(Deserialize)]
 struct SseChoice {
     delta: Option<SseDelta>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -560,6 +578,26 @@ struct SseDelta {
 #[derive(Deserialize)]
 struct SseError {
     message: Option<String>,
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::read_stream;
+
+    fn read(finish: &str) -> (String, bool) {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hola\"}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\n\
+             data: [DONE]\n"
+        );
+        read_stream(sse.as_bytes(), &mut |_| {}).unwrap()
+    }
+
+    #[test]
+    fn avisa_cuando_el_modelo_llego_al_tope() {
+        assert_eq!(read("length"), ("Hola".into(), true));
+        assert_eq!(read("stop"), ("Hola".into(), false));
+    }
 }
 
 #[cfg(test)]
