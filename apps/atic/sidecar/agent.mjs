@@ -464,6 +464,9 @@ function startSession(params, ctx) {
     lastIo: Date.now(),
     // Mensajes mandados cuyo eco no ha llegado: Claude Code todavía no los toma.
     unconsumed: 0,
+    // De esos, cuántos alcanzó un Detener (`cutTurn`), y si el turno en curso es uno de ellos.
+    doomed: 0,
+    cutting: false,
     // Terminó un turno con mensajes en la cola de Claude Code: viene otro (`endTurn`).
     awaitingTurn: false,
     queuedTimer: null,
@@ -592,6 +595,10 @@ function handleMessage(s, m) {
       // corre). Los avisos de tareas y de otras sesiones también llegan como eco, con su `origin`.
       if (m.isReplay && !m.isSynthetic && !m.parent_tool_use_id && isOwnOrigin(m.origin) && hasText(m.message?.content)) {
         s.unconsumed = Math.max(0, s.unconsumed - 1);
+        if (s.doomed > 0) {
+          s.doomed -= 1;
+          cutTurn(s);
+        }
       }
       emit("user", key, {
         uuid: m.uuid,
@@ -621,7 +628,10 @@ function handleMessage(s, m) {
         modelUsage: m.modelUsage,
         errors: m.errors,
         speed: s.speed.take(),
+        // Lo cortó un Detener de antes de que el turno empezara: la pill no lo toma por una falla.
+        ...(s.cutting ? { stopped: true } : null),
       });
+      s.cutting = false;
       // Después del resultado: la pill lo toma como fin de turno y el aviso de `endTurn` la
       // vuelve a dejar trabajando.
       endTurn(s);
@@ -668,6 +678,14 @@ function handleMessage(s, m) {
   }
 }
 
+// El `interrupt` de Claude Code corta el turno en curso, pero lo que tiene en su cola (dirigido,
+// o mandado mientras la sesión abría) sobrevive y abre otro turno: al llegar su eco se corta
+// también, así Detener detiene todo lo que ya estaba mandado.
+function cutTurn(s) {
+  s.cutting = true;
+  s.q.interrupt().catch((e) => dlog(`sesión ${s.key}: no se pudo cortar el turno en cola: ${e?.message ?? e}`));
+}
+
 // Un eco sin `origin` (o de una persona) es de un mensaje mandado con `send`.
 const isOwnOrigin = (origin) => !origin?.kind || origin.kind === "human";
 
@@ -694,6 +712,7 @@ function endTurn(s) {
     dlog(`sesión ${s.key}: el mensaje en cola no abrió turno; queda libre`);
     s.awaitingTurn = false;
     s.unconsumed = 0;
+    s.doomed = 0;
     s.busy = false;
     emit("turn", s.key, { queued: false });
     scheduleCheck(s);
@@ -943,6 +962,8 @@ const methods = {
     content.push({ type: "text", text });
     // Trabaja desde ya, no desde la primera respuesta: entre medio Claude Code corre sus hooks y
     // espera a la API, y la sesión no se puede cerrar ni retomar.
+    // Libre no queda nada mandado que un Detener anterior deba cortar.
+    if (!s.busy) s.doomed = 0;
     s.busy = true;
     s.lastIo = Date.now();
     s.unconsumed += 1;
@@ -951,6 +972,8 @@ const methods = {
   },
   interrupt: async ({ key }) => {
     const s = need(key);
+    // Antes de esperar: lo que se mande después de este Detener no lo alcanza.
+    s.doomed = s.unconsumed;
     for (const [id, resolve] of s.permissions) {
       resolve({ behavior: "deny", message: "Interrumpido por el usuario", interrupt: true });
       s.permissions.delete(id);

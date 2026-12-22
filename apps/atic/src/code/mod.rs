@@ -2269,7 +2269,8 @@ impl CodeView {
                 }
                 chat.track(&event, &data);
                 // Un turno que el usuario detuvo no se avisa (el resultado limpia la marca).
-                let interrupted = chat.interrupted;
+                // `stopped`: el turno de un mensaje en cola que cortó el Detener de antes.
+                let interrupted = chat.interrupted || data.get("stopped").and_then(Value::as_bool) == Some(true);
                 // Las marcas hechas antes del primer mensaje pasan a la sesión.
                 if event == "session" && chat.session_id.is_none() {
                     if let Some(session) = data.get("sessionId").and_then(Value::as_str) {

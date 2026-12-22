@@ -2773,8 +2773,13 @@ impl Chat {
         self.arrivals.clear();
         self.drop_agent_permissions();
         let stopped = std::mem::take(&mut self.interrupted);
-        let is_error = data.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let subtype = data.get("subtype").and_then(Value::as_str).unwrap_or("success");
+        // El turno de un mensaje que estaba en la cola de Claude Code y cortó el Detener de
+        // antes: ya se avisó «Detenido.», no deja otra marca.
+        if !stopped && subtype != "success" && data.get("stopped").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let is_error = data.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let errors: Vec<String> = data
             .get("errors")
             .and_then(Value::as_array)
@@ -2917,6 +2922,19 @@ mod tests {
         assert_eq!(texts, ["Hola", "desde la terminal", "sigo yo"]);
         assert!(chat.awaiting_echo());
         assert_eq!(chat.title, "Mi nombre");
+    }
+
+    #[test]
+    fn el_turno_en_cola_que_se_detuvo_no_deja_otra_marca() {
+        let cut = serde_json::json!({ "subtype": "error_during_execution", "errors": [], "stopped": true });
+        let mut chat = chat();
+        chat.interrupted = true;
+        chat.apply("result", &cut);
+        let shown = chat.items.len();
+        assert!(shown > 0);
+        chat.apply("result", &cut);
+        assert_eq!(chat.items.len(), shown);
+        assert!(!chat.busy);
     }
 
     #[test]
