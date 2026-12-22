@@ -2074,6 +2074,31 @@ impl Chat {
         self.transfer_armed = false;
     }
 
+    /// Vuelve a armar el hilo con lo recién leído de su archivo (otro cliente siguió la
+    /// conversación), sin perder el título ni lo mandado aquí que aún no tiene eco. `false`
+    /// si la lectura llegó vacía con mensajes a la vista: se buscó donde no estaba y se
+    /// queda lo que se ve.
+    pub fn reload_history(&mut self, list: &[(String, String)], messages: &[Value]) -> bool {
+        if messages.is_empty() && !self.items.is_empty() {
+            return false;
+        }
+        let mut rows: Vec<usize> = self.pending_echo.iter().chain(&self.pending_notes).copied().collect();
+        rows.sort_unstable();
+        let waiting: Vec<(bool, Item)> = rows.into_iter().filter_map(|row| Some((self.pending_notes.contains(&row), self.items.get(row)?.clone()))).collect();
+        let (title, auto_title) = (self.title.clone(), self.auto_title.clone());
+        let permissions = std::mem::take(&mut self.permissions);
+        self.reset_items();
+        self.load_history(list, messages, None);
+        self.permissions = permissions;
+        (self.title, self.auto_title) = (title, auto_title);
+        for (note, item) in waiting {
+            let rows = if note { &mut self.pending_notes } else { &mut self.pending_echo };
+            rows.push(self.items.len());
+            self.items.push(item);
+        }
+        true
+    }
+
     /// Empieza de cero en la misma pestaña tras `/clear`: sin mensajes, con el título de
     /// una conversación nueva y sin la cuenta de la anterior. Conserva lo elegido
     /// (modelo, esfuerzo) y el proceso.
@@ -2748,8 +2773,13 @@ impl Chat {
         self.arrivals.clear();
         self.drop_agent_permissions();
         let stopped = std::mem::take(&mut self.interrupted);
-        let is_error = data.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let subtype = data.get("subtype").and_then(Value::as_str).unwrap_or("success");
+        // El turno de un mensaje que estaba en la cola de Claude Code y cortó el Detener de
+        // antes: ya se avisó «Detenido.», no deja otra marca.
+        if !stopped && subtype != "success" && data.get("stopped").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let is_error = data.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let errors: Vec<String> = data
             .get("errors")
             .and_then(Value::as_array)
@@ -2871,6 +2901,40 @@ mod tests {
 
     fn chat() -> Chat {
         Chat::new("c1".into(), 0, PathBuf::from(r"C:\repo"))
+    }
+
+    #[test]
+    fn releer_no_borra_lo_que_se_ve_si_llega_vacio() {
+        let history = [serde_json::json!({ "type": "user", "uuid": "u1", "message": { "content": "Hola" } })];
+        let mut chat = chat();
+        chat.load_history(&[], &history, None);
+        assert!(!chat.reload_history(&[], &[]));
+        assert_eq!(chat.items.len(), 1);
+        // Con la lectura buena: lo de fuera entra, y lo mandado aquí sin eco y el título siguen.
+        chat.push_user("sigo yo", Vec::new());
+        chat.title = "Mi nombre".into();
+        let more = [history[0].clone(), serde_json::json!({ "type": "user", "uuid": "u2", "message": { "content": "desde la terminal" } })];
+        assert!(chat.reload_history(&[], &more));
+        let texts: Vec<&str> = chat.items.iter().filter_map(|item| match item {
+            Item::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, ["Hola", "desde la terminal", "sigo yo"]);
+        assert!(chat.awaiting_echo());
+        assert_eq!(chat.title, "Mi nombre");
+    }
+
+    #[test]
+    fn el_turno_en_cola_que_se_detuvo_no_deja_otra_marca() {
+        let cut = serde_json::json!({ "subtype": "error_during_execution", "errors": [], "stopped": true });
+        let mut chat = chat();
+        chat.interrupted = true;
+        chat.apply("result", &cut);
+        let shown = chat.items.len();
+        assert!(shown > 0);
+        chat.apply("result", &cut);
+        assert_eq!(chat.items.len(), shown);
+        assert!(!chat.busy);
     }
 
     #[test]

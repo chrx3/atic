@@ -275,6 +275,77 @@ pub fn resolve(provider: AccountProvider, explicit: Option<&str>, chat: Option<&
     Some("default".to_string())
 }
 
+/// La cuenta con que se abre o se lee una conversación: la que ya fijó; si no, la de su sesión
+/// guardada (`saved`, que solo se consulta entonces) y, sin eso, la del proyecto o la
+/// predeterminada. Una fijada que ya no existe no cuenta. `"default"` es la de siempre.
+pub fn effective(provider: AccountProvider, pinned: Option<&str>, saved: impl FnOnce() -> Option<String>, project: Option<&str>, accounts: &[AgentAccount]) -> String {
+    let chosen = pinned.filter(|id| account_known(provider, id, accounts)).map(str::to_string).or_else(saved);
+    resolve(provider, None, chosen.as_deref(), project, accounts).unwrap_or_else(|| "default".to_string())
+}
+
+/// Las carpetas donde puede estar guardada una sesión, con el id de su cuenta: la de siempre,
+/// las de la lista y las sueltas en disco. agy no guarda sus sesiones por carpeta.
+pub fn session_homes(provider: AccountProvider, saved: &[AgentAccount]) -> Vec<(String, PathBuf)> {
+    let own = match provider {
+        AccountProvider::Claude => ".claude",
+        AccountProvider::Codex => ".codex",
+        AccountProvider::Agy => return Vec::new(),
+    };
+    let Some(home) = crate::paths::home() else { return Vec::new() };
+    let mut homes = vec![("default".to_string(), home.join(own))];
+    let listed = saved
+        .iter()
+        .filter(|a| a.provider == provider && a.id != "default")
+        .filter_map(|a| Some((a.id.clone(), a.dir.clone().or_else(|| account_dir(provider, &a.id))?)));
+    for (id, dir) in listed.chain(installed_account_dirs(provider)) {
+        if !homes.iter().any(|(known, path)| *known == id || *path == dir) {
+            homes.push((id, dir));
+        }
+    }
+    homes
+}
+
+/// La cuenta en cuya carpeta está el archivo de la sesión (si está en varias, donde se escribió
+/// último). `None` si no aparece, o si no hay cuentas extra que distinguir.
+pub fn account_holding(provider: AccountProvider, session: &str, homes: &[(String, PathBuf)]) -> Option<String> {
+    if homes.len() < 2 || session.is_empty() || session.contains(['/', '\\']) {
+        return None;
+    }
+    homes
+        .iter()
+        .filter_map(|(id, home)| Some((session_written(provider, home, session)?, id)))
+        .max_by_key(|(written, _)| *written)
+        .map(|(_, id)| id.clone())
+}
+
+/// Cuándo se escribió el archivo de la sesión en la carpeta `home`, si está ahí.
+fn session_written(provider: AccountProvider, home: &Path, session: &str) -> Option<std::time::SystemTime> {
+    match provider {
+        // `projects/<carpeta del proyecto>/<sesión>.jsonl`: con el id basta, sin reconstruir el
+        // nombre que Claude Code le da a la carpeta.
+        AccountProvider::Claude => {
+            let file = format!("{session}.jsonl");
+            std::fs::read_dir(home.join("projects")).ok()?.flatten().find_map(|e| e.path().join(&file).metadata().ok()?.modified().ok())
+        }
+        AccountProvider::Codex => rollout_written(&home.join("sessions"), &format!("-{session}.jsonl"), 3),
+        AccountProvider::Agy => None,
+    }
+}
+
+/// El rollout de Codex que termina en `suffix` (`sessions/AAAA/MM/DD/rollout-…-<id>.jsonl`).
+fn rollout_written(dir: &Path, suffix: &str, depth: u8) -> Option<std::time::SystemTime> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+    // Lo más nuevo primero: las carpetas van por fecha.
+    entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+    entries.into_iter().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return (depth > 0).then(|| rollout_written(&path, suffix, depth - 1)).flatten();
+        }
+        entry.file_name().to_str()?.ends_with(suffix).then(|| entry.metadata().ok()?.modified().ok()).flatten()
+    })
+}
+
 /// Junta el env de la cuenta con el que ya trae `params["env"]` (el del worktree
 /// del hijo): no se pisa entre sí. Los valores son texto.
 pub fn merge_env_into(params: &mut serde_json::Value, extra: &[(String, String)]) {
@@ -652,6 +723,43 @@ mod tests {
         assert_eq!(resolve(p, None, None, Some("a"), &accounts).as_deref(), Some("a"));
         assert_eq!(resolve(p, None, None, None, &accounts).as_deref(), Some("b"));
         assert_eq!(resolve(p, None, None, None, &[]).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn la_cuenta_de_un_chat_no_se_mueve_con_la_predeterminada() {
+        let p = AccountProvider::Claude;
+        let account = |id: &str, default| AgentAccount { provider: p, id: id.into(), name: id.into(), dir: None, default, share: vec![] };
+        let accounts = vec![account("a", false), account("b", true)];
+        let none = || None;
+        // Sin nada anotado: la del proyecto o la predeterminada.
+        assert_eq!(effective(p, None, none, None, &accounts), "b");
+        assert_eq!(effective(p, None, none, Some("a"), &accounts), "a");
+        // Ya fijada, o de una sesión guardada: ni el proyecto ni la predeterminada la mueven.
+        assert_eq!(effective(p, Some("default"), none, Some("a"), &accounts), "default");
+        assert_eq!(effective(p, None, || Some("default".into()), Some("a"), &accounts), "default");
+        assert_eq!(effective(p, Some("a"), || Some("b".into()), None, &accounts), "a");
+        // Una que se quitó no cuenta.
+        assert_eq!(effective(p, Some("quitada-x"), none, None, &accounts), "b");
+    }
+
+    #[test]
+    fn la_sesion_dice_de_que_cuenta_es_por_la_carpeta_donde_esta() {
+        let root = std::env::temp_dir().join(format!("pill-accounts-sesion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let homes = vec![("default".to_string(), root.join("siempre")), ("trabajo".to_string(), root.join("trabajo"))];
+        let claude = root.join("trabajo").join("projects").join("-repo");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("s1.jsonl"), "{}").unwrap();
+        let codex = root.join("siempre").join("sessions").join("2026").join("01").join("02");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("rollout-2026-01-02T03-04-05-s2.jsonl"), "{}").unwrap();
+
+        assert_eq!(account_holding(AccountProvider::Claude, "s1", &homes).as_deref(), Some("trabajo"));
+        assert_eq!(account_holding(AccountProvider::Codex, "s2", &homes).as_deref(), Some("default"));
+        assert_eq!(account_holding(AccountProvider::Claude, "s2", &homes), None);
+        // Sin cuentas extra no hay nada que buscar.
+        assert_eq!(account_holding(AccountProvider::Claude, "s1", &homes[..1]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -651,7 +651,7 @@ impl CodeView {
         }
         if fixed {
             // Empezado: la cuenta queda fija; se sigue con otra en un chat nuevo.
-            let others: Vec<_> = rows.iter().filter(|(id, _, _)| Some(id) != current.as_ref()).collect();
+            let others: Vec<_> = rows.iter().filter(|(id, _, _)| id != current.as_deref().unwrap_or("default")).collect();
             if others.is_empty() {
                 return;
             }

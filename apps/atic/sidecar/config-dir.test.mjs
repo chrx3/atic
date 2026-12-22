@@ -28,3 +28,21 @@ test("la carpeta de siempre no toca el env", { skip: process.env.CLAUDE_CONFIG_D
   });
   assert.equal(seen, undefined);
 });
+
+test("la carpeta de siempre espera a que la otra cuenta suelte la suya", async () => {
+  const original = process.env.CLAUDE_CONFIG_DIR;
+  const slow = withConfigDir("/tmp/cuenta-extra", () => new Promise((r) => setTimeout(r, 50)));
+  const seen = await withConfigDir(null, async () => process.env.CLAUDE_CONFIG_DIR);
+  await slow;
+  assert.equal(seen, original);
+});
+
+test("una llamada anidada no se queda esperando el candado", { timeout: 2000 }, async () => {
+  const original = process.env.CLAUDE_CONFIG_DIR;
+  const seen = await withConfigDir("/tmp/cuenta-a", async () => {
+    const inner = await withConfigDir("/tmp/cuenta-b", async () => process.env.CLAUDE_CONFIG_DIR);
+    return [inner, process.env.CLAUDE_CONFIG_DIR];
+  });
+  assert.deepEqual(seen, ["/tmp/cuenta-b", "/tmp/cuenta-a"]);
+  assert.equal(process.env.CLAUDE_CONFIG_DIR, original);
+});

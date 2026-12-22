@@ -4,13 +4,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { freshFrom, shouldReap } from "./agent.mjs";
+import { freshFrom, shouldReap, withoutPhotographed } from "./agent.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
@@ -396,7 +396,8 @@ test("procSpawn solo lanza los agentes de Atic Code y el archivo de descubrimien
 // como Claude Code. Lo que llega con un turno en curso queda en su cola: al terminar el turno lo
 // anota en el archivo al tiro (con su compañero `isMeta`) y abre el siguiente turno después de
 // `FAKE_GAP_MS`, como los hooks y la API. El eco de un mensaje de la cola lleva otro uuid que el
-// del archivo (el del adjunto `queued_command`), como en Claude Code.
+// del archivo (el del adjunto `queued_command`), como en Claude Code. Un `interrupt` corta el turno
+// en curso y deja la cola. Con `FAKE_START_MS` lee los mensajes tarde, como una sesión que abre.
 const FAKE_CLAUDE = `
 import readline from "node:readline";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -410,6 +411,7 @@ const log = (e) => appendFileSync(file, JSON.stringify({ ...e, sessionId: SID, t
 const TURN_MS = Number(process.env.FAKE_TURN_MS || 500);
 const GAP_MS = Number(process.env.FAKE_GAP_MS || 1500);
 let running = false;
+let timer = null;
 let last = null;
 const queue = [];
 const write = (message) => {
@@ -423,33 +425,50 @@ function turn(prompts) {
   running = true;
   out({ type: "system", subtype: "init", session_id: SID, model: "fake", tools: [], mcp_servers: [], slash_commands: [], permissionMode: "default", cwd: process.cwd() });
   for (const p of prompts) out({ type: "user", uuid: p.echo ?? write(p.message), session_id: SID, parent_tool_use_id: null, isReplay: true, message: p.message });
-  setTimeout(() => {
+  timer = setTimeout(() => {
     const uuid = randomUUID();
     const message = { id: "m-" + uuid, model: "fake", role: "assistant", content: [{ type: "text", text: "ok" }] };
     log({ type: "assistant", uuid, parentUuid: last, message });
     last = uuid;
     out({ type: "assistant", uuid, session_id: SID, parent_tool_use_id: null, message });
     out({ type: "result", subtype: "success", is_error: false, session_id: SID, duration_ms: TURN_MS, num_turns: 1, result: "ok" });
-    running = false;
-    if (!queue.length) return;
-    const next = queue.splice(0);
-    for (const p of next) {
-      log({ type: "queue-operation", operation: "dequeue" });
-      write(p.message);
-      p.echo = randomUUID();
-    }
-    setTimeout(() => turn(next), GAP_MS);
+    finish();
   }, TURN_MS);
 }
-readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const m = JSON.parse(line);
-  if (m.type === "control_request") return out({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: {} } });
-  if (m.type !== "user") return;
+function finish() {
+  running = false;
+  if (!queue.length) return;
+  const next = queue.splice(0);
+  for (const p of next) {
+    log({ type: "queue-operation", operation: "dequeue" });
+    write(p.message);
+    p.echo = randomUUID();
+  }
+  running = true;
+  setTimeout(() => turn(next), GAP_MS);
+}
+function take(m) {
   if (running) {
     log({ type: "queue-operation", operation: "enqueue" });
     // Con FAKE_DROP_QUEUE, lo de la cola se pierde sin eco ni turno.
     if (!process.env.FAKE_DROP_QUEUE) queue.push({ message: m.message });
   } else turn([{ message: m.message }]);
+}
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "control_request") {
+    out({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: {} } });
+    if (m.request.subtype === "interrupt" && running && timer) {
+      clearTimeout(timer);
+      timer = null;
+      out({ type: "result", subtype: "error_during_execution", is_error: false, session_id: SID, duration_ms: 1, num_turns: 1, errors: [] });
+      finish();
+    }
+    return;
+  }
+  if (m.type !== "user") return;
+  if (process.env.FAKE_START_MS) setTimeout(() => take(m), Number(process.env.FAKE_START_MS));
+  else take(m);
 }).on("close", () => process.exit(0));
 `;
 
@@ -463,7 +482,7 @@ async function startWithFakeClaude(env = {}) {
   mkdirSync(cwd);
   const projectDir = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
   const daemon = await startDaemon({ ATIC_CLAUDE_PATH: fake, CLAUDE_CONFIG_DIR: config, FAKE_PROJECT_DIR: projectDir, ...env });
-  return { ...daemon, cwd, transcript: join(projectDir, "0f0f0f0f-1111-4222-8333-444444444444.jsonl") };
+  return { ...daemon, dir, cwd, transcript: join(projectDir, "0f0f0f0f-1111-4222-8333-444444444444.jsonl") };
 }
 
 // Los eventos de la sesión `key` que llegan en `ms` (o hasta el primero que cumple `pred`).
@@ -620,4 +639,95 @@ test("una sesión de Claude delegada e inactiva se cierra y avisa", async () => 
   } finally {
     child.kill();
   }
+});
+
+const interrupt = (conn, key) => conn.send({ id: 7000, method: "interrupt", params: { key } });
+const stopped = (events) => events.filter(isResult).map((m) => !!m.data.stopped);
+
+test("Detener corta también el mensaje que quedó en la cola de Claude Code, y no el siguiente", async () => {
+  const { child, found, cwd } = await startWithFakeClaude({ FAKE_TURN_MS: "1500", FAKE_GAP_MS: "200" });
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "s1", cwd });
+    await call(pill, "send", { key: "s1", text: "uno" });
+    await collect(pill, "s1", 5000, (m) => m.event === "user" && m.data.isReplay);
+    await call(pill, "send", { key: "s1", text: "dos" });
+    interrupt(pill, "s1");
+    let results = 0;
+    const events = await collect(pill, "s1", 6000, (m) => isResult(m) && ++results === 2);
+    assert.deepEqual(stopped(events), [false, true], "el turno de «dos» se cortó antes de responder");
+    assert.equal(events.filter((m) => m.event === "assistant").length, 0);
+    await call(pill, "send", { key: "s1", text: "tres" });
+    const next = await collect(pill, "s1", 6000, isResult);
+    assert.deepEqual(stopped(next), [false]);
+    assert.ok(next.some((m) => m.event === "assistant"), "lo mandado después sí corre");
+    await call(pill, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("Detener mientras la sesión abre no deja correr el mensaje", async () => {
+  const { child, found, cwd } = await startWithFakeClaude({ FAKE_START_MS: "700", FAKE_TURN_MS: "1500" });
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "s2", cwd });
+    await call(pill, "send", { key: "s2", text: "borra todo" });
+    // Llega antes de que el proceso lea el mensaje: su interrupt no tiene qué cortar.
+    interrupt(pill, "s2");
+    const events = await collect(pill, "s2", 6000, isResult);
+    assert.deepEqual(stopped(events), [true]);
+    assert.equal(events.filter((m) => m.event === "assistant").length, 0);
+    await call(pill, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("la foto de una sesión lee el historial de la carpeta de su cuenta", async () => {
+  // El daemon arranca con una carpeta y el chat usa la de otra cuenta.
+  const { child, found, dir } = await startWithFakeClaude();
+  const cwd = join(realpathSync(dir), "proyecto");
+  const account = join(dir, "cuenta");
+  const env = { CLAUDE_CONFIG_DIR: account, FAKE_PROJECT_DIR: join(account, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-")) };
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "a1", cwd, env });
+    await call(pill, "send", { key: "a1", text: "hola" });
+    await collect(pill, "a1", 5000, isResult);
+    const again = await connect(found, { client: "code", since: 0 });
+    const [session] = (await again.next()).hello.sessions;
+    assert.deepEqual(session.messages.map((m) => m.type), ["user", "assistant"]);
+    await call(again, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("al reconectar, de la cola sale solo lo que la foto ya trae", () => {
+  const delta = (msg, text) => ({ op: "delta", msg, index: 0, text });
+  const photographed = delta("m1", "Ho");
+  const beyond = delta("m2", "no cupo");
+  const event = (seq, name, data, key = "k") => ({ seq, key, event: name, data });
+  const photo = { seq: 10, uuids: new Set(["a1"]), permissions: new Set(["p1"]), ops: new Set([photographed]), open: null };
+  const queue = [
+    event(1, "stream", [photographed]),
+    event(2, "assistant", { uuid: "a1" }),
+    event(3, "assistant", { uuid: "sin-foto" }),
+    event(4, "permission", { requestId: "p1" }),
+    event(5, "permission", { requestId: "p2" }),
+    event(6, "result", {}),
+    event(7, "stream", [photographed], "otra"),
+    event(11, "stream", [delta("m1", "la")]),
+    event(12, "assistant", { uuid: "a1" }),
+  ];
+  const left = withoutPhotographed(queue, new Map([["k", photo]]));
+  assert.deepEqual(left.map((m) => m.seq), [3, 5, 6, 7, 11, 12]);
+  // Con la foto llena, lo que no cupo del mensaje abierto pasa.
+  const full = { ...photo, open: "m2" };
+  const [rest] = withoutPhotographed([event(8, "stream", [photographed, beyond])], new Map([["k", full]]));
+  assert.deepEqual(rest.data, [beyond]);
 });

@@ -41,6 +41,7 @@ import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./c
 import { createReplServer, GUIDE as REPL_GUIDE, pickCodeMode, withOriginalCodeMode } from "./repl.mjs";
 import net from "node:net";
 import { randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { open as openFile } from "node:fs/promises";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -91,22 +92,31 @@ function isDefaultConfigDir(dir) {
 // y lo devuelve como estaba. El SDK lee la carpeta del proceso, así que sin esto
 // el listado y la lectura siempre saldrían de la cuenta de siempre. En serie
 // (candado): dos llamadas con distinta cuenta a la vez pisarían el env global.
+// La cuenta de siempre también espera su turno: sin el candado leía la carpeta que
+// otra llamada tuviera puesta. Una llamada anidada ya lo tiene y no vuelve a
+// esperarlo (se quedaría esperándose a sí misma).
 // Lo que se lance entretanto usa `launchEnv`, que no ve este cambio.
 let configDirLock = Promise.resolve();
+const holdingConfigDir = new AsyncLocalStorage();
 export function withConfigDir(dir, fn) {
-  if (typeof dir !== "string" || !dir || isDefaultConfigDir(dir)) return fn();
-  const run = configDirLock.then(async () => {
+  const target = typeof dir === "string" && dir && !isDefaultConfigDir(dir) ? dir : STARTUP_CONFIG_DIR;
+  const scoped = async () => {
     const key = "CLAUDE_CONFIG_DIR";
     const prev = process.env[key];
     const had = Object.hasOwn(process.env, key);
-    process.env[key] = dir;
+    if (target === undefined) delete process.env[key];
+    else process.env[key] = target;
+    const lock = { held: true };
     try {
-      return await fn();
+      return await holdingConfigDir.run(lock, fn);
     } finally {
+      lock.held = false;
       if (had) process.env[key] = prev;
       else delete process.env[key];
     }
-  });
+  };
+  if (holdingConfigDir.getStore()?.held) return scoped();
+  const run = configDirLock.then(scoped);
   configDirLock = run.catch(() => {});
   return run;
 }
@@ -179,7 +189,7 @@ function note(s, event, data) {
   else if (event === "stream") {
     for (const op of data) {
       if (op.op === "message" && !op.parent) s.inflight = [];
-      if (s.inflight.length < 4000) s.inflight.push(op);
+      if (s.inflight.length < INFLIGHT_MAX) s.inflight.push(op);
     }
   } else if (event === "system") noteTask(s, data);
   else if (event === "assistant" && !data.parent) s.inflight = [];
@@ -193,6 +203,8 @@ function note(s, event, data) {
 // Lo que muestra el panel «Agentes»: sin esto, una pill que se reconecta ve 0 subagentes
 // aunque sigan trabajando.
 const MAX_TASKS = 200;
+// Los trozos del mensaje en curso que se guardan para la foto.
+const INFLIGHT_MAX = 4000;
 function noteTask(s, data) {
   const sub = data?.subtype;
   if (sub === "background_tasks_changed") {
@@ -452,6 +464,9 @@ function startSession(params, ctx) {
     lastIo: Date.now(),
     // Mensajes mandados cuyo eco no ha llegado: Claude Code todavía no los toma.
     unconsumed: 0,
+    // De esos, cuántos alcanzó un Detener (`cutTurn`), y si el turno en curso es uno de ellos.
+    doomed: 0,
+    cutting: false,
     // Terminó un turno con mensajes en la cola de Claude Code: viene otro (`endTurn`).
     awaitingTurn: false,
     queuedTimer: null,
@@ -580,6 +595,10 @@ function handleMessage(s, m) {
       // corre). Los avisos de tareas y de otras sesiones también llegan como eco, con su `origin`.
       if (m.isReplay && !m.isSynthetic && !m.parent_tool_use_id && isOwnOrigin(m.origin) && hasText(m.message?.content)) {
         s.unconsumed = Math.max(0, s.unconsumed - 1);
+        if (s.doomed > 0) {
+          s.doomed -= 1;
+          cutTurn(s);
+        }
       }
       emit("user", key, {
         uuid: m.uuid,
@@ -609,7 +628,10 @@ function handleMessage(s, m) {
         modelUsage: m.modelUsage,
         errors: m.errors,
         speed: s.speed.take(),
+        // Lo cortó un Detener de antes de que el turno empezara: la pill no lo toma por una falla.
+        ...(s.cutting ? { stopped: true } : null),
       });
+      s.cutting = false;
       // Después del resultado: la pill lo toma como fin de turno y el aviso de `endTurn` la
       // vuelve a dejar trabajando.
       endTurn(s);
@@ -656,6 +678,14 @@ function handleMessage(s, m) {
   }
 }
 
+// El `interrupt` de Claude Code corta el turno en curso, pero lo que tiene en su cola (dirigido,
+// o mandado mientras la sesión abría) sobrevive y abre otro turno: al llegar su eco se corta
+// también, así Detener detiene todo lo que ya estaba mandado.
+function cutTurn(s) {
+  s.cutting = true;
+  s.q.interrupt().catch((e) => dlog(`sesión ${s.key}: no se pudo cortar el turno en cola: ${e?.message ?? e}`));
+}
+
 // Un eco sin `origin` (o de una persona) es de un mensaje mandado con `send`.
 const isOwnOrigin = (origin) => !origin?.kind || origin.kind === "human";
 
@@ -682,6 +712,7 @@ function endTurn(s) {
     dlog(`sesión ${s.key}: el mensaje en cola no abrió turno; queda libre`);
     s.awaitingTurn = false;
     s.unconsumed = 0;
+    s.doomed = 0;
     s.busy = false;
     emit("turn", s.key, { queued: false });
     scheduleCheck(s);
@@ -693,7 +724,8 @@ function endTurn(s) {
 // no se envíe nada: una conversación de hace días aparecería como "ahora". Se usa la hora del último
 // mensaje, leída del final del archivo.
 
-const defaultProjects = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+// Con la carpeta del arranque: `process.env` puede tener por un rato la de otra cuenta.
+const defaultProjects = () => join(STARTUP_CONFIG_DIR || join(homedir(), ".claude"), "projects");
 // La carpeta `projects` de una cuenta (`configDir` de la pill; sin él, la de siempre).
 const projectsOf = (configDir) => (typeof configDir === "string" && configDir ? join(configDir, "projects") : defaultProjects());
 const projectDir = (cwd, configDir) => join(projectsOf(configDir), String(cwd).replace(/[^a-zA-Z0-9]/g, "-"));
@@ -930,6 +962,8 @@ const methods = {
     content.push({ type: "text", text });
     // Trabaja desde ya, no desde la primera respuesta: entre medio Claude Code corre sus hooks y
     // espera a la API, y la sesión no se puede cerrar ni retomar.
+    // Libre no queda nada mandado que un Detener anterior deba cortar.
+    if (!s.busy) s.doomed = 0;
     s.busy = true;
     s.lastIo = Date.now();
     s.unconsumed += 1;
@@ -938,6 +972,8 @@ const methods = {
   },
   interrupt: async ({ key }) => {
     const s = need(key);
+    // Antes de esperar: lo que se mande después de este Detener no lo alcanza.
+    s.doomed = s.unconsumed;
     for (const [id, resolve] of s.permissions) {
       resolve({ behavior: "deny", message: "Interrumpido por el usuario", interrupt: true });
       s.permissions.delete(id);
@@ -1481,8 +1517,27 @@ function tick() {
   if (Date.now() - idleSince >= IDLE_EXIT_MS) quit();
 }
 
-// Las sesiones de un cliente, con lo necesario para rearmar sus chats.
-async function snapshot(client) {
+// Lo que esperaba en la cola de un cliente que se reconecta, sin lo que su foto ya trae:
+// repetirlo duplicaba el texto en curso y ponía cada permiso en dos tarjetas. `photos` dice,
+// por sesión, con qué número se armó (`seq`) y qué incluye. Todo lo demás (un `result`, lo
+// posterior, lo que la foto no trae) pasa igual. Pura.
+export function withoutPhotographed(queue, photos) {
+  return queue.flatMap((msg) => {
+    const photo = photos.get(msg.key);
+    if (!photo || msg.seq > photo.seq) return [msg];
+    if (msg.event === "assistant") return photo.uuids.has(msg.data?.uuid) ? [] : [msg];
+    if (msg.event === "permission") return photo.permissions.has(msg.data?.requestId) ? [] : [msg];
+    if (msg.event !== "stream") return [msg];
+    // Los trozos anteriores ya van en la foto: en el mensaje en curso o dentro de la respuesta
+    // entera. Salvo lo que no cupo del mensaje aún abierto (`open`).
+    const rest = photo.open ? msg.data.filter((op) => op.msg === photo.open && !photo.ops.has(op)) : [];
+    return rest.length ? [{ ...msg, data: rest }] : [];
+  });
+}
+
+// Las sesiones de un cliente, con lo necesario para rearmar sus chats. `from` es el último
+// número emitido al empezar; en `photos` queda lo que incluye cada una.
+async function snapshot(client, from, photos) {
   const list = [...sessions.values()].filter((s) => s.client === client);
   return Promise.all(
     list.map(async (s) => {
@@ -1490,14 +1545,14 @@ async function snapshot(client) {
       let title = null;
       if (s.sessionId) {
         try {
-          messages = await getSessionMessages(s.sessionId, { dir: s.cwd });
+          messages = await withConfigDir(s.configDir, () => getSessionMessages(s.sessionId, { dir: s.cwd }));
         } catch (e) {
           // Sin el motivo y la carpeta, un historial vacío no dice si la sesión es nueva
           // o se buscó donde no está (un `cwd` suelto deja el chat vacío): queda en el registro.
           dlog(`foto sin mensajes de ${s.key} (${s.sessionId ?? "sin sesión"}): ${e?.message ?? e} [dir=${s.cwd}]`);
         }
         try {
-          const info = await getSessionInfo(s.sessionId, { dir: s.cwd });
+          const info = await withConfigDir(s.configDir, () => getSessionInfo(s.sessionId, { dir: s.cwd }));
           title = info?.customTitle || info?.summary || null;
         } catch {
           /* sin datos */
@@ -1505,14 +1560,31 @@ async function snapshot(client) {
       }
       const events = [];
       for (const kind of ["meta", "init", "remote"]) if (s.sticky[kind]) events.push({ event: kind, data: s.sticky[kind] });
-      for (const [id, data] of s.permData) if (s.permissions.has(id)) events.push({ event: "permission", data });
+      // Desde aquí no hay más esperas: la foto es la sesión tal como está en este número.
+      const photo = { seq, uuids: new Set(messages.map((m) => m.uuid)), permissions: new Set(), ops: new Set(), open: null };
+      photos.set(s.key, photo);
+      for (const [id, data] of s.permData) {
+        if (!s.permissions.has(id)) continue;
+        events.push({ event: "permission", data });
+        photo.permissions.add(id);
+      }
       // Las tareas antes que el mensaje en curso: su inicio y luego su último aviso.
       for (const task of s.tasks.values()) {
         if (task.started) events.push({ event: "system", data: task.started });
         if (task.last) events.push({ event: "system", data: task.last });
       }
       if (s.bgTasks) events.push({ event: "system", data: s.bgTasks });
-      if (s.inflight.length) events.push({ event: "stream", data: s.inflight });
+      // Respuestas que terminaron mientras se leía el historial: van aquí, antes del mensaje en curso.
+      for (const e of ring) {
+        if (e.seq <= from || e.msg.key !== s.key || e.msg.event !== "assistant" || photo.uuids.has(e.msg.data.uuid)) continue;
+        events.push({ event: "assistant", data: e.msg.data });
+        photo.uuids.add(e.msg.data.uuid);
+      }
+      // Copia: la sesión sigue escribiendo en la suya mientras se arman las demás fotos.
+      const inflight = [...s.inflight];
+      if (inflight.length) events.push({ event: "stream", data: inflight });
+      photo.ops = new Set(inflight);
+      if (inflight.length >= INFLIGHT_MAX) photo.open = s.currentMsg;
       const tag = tags.get(s.key)?.tag ?? null;
       const item = { key: s.key, sessionId: s.sessionId, cwd: s.cwd, busy: s.busy, unseen: s.unseen, title, messages, events, tag };
       s.unseen = false;
@@ -1536,13 +1608,14 @@ function attach(socket, hello) {
   const resumable = since > 0 && since >= first - 1 && since <= seq;
   const replay = resumable ? ring.filter((e) => e.seq > since && (e.client === null || e.client === name)).map((e) => e.msg) : [];
   (async () => {
-    const list = resumable ? [] : await snapshot(name);
+    const photos = new Map();
+    const list = resumable ? [] : await snapshot(name, seq, photos);
     const alive = [...sessions.values()].filter((s) => s.client === name).map((s) => s.key);
     // Los agentes ACP vivos; sus líneas solo en la foto (al reanudar llegan en lo reenviado).
     const agents = procSnapshot(name, !resumable);
     write(socket, { hello: { ok: true, version: VERSION, pid: process.pid, seq, fresh: !resumable, sessions: list, alive, procs: agents } });
     for (const m of replay) write(socket, m);
-    for (const m of conn.queue) write(socket, m);
+    for (const m of withoutPhotographed(conn.queue, photos)) write(socket, m);
     conn.queue = [];
     conn.holding = false;
   })();
