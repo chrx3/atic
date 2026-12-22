@@ -312,13 +312,14 @@ fn post_groq_transcription(
     let client = reqwest::blocking::Client::builder()
         .timeout(policy.timeout)
         .build()?;
+    let wav = WavUpload(Arc::new(wav_bytes));
 
     let mut rate_retries = 0u32;
     let mut server_retries = 0u32;
     let mut network_retries = 0u32;
     loop {
         let form = groq_form(
-            wav_bytes.clone(),
+            wav.clone(),
             &file_name,
             &model,
             format,
@@ -433,14 +434,26 @@ fn parse_go_duration(text: &str) -> Option<Duration> {
     (total > 0.0).then(|| Duration::from_secs_f64(total))
 }
 
+/// El WAV que se sube, compartido entre reintentos: cada intento lo lee sin
+/// duplicar sus ~19 MB.
+#[derive(Clone)]
+struct WavUpload(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for WavUpload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 fn groq_form(
-    wav_bytes: Vec<u8>,
+    wav: WavUpload,
     file_name: &str,
     model: &str,
     format: GroqFormat,
     language: Option<&str>,
 ) -> Result<reqwest::blocking::multipart::Form> {
-    let part = reqwest::blocking::multipart::Part::bytes(wav_bytes)
+    let length = wav.as_ref().len() as u64;
+    let part = reqwest::blocking::multipart::Part::reader_with_length(Cursor::new(wav), length)
         .file_name(file_name.to_string())
         .mime_str("audio/wav")
         .map_err(|e| TranscribeError::BadResponse(e.to_string()))?;
@@ -763,6 +776,18 @@ mod tests {
         assert_eq!(parse_go_duration("1h2m3s"), Some(Duration::from_secs(3723)));
         assert_eq!(parse_go_duration("abc"), None);
         assert_eq!(groq_retry_wait(None, "sin pista"), None);
+    }
+
+    #[test]
+    fn cada_reintento_sube_el_wav_entero() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(40_000).collect();
+        let wav = WavUpload(Arc::new(bytes.clone()));
+        for _ in 0..2 {
+            let form = groq_form(wav.clone(), "chunk.wav", "turbo", GroqFormat::Json, None).unwrap();
+            let mut body = Vec::new();
+            std::io::Read::read_to_end(&mut form.into_reader(), &mut body).unwrap();
+            assert!(body.windows(bytes.len()).any(|window| window == bytes));
+        }
     }
 
     #[test]

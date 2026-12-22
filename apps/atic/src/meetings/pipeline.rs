@@ -302,21 +302,24 @@ fn carry_speaker_names(previous: &Transcript, next: &mut Transcript) {
 const LOCAL_CHUNK_SECS: usize = 30;
 
 /// Cada pista con el modelo local, por trozos: sus frases con el tiempo del
-/// trozo sumado y el hablante de la pista.
+/// trozo sumado y el hablante de la pista. Se carga una pista, se transcribe y
+/// se suelta antes de la siguiente: son ~230 MB por hora cada una.
 fn local_transcribe(tracks: &[TrackInput<'_>], language: Option<&str>, progress: impl Fn(f32)) -> Result<Transcript, String> {
     let rate = crate::local_stt::RATE as usize;
-    let audio: Vec<(Speaker, Vec<f32>)> = tracks
+    // El avance es sobre las dos pistas: sus largos salen de los encabezados.
+    let lengths = tracks
         .iter()
-        .map(|t| atic_transcribe::decode::load_wav_mono_16k(t.wav).map(|s| (t.speaker, s)).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
-    let total: usize = audio.iter().map(|(_, s)| s.len()).sum::<usize>().max(1);
+        .map(|t| atic_transcribe::decode::wav_len_16k(t.wav).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let total: usize = lengths.iter().sum::<usize>().max(1);
     let mut done = 0usize;
     let mut transcript = Transcript { language: language.map(str::to_string), segments: Vec::new() };
-    for (speaker, samples) in &audio {
+    for track in tracks {
+        let samples = atic_transcribe::decode::load_wav_mono_16k(track.wav).map_err(|e| e.to_string())?;
         for (ix, chunk) in samples.chunks(rate * LOCAL_CHUNK_SECS).enumerate() {
             let offset = (ix * LOCAL_CHUNK_SECS) as f32;
             let (text, phrases) = crate::local_stt::transcribe_segments(chunk)?;
-            let segments = local_segments(*speaker, offset, chunk.len() as f32 / rate as f32, text, phrases);
+            let segments = local_segments(track.speaker, offset, chunk.len() as f32 / rate as f32, text, phrases);
             transcript.segments.extend(segments);
             done += chunk.len();
             progress(done as f32 / total as f32);

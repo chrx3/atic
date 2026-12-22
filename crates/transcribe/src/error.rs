@@ -16,6 +16,8 @@ pub enum TranscribeError {
     Wav(#[from] hound::Error),
     #[error("error decodificando audio: {0}")]
     AudioDecode(String),
+    #[error("el audio es demasiado largo para un WAV (más de 37 horas)")]
+    AudioTooLong,
     #[cfg(feature = "local")]
     #[error("error de Whisper: {0}")]
     Whisper(#[from] whisper_rs::WhisperError),
@@ -75,6 +77,13 @@ impl TranscribeError {
             Self::AudioDecode(err) => {
                 if en {
                     format!("Error decoding audio: {err}")
+                } else {
+                    self.to_string()
+                }
+            }
+            Self::AudioTooLong => {
+                if en {
+                    "The audio is too long for a WAV file (over 37 hours)".to_string()
                 } else {
                     self.to_string()
                 }

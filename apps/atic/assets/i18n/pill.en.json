@@ -2804,6 +2804,7 @@
  "pill.meetings.import.prompt": "Import",
  "pill.meetings.import.saveFailed": "Couldn't add “{name}” to the list: {error}",
  "pill.meetings.import.theFile": "the file",
+  "pill.meetings.import.tooLong": "the audio is too long (over 37 hours)",
  "pill.meetings.listFailed": "Couldn't read the list: {error}",
  "pill.meetings.live.noKey": "No captions: the Groq key is missing in Settings.",
  "pill.meetings.live.noModel": "No captions: the local model isn't downloaded yet. Get it in Settings.",
