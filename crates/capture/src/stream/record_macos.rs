@@ -1097,11 +1097,15 @@ mod pruebas_de_corte {
     }
 
     fn fake(name: &str) -> Fake {
+        fake_with(name, false)
+    }
+
+    fn fake_with(name: &str, hevc: bool) -> Fake {
         let dir = std::env::temp_dir().join(format!("atic-grabar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("video.mov");
-        let writer = create_writer(&video, 320, 240, false).unwrap();
+        let writer = create_writer(&video, 320, 240, hevc).unwrap();
         let clock = Arc::new(AtomicU64::new(0));
         let now = clock.clone();
         let shared = Shared { writer: Mutex::new(writer), stamp: Box::new(move || Some(Duration::from_millis(now.load(Ordering::Relaxed)))) };
@@ -1155,7 +1159,8 @@ mod pruebas_de_corte {
 
     #[test]
     fn si_el_proceso_muere_lo_grabado_se_puede_rescatar() {
-        let fake = fake("muerto");
+        // Con el códec que se graba en esta máquina.
+        let fake = fake_with("muerto", cfg!(target_arch = "aarch64"));
         fake.record(7);
         // Como si el proceso muriera: el escritor nunca se cierra ni se cancela.
         let copy = fake.video.with_file_name("copia.mov");
@@ -1163,6 +1168,11 @@ mod pruebas_de_corte {
         remux(&copy, &fake.out).expect("lo escrito se abre");
         let (duration, _) = super::super::video_info(&fake.out).unwrap();
         assert!(duration >= 2.0, "{duration}");
+        // Y con el audio encima, como al rescatar de un escritor que falló.
+        let pcm = copy.with_file_name("audio.raw");
+        std::fs::write(&pcm, vec![0u8; 48_000 * 2 * 4]).unwrap();
+        mux_pcm(&copy, &pcm, 48_000 * 2, 48_000, &fake.out).expect("junta el audio");
+        assert!(super::super::video_info(&fake.out).unwrap().0 >= 2.0);
         std::mem::forget(fake.shared);
     }
 
