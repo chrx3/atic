@@ -84,21 +84,11 @@ pub fn with_extension(path: &Path, format: Format) -> std::path::PathBuf {
     }
 }
 
-/// Un nombre de archivo a partir del título: sin los caracteres que Windows
-/// no admite y sin espacios sueltos al final.
+/// Un nombre de archivo a partir del título, válido en Windows y en Mac (ver
+/// `picks::file_stem`).
 pub fn file_name(title: &str, format: Format) -> String {
-    let clean: String = title
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clean: String = clean.chars().take(80).collect();
-    let clean = clean.trim_end_matches(['.', ' ']);
-    let stem = if clean.is_empty() { t("pill.meetings.notch.untitled") } else { clean };
+    let stem = super::picks::file_stem(title);
+    let stem = if stem.is_empty() { t("pill.meetings.notch.untitled") } else { stem.as_str() };
     format!("{stem}.{}", format.extension())
 }
 

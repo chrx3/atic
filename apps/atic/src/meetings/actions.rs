@@ -7,7 +7,7 @@
 //! id de reunión: si se cambia de reunión a medio camino, el resultado igual
 //! cae en la suya.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use gpui::{
 
 use super::data::Paths;
 use super::export::{self, Format};
+use super::picks::{self, Bin};
 use super::pipeline::{self, Failure, Job, MailOutcome, Stage, Update};
 use super::summary::{self, Kind, Section};
 use super::{
@@ -122,7 +123,7 @@ const TOAST: u32 = 0x363633;
 const NOTICE_TTL: Duration = Duration::from_secs(7);
 const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
 /// Lo que dura «Deshacer» tras eliminar; recién después se borra de verdad.
-const UNDO_TTL: Duration = Duration::from_secs(6);
+const UNDO_TTL: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Menu {
@@ -143,6 +144,8 @@ enum Cmd {
     SendToPhone,
     Folder,
     Delete(String),
+    /// Empezar a elegir varias, partiendo por esta.
+    PickMany(String),
     Template(SummaryTemplate),
     /// Un prompt propio de resumen (`prompts.rs`), por su id.
     Prompt(String),
@@ -198,23 +201,30 @@ struct Mail {
 }
 
 /// Una reunión eliminada que todavía se puede deshacer: solo se esconde de
-/// la lista. El borrado real (fila y carpeta) llega al vencer el plazo, al
-/// eliminar otra o al soltarse esto (ventana o app cerrada): nunca queda
-/// escondida sin borrar ni se pierde el borrado.
+/// la lista. El borrado real (fila y carpeta) llega al vencer el plazo o al
+/// soltarse esto (ventana o app cerrada): nunca queda escondida sin borrar ni
+/// se pierde el borrado.
 struct PendingDelete {
     id: String,
-    seq: u64,
-    /// Cuándo se borró: de ahí sale lo que le queda a la barrita.
-    since: Instant,
-    /// `None` una vez deshecho o entregado al hilo que borra.
+    /// `None` una vez deshecho o ya borrado.
     paths: Option<Paths>,
 }
 
+/// El aviso sobre la lista: lo exportado, o lo que no se pudo eliminar.
+struct Toast {
+    text: SharedString,
+    reveal: Option<PathBuf>,
+    seq: u64,
+}
+
 impl PendingDelete {
-    /// El borrado sigue en un hilo; esto ya no borra al soltarse.
-    fn hand_over(mut self) -> Option<(Paths, String)> {
-        let paths = self.paths.take()?;
-        Some((paths, std::mem::take(&mut self.id)))
+    /// Borra de verdad (en un hilo); después ya no borra al soltarse.
+    fn run(mut self) -> (String, Result<(), String>) {
+        let result = match self.paths.take() {
+            Some(paths) => pipeline::delete(&paths, &self.id),
+            None => Ok(()),
+        };
+        (std::mem::take(&mut self.id), result)
     }
 
     fn cancel(mut self) -> String {
@@ -262,8 +272,14 @@ pub(super) struct Ops {
     rename: Option<(String, Entity<TextInput>)>,
     edit: Option<Edit>,
     mail: Option<Mail>,
-    pending_delete: Option<PendingDelete>,
-    delete_seq: u64,
+    /// Lo eliminado que todavía se puede devolver, con un solo plazo.
+    bin: Bin<PendingDelete>,
+    /// Las que se están borrando: siguen escondidas hasta que termine.
+    deleting: HashSet<String>,
+    /// La abierta que se eliminó: «Deshacer» la vuelve a abrir.
+    undo_open: Option<String>,
+    toast: Option<Toast>,
+    toast_seq: u64,
     /// Si la app se cierra con un borrado pendiente, se completa antes.
     _quit: Option<gpui::Subscription>,
     /// Las reuniones transcritas sin nadie hablando («Sin voz»). Se calcula
@@ -320,7 +336,7 @@ impl Ops {
 
     /// ¿Se esconde de la lista? (eliminada, a la espera de «Deshacer»).
     pub(super) fn hides(&self, id: &str) -> bool {
-        self.pending_delete.as_ref().is_some_and(|p| p.id == id)
+        self.deleting.contains(id) || self.bin.items().iter().any(|p| p.id == id)
     }
 
     pub(super) fn is_silent(&self, id: &str) -> bool {
@@ -340,7 +356,7 @@ enum ExportInput {
     Loaded(Option<Transcript>, Option<Summary>),
 }
 
-fn downloads_dir() -> PathBuf {
+pub(super) fn downloads_dir() -> PathBuf {
     crate::paths::home().map(std::ffi::OsString::from)
         .map(|home| PathBuf::from(home).join("Downloads"))
         .filter(|dir| dir.is_dir())
@@ -365,6 +381,11 @@ fn unique_path(path: &Path) -> PathBuf {
 // --- Estado y trabajos ------------------------------------------------------------
 
 impl MeetingsView {
+    /// Hay un trabajo de esta ventana con esa reunión.
+    pub(super) fn has_job(&self, id: &str) -> bool {
+        self.ops.jobs.contains_key(id)
+    }
+
     fn paths(&self) -> Option<Paths> {
         self.source.as_ref().and_then(|s| s.paths()).cloned()
     }
@@ -589,6 +610,8 @@ impl MeetingsView {
     /// y lo devuelve a la ventana al cerrarse, también cuando se cerró por
     /// un clic o porque lo que mostraba ya no está. Se llama al dibujar.
     pub(super) fn sync_menu_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // La selección también se pone al día antes de dibujar (ver `multi`).
+        self.sync_multi(cx);
         let handle = self.ops.menu_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if let Some(menu) = self.ops.menu {
             if self.settings.is_some() || self.entries(menu).is_empty() {
@@ -654,6 +677,10 @@ impl MeetingsView {
                             Cmd::Retranscribe(rec.id.clone()),
                         ));
                     }
+                }
+                // Si la búsqueda la dejó fuera, no hay fila que marcar.
+                if self.selected.is_some_and(|ix| self.visible_rows().contains(&ix)) {
+                    items.push(entry("more-pick", Some("icons/circle-check.svg"), t("pill.meetings.pick.menu"), None, Cmd::PickMany(rec.id.clone())));
                 }
                 if has_summary {
                     items.push(entry("more-copy", Some("icons/copy.svg"), t("pill.meetings.actions.copySummary"), Some(key_copy()), Cmd::Copy));
@@ -731,6 +758,10 @@ impl MeetingsView {
                 self.open_folder();
             }
             Cmd::Delete(id) => self.delete(id, cx),
+            Cmd::PickMany(id) => {
+                self.ops.menu = None;
+                self.pick_from_menu(&id, window, cx);
+            }
             Cmd::Model(model) => {
                 // Queda en Ajustes: el próximo resumen, aquí o en la pill, lo usa.
                 if let Some(paths) = self.paths() {
@@ -801,7 +832,7 @@ impl MeetingsView {
 
     /// Los atajos de la reunión solo valen con el foco en la ventana (o en
     /// un menú abierto): en un campo de texto, F2 o Ctrl+Enter son de él.
-    fn keys_free(&self, window: &Window) -> bool {
+    pub(super) fn keys_free(&self, window: &Window) -> bool {
         self.settings.is_none()
             && (self.focus.is_focused(window)
                 || self.ops.menu_focus.as_ref().is_some_and(|f| f.is_focused(window)))
@@ -832,7 +863,12 @@ impl MeetingsView {
         }))
         .on_action(cx.listener(|v, _: &OpenExport, window, cx| {
             if v.keys_free(window) {
-                v.toggle_menu_keys(Menu::Export, cx);
+                // Eligiendo varias, es el de la barra.
+                if v.picking() {
+                    v.toggle_pick_export(cx);
+                } else {
+                    v.toggle_menu_keys(Menu::Export, cx);
+                }
             }
         }))
         .on_action(cx.listener(|v, _: &CopySummary, window, cx| {
@@ -926,97 +962,144 @@ impl MeetingsView {
 
     // --- Eliminar ---
 
-    /// Elimina al tiro de la lista, sin preguntar: «Deshacer» la devuelve
-    /// durante `UNDO_TTL`. Si había otra pendiente, esa se borra ya.
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {
+        self.delete_many(vec![id], cx);
+    }
+
+    /// Saca de la lista al tiro, sin preguntar: «Deshacer» las devuelve durante
+    /// `UNDO_TTL`. Lo que ya esperaba se suma al mismo aviso y el plazo parte
+    /// de nuevo. Las que se están grabando, transcribiendo o resumiendo se
+    /// quedan, y se avisa.
+    pub(super) fn delete_many(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let Some(paths) = self.paths() else {
             return;
         };
         self.ops.menu = None;
-        let Some(ix) = self.items.iter().position(|r| r.id == id) else {
+        let ids: Vec<String> = ids.into_iter().filter(|id| self.index_of(id).is_some()).collect();
+        let free = self.deletable(&ids, cx);
+        let (gone, kept): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| free.contains(id));
+        match kept.len() {
+            0 => {}
+            1 => self.toast(t("pill.meetings.pick.inUseOne"), None, cx),
+            n => self.toast(tf("pill.meetings.pick.inUse", &[("count", &n)]), None, cx),
+        }
+        if gone.is_empty() {
             return;
-        };
-        if let Some(previous) = self.ops.pending_delete.take() {
-            self.commit_delete(previous, cx);
         }
         if self.ops._quit.is_none() {
             self.ops._quit = Some(cx.on_app_quit(|view, _| {
-                // Soltarla la borra (ver `Drop`), en este mismo hilo.
-                view.ops.pending_delete = None;
+                // Soltarlas las borra (ver `Drop`), en este mismo hilo.
+                drop(view.ops.bin.take());
                 async {}
             }));
-        }
-        self.ops.delete_seq += 1;
-        let seq = self.ops.delete_seq;
-        self.ops.pending_delete = Some(PendingDelete { id: id.clone(), seq, since: Instant::now(), paths: Some(paths) });
-        // Si esperaba su turno, no parte mientras se pueda deshacer.
-        pipeline::shelve(&id, true);
-        if self.ops.rename.as_ref().is_some_and(|(r, _)| *r == id) {
-            self.ops.rename = None;
         }
 
         // La de abajo toma su lugar (o la de arriba, si era la última). Al
         // cambiar la elegida, el reproductor se detiene (`sync_player`).
         // Con una búsqueda, la vecina es una de las que se ven.
-        let was_selected = self.selected == Some(ix);
-        let keep = if was_selected {
-            let rows = self.visible_rows();
-            rows.iter()
-                .position(|&r| r == ix)
-                .and_then(|p| rows.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| rows.get(q))))
-                .map(|&r| self.items[r].id.clone())
+        let going: HashSet<&str> = gone.iter().map(String::as_str).collect();
+        let open = self.selected_rec().map(|r| r.id.clone());
+        let open_gone = open.as_deref().is_some_and(|id| going.contains(id));
+        let keep = if open_gone {
+            let visible: Vec<String> = self.visible_rows().iter().map(|&ix| self.items[ix].id.clone()).collect();
+            self.ops.undo_open = open.clone();
+            open.as_deref().and_then(|id| picks::neighbor(&visible, id, &going)).map(str::to_string)
         } else {
-            self.selected_rec().map(|r| r.id.clone())
+            open
         };
-        self.items.remove(ix);
-        let index = keep.and_then(|kid| self.items.iter().position(|r| r.id == kid));
-        self.load_detail(index, was_selected);
+
+        self.ops.bin.add(
+            gone.iter().map(|id| PendingDelete { id: id.clone(), paths: Some(paths.clone()) }),
+            UNDO_TTL,
+            Instant::now(),
+        );
+        for id in &gone {
+            // Si esperaba su turno, no parte mientras se pueda deshacer.
+            pipeline::shelve(id, true);
+        }
+        if self.ops.rename.as_ref().is_some_and(|(id, _)| going.contains(id.as_str())) {
+            self.ops.rename = None;
+        }
+
+        self.items.retain(|r| !going.contains(r.id.as_str()));
+        let index = keep.and_then(|id| self.index_of(&id));
+        self.load_detail(index, open_gone);
         // `visible` y los fragmentos guardan índices de `items`: se corrieron.
         self.apply_search(false, cx);
+        self.arm_undo(cx);
+        cx.notify();
+    }
 
+    /// Espera lo que queda del plazo; si entretanto nada lo movió, borra.
+    fn arm_undo(&mut self, cx: &mut Context<Self>) {
+        if self.ops.bin.is_empty() || self.ops.bin.held() {
+            return;
+        }
+        let generation = self.ops.bin.generation();
+        let left = self.ops.bin.remaining(Instant::now());
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(UNDO_TTL).await;
+            cx.background_executor().timer(left).await;
             let _ = this.update(cx, |view, cx| {
-                if view.ops.pending_delete.as_ref().is_some_and(|p| p.seq == seq) {
-                    if let Some(pending) = view.ops.pending_delete.take() {
-                        view.commit_delete(pending, cx);
-                    }
+                if view.ops.bin.generation() == generation {
+                    view.commit_deletes(cx);
                     cx.notify();
                 }
             });
         })
         .detach();
-        cx.notify();
     }
 
-    fn commit_delete(&mut self, pending: PendingDelete, cx: &mut Context<Self>) {
-        let Some((paths, id)) = pending.hand_over() else {
+    /// Con el cursor sobre el aviso la cuenta se detiene.
+    pub(super) fn hold_undo(&mut self, held: bool, cx: &mut Context<Self>) {
+        if self.ops.bin.hold(held, Instant::now()) {
+            self.arm_undo(cx);
+            cx.notify();
+        }
+    }
+
+    fn commit_deletes(&mut self, cx: &mut Context<Self>) {
+        let batch = self.ops.bin.take();
+        self.ops.undo_open = None;
+        if batch.is_empty() {
             return;
-        };
+        }
+        self.ops.deleting.extend(batch.iter().map(|p| p.id.clone()));
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn({
-                    let id = id.clone();
-                    async move { pipeline::delete(&paths, &id) }
-                })
+            // Si el hilo no llega a correr, cada una se borra al soltarse.
+            let results = cx
+                .background_spawn(async move { batch.into_iter().map(PendingDelete::run).collect::<Vec<_>>() })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(()) => {
-                        view.ops.failures.remove(&id);
-                        view.ops.silent.remove(&id);
-                        if view.ops.edit.as_ref().is_some_and(|e| e.id == id) {
-                            view.ops.edit = None;
+                let mut failed = Vec::new();
+                for (id, result) in results {
+                    view.ops.deleting.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            view.ops.failures.remove(&id);
+                            view.ops.silent.remove(&id);
+                            if view.ops.edit.as_ref().is_some_and(|e| e.id == id) {
+                                view.ops.edit = None;
+                            }
+                            if view.ops.mail.as_ref().is_some_and(|m| m.id == id) {
+                                view.ops.mail = None;
+                            }
                         }
-                        if view.ops.mail.as_ref().is_some_and(|m| m.id == id) {
-                            view.ops.mail = None;
+                        // Vuelve a la lista, con el porqué.
+                        Err(error) => {
+                            pipeline::shelve(&id, false);
+                            failed.push((id, error));
                         }
                     }
-                    // Vuelve a la lista, con el porqué.
-                    Err(error) => {
-                        pipeline::shelve(&id, false);
-                        view.fail_notice(&id, tf("pill.meetings.actions.deleteFailed", &[("error", &error)]), cx);
-                    }
+                }
+                if let Some((_, error)) = failed.first() {
+                    let text = match failed.len() {
+                        1 => tf("pill.meetings.actions.deleteFailed", &[("error", error)]),
+                        n => tf("pill.meetings.pick.deleteFailed", &[("count", &n), ("error", error)]),
+                    };
+                    view.toast(text, None, cx);
+                }
+                for (id, error) in failed {
+                    view.fail_notice(&id, tf("pill.meetings.actions.deleteFailed", &[("error", &error)]), cx);
                 }
                 view.reload(cx);
             });
@@ -1024,18 +1107,23 @@ impl MeetingsView {
         .detach();
     }
 
-    /// «Deshacer»: la reunión vuelve tal cual estaba, elegida.
+    /// «Deshacer»: vuelven todas tal cual estaban; la que estaba abierta, abierta.
     fn undo_delete(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.ops.bin.is_empty() {
             return;
         }
-        let Some(pending) = self.ops.pending_delete.take() else {
-            return;
-        };
-        let id = pending.cancel();
-        pipeline::shelve(&id, false);
+        let restored: Vec<String> = self.ops.bin.take().into_iter().map(PendingDelete::cancel).collect();
+        for id in &restored {
+            pipeline::shelve(id, false);
+        }
+        let open = self
+            .ops
+            .undo_open
+            .take()
+            .filter(|id| restored.contains(id))
+            .or_else(|| (restored.len() == 1).then(|| restored[0].clone()));
         self.reload(cx);
-        if let Some(ix) = self.items.iter().position(|r| r.id == id) {
+        if let Some(ix) = open.and_then(|id| self.index_of(&id)) {
             if self.selected != Some(ix) {
                 self.load_detail(Some(ix), true);
             }
@@ -1043,27 +1131,45 @@ impl MeetingsView {
         cx.notify();
     }
 
-    /// Supr: elimina la elegida. Solo con el foco en la ventana: un ⌘⌫ que
-    /// ningún campo de texto toma sube hasta aquí y no puede borrar nada.
+    /// Supr: elimina la elegida, o todas las elegidas. Solo con el foco en la
+    /// ventana: un ⌘⌫ que ningún campo de texto toma sube hasta aquí y no puede
+    /// borrar nada.
     fn delete_selected(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.keys_free(window) || self.recorder_busy_with_selected() {
+        if !self.keys_free(window) {
             return;
         }
-        if let Some(id) = self.selected_rec().map(|r| r.id.clone()) {
+        if self.picking() {
+            self.delete_picked(cx);
+        } else if let Some(id) = self.selected_rec().map(|r| r.id.clone()) {
             self.delete(id, cx);
         }
     }
 
-    fn recorder_busy_with_selected(&self) -> bool {
-        // Un trabajo en curso escribiría en una carpeta que se va a borrar.
-        self.selected_rec()
-            .is_some_and(|r| (self.ops.jobs.contains_key(&r.id) && !pipeline::queued(&r.id)) || pipeline::busy(r.status))
+    /// Las acciones de teclado de eliminar y deshacer, y las de elegir varias,
+    /// en la raíz de la ventana.
+    pub(super) fn delete_actions(el: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let el = el
+            .on_action(cx.listener(|v, _: &DeleteSelected, window, cx| v.delete_selected(window, cx)))
+            .on_action(cx.listener(|v, _: &UndoDelete, _, cx| v.undo_delete(cx)));
+        Self::multi_actions(el, cx)
     }
 
-    /// Las acciones de teclado de eliminar y deshacer, en la raíz de la ventana.
-    pub(super) fn delete_actions(el: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        el.on_action(cx.listener(|v, _: &DeleteSelected, window, cx| v.delete_selected(window, cx)))
-            .on_action(cx.listener(|v, _: &UndoDelete, _, cx| v.undo_delete(cx)))
+    /// Un aviso sobre la lista, que se va solo.
+    pub(super) fn toast(&mut self, text: impl Into<SharedString>, reveal: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.ops.toast_seq += 1;
+        let seq = self.ops.toast_seq;
+        self.ops.toast = Some(Toast { text: text.into(), reveal, seq });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TTL).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.ops.toast.as_ref().is_some_and(|t| t.seq == seq) {
+                    view.ops.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Recalcula qué reuniones transcritas no tienen voz. Lee solo las que
@@ -1536,43 +1642,68 @@ impl MeetingsView {
             .into_any_element()
     }
 
-    /// «Reunión eliminada · Deshacer», abajo sobre la lista (el reproductor
-    /// queda libre), con una barrita que se vacía en `UNDO_TTL`.
-    /// Está a la vista «Reunión eliminada · Deshacer» (el botón de grabar sube).
+    /// Hay un aviso sobre la lista.
     pub(super) fn undo_shown(&self) -> bool {
-        self.ops.pending_delete.is_some()
+        !self.ops.bin.is_empty() || self.ops.toast.is_some()
     }
 
+    /// Los avisos sobre el pie de la lista: el del momento y, debajo, el de lo
+    /// eliminado, con «Deshacer».
     pub(super) fn undo_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (seq, since) = self.ops.pending_delete.as_ref().map(|p| (p.seq, p.since))?;
+        if !self.undo_shown() {
+            return None;
+        }
         let inset = super::gutter() + 8.;
-        let toast = div()
-            .id("undo-toast")
+        let mut stack = div()
             .absolute()
             .left(px(inset))
+            .bottom(px(inset))
             .w(px(self.list_w - 16.))
-            .h(px(44.))
-            .pl(px(14.))
-            .pr(px(7.))
-            // Dentro del panel de la lista (radio 20, margen 8).
-            .rounded(px(12.))
-            // Expressive: flota sobre la lista; un escalón de superficie más y la sombra de
-            // nivel 3 (la de un snackbar) que lo refuerza.
-            .map(|el| match crate::theme::expressive() {
-                Some(_) => {
-                    let s = gpui_m3::Theme::of(cx);
-                    el.bg(s.surface_container_high).shadow(gpui_m3::Elevation::Level3.shadow(s))
-                }
-                None => el.bg(hsla(TOAST)),
-            })
-            .occlude()
             .flex()
-            .items_center()
-            .gap(px(10.))
-            .type_style(type_scale::BODY_MEDIUM)
-            .child(svg().path("icons/trash.svg").size(px(14.)).flex_none().text_color(hsla(MUTED)))
-            .child(div().flex_1().min_w_0().truncate().child(t("pill.meetings.actions.deleted")))
-            .child(link_button("undo-delete", t("overlay.windowFlip.undo"), cx.listener(|v, _: &ClickEvent, _, cx| v.undo_delete(cx))))
+            .flex_col()
+            .gap(px(6.));
+        if let Some(toast) = &self.ops.toast {
+            let card = toast_card("list-toast", cx)
+                .child(div().flex_1().min_w_0().child(toast.text.clone()))
+                .when_some(toast.reveal.clone(), |el, path| {
+                    el.child(link_button("toast-reveal", t("pill.meetings.actions.reveal"), move |_, _, cx: &mut App| {
+                        cx.reveal_path(&path)
+                    }))
+                })
+                .child(super::close_button(
+                    "toast-close",
+                    t("page.common.close"),
+                    cx.listener(|v, _: &ClickEvent, window, cx| {
+                        window.focus(&v.focus, cx);
+                        v.ops.toast = None;
+                        cx.notify();
+                    }),
+                ));
+            stack = stack.child(toast_in(card, gpui::ElementId::NamedInteger("toast-in".into(), toast.seq), cx));
+        }
+        if !self.ops.bin.is_empty() {
+            stack = stack.child(self.deleted_toast(cx));
+        }
+        Some(stack.into_any_element())
+    }
+
+    fn deleted_toast(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.ops.bin.items().len();
+        let text: SharedString = match count {
+            1 => t("pill.meetings.actions.deleted").into(),
+            n => tf("pill.meetings.pick.deleted", &[("count", &n)]).into(),
+        };
+        let now = Instant::now();
+        let countdown = Countdown { left: self.ops.bin.remaining(now), since: (!self.ops.bin.held()).then_some(now) };
+        let card = toast_card("undo-toast", cx)
+            .on_hover(cx.listener(|v, hovered: &bool, _, cx| v.hold_undo(*hovered, cx)))
+            // Con varias, el texto necesita el ancho.
+            .when(count == 1, |el| el.child(svg().path("icons/trash.svg").size(px(14.)).flex_none().text_color(hsla(MUTED))))
+            .child(div().flex_1().min_w_0().child(text))
+            .child(link_button("undo-delete", t("overlay.windowFlip.undo"), cx.listener(|v, _: &ClickEvent, window, cx| {
+                window.focus(&v.focus, cx);
+                v.undo_delete(cx);
+            })))
             .child(
                 // La cuenta regresiva: una línea fina que se acorta hacia la
                 // izquierda; puntas redondas, lejos de las esquinas.
@@ -1584,21 +1715,9 @@ impl MeetingsView {
                     .h(px(2.))
                     .rounded_full()
                     .bg(hsla(TEXT).opacity(0.07))
-                    .child(Countdown { since }),
+                    .child(countdown),
             );
-        // Con movimiento reducido aparece sin subir ni fundirse.
-        if gpui_m3::MotionSettings::get(cx).reduced {
-            return Some(toast.bottom(px(inset)).into_any_element());
-        }
-        Some(
-            toast
-                .with_animation(
-                    gpui::ElementId::NamedInteger("undo-in".into(), seq),
-                    Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
-                    move |el, t| el.opacity(t).bottom(px(inset - 6. * (1. - t))),
-                )
-                .into_any_element(),
-        )
+        toast_in(card, "undo-in".into(), cx)
     }
 
     /// La fila de acciones de la cabecera, a la derecha.
@@ -2248,17 +2367,62 @@ impl RenderOnce for PulseDot {
     }
 }
 
+/// La superficie de un aviso sobre la lista. Crece si el texto ocupa dos líneas.
+fn toast_card(id: &'static str, cx: &App) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .min_h(px(44.))
+        .pl(px(14.))
+        .pr(px(7.))
+        .py(px(8.))
+        // Dentro del panel de la lista (radio 20, margen 8).
+        .rounded(px(12.))
+        // Expressive: flota sobre la lista; un escalón de superficie más y la sombra de
+        // nivel 3 (la de un snackbar) que lo refuerza.
+        .map(|el| match crate::theme::expressive() {
+            Some(_) => {
+                let s = gpui_m3::Theme::of(cx);
+                el.bg(s.surface_container_high).shadow(gpui_m3::Elevation::Level3.shadow(s))
+            }
+            None => el.bg(hsla(TOAST)),
+        })
+        .occlude()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .type_style(type_scale::BODY_MEDIUM)
+}
+
+/// El aviso aparece subiendo un poco; con movimiento reducido, ya está.
+fn toast_in(card: gpui::Stateful<gpui::Div>, id: gpui::ElementId, cx: &App) -> AnyElement {
+    if gpui_m3::MotionSettings::get(cx).reduced {
+        return card.into_any_element();
+    }
+    card.with_animation(
+        id,
+        Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
+        |el, t| el.opacity(t).top(px(6. * (1. - t))),
+    )
+    .into_any_element()
+}
+
 /// La barrita de «Deshacer», que se vacía en `UNDO_TTL`. A 12 cuadros por
-/// segundo: en 6 s se ve igual de pareja.
+/// segundo; detenida (el cursor encima) no pide ninguno.
 #[derive(IntoElement)]
 struct Countdown {
-    since: Instant,
+    /// Lo que quedaba en `since`.
+    left: Duration,
+    /// `None`: detenida.
+    since: Option<Instant>,
 }
 
 impl RenderOnce for Countdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let left = 1.0 - (self.since.elapsed().as_secs_f32() / UNDO_TTL.as_secs_f32()).min(1.0);
-        if left > 0.0 {
+        let remaining = self.since.map_or(self.left, |since| self.left.saturating_sub(since.elapsed()));
+        let left = (remaining.as_secs_f32() / UNDO_TTL.as_secs_f32()).min(1.0);
+        if self.since.is_some() && left > 0.0 {
             gpui_m3::motion::continuous_at(12., window, cx);
         }
         div().h_full().rounded_full().bg(hsla(TEXT).opacity(0.32)).w(gpui::relative(left))

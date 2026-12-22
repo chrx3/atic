@@ -457,7 +457,7 @@ pub(super) fn shelve(id: &str, shelved: bool) {
     }
 }
 
-fn unqueue(id: &str) {
+pub(super) fn unqueue(id: &str) {
     let ticket = queue().remove(id);
     if let Some(ticket) = ticket {
         ticket.tell(Update::Dropped);

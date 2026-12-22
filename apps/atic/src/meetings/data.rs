@@ -2,7 +2,8 @@
 //! `recordings` de `atic.db3` y `recordings/<id>/{transcript,summary}.json`) o,
 //! con `MEETINGS_DEMO=1`, unas de prueba en memoria para ver la ventana llena.
 //! En debug, `PILL_MEETINGS_DEMO=lista` hace lo mismo (con `lista:name`,
-//! `lista:duration` o `lista:date` la lista parte en ese orden).
+//! `lista:duration` o `lista:date` la lista parte en ese orden) y
+//! `lista+varias` abre además con tres elegidas.
 
 use std::path::PathBuf;
 
@@ -116,7 +117,13 @@ pub(super) fn demo_list() -> Option<String> {
     }
     let value = std::env::var("PILL_MEETINGS_DEMO").ok()?;
     let (name, sort) = value.split_once(':').unwrap_or((value.as_str(), ""));
-    (name == "lista").then(|| sort.to_string())
+    matches!(name, "lista" | "lista+varias").then(|| sort.to_string())
+}
+
+/// `lista+varias`: la ventana abre eligiendo (solo en debug).
+pub(super) fn demo_picks() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("PILL_MEETINGS_DEMO").is_ok_and(|v| v.split(':').next() == Some("lista+varias"))
 }
 
 fn at(days_ago: i64, hour: u32, minute: u32) -> chrono::DateTime<Utc> {

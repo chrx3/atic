@@ -41,6 +41,8 @@ pub(crate) use pill::{actions_row, button, head_row};
 pub const RECORD_RED: u32 = RED;
 /// El orden de la lista y sus grupos.
 mod order;
+mod multi;
+mod picks;
 mod row_peek;
 pub(crate) mod search;
 mod sort_menu;
@@ -93,6 +95,7 @@ pub fn bind_keys(cx: &mut App) {
     settings::bind_keys(cx);
     search::bind_keys(cx);
     sort_menu::bind_keys(cx);
+    multi::bind_keys(cx);
 }
 
 // Medidas y colores: los del Mando (ver `space/mando.rs`), planos y sin bordes.
@@ -106,6 +109,9 @@ const R_ITEM: f32 = 14.0;
 const ROW_H: f32 = 58.0;
 /// El pie de la lista, donde va el botón de grabar.
 const FOOT_H: f32 = 72.0;
+/// La casilla de elegir y lo que le hace sitio al texto de la fila.
+const PICK_BOX: f32 = 18.0;
+const PICK_LEAD: f32 = PICK_BOX + 8.0;
 
 // Los colores son los del tema (`theme`): cambian con él.
 use crate::theme::{AMBER, BODY, FAINT, GREEN, INK, ITEM, MUTED, SURFACE, SURFACE_HOVER, SURFACE_ON, TEXT};
@@ -391,6 +397,8 @@ pub struct MeetingsView {
     /// Buscar en la lista (Ctrl+K) e importar audio (ver `search`, `import`).
     search: search::Search,
     sort_menu: sort_menu::SortMenu,
+    /// Las elegidas de la lista y su barra (ver `multi`).
+    multi: multi::Multi,
     imports: import::Imports,
     /// Elegir y probar el micrófono (ver `mic_picker`).
     mic_picker: Option<mic_picker::MicPicker>,
@@ -468,6 +476,7 @@ impl MeetingsView {
             speakers: Default::default(),
             search: Default::default(),
             sort_menu: Default::default(),
+            multi: Default::default(),
             imports: Default::default(),
             mic_picker: None,
             list_w: LIST_W,
@@ -616,6 +625,8 @@ impl MeetingsView {
         let ix = rows[next as usize];
         self.select(ix, cx);
         self.keep_row_in_view(ix);
+        // Eligiendo varias, ⇧↑/↓ sigue desde aquí.
+        self.pick_follow(ix);
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -836,6 +847,10 @@ impl MeetingsView {
 
     fn list(&self, foot: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = Local::now().date_naive();
+        // Lo que se corre el texto de las filas para la casilla: entra y sale
+        // con un resorte, en vez de saltar.
+        let picking = if self.picking() { 1. } else { 0. };
+        let reveal = gpui_m3::motion::animate_f32("meetings-pick-reveal", gpui_m3::Spring::EFFECTS_SLOW, picking, window, cx);
         let panel = div()
             .w(px(self.list_w))
             .flex_none()
@@ -872,7 +887,8 @@ impl MeetingsView {
         }
         let panel = panel
             .children(self.search_bar(cx))
-            .children((!self.visible_rows().is_empty()).then(|| self.sort_bar(cx)))
+            // Con elegidas, sus acciones ocupan el lugar del orden (mismo alto).
+            .children((!self.visible_rows().is_empty()).then(|| if self.picking() { self.pick_bar(cx) } else { self.sort_bar(cx) }))
             // Lo que se está importando, sobre la lista: ahí va a quedar.
             .children(self.import_rows(cx));
         if self.visible_rows().is_empty() {
@@ -905,7 +921,7 @@ impl MeetingsView {
                     heads.push((at, label.clone()));
                     column.child(search::day_header(label, at == 0))
                 }
-                order::Slot::Row(ix) => column.child(self.row(ix, &self.items[ix], cx)),
+                order::Slot::Row(ix) => column.child(self.row(ix, &self.items[ix], reveal, cx)),
             };
         }
         let (sticky, cut) = match self.sticky_day(&heads) {
@@ -946,8 +962,10 @@ impl MeetingsView {
 
     /// Una fila: el título y la hora (o la fecha); debajo, de qué se trata y
     /// cuánto dura.
-    fn row(&self, ix: usize, rec: &Recording, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `reveal`: cuánto se ve la casilla de elegir (0 a 1).
+    fn row(&self, ix: usize, rec: &Recording, reveal: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.selected == Some(ix);
+        let picking = self.picking();
         // Lo secundario: la hora y la línea de abajo.
         let quiet = match crate::theme::expressive() {
             Some(t) if on => t.on_accent_soft.opacity(0.8),
@@ -967,19 +985,33 @@ impl MeetingsView {
             .id(ElementId::Name(format!("meeting-{}", rec.id).into()))
             .h(px(ROW_H))
             .flex_none()
-            .px(px(12.))
+            .pl(px(12. + PICK_LEAD * reveal))
+            .pr(px(12.))
             .rounded(px(R_ITEM))
             .flex()
             .flex_col()
             .justify_center()
             .gap(px(2.))
-            .when(!on, |el| el.cursor_pointer())
-            .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+            .when(!on || picking, |el| el.cursor_pointer())
+            .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
                 // Elegida con el mouse, el teclado vuelve a la lista.
                 v.leave_search(window, cx);
+                if v.click_picks(&rec_id, event.modifiers(), window, cx) {
+                    return;
+                }
                 if let Some(ix) = v.index_of(&rec_id) {
                     v.select(ix, cx)
                 }
+            }))
+            // La casilla va aparte del flujo: la fila no cambia de alto. El
+            // clic lo recibe la fila entera.
+            .children((reveal > 0.).then(|| {
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .top(px((ROW_H - PICK_BOX) / 2.))
+                    .opacity(reveal.min(1.))
+                    .child(gpui_m3::Checkbox::new(ElementId::Name(format!("meeting-pick-{}", rec.id).into()), self.picked(&rec.id)))
             }))
             .child(
                 div()

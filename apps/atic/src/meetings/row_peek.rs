@@ -259,6 +259,10 @@ impl MeetingsView {
 
     /// Las acciones rápidas de una fila; `None` si no hay ninguna.
     fn row_actions(&self, rec: &Recording, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // Eligiendo varias, la fila solo se marca.
+        if self.picking() {
+            return None;
+        }
         // Sin leer el disco: si la base dice que tiene pistas, se ofrece. Lo
         // que se está grabando no es una fila todavía (va en `live_card`).
         let real = self.source.as_ref().is_some_and(|s| s.paths().is_some());
@@ -315,6 +319,7 @@ impl MeetingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actions = self.row_actions(rec, cx);
+        let picked = self.picked(&rec.id);
         let peek = (!on && self.row_peeks.shown.as_deref() == Some(rec.id.as_str()))
             .then(|| self.peek_card(rec, cx));
         // Expressive: sobre la superficie del panel, la elegida en el contenedor
@@ -331,10 +336,15 @@ impl MeetingsView {
             // Elegida, el contenedor del acento es la píldora que se desliza (`list_glide`):
             // la fila queda transparente encima, con su capa de estado al pasar.
             (Some(t), _) if on => (t.on_accent_soft.opacity(0.), t.on_accent_soft),
+            // Elegida (de varias) y no abierta: un tinte del acento, más suave que
+            // el de la abierta.
+            (Some(t), _) if picked => (mix(t.pane, t.accent_soft, 0.55), t.text),
             (Some(t), _) => (t.pane, t.text),
             (None, Some(t)) if on => (t.control2, t.control2),
+            (None, Some(t)) if picked => (t.control, t.control),
             (None, Some(t)) => (t.control.opacity(0.0), t.control),
             (None, None) if on => (hsla(SURFACE_ON), hsla(SURFACE_ON)),
+            (None, None) if picked => (hsla(SURFACE_HOVER), hsla(SURFACE_ON)),
             (None, None) => (hsla(SURFACE), hsla(SURFACE_HOVER)),
         };
         let id = rec.id.clone();
