@@ -11,12 +11,22 @@
 //! `<datos>/worktrees/<repo>-<hash>/<hijo>/`. En pruebas `atic_data_dir`
 //! apunta a un temporal: nunca se tocan los datos reales del usuario.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use super::worktrees;
+
+/// Un candado por repo para lo que quita, recrea o fusiona sus worktrees: todo eso corre en
+/// segundo plano, y dos operaciones a la vez se pisarían (un cierre mientras se integra). No es
+/// reentrante y puede esperar lo que dure una fusión: nunca lo tomes en el hilo de la interfaz.
+pub fn repo_lock(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = worktrees::canonical(repo).unwrap_or_else(|_| repo.to_path_buf());
+    LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(key).or_default().clone()
+}
 
 /// Aislamiento pedido con `isolation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,9 +460,14 @@ fn discard_fresh(repo: &Path, path: &Path, branch: &str) {
 pub fn restore_blocking(work: &ChildWorktree) -> Result<Restored, String> {
     ensure_managed(&work.path)?;
     let mut from_base = false;
-    if !work.path.is_dir() {
-        from_base = worktrees::restore_worktree(&work.repo_root, &work.base_commit, &work.path, &work.branch)
-            .map_err(|error| format!("no pude recrear su worktree en «{}»: {error}", work.path.display()))?;
+    {
+        // Solo para git: el preparado de después puede tardar minutos.
+        let lock = repo_lock(&work.repo_root);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !work.path.is_dir() {
+            from_base = worktrees::restore_worktree(&work.repo_root, &work.base_commit, &work.path, &work.branch)
+                .map_err(|error| format!("no pude recrear su worktree en «{}»: {error}", work.path.display()))?;
+        }
     }
     let mut work = work.clone();
     // El worktree ya está: si el entorno no se puede preparar, el hijo sigue sin él y se le dice.
@@ -545,7 +560,9 @@ pub struct TurnClose {
 pub fn close_turn(work: &ChildWorktree, label: &str, failed: bool) -> TurnClose {
     let done = finish_child(work, label);
     let empty_failure = failed && done.ahead == 0 && done.files_total == 0 && !done.auto_committed;
-    let removed = empty_failure && matches!(cleanup_child(work), Cleanup::Removed { .. });
+    // Sin carpeta (lo cerraron antes de que llegara este turno) no hay qué quitar, y el
+    // worktree se conserva anotado para poder recrearlo.
+    let removed = empty_failure && work.path.is_dir() && matches!(cleanup_child(work), Cleanup::Removed { .. });
     TurnClose { done, removed }
 }
 
@@ -668,6 +685,19 @@ fn limpiar_managed(limpieza: &Limpieza) -> Cleanup {
         Some(rama) => rama,
         None => return Cleanup::Kept { reason: "su worktree no tiene rama asociada: lo conservo".to_string() },
     };
+    let lock = repo_lock(&limpieza.repo);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Dos limpiezas seguidas (cerrarlo dos veces, o el cierre y la purga): la segunda llega
+    // cuando la carpeta ya no está, y no es que se conserve.
+    if !limpieza.path.exists() {
+        return match worktrees::branch_merged(&limpieza.repo, rama) {
+            Ok(true) => {
+                let rama_fuera = !worktrees::branch_exists(&limpieza.repo, rama).unwrap_or(true);
+                Cleanup::Removed { branch: rama.to_string(), branch_deleted: rama_fuera }
+            }
+            _ => Cleanup::Kept { reason: format!("su carpeta ya no está y su rama {rama} sigue sin fusionar") },
+        };
+    }
     // Sin base conocida no se cuenta por encima de ella: se lee contra el
     // checkout actual; lo sin fusionar se cuenta aparte para el aviso.
     let base = limpieza.base.as_deref().unwrap_or("HEAD");
@@ -1686,6 +1716,32 @@ mod tests {
         assert!(error.contains("worktree.json"), "{error}");
         assert!(!worktrees::branch_exists(&repo, &rama).unwrap(), "quedó la rama");
         assert_eq!(worktrees::list_worktrees(&repo).unwrap().len(), 1, "quedó el worktree");
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn limpiar_dos_veces_no_dice_que_se_conserva() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((limpio, _)) = hijo(&repo, "doble") else {
+            return;
+        };
+        assert!(matches!(cleanup_child(&limpio), Cleanup::Removed { .. }));
+        // La segunda (cerrar la conversación tras `atic_close`) ya no encuentra la carpeta.
+        assert!(matches!(cleanup_child(&limpio), Cleanup::Removed { .. }));
+        // Con commits en su rama y la carpeta borrada a mano sí queda algo que conservar.
+        let Some((con_trabajo, _)) = hijo(&repo, "a-mano") else {
+            return;
+        };
+        std::fs::write(con_trabajo.path.join("trabajo.txt"), "x\n").unwrap();
+        worktrees::commit_all(&con_trabajo.path, "trabajo del hijo").unwrap();
+        std::fs::remove_dir_all(&con_trabajo.path).unwrap();
+        assert!(matches!(cleanup_child(&con_trabajo), Cleanup::Kept { .. }));
+        assert!(worktrees::branch_exists(&repo, &con_trabajo.branch).unwrap());
+        let _ = worktrees::remove_worktree(&repo, &con_trabajo.path, true);
+        let _ = worktrees::delete_branch(&repo, &con_trabajo.branch, true);
         limpiar_repo(&repo);
     }
 
