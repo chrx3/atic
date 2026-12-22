@@ -30,6 +30,8 @@ mod computers_notch;
 mod computers_settings;
 mod migrate;
 mod migrate_ui;
+mod backup;
+mod backup_ui;
 mod layout_canvas;
 mod cross_overlay;
 #[cfg(target_os = "macos")]
@@ -1518,6 +1520,8 @@ impl Pill {
         // Una grabación de pantalla a medias no se pierde al salir (ni al actualizar).
         cx.on_app_quit(|pill: &mut Self, _| {
             pill.save_screen_recording_on_quit();
+            // Una copia a medias se cancela ordenada: al repetirla, sigue donde quedó.
+            backup::quit();
             async {}
         })
         .detach();
@@ -5723,17 +5727,19 @@ impl Pill {
         if computers::take_screen_ask() {
             self.open_computers(window, cx);
         }
-        // Otro equipo quiere pasar sus reuniones: igual, para contestar.
+        // Otro equipo quiere pasar sus datos: igual, para contestar.
         if migrate::take_ask() {
             self.open_computers(window, cx);
         }
-        // Entraron reuniones: la lista y las recientes se releen.
+        // Entraron datos (un traspaso o una copia): reuniones, textos y apariencia se releen.
         if migrate::take_imported() {
             self.studio.update(cx, |studio, cx| {
                 studio.refresh_recent();
                 cx.notify();
             });
             cx.defer(|cx| meetings::reload_if_open(cx));
+            self.snippets.update(cx, |_, cx| cx.notify());
+            theme::mark_changed();
         }
         // Llegaron archivos arrastrados al borde: se abre Computadores con la
         // entrada nueva resaltada. No interrumpe una herramienta fijada o que
@@ -9354,9 +9360,13 @@ fn main() {
                 .detach();
             }
         }
-        // `PILL_MIGRATE_DEMO` (solo en debug): el traspaso de reuniones con datos falsos.
+        // `PILL_MIGRATE_DEMO` (solo en debug): el traspaso de datos con datos falsos.
         if migrate::demo().is_some() {
             settings::open_at(settings::Section::Computers, cx);
+        }
+        // `PILL_BACKUP_DEMO` (solo en debug): la copia en carpeta, en General.
+        if backup::demo().is_some() {
+            settings::open_at(settings::Section::General, cx);
         }
         // `PILL_OPEN=meetings`: Reuniones al arrancar, para revisarla con una captura.
         if std::env::var("PILL_OPEN").as_deref() == Ok("meetings") {

@@ -6,8 +6,13 @@
       "items": [
         {
           "kind": "new",
-          "es": "Pasa tus reuniones, con audio o solo los textos, a otro de tus equipos desde Mis equipos; nada se borra donde estaban",
-          "en": "Move your meetings, with audio or text only, to another of your computers from My devices; nothing is deleted where they were"
+          "es": "Pasa tus reuniones, capturas, textos, tablero de Flip y ajustes a otro de tus equipos desde Mis equipos; nada se borra donde estaban",
+          "en": "Move your meetings, captures, texts, Flip board and settings to another of your computers from My devices; nothing is deleted where they were"
+        },
+        {
+          "kind": "new",
+          "es": "Guarda una copia de tus datos en una carpeta, para un disco externo o AirDrop, y tráela desde Ajustes → General",
+          "en": "Save a copy of your data to a folder, for an external drive or AirDrop, and bring it in from Settings → General"
         }
       ]
     },

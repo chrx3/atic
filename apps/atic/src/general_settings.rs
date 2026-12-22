@@ -3,10 +3,12 @@
 //! `config.json`; la pill lo aplica al verlo cambiar (`config_watch.rs`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use atic_core::{AppDirs, Config, SecretKind};
 use gpui::{div, prelude::*, App, ClickEvent, Context, Entity, SharedString, Window};
 
+use crate::backup_ui::SaveDialog;
 use crate::i18n::{t, tf};
 use crate::meetings::settings::{button, card, heading, row, save_config, segmented, switch, ConfigPane};
 
@@ -42,6 +44,14 @@ macro_rules! config_pane {
 
 pub struct GeneralPane {
     shared: Shared,
+    /// «Guardar una copia», mientras se elige qué llevar (`backup_ui.rs`).
+    pub(crate) save_dialog: Option<SaveDialog>,
+    /// Lo último visto de la copia, los ajustes que llegan y el traspaso.
+    seen: (u64, u64, bool),
+}
+
+fn watched() -> (u64, u64, bool) {
+    (crate::backup::version(), crate::migrate::settings_version(), crate::migrate::busy())
 }
 
 config_pane!(GeneralPane);
@@ -49,7 +59,22 @@ config_pane!(GeneralPane);
 /// La sección, o `None` sin la carpeta de datos de Atic.
 pub fn general_pane(cx: &mut App) -> Option<Entity<GeneralPane>> {
     let shared = Shared::load()?;
-    Some(cx.new(|_| GeneralPane { shared }))
+    Some(cx.new(|cx| {
+        // La copia avanza en sus hilos: se mira más seguido mientras dura.
+        cx.spawn(async move |pane, cx| loop {
+            let wait = if crate::backup::working() { 200 } else { 1000 };
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
+            if pane.update(cx, |pane: &mut GeneralPane, cx| pane.follow(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        let mut pane = GeneralPane { shared, save_dialog: None, seen: watched() };
+        if crate::backup::demo() == Some(crate::backup::Demo::Save) {
+            pane.open_save(cx);
+        }
+        pane
+    }))
 }
 
 /// Lo que se conserva: etiqueta y valor (en días o en horas). `0` es
@@ -86,9 +111,13 @@ impl Render for GeneralPane {
         let detect = cfg.detect_meetings;
         let cleanup = cfg.retention_auto_cleanup;
         let welcome = !cfg.onboarding_done;
+        // En la demo, la copia va arriba de todo para verla sin desplazarse.
+        let backup = self.backup_section(cx);
+        let (top, bottom) = if crate::backup::demo().is_some() { (Some(backup), None) } else { (None, Some(backup)) };
         div()
             .flex()
             .flex_col()
+            .children(top)
             .child(self.welcome(welcome, cx))
             .child(heading(t("settings.language.label")))
             .child(
@@ -174,10 +203,26 @@ impl Render for GeneralPane {
                         }),
                     )),
             )
+            .children(bottom)
     }
 }
 
 impl GeneralPane {
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let now = watched();
+        if now == self.seen {
+            return;
+        }
+        // Llegaron ajustes de otro equipo: lo que se muestra es otro.
+        if now.1 != self.seen.1 {
+            if let Some(shared) = Shared::load() {
+                self.shared = shared;
+            }
+        }
+        self.seen = now;
+        cx.notify();
+    }
+
     /// La bienvenida de la primera vez (`onboarding.rs`): para terminarla o
     /// verla de nuevo.
     fn welcome(&self, pending: bool, cx: &mut Context<Self>) -> impl IntoElement {

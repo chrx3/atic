@@ -106,7 +106,7 @@ pub struct ComputersPane {
     /// El estado del lienzo de pantallas (`layout_canvas.rs`): un solo
     /// acordeón abierto a la vez, así que un solo estado alcanza.
     canvas_state: Rc<RefCell<crate::layout_canvas::CanvasState>>,
-    /// Antes de pasar las reuniones: cuántas son y con o sin audio.
+    /// Antes de pasar los datos: qué hay, cuánto pesa y qué se lleva.
     migrate_dialog: Option<migrate_ui::Dialog>,
 }
 
@@ -161,12 +161,13 @@ impl ComputersPane {
         cx.notify();
     }
 
-    /// «Pasar mis reuniones»: abre el diálogo y las cuenta aparte.
+    /// «Pasar mis datos»: abre el diálogo y los cuenta aparte.
     pub(crate) fn open_migrate(&mut self, peer: String, name: String, cx: &mut Context<Self>) {
-        self.migrate_dialog = Some(migrate_ui::Dialog { peer: peer.clone(), name, preview: None, text_only: false });
+        let selection = crate::migrate::Preview::default().defaults();
+        self.migrate_dialog = Some(migrate_ui::Dialog { peer: peer.clone(), name, preview: None, selection });
         cx.spawn(async move |pane, cx| {
             let preview = cx.background_spawn(async { crate::migrate::preview() }).await;
-            let preview = preview.map_err(|error| tracing::warn!(%error, "traspaso: no se pudieron contar las reuniones"));
+            let preview = preview.map_err(|error| tracing::warn!(%error, "traspaso: no se pudieron contar los datos"));
             let _ = pane.update(cx, |pane: &mut ComputersPane, cx| {
                 if let Some(dialog) = pane.migrate_dialog.as_mut().filter(|dialog| dialog.peer == peer) {
                     dialog.preview = Some(preview);
@@ -183,17 +184,16 @@ impl ComputersPane {
         cx.notify();
     }
 
-    pub(crate) fn set_migrate_text_only(&mut self, text_only: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_migrate_selection(&mut self, selection: atic_core::migrate::Selection, cx: &mut Context<Self>) {
         if let Some(dialog) = self.migrate_dialog.as_mut() {
-            dialog.text_only = text_only;
+            dialog.selection = selection;
             cx.notify();
         }
     }
 
     pub(crate) fn send_migrate(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.migrate_dialog.take() else { return };
-        let scope = if dialog.text_only { atic_core::migrate::Scope::TextOnly } else { atic_core::migrate::Scope::Full };
-        crate::migrate::start(&dialog.peer, &dialog.name, scope);
+        crate::migrate::start(&dialog.peer, &dialog.name, dialog.selection);
         self.refresh(cx);
     }
 
@@ -793,7 +793,7 @@ impl ComputersPane {
                         ))),
                 );
             }
-            // Pasar las reuniones a este equipo, o cómo va.
+            // Pasar los datos a este equipo, o cómo va.
             body = body.children(migrate_ui::peer_section(peer, self.status.migration.as_ref(), self.migrate_dialog.as_ref(), cx));
             body = body.child(self.forget_area(index, peer, scheme, window, cx));
             // Medir el alto natural (el marco de `dictation_settings`): de ahí
@@ -1205,6 +1205,14 @@ impl Render for ComputersPane {
             self.acc_since = Instant::now().checked_sub(Duration::from_secs(2)).unwrap_or_else(Instant::now);
         }
 
+        // En la demo de «mandar», el diálogo va arriba, a la vista sin desplazarse.
+        let demo_dialog = (crate::migrate::demo() == Some(crate::migrate::Demo::Send))
+            .then(|| {
+                let dialog = self.migrate_dialog.as_ref()?;
+                Some(div().pb(px(12.)).child(card().child(migrate_ui::dialog_block(dialog, cx))))
+            })
+            .flatten();
+
         // Sin interruptor global: «Pausar»/«Reanudar» corta todo de una vez.
         let paused = status.paused;
         let pause_label = if paused {
@@ -1212,7 +1220,7 @@ impl Render for ComputersPane {
         } else {
             t("pill.devices.settings.pause")
         };
-        let mut body = div().flex().flex_col().child(card().child(row(
+        let mut body = div().flex().flex_col().children(demo_dialog).child(card().child(row(
             pause_label,
             if paused {
                 t("pill.devices.settings.resumeHint")
@@ -1246,7 +1254,7 @@ impl Render for ComputersPane {
         for ask in &status.screen_asks {
             body = body.child(div().pt(px(12.)).child(self.screen_ask(ask, cx)));
         }
-        // El traspaso de reuniones va arriba (lo que llega, sobre todo), salvo que
+        // El traspaso de datos va arriba (lo que llega, sobre todo), salvo que
         // ya se vea en el acordeón abierto del equipo al que se mandan.
         if let Some(view) = status.migration.as_ref().filter(|view| {
             let inside = view.role == crate::migrate::Role::Sending
