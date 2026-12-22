@@ -84,17 +84,13 @@ pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
 }
 
 /// Decodifica un PNG a RGBA de 8 bits (para copiar la imagen al portapapeles).
-/// Asume PNGs RGBA como los que produce `bgra_to_png`.
+/// Sirve también para los opacos que quedaron en RGB (`recompress`).
 pub fn png_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let mut reader = png::Decoder::new(bytes)
-        .read_info()
-        .map_err(|e| Error::Encode(e.to_string()))?;
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|e| Error::Encode(e.to_string()))?;
-    buffer.truncate(info.buffer_size());
-    Ok((info.width, info.height, buffer))
+    let (width, height, mut pixels) = png_to_bgra(bytes)?;
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Ok((width, height, pixels))
 }
 
 /// Decodifica un PNG a BGRA conservando el alpha (capa del overlay).
@@ -222,6 +218,21 @@ mod tests {
         assert_eq!((width, height), (2, 1));
         assert_eq!(&bgra[0..4], &[30, 20, 10, 40]);
         assert_eq!(&bgra[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn png_to_rgba_completes_the_alpha_of_rgb() {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
+        }
+        let (width, height, rgba) = png_to_rgba(&out).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, [10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     #[test]
