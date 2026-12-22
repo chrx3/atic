@@ -11,6 +11,7 @@
 //! desde Ajustes y el selector de cuenta. `resolve` fija la prioridad
 //! (explícita > chat > proyecto > predeterminada > de siempre).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -316,6 +317,33 @@ pub fn account_holding(provider: AccountProvider, session: &str, homes: &[(Strin
         .filter_map(|(id, home)| Some((session_written(provider, home, session)?, id)))
         .max_by_key(|(written, _)| *written)
         .map(|(_, id)| id.clone())
+}
+
+/// Dónde apareció cada sesión (`account_holding`). Buscar su archivo recorre las carpetas de
+/// cada cuenta (en Codex, todo `sessions/`) en el hilo de la interfaz, así que se hace una vez
+/// por sesión, se la encuentre o no. Con otras carpetas (se agregó o quitó una cuenta) se busca
+/// de nuevo.
+#[derive(Default)]
+pub struct Holdings(RefCell<HashMap<(AccountProvider, String), Holding>>);
+
+/// Dónde se buscó una sesión y qué cuenta la tenía.
+type Holding = (Vec<(String, PathBuf)>, Option<String>);
+
+impl Holdings {
+    pub fn find(&self, provider: AccountProvider, session: &str, homes: Vec<(String, PathBuf)>) -> Option<String> {
+        let key = (provider, session.to_string());
+        if let Some((_, found)) = self.0.borrow().get(&key).filter(|(searched, _)| *searched == homes) {
+            return found.clone();
+        }
+        let found = account_holding(provider, session, &homes);
+        self.0.borrow_mut().insert(key, (homes, found.clone()));
+        found
+    }
+
+    /// La sesión se abrió o cambió de cuenta: su archivo puede estar en otra carpeta.
+    pub fn forget(&mut self, session: &str) {
+        self.0.get_mut().retain(|(_, known), _| known != session);
+    }
 }
 
 /// Cuándo se escribió el archivo de la sesión en la carpeta `home`, si está ahí.
@@ -759,6 +787,33 @@ mod tests {
         assert_eq!(account_holding(AccountProvider::Claude, "s2", &homes), None);
         // Sin cuentas extra no hay nada que buscar.
         assert_eq!(account_holding(AccountProvider::Claude, "s1", &homes[..1]), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cada_sesion_se_busca_en_disco_una_sola_vez() {
+        let root = std::env::temp_dir().join(format!("pill-accounts-recordada-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let homes = vec![("default".to_string(), root.join("siempre")), ("trabajo".to_string(), root.join("trabajo"))];
+        let file = |home: &str| root.join(home).join("projects").join("-repo").join("s1.jsonl");
+        std::fs::create_dir_all(file("siempre").parent().unwrap()).unwrap();
+        std::fs::create_dir_all(file("trabajo").parent().unwrap()).unwrap();
+        std::fs::write(file("trabajo"), "{}").unwrap();
+
+        let mut found = Holdings::default();
+        let claude = AccountProvider::Claude;
+        assert_eq!(found.find(claude, "s1", homes.clone()).as_deref(), Some("trabajo"));
+        // El archivo se movió, pero no se vuelve a recorrer el disco.
+        std::fs::rename(file("trabajo"), file("siempre")).unwrap();
+        assert_eq!(found.find(claude, "s1", homes.clone()).as_deref(), Some("trabajo"));
+        // Hasta que se sabe que la sesión cambió…
+        found.forget("s1");
+        assert_eq!(found.find(claude, "s1", homes.clone()).as_deref(), Some("default"));
+        // …o cambian las cuentas donde mirar.
+        std::fs::rename(file("siempre"), file("trabajo")).unwrap();
+        let mut more = homes;
+        more.push(("otra".to_string(), root.join("otra")));
+        assert_eq!(found.find(claude, "s1", more).as_deref(), Some("trabajo"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

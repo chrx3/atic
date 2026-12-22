@@ -2062,6 +2062,7 @@
  "pill.code.sidebar.settledHide": "Hide done",
  "pill.code.sidebar.settledShelf": "Done ({n})",
  "pill.code.sidebar.settledToast": "Conversation done: it is under “Done”",
+ "pill.code.sidebar.shelfMore": "Show more ({n})",
  "pill.code.sidebar.sidebarTip": "Sidebar (Ctrl+B)",
  "pill.code.sidebar.snoozeDay": "Snooze for 1 day",
  "pill.code.sidebar.snoozeHour": "Snooze for 1 hour",

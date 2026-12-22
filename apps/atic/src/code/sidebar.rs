@@ -53,6 +53,54 @@ const SIDEBAR_ZONE: u64 = u64::MAX - 2;
 /// Las repisas «Hechas» y «Pospuestas» de los chats de una carpeta llevan su id sumado a esto, para
 /// no chocar con las de un proyecto.
 const GROUP_SHELF: u64 = 1 << 40;
+/// Filas de una repisa abierta que se arman de una vez («Ver más» trae otra tanda): armar las
+/// ~126 «Hechas» en cada dibujo dejaba el hilo principal al 48 %.
+const SHELF_PAGE: usize = 30;
+/// Cuántas filas de una repisa entran animadas al abrirla.
+const SHELF_ENTERS: usize = 12;
+
+/// Una repisa que se abrió: cuándo (para la entrada de sus filas) y cuántas tandas muestra.
+#[derive(Clone, Copy)]
+pub(super) struct ShelfView {
+    opened: std::time::Instant,
+    pages: usize,
+}
+
+impl ShelfView {
+    fn opened() -> Self {
+        Self { opened: std::time::Instant::now(), pages: 1 }
+    }
+}
+
+/// Cómo entra una fila de la barra.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowEnter {
+    /// Al aparecer: lo que no está en una repisa.
+    Mount,
+    /// Con la apertura de su repisa. La hora es la de la apertura y no la de la fila: una que
+    /// llega después a las primeras ya aparece en su sitio, sin animarse de la nada.
+    Since(std::time::Instant),
+    /// Sin entrada.
+    Still,
+}
+
+fn shelf_enter(index: usize, opened: Option<std::time::Instant>) -> RowEnter {
+    match opened {
+        Some(at) if index < SHELF_ENTERS => RowEnter::Since(at),
+        _ => RowEnter::Still,
+    }
+}
+
+/// Qué filas de una repisa abierta se arman, por su lugar: las primeras `pages` tandas y la
+/// elegida aunque quede más abajo (si no, la conversación abierta no se vería en la barra). Y
+/// cuántas quedan sin armar.
+fn shelf_rows(total: usize, pages: usize, selected: Option<usize>) -> (Vec<usize>, usize) {
+    let limit = total.min(pages.max(1).saturating_mul(SHELF_PAGE));
+    let mut rows: Vec<usize> = (0..limit).collect();
+    rows.extend(selected.filter(|index| (limit..total).contains(index)));
+    let hidden = total - rows.len();
+    (rows, hidden)
+}
 
 /// Teclas de una fila de la barra con el foco: Enter o Espacio la activan con la misma acción
 /// del clic, y las flechas pasan a la fila de arriba o de abajo (el orden de Tab).
@@ -539,7 +587,7 @@ impl CodeView {
                     continue;
                 };
                 let info = chat.listed_session().and_then(|session| self.history.get(&chat.workspace)?.iter().find(|i| i.session_id == session));
-                card = card.child(self.session_row(chat.workspace, info, Some(chat), index, false, window, cx));
+                card = card.child(self.session_row(chat.workspace, info, Some(chat), index, false, RowEnter::Mount, window, cx));
                 index += 1;
             }
             // Entra con el resorte espacial al formarse (o al guardarse por primera vez).
@@ -1379,14 +1427,14 @@ impl CodeView {
             list = list.child(self.pin_zone(crate::i18n::t("pill.code.sidebar.dropToPin"), cx));
         }
         for (workspace, info, chat) in pinned {
-            list = list.child(self.session_row(workspace, info, chat, shown, listed, window, cx));
+            list = list.child(self.session_row(workspace, info, chat, shown, listed, RowEnter::Mount, window, cx));
             shown += 1;
         }
         if !running.is_empty() {
             list = list.child(group_label(crate::i18n::t("pill.code.sidebar.working")));
         }
         for (workspace, info, chat) in running {
-            list = list.child(self.session_row(workspace, info, chat, shown, listed, window, cx));
+            list = list.child(self.session_row(workspace, info, chat, shown, listed, RowEnter::Mount, window, cx));
             shown += 1;
         }
         let active_count = active.len();
@@ -1394,7 +1442,7 @@ impl CodeView {
             list = list.child(group_label(crate::i18n::t("pill.code.sidebar.active")));
         }
         for (workspace, info, chat) in active.into_iter().take(limit) {
-            list = list.child(self.session_row(workspace, info, chat, shown, listed, window, cx));
+            list = list.child(self.session_row(workspace, info, chat, shown, listed, RowEnter::Mount, window, cx));
             shown += 1;
         }
         (list, active_count, settled)
@@ -1415,6 +1463,7 @@ impl CodeView {
             let set = if snoozed { &mut view.snoozed_open } else { &mut view.settled_open };
             if !set.remove(&key) {
                 set.insert(key);
+                view.shelf_views.insert((key, snoozed), ShelfView::opened());
             }
             cx.notify();
         });
@@ -1468,8 +1517,16 @@ impl CodeView {
                 .into_any_element()
         });
         if open {
-            for (shown, (workspace, info, chat)) in items.into_iter().enumerate() {
-                block = block.child(self.session_row(workspace, info, chat, shown, listed, window, cx));
+            let shelf = self.shelf_views.get(&(key, snoozed)).copied();
+            let selected = items.iter().position(|(_, _, chat)| !self.history_page && chat.is_some_and(|c| self.active.as_deref() == Some(c.key.as_str())));
+            let (rows, hidden) = shelf_rows(items.len(), shelf.map_or(1, |s| s.pages), selected);
+            for index in rows {
+                let (workspace, info, chat) = items[index];
+                let enter = shelf_enter(index, shelf.map(|s| s.opened));
+                block = block.child(self.session_row(workspace, info, chat, index, listed, enter, window, cx));
+            }
+            if hidden > 0 {
+                block = block.child(self.shelf_more(key, snoozed, hidden, window, cx));
             }
             if super::view::expressive() {
                 let float = if key == ALL_KEY { &self.side_floats.dock } else { &self.side_floats.list };
@@ -1477,6 +1534,24 @@ impl CodeView {
             }
         }
         list.child(block)
+    }
+
+    /// «Ver más (n)», al pie de las filas de una repisa: otra tanda (`SHELF_PAGE`).
+    fn shelf_more(&self, key: u64, snoozed: bool, hidden: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let more = cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.shelf_views.entry((key, snoozed)).or_insert_with(ShelfView::opened).pages += 1;
+            cx.notify();
+        });
+        let label = tf("pill.code.sidebar.shelfMore", &[("n", &hidden)]);
+        let id = SharedString::from(format!("shelf-more-{}-{key}", u8::from(snoozed)));
+        if !super::view::expressive() {
+            return super::view::flat_more(id, label, more);
+        }
+        let more = std::rc::Rc::new(more);
+        let key_more = more.clone();
+        let item = NavItem::new(id.clone(), label).dense(true).muted(true).focusable(false).on_click(move |e, w, cx| more(e, w, cx));
+        let focus_id = SharedString::from(format!("{id}-focus"));
+        keyboard_row(div().id(focus_id.clone()), focus_id, 17., move |e, w, cx| key_more(e, w, cx), window, cx).child(item).into_any_element()
     }
 
     /// Las conversaciones de un proyecto: primero las abiertas sin guardar, luego el historial.
@@ -1514,8 +1589,9 @@ impl CodeView {
     }
 
     /// Una conversación de la barra. `index` es su lugar en la lista: las filas entran desde el
-    /// borde una tras otra, 30 ms entre sí (`m3-row-in`, `motion.css:727`).
-    fn session_row(&self, workspace: u64, info: Option<&SessionInfo>, chat: Option<&super::Chat>, index: usize, listed: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// borde una tras otra, 30 ms entre sí (`m3-row-in`, `motion.css:727`); `enter`, si entran.
+    #[allow(clippy::too_many_arguments)]
+    fn session_row(&self, workspace: u64, info: Option<&SessionInfo>, chat: Option<&super::Chat>, index: usize, listed: bool, enter: RowEnter, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Recién vaciada con `/clear`, la suya: su archivo trae el nombre de la anterior.
         let title = chat
             .filter(|c| info.is_none() || c.cleared || !super::chat::is_default_title(&c.title))
@@ -1694,10 +1770,14 @@ impl CodeView {
                 .from(0., 6.)
                 .delay(delay)
                 .apply(drag_el, window, cx),
-            None => Enter::new(SharedString::from(format!("conv-in-{enter_key}")))
-                .from(-12., 0.)
-                .delay(stagger(index, 0.03, 6))
-                .apply(drag_el, window, cx),
+            None => {
+                let slide = |id: String| Enter::new(SharedString::from(id)).from(-12., 0.).delay(stagger(index, 0.03, 6));
+                match enter {
+                    RowEnter::Mount => slide(format!("conv-in-{enter_key}")).apply(drag_el, window, cx),
+                    RowEnter::Since(at) => slide(format!("conv-in-{enter_key}")).since(at).apply(drag_el, window, cx),
+                    RowEnter::Still => drag_el,
+                }
+            }
         };
         // Tab o las flechas llegan a la fila y Enter o Espacio la abren, como el clic.
         let key_open = cx.listener(move |view, _: &ClickEvent, window, cx| view.pick_chat(key_key.clone(), key_session.clone(), workspace, window, cx));
@@ -2877,7 +2957,9 @@ impl CodeView {
             if self.rename_field.read(cx).is_focused(window) {
                 self.rename_had_focus = true;
             } else if self.rename_had_focus {
-                self.commit_rename(cx);
+                // Fuera del dibujado: guardar el nombre puede buscar en disco la cuenta de la sesión.
+                self.rename_had_focus = false;
+                cx.defer_in(window, |view, _, cx| view.commit_rename(cx));
             }
         }
         if self.renaming_space.is_some() || self.renaming_group.is_some() {
@@ -3585,6 +3667,29 @@ mod subagent_tests {
 #[cfg(test)]
 mod dedupe_tests {
     use super::{dedupe_sessions, SessionInfo};
+
+    #[test]
+    fn una_repisa_larga_arma_una_tanda_y_la_elegida() {
+        let (rows, hidden) = shelf_rows(126, 1, None);
+        assert_eq!((rows.len(), hidden), (SHELF_PAGE, 126 - SHELF_PAGE));
+        // La conversación abierta se ve aunque quede más abajo, y no se cuenta como escondida.
+        let (rows, hidden) = shelf_rows(126, 1, Some(100));
+        assert_eq!((rows.last(), hidden), (Some(&100), 126 - SHELF_PAGE - 1));
+        // Si ya está en la tanda, no va dos veces.
+        assert_eq!(shelf_rows(126, 1, Some(3)).0.len(), SHELF_PAGE);
+        // Con «Ver más» suficientes veces salen todas.
+        assert_eq!(shelf_rows(126, 5, Some(100)), ((0..126).collect(), 0));
+        assert_eq!(shelf_rows(5, 1, None), ((0..5).collect(), 0));
+    }
+
+    #[test]
+    fn solo_las_primeras_filas_de_una_repisa_entran_animadas() {
+        let at = std::time::Instant::now();
+        assert_eq!(shelf_enter(0, Some(at)), RowEnter::Since(at));
+        assert_eq!(shelf_enter(SHELF_ENTERS - 1, Some(at)), RowEnter::Since(at));
+        assert_eq!(shelf_enter(SHELF_ENTERS, Some(at)), RowEnter::Still);
+        assert_eq!(shelf_enter(0, None), RowEnter::Still);
+    }
 
     fn info(id: &str) -> SessionInfo {
         SessionInfo { session_id: id.into(), title: String::new(), modified: None, branch: None, agent: None }

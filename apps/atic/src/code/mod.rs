@@ -183,6 +183,11 @@ const CHANGES_EVERY: Duration = Duration::from_secs(20);
 /// Cada cuadro redibuja la ventana entera: más es batería sin diferencia a la vista.
 const STREAM_FPS: f32 = 15.;
 const STREAM_FPS_BACKGROUND: f32 = 4.;
+/// Por los demás eventos de una conversación a la vista (herramientas, contexto…), a lo más
+/// tantos redibujos por segundo, en la grilla de los spinners.
+const EVENT_FPS: f32 = 30.;
+/// Lo mismo para una que no se ve: solo puede cambiar algo chico de la barra.
+const HIDDEN_EVENT_FPS: f32 = 2.;
 
 /// Los atajos salen de `shortcuts::TABLE` con lo que el usuario cambió (Configuración > Atajos).
 pub fn bind_keys(cx: &mut App) {
@@ -711,6 +716,100 @@ fn compact_when_idle(p: &CompactProbe, after: std::time::Duration) -> bool {
 
 /// Las abiertas que pasaron `after` sin usarse y se pueden cerrar, salvo las
 /// que están a la vista (`shown`). `live` es como en `idle_to_close`.
+/// Cuánto se ve de una conversación, para saber cuándo redibujar por sus eventos.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seen {
+    /// En un panel, o la activa.
+    Shown,
+    /// Subagente (o nieto) de una que se ve: su tarjeta muestra el estado y el reloj.
+    Kin,
+    Hidden,
+}
+
+/// Cuándo redibujar por un evento del agente.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Redraw {
+    Now,
+    /// Junto con lo que llegue en el mismo tick (`EVENT_FPS`).
+    Soon,
+    /// Igual, a `HIDDEN_EVENT_FPS`.
+    Later,
+    /// El texto que llega: solo el hilo (`redraw_on_tick`).
+    Stream,
+    Skip,
+}
+
+fn seen_of<'a>(key: &'a str, shown: &[String], active: Option<&str>, parent_of: impl Fn(&str) -> Option<&'a str>) -> Seen {
+    let visible = |key: &str| active == Some(key) || shown.iter().any(|k| k == key);
+    if visible(key) {
+        return Seen::Shown;
+    }
+    let mut current = key;
+    // Con tope: una delegación mal anotada no puede dejar esto girando.
+    for _ in 0..8 {
+        let Some(parent) = parent_of(current) else { break };
+        if visible(parent) {
+            return Seen::Kin;
+        }
+        current = parent;
+    }
+    Seen::Hidden
+}
+
+fn redraw_for(event: &str, seen: Seen) -> Redraw {
+    match event {
+        // Lo que el usuario está esperando, o lo que cambia la fila de la barra: al tiro.
+        "permission" | "permission_cancel" | "result" | "error" | "closed" | "notice" | "session" | "turn" | "external" | "fatal" => Redraw::Now,
+        // El texto de una conversación que no se ve no está en ninguna parte; el de un
+        // subagente tampoco, pero mientras escribe avanza el reloj de su tarjeta.
+        "stream" => match seen {
+            Seen::Shown => Redraw::Stream,
+            Seen::Kin => Redraw::Later,
+            Seen::Hidden => Redraw::Skip,
+        },
+        _ if seen == Seen::Shown => Redraw::Soon,
+        _ => Redraw::Later,
+    }
+}
+
+/// ¿Hay que armar un temporizador para redibujar en `due`? No si ya hay uno que llega antes
+/// o en el mismo tick.
+fn needs_timer(pending: Option<std::time::Instant>, due: std::time::Instant) -> bool {
+    pending.is_none_or(|at| due + Duration::from_millis(2) < at)
+}
+
+/// Lo que pidió redibujar desde la última mirada de `note_frame`, para que el registro diga
+/// la causa.
+#[derive(Default)]
+struct RedrawLog {
+    /// Avisos de la vista entera (`observe_self`), vengan de donde vengan.
+    notifies: u32,
+    /// Eventos del agente, respuestas y ticks del streaming.
+    causes: HashMap<String, u32>,
+}
+
+impl RedrawLog {
+    fn note(&mut self, cause: String) {
+        *self.causes.entry(cause).or_default() += 1;
+    }
+
+    fn note_event(&mut self, event: String, seen: Seen) {
+        self.note(match seen {
+            Seen::Shown => event,
+            Seen::Kin => format!("{event} (subagente)"),
+            Seen::Hidden => format!("{event} (oculto)"),
+        });
+    }
+
+    /// Cuántos avisos hubo y las causas, de más a menos; queda todo en cero.
+    fn take(&mut self) -> (u32, String) {
+        let mut causes: Vec<(String, u32)> = self.causes.drain().collect();
+        causes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let list = causes.iter().take(8).map(|(cause, n)| format!("{cause} ×{n}")).collect::<Vec<_>>().join(", ");
+        (std::mem::take(&mut self.notifies), list)
+    }
+}
+
 fn idle_expired(live: &[(String, std::time::Instant, bool)], shown: &[String], now: std::time::Instant, after: std::time::Duration) -> Vec<String> {
     live.iter()
         .filter(|(key, used, closable)| *closable && !shown.contains(key) && now.saturating_duration_since(*used) >= after)
@@ -967,6 +1066,12 @@ pub struct CodeView {
     window_active: bool,
     /// Hay un redibujo del streaming esperando su tick (`redraw_on_tick`).
     stream_redraw_pending: bool,
+    /// Para cuándo está armado el redibujo agrupado de los eventos (`redraw_at_most`).
+    redraw_due: Option<std::time::Instant>,
+    /// Qué pidió redibujar (`note_frame`).
+    redraws: RedrawLog,
+    /// En qué cuenta apareció cada sesión sin una anotada (`saved_account`).
+    holdings: accounts::Holdings,
     /// El menú abierto y dónde se pidió.
     menu: Option<(Menu, Point<Pixels>)>,
     /// El selector de «Elegir otro proveedor» de una tarjeta de fallo: qué
@@ -1093,6 +1198,8 @@ pub struct CodeView {
     settled_open: HashSet<u64>,
     /// Lo mismo para la repisa «Pospuestas».
     snoozed_open: HashSet<u64>,
+    /// De cada repisa abierta (su clave y si es «Pospuestas»): cuándo se abrió y cuánto muestra.
+    shelf_views: HashMap<(u64, bool), sidebar::ShelfView>,
     /// El scroll de la barra y la cabecera pegada de una repisa abierta (`shelf_float.rs`).
     side_floats: shelf_float::SideFloats,
     /// Al arrastrar una conversación por la barra: la fila sobre la que está y si cae antes
@@ -1582,6 +1689,9 @@ impl CodeView {
         })
         .detach();
 
+        // Cuenta los avisos de la vista para el diagnóstico de `note_frame`.
+        cx.observe_self(|view, _| view.redraws.notifies += 1).detach();
+
         // «Sistema» sigue a Windows, también si cambia con la ventana abierta.
         style::set_system_light(appearance_light(window.appearance()));
         set_background(style::current().0, window);
@@ -1844,6 +1954,9 @@ impl CodeView {
             setup_login: None,
             window_active: true,
             stream_redraw_pending: false,
+            redraw_due: None,
+            redraws: RedrawLog::default(),
+            holdings: Default::default(),
             close_confirm: false,
             closing: false,
             menu: None,
@@ -1914,6 +2027,7 @@ impl CodeView {
             loose_all: false,
             settled_open: HashSet::new(),
             snoozed_open: HashSet::new(),
+            shelf_views: HashMap::new(),
             side_floats: Default::default(),
             side_drop: None,
             undo: None,
@@ -2153,11 +2267,13 @@ impl CodeView {
                 self.sidecar.call(method, params)
             }
         };
+        let cause = format!("reply:{method}");
         cx.spawn(async move |this, cx| {
             let reply = reply.await.unwrap_or_else(|_| Err(crate::i18n::t("pill.code.mod.noAnswer").into()));
             let _ = this.update(cx, |view, cx| {
                 done(view, reply, cx);
-                cx.notify();
+                view.redraws.note(cause);
+                view.redraw_now(cx);
             });
         })
         .detach();
@@ -2217,7 +2333,7 @@ impl CodeView {
                 }
                 if event == "attached" && key.is_none() {
                     self.adopt_sessions(&data, cx);
-                    cx.notify();
+                    self.redraw_now(cx);
                     return;
                 }
                 match event.as_str() {
@@ -2238,14 +2354,16 @@ impl CodeView {
                     _ => {}
                 }
                 let Some(key) = key else {
-                    cx.notify();
+                    let redraw = redraw_for(&event, Seen::Shown);
+                    self.redraws.note_event(event, Seen::Shown);
+                    self.redraw(redraw, cx);
                     return;
                 };
                 // Codex no pudo dirigir el mensaje al turno en curso: a la cola (sale
                 // solo al terminar) o ya, si el turno terminó. Sin perderse.
                 if event == "steer_failed" {
                     self.on_steer_failed(&key, &data, cx);
-                    cx.notify();
+                    self.redraw_now(cx);
                     return;
                 }
                 // Un subagente que recibe su sesión queda anotado bajo la de su padre: así la
@@ -2282,6 +2400,7 @@ impl CodeView {
                 // La sesión ya tiene id: queda anotada con su cuenta para retomarla igual.
                 if let Some(session) = session_now {
                     self.configs.set_session_account(&session, account.as_deref());
+                    self.holdings.forget(&session);
                     if !self.note_transfer_session(&key) {
                         self.sync_tag(&key);
                     }
@@ -2388,21 +2507,68 @@ impl CodeView {
                 if event == "other" {
                     return;
                 }
-                if event == "stream" {
-                    self.redraw_on_tick(cx);
-                    return;
+                // Todo lo anterior ya quedó aplicado; el dibujo se agrupa según se vea.
+                let seen = self.seen_chat(&key);
+                let mut redraw = redraw_for(&event, seen);
+                // Un archivo abierto que acaba de cambiar se ve aunque su conversación no.
+                let shows_edit = edited.iter().any(|path| self.tabs.index_of(path).is_some() || self.doc.as_ref().is_some_and(|doc| same_path(path, &doc.path)));
+                if shows_edit && matches!(redraw, Redraw::Later | Redraw::Skip) {
+                    redraw = Redraw::Soon;
                 }
+                self.redraws.note_event(event, seen);
+                self.redraw(redraw, cx);
+                return;
             }
         }
+        self.redraw_now(cx);
+    }
+
+    fn seen_chat(&self, key: &str) -> Seen {
+        seen_of(key, &self.panes.shown(), self.active.as_deref(), |k| self.chats.iter().find(|c| c.key == k).and_then(|c| c.delegation.as_ref()).map(|d| d.parent.as_str()))
+    }
+
+    fn redraw(&mut self, when: Redraw, cx: &mut Context<Self>) {
+        match when {
+            Redraw::Now => self.redraw_now(cx),
+            Redraw::Soon => self.redraw_at_most(if self.window_active { EVENT_FPS } else { STREAM_FPS_BACKGROUND }, cx),
+            Redraw::Later => self.redraw_at_most(HIDDEN_EVENT_FPS, cx),
+            Redraw::Stream => self.redraw_on_tick(cx),
+            Redraw::Skip => {}
+        }
+    }
+
+    fn redraw_now(&mut self, cx: &mut Context<Self>) {
+        // Este dibujo ya trae lo que esperaba el temporizador.
+        self.redraw_due = None;
         cx.notify();
+    }
+
+    /// Un redibujo en el próximo tick de `fps`, junto con todo lo que llegue antes.
+    fn redraw_at_most(&mut self, fps: f32, cx: &mut Context<Self>) {
+        let delay = gpui_m3::motion::tick_delay(fps);
+        let due = std::time::Instant::now() + delay;
+        if !needs_timer(self.redraw_due, due) {
+            return;
+        }
+        self.redraw_due = Some(due);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                // Otro, más pronto, o un dibujo inmediato lo dejó sin efecto.
+                if view.redraw_due == Some(due) {
+                    view.redraw_now(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// El streaming se dibuja a lo más `STREAM_FPS` veces por segundo, en los mismos
     /// instantes que los spinners de gpui-m3 (`motion::tick_delay`). Los lotes del
     /// sidecar llegan cada 30 ms sin fase común con el spinner (a 30 cuadros por
     /// segundo): intercalados, la ventana se redibujaba unas 46 veces por segundo
-    /// mientras el agente trabajaba. Lo demás (respuestas, permisos, resultado) se
-    /// dibuja en el acto.
+    /// mientras el agente trabajaba. Las respuestas, los permisos y el resultado se
+    /// dibujan en el acto; los demás eventos, agrupados (`redraw_for`).
     fn redraw_on_tick(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.stream_redraw_pending, true) {
             return;
@@ -2413,6 +2579,7 @@ impl CodeView {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |view, cx| {
                 view.stream_redraw_pending = false;
+                view.redraws.note("tick".into());
                 // El texto nuevo solo está en el hilo: se rehace el chat y no la barra ni el
                 // panel derecho (`section.rs`).
                 match &view.sections {
@@ -2984,7 +3151,7 @@ impl CodeView {
         self.configs
             .account_for_session(session)
             .map(str::to_string)
-            .or_else(|| accounts::account_holding(provider, session, &accounts::session_homes(provider, &self.configs.accounts)))
+            .or_else(|| self.holdings.find(provider, session, accounts::session_homes(provider, &self.configs.accounts)))
     }
 
     /// La cuenta que rige `chat`, la haya fijado ya o no (`accounts::effective`).
@@ -3155,6 +3322,7 @@ impl CodeView {
         let busy = ((cpu - self.frames_cpu) / (elapsed as f64 * 1000.)) as f32;
         let per_frame = (cpu - self.frames_cpu) / self.frames as f64;
         let requests = gpui_m3::motion::take_frame_requests();
+        let (notifies, causes) = self.redraws.take();
         self.frames = 0;
         self.frames_since = std::time::Instant::now();
         self.frames_cpu = cpu;
@@ -3174,6 +3342,10 @@ impl CodeView {
                 mezcla = style::blending(),
                 paneles = self.panes.count(),
                 trabajando = self.chats.iter().filter(|c| c.busy).count(),
+                // Avisos de la vista entera en el tramo, y lo que llegó en él.
+                avisos = notifies,
+                causas = %causes,
+                tramo_s = format!("{elapsed:.1}"),
                 sitios = requests.len(),
                 pedidos = %top.join(", "),
                 "Atic Code se redibuja sin parar"
@@ -4462,6 +4634,7 @@ impl CodeView {
                     if let Some(session) = chat.listed_session().map(str::to_string) {
                         let account = chat.account.clone();
                         view.configs.set_session_account(&session, account.as_deref());
+                        view.holdings.forget(&session);
                     }
                     // OpenCode, Cursor y Grok no tienen cómo listar sus conversaciones: las anota Atic.
                     if let (Some(cli), Some(session)) = (chat.acp.filter(|cli| *cli != "codex"), chat.acp_session.as_deref()) {
@@ -7271,6 +7444,53 @@ mod tests {
         chat.live = live;
         chat.busy = busy;
         chat
+    }
+
+    #[test]
+    fn lo_que_el_usuario_espera_se_dibuja_al_tiro_aunque_no_se_vea() {
+        for event in ["permission", "permission_cancel", "result", "error", "closed", "notice", "session", "turn", "external", "fatal"] {
+            assert_eq!(redraw_for(event, Seen::Hidden), Redraw::Now, "{event}");
+        }
+    }
+
+    #[test]
+    fn los_demas_eventos_se_agrupan_segun_se_vean() {
+        assert_eq!(redraw_for("assistant", Seen::Shown), Redraw::Soon);
+        assert_eq!(redraw_for("assistant", Seen::Kin), Redraw::Later);
+        assert_eq!(redraw_for("user", Seen::Hidden), Redraw::Later);
+        assert_eq!(redraw_for("stream", Seen::Shown), Redraw::Stream);
+        assert_eq!(redraw_for("stream", Seen::Kin), Redraw::Later);
+        assert_eq!(redraw_for("stream", Seen::Hidden), Redraw::Skip);
+    }
+
+    #[test]
+    fn un_subagente_de_lo_que_se_ve_no_cuenta_como_oculto() {
+        fn parent_of(key: &str) -> Option<&'static str> {
+            match key {
+                "nieto" => Some("hijo"),
+                "hijo" => Some("padre"),
+                "enredado" => Some("enredado"),
+                _ => None,
+            }
+        }
+        let shown = ["padre".to_string()];
+        assert_eq!(seen_of("padre", &shown, None, parent_of), Seen::Shown);
+        assert_eq!(seen_of("otro", &shown, Some("otro"), parent_of), Seen::Shown);
+        assert_eq!(seen_of("hijo", &shown, None, parent_of), Seen::Kin);
+        assert_eq!(seen_of("nieto", &shown, None, parent_of), Seen::Kin);
+        assert_eq!(seen_of("otro", &shown, None, parent_of), Seen::Hidden);
+        assert_eq!(seen_of("enredado", &shown, None, parent_of), Seen::Hidden);
+    }
+
+    #[test]
+    fn un_redibujo_ya_armado_cubre_los_que_llegan_despues() {
+        let now = std::time::Instant::now();
+        let later = now + Duration::from_millis(500);
+        assert!(needs_timer(None, now));
+        assert!(!needs_timer(Some(now), now));
+        assert!(!needs_timer(Some(now), later));
+        // Uno más urgente que el armado sí necesita el suyo.
+        assert!(needs_timer(Some(later), now));
     }
 
     #[test]
