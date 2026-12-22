@@ -9393,8 +9393,12 @@ fn main() {
             None => {}
         }
         // `PILL_OPEN=meetings`: Reuniones al arrancar, para revisarla con una captura.
+        // Con `PILL_MEETINGS_IMPORT=a.wav:b.mp3` (solo en debug) además importa esos archivos.
         if std::env::var("PILL_OPEN").as_deref() == Ok("meetings") {
             meetings::show(cx);
+            if let Some(files) = std::env::var_os("PILL_MEETINGS_IMPORT").filter(|_| cfg!(debug_assertions)) {
+                meetings::import_audio(std::env::split_paths(&files).collect(), cx);
+            }
         }
     });
 }
