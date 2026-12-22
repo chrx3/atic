@@ -333,7 +333,13 @@ fn setup_unchanged(shown: &[String], setup: &[SetupCmd]) -> bool {
 
 /// «Descartar» ya confirmado en la tarjeta: quita el worktree en segundo plano
 /// (de forma conservadora: con trabajo sin fusionar se conserva y se avisa).
-pub fn discard_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
+pub fn discard_worktree(view: &mut CodeView, work: ChildWorktree, cx: &mut Context<CodeView>) {
+    // Mientras se quita no se le manda otro turno; con git suyo corriendo, no se toca.
+    let Ok(child) = view.begin_cleaning_of(&work.path) else {
+        let reason = "todavía está guardando o revisando su worktree".to_string();
+        view.show_toast(tf("pill.code.worktree.discardKept", &[("reason", &reason)]), cx);
+        return;
+    };
     let scan = cx.background_executor().spawn(async move {
         match super::child_worktree::cleanup_child(&work) {
             super::child_worktree::Cleanup::Removed { branch, branch_deleted } if branch_deleted => {
@@ -348,6 +354,9 @@ pub fn discard_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
     cx.spawn(async move |view, cx| {
         let text = scan.await;
         let _ = view.update(cx, |view: &mut CodeView, cx| {
+            if let Some(child) = child {
+                view.end_cleaning(&child, cx);
+            }
             view.show_toast(text, cx);
         });
     })

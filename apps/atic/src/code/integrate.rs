@@ -342,10 +342,14 @@ pub fn set_resolver(padre: &str, sesion: &str) {
     persistir(foto);
 }
 
-/// Terminó `sesion`: si era el resolutor de ese padre, los conflictos cuya rama ya
-/// quedó dentro de la integración dejan de serlo y pasan a fusionados. Devuelve
-/// las sesiones que se resolvieron.
-pub fn resolver_finished(padre: &str, sesion: &str) -> Vec<String> {
+/// ¿Es `sesion` quien resuelve los conflictos de ese padre? Sin git.
+pub fn es_resolutor(padre: &str, sesion: &str) -> bool {
+    registro().get(padre).is_some_and(|entrada| entrada.resolutor.as_deref() == Some(sesion))
+}
+
+/// Las sesiones en conflicto cuya rama ya quedó dentro de la integración, si `sesion` es el
+/// resolutor de ese padre. Mira git por cada una: córrelo fuera del hilo de la interfaz.
+pub fn resueltos_por(padre: &str, sesion: &str) -> Vec<String> {
     let (repo, rama, conflictos) = {
         let todo = registro();
         let Some(entrada) = todo.get(padre) else {
@@ -356,26 +360,40 @@ pub fn resolver_finished(padre: &str, sesion: &str) -> Vec<String> {
         }
         (entrada.repo.clone(), entrada.rama.clone(), entrada.conflictos.clone())
     };
-    let resueltas: Vec<Conflicto> =
-        conflictos.into_iter().filter(|conflicto| worktrees::is_ancestor(&repo, &conflicto.branch, &rama).unwrap_or(false)).collect();
+    conflictos
+        .into_iter()
+        .filter(|conflicto| worktrees::is_ancestor(&repo, &conflicto.branch, &rama).unwrap_or(false))
+        .map(|conflicto| conflicto.session)
+        .collect()
+}
+
+/// Da por terminado al resolutor `sesion` y pasa a fusionados lo que resolvió. Sin git; si
+/// entre medio otra fusión encargó un resolutor nuevo, no toca nada.
+pub fn cerrar_resolutor(padre: &str, sesion: &str, resueltas: &[String]) {
     let foto = {
         let mut todo = registro();
-        if let Some(entrada) = todo.get_mut(padre) {
-            entrada.resolutor = None;
-            for conflicto in &resueltas {
-                entrada.conflictos.retain(|c| c.session != conflicto.session);
-                if !entrada.fusionados.contains(&conflicto.session) {
-                    entrada.fusionados.push(conflicto.session.clone());
-                }
+        let Some(entrada) = todo.get_mut(padre).filter(|entrada| entrada.resolutor.as_deref() == Some(sesion)) else {
+            return;
+        };
+        entrada.resolutor = None;
+        for resuelta in resueltas {
+            entrada.conflictos.retain(|c| c.session != *resuelta);
+            if !entrada.fusionados.contains(resuelta) {
+                entrada.fusionados.push(resuelta.clone());
             }
-            entrada.updated_ms = ahora_ms();
-            todo.clone()
-        } else {
-            return resueltas.into_iter().map(|c| c.session).collect();
         }
+        entrada.updated_ms = ahora_ms();
+        todo.clone()
     };
     persistir(foto);
-    resueltas.into_iter().map(|c| c.session).collect()
+}
+
+/// Los dos pasos seguidos, como los prueba el test.
+#[cfg(test)]
+pub fn resolver_finished(padre: &str, sesion: &str) -> Vec<String> {
+    let resueltas = resueltos_por(padre, sesion);
+    cerrar_resolutor(padre, sesion, &resueltas);
+    resueltas
 }
 
 /// Una foto del registro para `/v1/integration`; `None` si ese padre nunca fusionó.
@@ -406,6 +424,9 @@ pub struct Mezcla {
 /// la interfaz.
 pub fn mezclar(trabajo: &Mezcla) -> worktrees::Result<worktrees::MergeReport> {
     let ramas: Vec<String> = trabajo.ramas.iter().map(|rama| rama.branch.clone()).collect();
+    // Que un cierre o un descarte no borre una rama a media fusión.
+    let lock = super::child_worktree::repo_lock(&trabajo.repo);
+    let _guard = lock.lock().unwrap_or_else(|envenenado| envenenado.into_inner());
     worktrees::merge_all(&trabajo.repo, &trabajo.base, &trabajo.rama, &trabajo.ruta, &ramas)
 }
 

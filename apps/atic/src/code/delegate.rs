@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::{select, Either};
 use futures::StreamExt;
 use gpui::Context;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,9 @@ const EXTERNAL: &str = "external";
 const STALL_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Lo mínimo entre dos revisiones de un mismo hijo.
 const STALL_RECHECK: Duration = Duration::from_secs(60);
+/// Lo más que `atic_close` y `atic_discard` esperan a git antes de contestar que sigue en eso:
+/// bajo el plazo del hub (`hub::answer_limit`), o el agente vería un error de algo que sí ocurre.
+const SLOW_REPLY: Duration = Duration::from_secs(20);
 
 const HINT_ASYNC: &str = "Cuando termine, su resultado te llega solo como mensaje. Termina tu turno: no lo esperes ni consultes su estado.";
 const HINT_QUEUED: &str = "Ya hay tantos subagentes trabajando como permite el tope, así que este quedó en cola: arranca solo cuando se libere un cupo y su resultado te llega como mensaje. Termina tu turno; puedes cortarlo con atic_cancel.";
@@ -306,12 +310,38 @@ pub enum Hold {
     /// Se está recreando su worktree para darle otro turno (el número
     /// distingue este intento de uno anterior que se cortó).
     Restoring(u64),
+    /// Se está revisando o quitando su worktree (lo cerraron o lo descartaron): hasta saber
+    /// qué quedó no se le manda otro turno ni se integra su rama.
+    Cleaning {
+        /// Un turno que terminó entre medio: se entrega después.
+        again: Option<(Ended, Option<String>)>,
+        /// Su cola pidió salir entre medio: sale al terminar.
+        queue: Option<bool>,
+    },
 }
 
 impl Delegation {
-    /// Trabaja en algo que aún no se ve como turno en curso.
+    /// Hay git suyo corriendo en segundo plano: no está libre.
     fn held(&self) -> bool {
         self.hold.is_some()
+    }
+
+    /// Trabaja en un turno que aún no se ve como en curso (guardándolo o preparándolo).
+    fn turn_in_flight(&self) -> bool {
+        matches!(self.hold, Some(Hold::Finishing { .. } | Hold::Restoring(_)))
+    }
+
+    fn cleaning(&self) -> bool {
+        matches!(self.hold, Some(Hold::Cleaning { .. }))
+    }
+
+    /// El worktree que hay que revisar al cerrar su conversación. `None` si no va aislado o su
+    /// turno aún se guarda o se prepara: quien lo corre lo revisa al ver que ya no está.
+    pub(super) fn worktree_to_clean(&self) -> Option<ChildWorktree> {
+        if self.turn_in_flight() {
+            return None;
+        }
+        self.worktree.clone()
     }
 
     /// Deja de recrear su worktree (lo cortaron o lo cerraron).
@@ -1620,6 +1650,226 @@ fn queued_of(chats: &[Chat], queued: &[(String, String)], parent: &str) -> Vec<S
         .collect()
 }
 
+// --- Git de los worktrees, fuera del hilo ------------------------------------------------
+
+/// ¿Trabaja esta conversación en el worktree `path`?
+fn works_in(chat: &Chat, path: &Path) -> bool {
+    chat.delegation.as_ref().and_then(|d| d.worktree.as_ref()).is_some_and(|work| work.path == path)
+}
+
+/// Quita en segundo plano un worktree que nadie alcanzó a usar (conservador, como siempre).
+fn drop_worktree(work: ChildWorktree, cx: &mut Context<CodeView>) {
+    cx.background_executor()
+        .spawn(async move {
+            let _ = child_worktree::cleanup_child(&work);
+        })
+        .detach();
+}
+
+/// La respuesta de `atic_close` según cómo quedó su worktree.
+fn closed_reply(mut closed: Value, path: &Path, cleanup: child_worktree::Cleanup) -> Value {
+    match cleanup {
+        child_worktree::Cleanup::Removed { branch, branch_deleted } => {
+            tracing::debug!(branch = %branch, branch_deleted = branch_deleted, "atic code: worktree del subagente borrado");
+        }
+        child_worktree::Cleanup::Kept { reason } => {
+            closed["note"] = json!(format!("se conserva su worktree en «{}»: {}", path.display(), reason));
+        }
+    }
+    closed
+}
+
+/// Lo que se sabe de un hijo sin tocar git, para armar su fila de `/v1/worktrees`.
+struct FilaWorktree {
+    session: String,
+    backend: String,
+    role: Option<String>,
+    worktree: Option<ChildWorktree>,
+    en_conflicto: bool,
+    descartado: bool,
+    /// La rama de integración de su padre.
+    rama: String,
+}
+
+fn fila_worktree(parent: &str, chat: &Chat) -> FilaWorktree {
+    let (backend, role) = chat.delegation.as_ref().map(|d| (d.backend.clone(), d.role.clone())).unwrap_or_default();
+    FilaWorktree {
+        session: chat.key.clone(),
+        backend,
+        role,
+        worktree: chat.delegation.as_ref().and_then(|d| d.worktree.clone()),
+        en_conflicto: integrate::conflicto_de(parent, &chat.key).is_some(),
+        descartado: integrate::is_discarded(parent, &chat.key),
+        rama: integrate::foto(parent).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(parent)),
+    }
+}
+
+/// Una fila de `/v1/worktrees`: siempre contesta, aunque git no responda (ahí el estado es
+/// `ilegible`). Bloqueante: es git.
+fn vista_worktree(fila: &FilaWorktree) -> Value {
+    let mut vista = json!({ "session": fila.session, "backend": fila.backend, "role": fila.role });
+    let Some(trabajo) = fila.worktree.as_ref() else {
+        vista["status"] = json!(integrate::Estado::Compartido.nombre());
+        vista["integrated"] = json!(false);
+        return vista;
+    };
+    vista["branch"] = json!(trabajo.branch);
+    vista["path"] = json!(trabajo.path);
+    vista["base"] = json!(trabajo.base_commit);
+    let fusionado = worktrees::branch_exists(&trabajo.repo_root, &fila.rama).unwrap_or(false)
+        && worktrees::is_ancestor(&trabajo.repo_root, &trabajo.branch, &fila.rama).unwrap_or(false);
+    match worktrees::status(&trabajo.path, &trabajo.base_commit) {
+        Err(error) => {
+            vista["status"] = json!(integrate::Estado::Ilegible.nombre());
+            vista["note"] = json!(format!("no pude leer su worktree: {error}"));
+            vista["integrated"] = json!(fusionado);
+        }
+        Ok(estado) => {
+            let archivos: Vec<Value> = estado
+                .changed
+                .iter()
+                .map(|cambio| {
+                    json!({ "path": cambio.path.to_string_lossy().replace('\\', "/"), "added": cambio.added, "removed": cambio.removed })
+                })
+                .collect();
+            vista["ahead"] = json!(estado.ahead);
+            vista["behind"] = json!(estado.behind);
+            vista["files_changed"] = json!(archivos);
+            vista["status"] = json!(integrate::estado_de(estado.dirty, fusionado, fila.en_conflicto, fila.descartado).nombre());
+            vista["integrated"] = json!(fusionado);
+        }
+    }
+    vista
+}
+
+/// Lo de `/v1/integration` que se sabe sin tocar git.
+struct PedidoIntegracion {
+    parent: String,
+    rama: String,
+    repo: Option<PathBuf>,
+    base: Option<String>,
+    ruta: Option<PathBuf>,
+    /// Sus hijos con worktree y sin descartar: sesión, rama y si ya terminó.
+    hijos: Vec<(String, String, bool)>,
+    conflictos: Vec<Value>,
+    descartados: Vec<String>,
+}
+
+/// El informe de la integración. Bloqueante: es git.
+fn informe_integracion(pedido: PedidoIntegracion) -> Value {
+    let PedidoIntegracion { parent, rama, repo, base, ruta, hijos, conflictos, descartados } = pedido;
+    let existe = repo.as_ref().is_some_and(|repo| worktrees::branch_exists(repo, &rama).unwrap_or(false));
+    let mut fusionados = Vec::new();
+    let mut pendientes = Vec::new();
+    for (sesion, propia, terminado) in hijos {
+        let fusionado = existe && repo.as_ref().is_some_and(|repo| worktrees::is_ancestor(repo, &propia, &rama).unwrap_or(false));
+        if fusionado {
+            fusionados.push(sesion);
+        } else if terminado {
+            pendientes.push(sesion);
+        }
+    }
+    let (adelante, atras) = match (ruta.as_ref().filter(|ruta| ruta.is_dir()), base.as_ref()) {
+        (Some(ruta), Some(base)) => worktrees::status(ruta, base).map(|estado| (Some(estado.ahead), Some(estado.behind))).unwrap_or((None, None)),
+        _ => (None, None),
+    };
+    let mut respuesta = json!({
+        "parent": parent,
+        "integration_branch": rama,
+        "worktree": ruta,
+        "repo": repo,
+        "merged": fusionados,
+        "pending": pendientes,
+        "conflicts": conflictos,
+        "discarded": descartados,
+        "ahead": adelante,
+        "behind": atras,
+    });
+    if !existe {
+        respuesta["note"] = json!("todavía no hay rama de integración: fusiona con atic_integrate");
+    }
+    respuesta
+}
+
+/// Un hijo pedido en `/v1/discard`.
+struct PorDescartar {
+    sesion: String,
+    padre: String,
+    trabajo: Option<ChildWorktree>,
+    /// La rama de integración de su padre.
+    rama: String,
+}
+
+#[derive(Clone, Copy)]
+struct OpcionesDescarte {
+    borrar_rama: bool,
+    quitar_worktree: bool,
+    fuerza: bool,
+}
+
+impl OpcionesDescarte {
+    fn borra(self) -> bool {
+        self.borrar_rama || self.quitar_worktree
+    }
+}
+
+/// El git de `/v1/discard`. Primero se mira todo: con trabajo sin fusionar y sin `force`, no se
+/// toca nada. Nada es `--force` sin confirmación. Bloqueante.
+fn descartar(pendientes: &[PorDescartar], opciones: OpcionesDescarte) -> Result<Value, HubFault> {
+    let mut frenados = Vec::new();
+    for pendiente in pendientes {
+        let Some(trabajo) = pendiente.trabajo.as_ref() else {
+            continue;
+        };
+        let lock = child_worktree::repo_lock(&trabajo.repo_root);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sin = integrate::sin_fusionar(&trabajo.repo_root, trabajo, Some(&pendiente.rama))
+            .map_err(|motivo| HubFault::new("worktree_failed", format!("no pude revisar «{}»: {motivo}", pendiente.sesion)))?;
+        if !opciones.borra() {
+            continue;
+        }
+        if let integrate::Descarte::FaltaConfirmacion(motivo) = integrate::puede_descartar(sin.sucio, sin.por_delante, sin.fusionado, opciones.fuerza) {
+            frenados.push(format!("{} ({motivo})", pendiente.sesion));
+        }
+    }
+    if !frenados.is_empty() {
+        let mut fault = HubFault::new(
+            "needs_confirm",
+            format!(
+                "no toqué nada: {} tiene trabajo sin fusionar. Pasa `force: true` para borrarlo igual, o fusiona antes con atic_integrate",
+                frenados.join(", ")
+            ),
+        );
+        fault.data = Some(json!({ "sessions": frenados }));
+        return Err(fault);
+    }
+    let mut descartados = Vec::new();
+    let mut quitados = Vec::new();
+    let mut borradas = Vec::new();
+    let mut errores = Vec::new();
+    for pendiente in pendientes {
+        descartados.push(pendiente.sesion.clone());
+        let Some(trabajo) = pendiente.trabajo.as_ref() else {
+            continue;
+        };
+        let lock = child_worktree::repo_lock(&trabajo.repo_root);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if opciones.quitar_worktree {
+            match worktrees::remove_worktree(&trabajo.repo_root, &trabajo.path, opciones.fuerza) {
+                Ok(()) => quitados.push(pendiente.sesion.clone()),
+                Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude quitar su worktree: {error}") })),
+            }
+        }
+        if opciones.borrar_rama {
+            match worktrees::delete_branch(&trabajo.repo_root, &trabajo.branch, opciones.fuerza) {
+                Ok(()) => borradas.push(pendiente.sesion.clone()),
+                Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude borrar su rama: {error}") })),
+            }
+        }
+    }
+    Ok(json!({ "discarded": descartados, "worktrees_removed": quitados, "branches_deleted": borradas, "errors": errores }))
+}
+
 // --- Atic Code ---------------------------------------------------------------------------
 
 /// Lo pedido a `/v1/worktrees`: qué sesiones mostrar. Vacío = todas las que delegué.
@@ -1703,7 +1953,11 @@ impl CodeView {
                 return;
             }
             "/v1/cancel" => Some(self.hub_cancel(body, &caller, cx)),
-            "/v1/close" => Some(self.hub_close(body, &caller, cx)),
+            "/v1/close" => {
+                self.hub_close(body, &caller, reply, cx);
+                cx.notify();
+                return;
+            }
             "/v1/permission" => Some(self.hub_permission(body, &caller, cx)),
             "/v1/spawn" => {
                 self.hub_spawn(body, &caller, reply, cx);
@@ -1712,14 +1966,24 @@ impl CodeView {
             }
             "/v1/rename" => Some(self.hub_rename(body, &caller)),
             "/v1/read" => Some(self.hub_read(body, &caller)),
-            "/v1/worktrees" => Some(self.hub_worktrees(body, &caller)),
+            "/v1/worktrees" => {
+                self.hub_worktrees(body, &caller, reply, cx);
+                return;
+            }
             "/v1/integrate" => {
                 self.hub_integrate(body, &caller, reply, cx);
                 cx.notify();
                 return;
             }
-            "/v1/integration" => Some(self.hub_integration_status(body, &caller)),
-            "/v1/discard" => Some(self.hub_discard(body, &caller)),
+            "/v1/integration" => {
+                self.hub_integration_status(body, &caller, reply, cx);
+                return;
+            }
+            "/v1/discard" => {
+                self.hub_discard(body, &caller, reply, cx);
+                cx.notify();
+                return;
+            }
             _ => None,
         };
         let answer = answer.unwrap_or_else(|| Err(HubFault::new("not_found", format!("no existe la ruta {method} {path}"))));
@@ -2720,6 +2984,11 @@ impl CodeView {
                 self.queued_children.remove(at);
                 continue;
             };
+            // Se le está revisando el worktree: sale cuando termine (`end_cleaning`).
+            if self.chats.iter().any(|c| c.key == key && c.delegation.as_ref().is_some_and(Delegation::cleaning)) {
+                at += 1;
+                continue;
+            }
             let working = self.chats.iter().filter(|c| c.busy && c.delegation.as_ref().is_some_and(|d| d.parent == parent)).count();
             let now = started.entry(parent).or_default();
             if working + *now >= limit {
@@ -3060,7 +3329,7 @@ impl CodeView {
                 // El worktree quedó recién creado y sin estrenar: se quita para
                 // no dejar basura (si no se puede, queda para `prune_orphans`).
                 if let Some(built) = prebuilt {
-                    let _ = child_worktree::cleanup_child(&built.child);
+                    drop_worktree(built.child, cx);
                 }
                 let _ = reply.send(Err(fault));
                 return;
@@ -3130,7 +3399,7 @@ impl CodeView {
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == request.session) else {
             // Se cerró la conversación entre medio: nadie va a usar la carpeta.
             if let Ok(restored) = restored {
-                let _ = child_worktree::cleanup_child(&restored.work);
+                self.clean_closed_worktree(restored.work, cx);
             }
             let _ = reply.send(Err(HubFault::new("not_found", "esa conversación ya se cerró")));
             return;
@@ -3186,6 +3455,9 @@ impl CodeView {
         if queued {
             return Err(HubFault::new("busy", "el subagente sigue en cola esperando un cupo: espera su resultado o córtalo con atic_cancel"));
         }
+        if chat.delegation.as_ref().is_some_and(Delegation::cleaning) {
+            return Err(HubFault::new("busy", "todavía estoy revisando su worktree: vuelve a intentarlo en un momento"));
+        }
         if chat.busy || chat.delegation.as_ref().is_some_and(Delegation::held) {
             return Err(HubFault::new("busy", "el subagente sigue trabajando: espera su resultado o córtalo con atic_cancel"));
         }
@@ -3217,7 +3489,7 @@ impl CodeView {
             let _ = reply.send(Ok(outcome(&chat.key, &delegation.backend, "permission_required", "", Some(hint), elapsed, pending_permissions(chat))));
             return;
         }
-        if chat.busy || queued || delegation.held() {
+        if chat.busy || queued || delegation.turn_in_flight() {
             self.add_waiter(&request.session, reply, wait_for(request.wait_s), cx);
             return;
         }
@@ -3281,8 +3553,38 @@ impl CodeView {
         Ok(json!({ "session": request.session, "status": "cancel_requested" }))
     }
 
-    /// Cierra el proceso del hijo; queda en la lista para leerlo o retomarlo.
-    fn hub_close(&mut self, body: Value, caller: &Caller, cx: &mut Context<Self>) -> HubReply {
+    /// Cierra el proceso del hijo; queda en la lista para leerlo o retomarlo. Su worktree se
+    /// revisa fuera del hilo y el pedido se contesta al terminar.
+    fn hub_close(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let (session, closed, work) = match self.close_child(body, caller, cx) {
+            Ok(closed) => closed,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let Some(work) = work else {
+            let _ = reply.send(Ok(closed));
+            return;
+        };
+        let path = work.path.clone();
+        let mut slow = closed.clone();
+        slow["note"] = json!(format!("todavía estoy revisando su worktree en «{}»: se quita solo si no tiene trabajo sin fusionar (míralo con atic_worktrees)", path.display()));
+        self.reply_after_job(
+            reply,
+            slow,
+            move || child_worktree::cleanup_child(&work),
+            move |view, cleanup, cx| {
+                view.end_cleaning(&session, cx);
+                Ok(closed_reply(closed, &path, cleanup))
+            },
+            cx,
+        );
+    }
+
+    /// La parte de `atic_close` que no toca git: corta al hijo y, si hay que revisar su
+    /// worktree, lo deja ocupado y lo devuelve.
+    fn close_child(&mut self, body: Value, caller: &Caller, cx: &mut Context<Self>) -> Result<(String, Value, Option<ChildWorktree>), HubFault> {
         let request: SessionBody = parse(body)?;
         self.owned_mut(caller, &request.session)?;
         self.drop_queued(&request.session);
@@ -3294,34 +3596,130 @@ impl CodeView {
         };
         delegation.wake = false;
         // Con git corriendo en su carpeta no se la puede quitar ahora.
-        let held = delegation.held();
+        let note = match delegation.hold {
+            Some(Hold::Cleaning { .. }) => Some("ya estaba revisando su worktree"),
+            Some(_) => Some("todavía estaba guardando o recreando su worktree: lo conservo"),
+            None => None,
+        };
         delegation.cancel_restore();
         let waiters = std::mem::take(&mut delegation.waiters);
         let (backend, elapsed) = (delegation.backend.clone(), delegation.started.elapsed());
         for (_, waiter) in waiters {
             let _ = waiter.send(Ok(outcome(&request.session, &backend, "cancelled", "", None, elapsed, Vec::new())));
         }
+        // El worktree se quita solo si no tiene trabajo sin fusionar; si lo
+        // hay, se conserva y se avisa. Jamás `--force` automático.
+        let work = worktree.filter(|_| note.is_none() && self.begin_cleaning(&request.session));
         if live {
             self.retire(&request.session, cx);
         }
         // Cerrar a un hijo que trabajaba libera su cupo.
         self.start_queued(cx);
-        // El worktree se quita solo si no tiene trabajo sin fusionar; si lo
-        // hay, se conserva y se avisa. Jamás `--force` automático.
         let mut closed = json!({ "session": request.session, "status": "closed" });
-        if held {
-            closed["note"] = json!("todavía estaba guardando o recreando su worktree: lo conservo");
-        } else if let Some(work) = worktree {
-            match child_worktree::cleanup_child(&work) {
-                child_worktree::Cleanup::Removed { branch, branch_deleted } => {
-                    tracing::debug!(branch = %branch, branch_deleted = branch_deleted, "atic code: worktree del subagente borrado");
-                }
-                child_worktree::Cleanup::Kept { reason } => {
-                    closed["note"] = json!(format!("se conserva su worktree en «{}»: {}", work.path.display(), reason));
-                }
-            }
+        if let Some(note) = note {
+            closed["note"] = json!(note);
         }
-        Ok(closed)
+        Ok((request.session, closed, work))
+    }
+
+    // --- Git fuera del hilo ----------------------------------------------------------------
+
+    /// Corre `job` (git) en segundo plano y contesta con lo que arme `done` en el hilo de la
+    /// ventana. Si tarda más que `SLOW_REPLY`, contesta `slow` y `done` corre igual al terminar:
+    /// la respuesta sale una sola vez.
+    fn reply_after_job<T: Send + 'static>(
+        &mut self,
+        reply: mpsc::Sender<HubReply>,
+        slow: Value,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) -> HubReply + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let scan = cx.background_executor().spawn(async move { job() });
+        cx.spawn(async move |this, cx| {
+            let deadline = cx.background_executor().timer(SLOW_REPLY);
+            let mut reply = Some(reply);
+            let result = match select(Box::pin(scan), Box::pin(deadline)).await {
+                Either::Left((result, _)) => result,
+                Either::Right((_, scan)) => {
+                    if let Some(reply) = reply.take() {
+                        let _ = reply.send(Ok(slow));
+                    }
+                    scan.await
+                }
+            };
+            let answer = this.update(cx, |view, cx| {
+                let answer = done(view, result, cx);
+                cx.notify();
+                answer
+            });
+            if let (Some(reply), Ok(answer)) = (reply, answer) {
+                let _ = reply.send(answer);
+            }
+        })
+        .detach();
+    }
+
+    /// Deja al hijo ocupado mientras se le revisa o se le quita el worktree. `false` si no es un
+    /// hijo o ya tiene git corriendo.
+    fn begin_cleaning(&mut self, key: &str) -> bool {
+        let Some(delegation) = self.chats.iter_mut().find(|c| c.key == key).and_then(|c| c.delegation.as_mut()) else {
+            return false;
+        };
+        if delegation.held() {
+            return false;
+        }
+        delegation.hold = Some(Hold::Cleaning { again: None, queue: None });
+        true
+    }
+
+    /// Como `begin_cleaning`, para el hijo que trabaja en `path` (la tarjeta). `Ok(None)` si ya
+    /// no hay conversación suya; `Err` si tiene git corriendo en él.
+    pub(super) fn begin_cleaning_of(&mut self, path: &Path) -> Result<Option<String>, ()> {
+        let key = self.chats.iter().find(|c| works_in(c, path)).map(|c| c.key.clone());
+        match key {
+            Some(key) if !self.begin_cleaning(&key) => Err(()),
+            key => Ok(key),
+        }
+    }
+
+    /// Terminó la limpieza: sigue lo que quedó esperando (un turno que terminó, la cola).
+    pub(super) fn end_cleaning(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(delegation) = self.chats.iter_mut().find(|c| c.key == key).and_then(|c| c.delegation.as_mut()) else {
+            return;
+        };
+        if !delegation.cleaning() {
+            return;
+        }
+        let Some(Hold::Cleaning { again, queue }) = delegation.hold.take() else {
+            return;
+        };
+        if let Some((ended, error)) = again {
+            self.delegate_finished(key, ended, error, cx);
+        }
+        if let Some(interrupted) = queue {
+            self.flush_queue(key, interrupted, cx);
+        }
+        self.start_queued(cx);
+        cx.notify();
+    }
+
+    /// Tras cerrar una conversación: su worktree se revisa fuera del hilo y se quita solo si no
+    /// tiene trabajo sin fusionar; si se conserva, se avisa. Si otra ya trabaja ahí, no se toca.
+    pub(super) fn clean_closed_worktree(&mut self, work: ChildWorktree, cx: &mut Context<Self>) {
+        if self.chats.iter().any(|c| works_in(c, &work.path)) {
+            return;
+        }
+        let path = work.path.clone();
+        let scan = cx.background_executor().spawn(async move { child_worktree::cleanup_child(&work) });
+        cx.spawn(async move |this, cx| {
+            if let child_worktree::Cleanup::Kept { reason } = scan.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_toast(format!("Se conserva el worktree de ese subagente en «{}»: {}", path.display(), reason), cx)
+                });
+            }
+        })
+        .detach();
     }
 
     /// Quien delegó contesta un permiso de su hijo (solo su padre o un ancestro): puede
@@ -3378,7 +3776,7 @@ impl CodeView {
         cx.spawn(async move |this, cx| {
             let built = scan.await;
             let _ = this.update(cx, |view, cx| {
-                let _ = reply.send(view.finish_spawn(&request, &caller, child_key, built));
+                let _ = reply.send(view.finish_spawn(&request, &caller, child_key, built, cx));
                 cx.notify();
             });
         })
@@ -3420,13 +3818,14 @@ impl CodeView {
         caller: &Caller,
         child_key: String,
         built: Result<child_worktree::BuildOutcome, String>,
+        cx: &mut Context<Self>,
     ) -> HubReply {
         let created = match built.map_err(|message| HubFault::new("worktree_failed", message))? {
             child_worktree::BuildOutcome::SharedFallback { .. } => self.create_child(request, caller, false),
             child_worktree::BuildOutcome::Worktree(built) => {
                 let created = self.create_child_with(request, caller, false, Some(child_key), Some(built.clone()));
                 if created.is_err() {
-                    let _ = child_worktree::cleanup_child(&built.child);
+                    drop_worktree(built.child, cx);
                 }
                 created
             }
@@ -3474,54 +3873,26 @@ impl CodeView {
         }
     }
 
-    /// Una fila de `/v1/worktrees` para el hijo `chat`: siempre contesta, aunque
-    /// git no responda (ahí el estado es `ilegible`). Un padre solo ve lo suyo.
-    fn vista_worktree(&self, parent: &str, chat: &Chat) -> Value {
-        let (backend, rol) = chat
-            .delegation
-            .as_ref()
-            .map(|d| (d.backend.clone(), d.role.clone()))
-            .unwrap_or_default();
-        let mut vista = json!({ "session": chat.key, "backend": backend, "role": rol });
-        let Some(trabajo) = chat.delegation.as_ref().and_then(|d| d.worktree.clone()) else {
-            vista["status"] = json!(integrate::Estado::Compartido.nombre());
-            vista["integrated"] = json!(false);
-            return vista;
+    /// Lo pedido a `/v1/worktrees`: los worktrees de mis hijos, con su estado. Git corre por
+    /// cada uno (`vista_worktree`): se arma y se contesta fuera del hilo.
+    fn hub_worktrees(&self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let filas = match self.filas_worktrees(body, caller) {
+            Ok(filas) => filas,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
         };
-        vista["branch"] = json!(trabajo.branch);
-        vista["path"] = json!(trabajo.path);
-        vista["base"] = json!(trabajo.base_commit);
-        let en_conflicto = integrate::conflicto_de(parent, &chat.key).is_some();
-        let descartado = integrate::is_discarded(parent, &chat.key);
-        let rama = integrate::foto(parent).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(parent));
-        let fusionado = worktrees::branch_exists(&trabajo.repo_root, &rama).unwrap_or(false)
-            && worktrees::is_ancestor(&trabajo.repo_root, &trabajo.branch, &rama).unwrap_or(false);
-        match worktrees::status(&trabajo.path, &trabajo.base_commit) {
-            Err(error) => {
-                vista["status"] = json!(integrate::Estado::Ilegible.nombre());
-                vista["note"] = json!(format!("no pude leer su worktree: {error}"));
-                vista["integrated"] = json!(fusionado);
-            }
-            Ok(estado) => {
-                let archivos: Vec<Value> = estado
-                    .changed
-                    .iter()
-                    .map(|cambio| {
-                        json!({ "path": cambio.path.to_string_lossy().replace('\\', "/"), "added": cambio.added, "removed": cambio.removed })
-                    })
-                    .collect();
-                vista["ahead"] = json!(estado.ahead);
-                vista["behind"] = json!(estado.behind);
-                vista["files_changed"] = json!(archivos);
-                vista["status"] = json!(integrate::estado_de(estado.dirty, fusionado, en_conflicto, descartado).nombre());
-                vista["integrated"] = json!(fusionado);
-            }
-        }
-        vista
+        cx.background_executor()
+            .spawn(async move {
+                let vistas: Vec<Value> = filas.iter().map(vista_worktree).collect();
+                let _ = reply.send(Ok(json!({ "worktrees": vistas })));
+            })
+            .detach();
     }
 
-    /// Lo pedido a `/v1/worktrees`: los worktrees de mis hijos, con su estado.
-    fn hub_worktrees(&self, body: Value, caller: &Caller) -> HubReply {
+    /// Qué hijos se piden en `/v1/worktrees`, sin tocar git. Un padre solo ve lo suyo.
+    fn filas_worktrees(&self, body: Value, caller: &Caller) -> Result<Vec<FilaWorktree>, HubFault> {
         let request: WorktreesBody = parse(body)?;
         let propias = match caller {
             Caller::Session(clave) => clave.clone(),
@@ -3535,28 +3906,43 @@ impl CodeView {
                 }
             }
         }
-        let mut vistas = Vec::new();
+        let mut filas = Vec::new();
         if let Some(lista) = pedidas.as_ref() {
             for sesion in lista {
                 let Some(chat) = self.chats.iter().find(|chat| &chat.key == sesion) else {
                     return Err(HubFault::new("not_found", format!("no hay una tarea delegada «{sesion}»")));
                 };
                 let padre = chat.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default();
-                vistas.push(self.vista_worktree(&padre, chat));
+                filas.push(fila_worktree(&padre, chat));
             }
         } else {
             for chat in &self.chats {
                 if chat.delegation.as_ref().is_some_and(|d| d.parent == propias) {
-                    vistas.push(self.vista_worktree(&propias, chat));
+                    filas.push(fila_worktree(&propias, chat));
                 }
             }
         }
-        Ok(json!({ "worktrees": vistas }))
+        Ok(filas)
     }
 
-    /// Lo pedido a `/v1/integration`: cómo va la integración del padre. Barato
-    /// y sin efectos: lee git y el registro de la última fusión.
-    fn hub_integration_status(&self, body: Value, caller: &Caller) -> HubReply {
+    /// Lo pedido a `/v1/integration`: cómo va la integración del padre. Sin efectos: lee el
+    /// registro de la última fusión y, fuera del hilo, git.
+    fn hub_integration_status(&self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let pedido = match self.pedido_integracion(body, caller) {
+            Ok(pedido) => pedido,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = reply.send(Ok(informe_integracion(pedido)));
+            })
+            .detach();
+    }
+
+    fn pedido_integracion(&self, body: Value, caller: &Caller) -> Result<PedidoIntegracion, HubFault> {
         let request: IntegrationStatusBody = parse(body)?;
         let parent = self.integrate_parent(caller, request.parent.as_deref())?;
         let foto = integrate::foto(&parent);
@@ -3567,10 +3953,8 @@ impl CodeView {
         let repo = foto.as_ref().map(|foto| foto.repo.clone()).or_else(|| respaldo.as_ref().map(|w| w.repo_root.clone()));
         let base = foto.as_ref().map(|foto| foto.base.clone()).or_else(|| respaldo.as_ref().map(|w| w.base_commit.clone()));
         let ruta = foto.as_ref().map(|foto| foto.ruta.clone());
-        let existe = repo.as_ref().is_some_and(|repo| worktrees::branch_exists(repo, &rama).unwrap_or(false));
         let en_cola = |clave: &str| self.queued_children.iter().any(|(pendiente, _)| pendiente == clave);
-        let mut fusionados = Vec::new();
-        let mut pendientes = Vec::new();
+        let mut hijos = Vec::new();
         for chat in &self.chats {
             let Some(delegacion) = chat.delegation.as_ref().filter(|d| d.parent == parent) else {
                 continue;
@@ -3581,13 +3965,8 @@ impl CodeView {
             if integrate::is_discarded(&parent, &chat.key) {
                 continue;
             }
-            let fusionado = existe
-                && repo.as_ref().is_some_and(|repo| worktrees::is_ancestor(repo, &trabajo.branch, &rama).unwrap_or(false));
-            if fusionado {
-                fusionados.push(chat.key.clone());
-            } else if !chat.busy && !delegacion.held() && !en_cola(&chat.key) && delegacion.last.is_some() {
-                pendientes.push(chat.key.clone());
-            }
+            let terminado = !chat.busy && !delegacion.turn_in_flight() && !en_cola(&chat.key) && delegacion.last.is_some();
+            hijos.push((chat.key.clone(), trabajo.branch.clone(), terminado));
         }
         let conflictos: Vec<Value> = foto
             .as_ref()
@@ -3599,26 +3978,7 @@ impl CodeView {
             })
             .unwrap_or_default();
         let descartados: Vec<String> = foto.as_ref().map(|foto| foto.descartados.clone()).unwrap_or_default();
-        let (adelante, atras) = match (ruta.as_ref().filter(|ruta| ruta.is_dir()), base.as_ref()) {
-            (Some(ruta), Some(base)) => worktrees::status(ruta, base).map(|estado| (Some(estado.ahead), Some(estado.behind))).unwrap_or((None, None)),
-            _ => (None, None),
-        };
-        let mut respuesta = json!({
-            "parent": parent,
-            "integration_branch": rama,
-            "worktree": ruta,
-            "repo": repo,
-            "merged": fusionados,
-            "pending": pendientes,
-            "conflicts": conflictos,
-            "discarded": descartados,
-            "ahead": adelante,
-            "behind": atras,
-        });
-        if !existe {
-            respuesta["note"] = json!("todavía no hay rama de integración: fusiona con atic_integrate");
-        }
-        Ok(respuesta)
+        Ok(PedidoIntegracion { parent, rama, repo, base, ruta, hijos, conflictos, descartados })
     }
 
     /// Reúne las ramas a fusionar del padre y deja la fusión marcada en curso
@@ -3662,6 +4022,10 @@ impl CodeView {
             let pedida = pedidas.as_ref().is_some_and(|lista| lista.contains(&chat.key));
             if integrate::is_discarded(parent, &chat.key) && !pedida {
                 omitidos.push(format!("{}: descartado", chat.key));
+                continue;
+            }
+            if delegacion.cleaning() {
+                omitidos.push(format!("{}: se está revisando su worktree", chat.key));
                 continue;
             }
             if chat.busy || delegacion.held() || en_cola(&chat.key) {
@@ -3927,9 +4291,47 @@ impl CodeView {
 
     /// Lo pedido a `/v1/discard`: saca hijos de la integración pendiente. Por
     /// defecto solo marca (sus ramas no se fusionan); con `delete_branch` o
-    /// `remove_worktree` borra, y con trabajo sin fusionar se niega salvo
-    /// `force` explícito. Nada es `--force` sin confirmación.
-    fn hub_discard(&mut self, body: Value, caller: &Caller) -> HubReply {
+    /// `remove_worktree` borra. El git va fuera del hilo (`descartar`).
+    fn hub_discard(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let (pendientes, opciones) = match self.preparar_descarte(body, caller) {
+            Ok(preparado) => preparado,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let marcas: Vec<(String, String)> = pendientes.iter().map(|p| (p.padre.clone(), p.sesion.clone())).collect();
+        // Solo lo que se va a borrar queda ocupado mientras tanto.
+        let mut ocupados = Vec::new();
+        if opciones.borra() {
+            for pendiente in &pendientes {
+                if self.begin_cleaning(&pendiente.sesion) {
+                    ocupados.push(pendiente.sesion.clone());
+                }
+            }
+        }
+        let slow = json!({ "status": "running", "note": "todavía estoy revisando sus worktrees: míralo con atic_worktrees en un momento. Con trabajo sin fusionar y sin `force` no se toca nada" });
+        self.reply_after_job(
+            reply,
+            slow,
+            move || descartar(&pendientes, opciones),
+            move |view, result, cx| {
+                // Antes de soltarlos: que ninguna integración alcance a tomarlos.
+                if result.is_ok() {
+                    for (padre, sesion) in &marcas {
+                        integrate::mark_discarded(padre, std::slice::from_ref(sesion));
+                    }
+                }
+                for sesion in &ocupados {
+                    view.end_cleaning(sesion, cx);
+                }
+                result
+            },
+            cx,
+        );
+    }
+
+    fn preparar_descarte(&self, body: Value, caller: &Caller) -> Result<(Vec<PorDescartar>, OpcionesDescarte), HubFault> {
         let request: DiscardBody = parse(body)?;
         let sesiones: Vec<String> =
             request.sessions.into_iter().map(|sesion| sesion.trim().to_string()).filter(|sesion| !sesion.is_empty()).collect();
@@ -3941,84 +4343,25 @@ impl CodeView {
                 return Err(HubFault::new("not_your_child", format!("«{sesion}» no lo delegaste tú")));
             }
         }
-        let borrar_rama = request.delete_branch.unwrap_or(false);
-        let quitar_worktree = request.remove_worktree.unwrap_or(false);
-        let fuerza = request.force.unwrap_or(false);
-        // Primero se mira todo: con trabajo sin fusionar y sin `force`, no se toca nada.
-        struct Pendiente {
-            sesion: String,
-            padre: String,
-            trabajo: Option<ChildWorktree>,
-            sin: Option<integrate::SinFusionar>,
-        }
+        let opciones = OpcionesDescarte {
+            borrar_rama: request.delete_branch.unwrap_or(false),
+            quitar_worktree: request.remove_worktree.unwrap_or(false),
+            fuerza: request.force.unwrap_or(false),
+        };
         let mut pendientes = Vec::new();
         for sesion in &sesiones {
             let Some(chat) = self.chats.iter().find(|chat| &chat.key == sesion) else {
                 return Err(HubFault::new("not_found", format!("no hay una tarea delegada «{sesion}»")));
             };
-            if (borrar_rama || quitar_worktree) && chat.delegation.as_ref().is_some_and(Delegation::held) {
+            if opciones.borra() && chat.delegation.as_ref().is_some_and(Delegation::held) {
                 return Err(HubFault::new("busy", format!("«{sesion}» todavía está guardando su trabajo: espera su resultado antes de borrar")));
             }
             let padre = chat.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default();
             let trabajo = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
-            let sin = match trabajo.as_ref() {
-                None => None,
-                Some(trabajo) => {
-                    let rama = integrate::foto(&padre).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(&padre));
-                    Some(integrate::sin_fusionar(&trabajo.repo_root, trabajo, Some(&rama)).map_err(|motivo| {
-                        HubFault::new("worktree_failed", format!("no pude revisar «{sesion}»: {motivo}"))
-                    })?)
-                }
-            };
-            pendientes.push(Pendiente { sesion: sesion.clone(), padre, trabajo, sin });
+            let rama = integrate::foto(&padre).map(|foto| foto.rama).unwrap_or_else(|| integrate::rama_integracion(&padre));
+            pendientes.push(PorDescartar { sesion: sesion.clone(), padre, trabajo, rama });
         }
-        if borrar_rama || quitar_worktree {
-            let mut frenados = Vec::new();
-            for pendiente in &pendientes {
-                if let Some(sin) = pendiente.sin.as_ref() {
-                    if let integrate::Descarte::FaltaConfirmacion(motivo) =
-                        integrate::puede_descartar(sin.sucio, sin.por_delante, sin.fusionado, fuerza)
-                    {
-                        frenados.push(format!("{} ({motivo})", pendiente.sesion));
-                    }
-                }
-            }
-            if !frenados.is_empty() {
-                let mut fault = HubFault::new(
-                    "needs_confirm",
-                    format!(
-                        "no toqué nada: {} tiene trabajo sin fusionar. Pasa `force: true` para borrarlo igual, o fusiona antes con atic_integrate",
-                        frenados.join(", ")
-                    ),
-                );
-                fault.data = Some(json!({ "sessions": frenados }));
-                return Err(fault);
-            }
-        }
-        let mut descartados = Vec::new();
-        let mut quitados = Vec::new();
-        let mut borradas = Vec::new();
-        let mut errores = Vec::new();
-        for pendiente in pendientes {
-            integrate::mark_discarded(&pendiente.padre, &[pendiente.sesion.clone()]);
-            descartados.push(pendiente.sesion.clone());
-            let Some(trabajo) = pendiente.trabajo else {
-                continue;
-            };
-            if quitar_worktree {
-                match worktrees::remove_worktree(&trabajo.repo_root, &trabajo.path, fuerza) {
-                    Ok(()) => quitados.push(pendiente.sesion.clone()),
-                    Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude quitar su worktree: {error}") })),
-                }
-            }
-            if borrar_rama {
-                match worktrees::delete_branch(&trabajo.repo_root, &trabajo.branch, fuerza) {
-                    Ok(()) => borradas.push(pendiente.sesion.clone()),
-                    Err(error) => errores.push(json!({ "session": pendiente.sesion, "error": format!("no pude borrar su rama: {error}") })),
-                }
-            }
-        }
-        Ok(json!({ "discarded": descartados, "worktrees_removed": quitados, "branches_deleted": borradas, "errors": errores }))
+        Ok((pendientes, opciones))
     }
 
 
@@ -4030,8 +4373,8 @@ impl CodeView {
             return;
         };
         match chat.delegation.as_mut().and_then(|d| d.hold.as_mut()) {
-            // Aún se guarda el turno anterior: este se entrega al terminar aquel.
-            Some(Hold::Finishing { again, .. }) => {
+            // Aún se guarda el turno anterior (o se revisa su worktree): este se entrega después.
+            Some(Hold::Finishing { again, .. } | Hold::Cleaning { again, .. }) => {
                 *again = Some((ended, error));
                 return;
             }
@@ -4064,19 +4407,33 @@ impl CodeView {
             elapsed: delegation.started.elapsed(),
             pending: delegation.pending(),
         };
-        let Some(work) = delegation.worktree.clone() else {
+        let worktree = delegation.worktree.clone();
+        // El agente que resolvía conflictos: hay que mirar en git qué quedó fusionado.
+        let resolutor = integrate::es_resolutor(&turn.parent, key);
+        if worktree.is_none() && !resolutor {
             self.deliver_turn(turn, None, cx);
             return;
-        };
+        }
         delegation.hold = Some(Hold::Finishing { again: None, auto: false, queue: None });
         let (label, failed) = (turn.title.clone(), matches!(ended, Ended::Failed));
+        let (parent, child) = (turn.parent.clone(), turn.key.clone());
         let scan = cx.background_executor().spawn(async move {
-            let closed = child_worktree::close_turn(&work, &label, failed);
-            (work, closed)
+            let resueltas = resolutor.then(|| integrate::resueltos_por(&parent, &child));
+            let closed = worktree.map(|work| {
+                let closed = child_worktree::close_turn(&work, &label, failed);
+                (work, closed)
+            });
+            (closed, resueltas)
         });
         cx.spawn(async move |this, cx| {
-            let closed = scan.await;
-            let _ = this.update(cx, |view, cx| view.deliver_turn(turn, Some(closed), cx));
+            let (closed, resueltas) = scan.await;
+            let _ = this.update(cx, |view, cx| {
+                // Antes de entregar: quien lo pidió ya ve sin conflicto lo resuelto.
+                if let Some(resueltas) = resueltas {
+                    integrate::cerrar_resolutor(&turn.parent, &turn.key, &resueltas);
+                }
+                view.deliver_turn(turn, closed, cx);
+            });
         })
         .detach();
     }
@@ -4090,7 +4447,9 @@ impl CodeView {
         // Fase 3: si el hijo pedía integrarse solo al terminar.
         let integra_auto = closed.as_ref().is_some_and(|(work, _)| work.integrate == Integrate::Auto);
         let isolated = closed.is_some();
+        let closed_work = closed.as_ref().map(|(work, _)| work.clone());
         let mut removed = false;
+        let mut gone = false;
         // Hijo aislado: su estado para el padre y el usuario (rama, carpeta,
         // adelante, archivos, auto o no).
         if let Some((work, TurnClose { done, removed: gone })) = closed {
@@ -4124,7 +4483,10 @@ impl CodeView {
                 std::mem::take(&mut delegation.wake) && !delivered
             }
             // Cerrada entre medio: sus esperas se fueron con ella.
-            None => pending,
+            None => {
+                gone = true;
+                pending
+            }
         };
         if wake {
             let message = wake_message(&key, &title, &backend, role.as_deref(), ended.as_str(), elapsed, &reply);
@@ -4132,9 +4494,9 @@ impl CodeView {
         }
         // El hijo terminó: su cupo es del siguiente en la cola.
         self.start_queued(cx);
-        // Si era el agente que resolvía conflictos, lo que ya quedó fusionado deja de estar en conflicto.
-        if !integrate::resolver_finished(&parent, &key).is_empty() {
-            cx.notify();
+        // La cerraron mientras se guardaba: recién ahora se puede revisar su worktree.
+        if let Some(work) = closed_work.filter(|_| gone && !removed) {
+            self.clean_closed_worktree(work, cx);
         }
         let (again, sibling_waits, queue) = match hold {
             Some(Hold::Finishing { again, auto, queue }) => (again, auto, queue),
@@ -4160,11 +4522,11 @@ impl CodeView {
         cx.notify();
     }
 
-    /// ¿Espera la cola de `key` porque aún se guarda su turno? Si es así, queda anotado
+    /// ¿Espera la cola de `key` porque aún se guarda su turno (o se revisa su worktree)? Si es así, queda anotado
     /// para mandarla al terminar (`deliver_turn`).
     pub(super) fn delegate_defers_queue(&mut self, key: &str, interrupted: bool) -> bool {
         let hold = self.chats.iter_mut().find(|c| c.key == key).and_then(|c| c.delegation.as_mut()).and_then(|d| d.hold.as_mut());
-        let Some(Hold::Finishing { queue, .. }) = hold else {
+        let Some(Hold::Finishing { queue, .. } | Hold::Cleaning { queue, .. }) = hold else {
             return false;
         };
         *queue = Some(interrupted);
@@ -4306,7 +4668,7 @@ impl CodeView {
         }
         let permission = chat.permissions.first().map(permission_tool);
         let last = chat.delegation.as_ref().and_then(|d| d.last.as_ref()).and_then(|v| v.get("status")).and_then(Value::as_str);
-        child_state(chat.busy || chat.delegation.as_ref().is_some_and(Delegation::held), permission.as_deref(), last)
+        child_state(chat.busy || chat.delegation.as_ref().is_some_and(Delegation::turn_in_flight), permission.as_deref(), last)
     }
 }
 
@@ -5439,6 +5801,119 @@ mod tests {
         assert_eq!(delegated_sessions(&parent, &entries), vec!["oc-hija".to_string()]);
         // Sin tarjetas de subagentes no se esconde nada.
         assert!(delegated_sessions(&madre("c2", "s-otra"), &entries).is_empty());
+    }
+
+    /// Un repo temporal con el worktree de un hijo (sin commits propios). `None` sin git.
+    fn repo_con_hijo(nombre: &str) -> Option<(PathBuf, ChildWorktree)> {
+        if !std::process::Command::new("git").arg("--version").output().is_ok_and(|salida| salida.status.success()) {
+            eprintln!("salta: git no está instalado");
+            return None;
+        }
+        let base = std::env::temp_dir().join(format!("atic-dl-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let path = base.join("hijo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let salida = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().expect("git para el test");
+            assert!(salida.status.success(), "git {args:?} falló");
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@localhost"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let rama = worktrees::current_branch(&repo).unwrap().expect("rama base");
+        let branch = "atic/c1/c2-tema".to_string();
+        worktrees::create_worktree(&repo, &rama, &path, &branch).expect("worktree del test");
+        let base_commit = worktrees::head_commit(&repo).unwrap();
+        let work = ChildWorktree {
+            repo_root: repo,
+            path,
+            branch,
+            base_commit,
+            owns: Vec::new(),
+            keep: false,
+            integrate: Integrate::Manual,
+            env_extra: Vec::new(),
+            setup_note: String::new(),
+            setup_skipped: Vec::new(),
+        };
+        Some((base, work))
+    }
+
+    #[test]
+    fn descartar_no_borra_trabajo_sin_fusionar_sin_force() {
+        let Some((base, work)) = repo_con_hijo("descarte") else {
+            return;
+        };
+        std::fs::write(work.path.join("nuevo.txt"), "x\n").unwrap();
+        let pendientes = [PorDescartar { sesion: "c2".into(), padre: "c1".into(), trabajo: Some(work.clone()), rama: "atic/integration/c1".into() }];
+        let borrar = |fuerza| OpcionesDescarte { borrar_rama: true, quitar_worktree: true, fuerza };
+        assert_eq!(descartar(&pendientes, borrar(false)).unwrap_err().code, "needs_confirm");
+        assert!(work.path.join("nuevo.txt").is_file(), "sin force no se toca nada");
+        let hecho = descartar(&pendientes, borrar(true)).expect("con force se borra");
+        assert_eq!(hecho["worktrees_removed"], json!(["c2"]));
+        assert_eq!(hecho["branches_deleted"], json!(["c2"]));
+        assert!(!work.path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn la_fila_del_worktree_se_arma_sin_la_conversacion() {
+        let Some((base, work)) = repo_con_hijo("fila") else {
+            return;
+        };
+        std::fs::write(work.path.join("nuevo.txt"), "x\n").unwrap();
+        let mut fila = FilaWorktree {
+            session: "c2".into(),
+            backend: "claude".into(),
+            role: None,
+            worktree: Some(work.clone()),
+            en_conflicto: false,
+            descartado: false,
+            rama: "atic/integration/c1".into(),
+        };
+        let vista = vista_worktree(&fila);
+        assert_eq!((vista["status"].as_str(), vista["integrated"].as_bool()), (Some("sucio"), Some(false)));
+        fila.worktree = None;
+        assert_eq!(vista_worktree(&fila)["status"], json!("compartido"));
+        let _ = worktrees::remove_worktree(&work.repo_root, &work.path, true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn solo_se_revisa_el_worktree_si_nadie_guarda_su_turno() {
+        let mut chat = hija("c2", "c1", None);
+        let delegation = chat.delegation.as_mut().unwrap();
+        assert!(delegation.worktree_to_clean().is_none(), "compartido: no hay qué revisar");
+        delegation.worktree = Some(ChildWorktree {
+            repo_root: PathBuf::from("/r"),
+            path: PathBuf::from("/d/worktrees/r/c2"),
+            branch: "atic/c1/c2-tema".into(),
+            base_commit: "abc123".into(),
+            owns: Vec::new(),
+            keep: false,
+            integrate: Integrate::Manual,
+            env_extra: Vec::new(),
+            setup_note: String::new(),
+            setup_skipped: Vec::new(),
+        });
+        assert!(delegation.worktree_to_clean().is_some());
+        delegation.hold = Some(Hold::Finishing { again: None, auto: false, queue: None });
+        assert!(delegation.turn_in_flight() && delegation.worktree_to_clean().is_none());
+        // Limpiando: ocupado, pero sin turno en camino (`atic_wait` no lo espera).
+        delegation.hold = Some(Hold::Cleaning { again: None, queue: None });
+        assert!(delegation.held() && delegation.cleaning() && !delegation.turn_in_flight());
+        assert!(delegation.worktree_to_clean().is_some());
+    }
+
+    #[test]
+    fn cerrar_y_descartar_contestan_dentro_del_plazo_del_hub() {
+        for path in ["/v1/close", "/v1/discard"] {
+            assert!(SLOW_REPLY < hub::answer_limit(path, &json!({})), "{path}");
+        }
     }
 
     #[test]
