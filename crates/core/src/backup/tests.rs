@@ -323,6 +323,32 @@ fn guardar_encima_suma_sin_borrar() {
 }
 
 #[test]
+fn guardar_encima_actualiza_los_textos_que_cambiaron() {
+    let a = Side::new();
+    a.fill();
+    let dest = a.root.join("copia");
+    a.export(&dest).unwrap();
+    a.put("recordings/aaaa-1/transcript.json", "texto corregido");
+    a.put("recordings/bbbb-2/summary.json", "RESUMEN");
+
+    // Cortado justo después del primer archivo: la copia se puede abrir igual.
+    let mut calls = 0;
+    let cut = export(&a.db, &a.dirs, &ALL, "Equipo A", &dest, &mut |_| {
+        calls += 1;
+        calls < 3
+    });
+    assert!(cut.unwrap().cancelled);
+    open(&dest).unwrap();
+
+    a.export(&dest).unwrap();
+    let b = Side::new();
+    b.import(&dest, &ALL);
+    assert_eq!(b.text("recordings/aaaa-1/transcript.json"), "texto corregido");
+    assert_eq!(b.text("recordings/bbbb-2/summary.json"), "RESUMEN");
+    assert_eq!(b.text("recordings/aaaa-1/mic.wav"), "audio");
+}
+
+#[test]
 fn una_carpeta_con_otras_cosas_no_se_toca() {
     let from = Side::new();
     from.fill();

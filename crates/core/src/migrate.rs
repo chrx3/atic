@@ -566,7 +566,7 @@ fn is_transferable(name: &str) -> bool {
 }
 
 /// Audio (o video con audio): lo que Reuniones importa, más el audio crudo.
-fn is_audio(name: &str) -> bool {
+pub(crate) fn is_audio(name: &str) -> bool {
     const EXTENSIONS: [&str; 35] = [
         "wav", "mp3", "m4a", "ogg", "oga", "opus", "flac", "aac", "webm", "weba", "amr", "aiff", "aif", "aifc", "wma",
         "caf", "3gp", "3g2", "qta", "m4b", "mka", "mp4", "mov", "m4v", "mkv", "avi", "wmv", "flv", "mpg", "mpeg", "mts",

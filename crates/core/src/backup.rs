@@ -356,6 +356,14 @@ fn export_into(
                 })
             })
         });
+        if copied.is_err() {
+            // Cortado a medias: la lista dice el tamaño de lo que de verdad quedó.
+            for file in entries.iter_mut().filter(|old| old.recording.id == job.item.recording.id).flat_map(|old| &mut old.files) {
+                if let Some(meta) = regular_file(&dir.join(&file.name)) {
+                    file.size = meta.len();
+                }
+            }
+        }
         match copied {
             Ok(()) => {
                 summary.passed += 1;
@@ -447,7 +455,7 @@ fn plan(
         }
         match item.kind {
             Kind::Captures => captures.push(item),
-            Kind::Meeting => jobs.push(meeting_job(dirs, dest, old, item)),
+            Kind::Meeting => jobs.push(meeting_job(dirs, dest, old, item, same_computer)),
             _ => jobs.push(data_job(dest, old, item, scratch, same_computer)?),
         }
     }
@@ -455,7 +463,7 @@ fn plan(
     Ok(jobs)
 }
 
-fn meeting_job(dirs: &AppDirs, dest: &Path, old: Option<&Item>, mut item: Item) -> Job {
+fn meeting_job(dirs: &AppDirs, dest: &Path, old: Option<&Item>, mut item: Item, same_computer: bool) -> Job {
     let dir = item_dir(dest, &item);
     let from = dirs.recording_dir(&item.recording.id);
     let mut files = Vec::new();
@@ -467,7 +475,17 @@ fn meeting_job(dirs: &AppDirs, dest: &Path, old: Option<&Item>, mut item: Item) 
         }
     }
     for file in std::mem::take(&mut item.files) {
-        if listed.iter().any(|have| have.name.eq_ignore_ascii_case(&file.name)) {
+        if let Some(at) = listed.iter().position(|have| have.name.eq_ignore_ascii_case(&file.name)) {
+            // El texto que cambió en este mismo equipo (otro resumen, por ejemplo) se
+            // actualiza; el audio no cambia.
+            let changed = same_computer
+                && !migrate::is_audio(&file.name)
+                && listed[at].name == file.name
+                && !migrate::same_content(&from.join(&file.name), &dir.join(&file.name)).unwrap_or(true);
+            if changed {
+                files.push(file.clone());
+                listed[at] = file;
+            }
             continue;
         }
         // Uno completo que quedó de una vez que se cortó.
