@@ -16,6 +16,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context};
 
 use super::child_worktree::ChildWorktree;
 use super::delegate::ChildState;
+use super::worktree_env::SetupCmd;
 use super::worktrees;
 use super::CodeView;
 use crate::i18n::{t as tr, tf};
@@ -270,28 +271,35 @@ pub fn view_changes(view: &mut CodeView, work: &ChildWorktree, cx: &mut Context<
 /// actual del repo, lo corre en el worktree del hijo en segundo plano
 /// (nunca en el dibujado) con su mismo tiempo máximo y avisa con un toast; al
 /// terminar, la fila desaparece.
+/// Si el archivo cambió desde que la tarjeta lo mostró, no se ejecuta ni se
+/// aprueba nada: la tarjeta pasa a mostrar lo nuevo.
 pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
     let repo = work.repo_root.clone();
     let path = work.path.clone();
+    let shown = work.setup_skipped.clone();
     let path_bg = path.clone();
     let scan = cx.background_executor().spawn(async move {
         let path = path_bg;
         let plan = match super::worktree_env::plan_env(&repo, &path) {
             Ok(plan) => plan,
-            Err(error) => return Err(error),
+            Err(error) => return Approval::NoPlan(error),
         };
         if plan.setup.is_empty() {
-            return Err("ya no trae ningún `setup` que aprobar".to_string());
+            return Approval::NoPlan("ya no trae ningún `setup` que aprobar".to_string());
+        }
+        if !setup_unchanged(&shown, &plan.setup) {
+            return Approval::Changed(plan.setup.iter().map(SetupCmd::label).collect());
         }
         super::worktree_env::trust_setup(&repo, &plan.setup);
         let (ok, notas, _) = super::worktree_env::run_setup_cmds(&plan.setup, &plan.extra_env, &path);
-        Ok((ok, notas.join("; ")))
+        Approval::Ran(ok, notas.join("; "))
     });
     cx.spawn(async move |view, cx| {
-        let texto = match scan.await {
-            Err(error) => tf("pill.code.worktree.setupNoPlan", &[("error", &error)]),
-            Ok((true, detalle)) => tf("pill.code.worktree.setupApprovedOk", &[("detail", &detalle)]),
-            Ok((false, detalle)) => tf("pill.code.worktree.setupApprovedFail", &[("detail", &detalle)]),
+        let (texto, pendientes) = match scan.await {
+            Approval::NoPlan(error) => (tf("pill.code.worktree.setupNoPlan", &[("error", &error)]), Vec::new()),
+            Approval::Changed(nuevos) => (tr("pill.code.worktree.setupChanged").to_string(), nuevos),
+            Approval::Ran(true, detalle) => (tf("pill.code.worktree.setupApprovedOk", &[("detail", &detalle)]), Vec::new()),
+            Approval::Ran(false, detalle) => (tf("pill.code.worktree.setupApprovedFail", &[("detail", &detalle)]), Vec::new()),
         };
         let _ = view.update(cx, |view: &mut CodeView, cx| {
             // La fila era por este worktree: sin pendientes, desaparece.
@@ -299,7 +307,7 @@ pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
                 if let Some(delegation) = chat.delegation.as_mut() {
                     if let Some(worktree) = delegation.worktree.as_mut() {
                         if worktree.path == path {
-                            worktree.setup_skipped.clear();
+                            worktree.setup_skipped = pendientes.clone();
                         }
                     }
                 }
@@ -308,6 +316,19 @@ pub fn approve_and_run_setup(work: ChildWorktree, cx: &mut Context<CodeView>) {
         });
     })
     .detach();
+}
+
+/// En qué quedó aprobar el `setup` desde la tarjeta.
+enum Approval {
+    NoPlan(String),
+    /// Ya no es lo que se mostró: lo que hay ahora.
+    Changed(Vec<String>),
+    Ran(bool, String),
+}
+
+/// ¿El `setup` que hay ahora es el que mostró la tarjeta?
+fn setup_unchanged(shown: &[String], setup: &[SetupCmd]) -> bool {
+    shown.len() == setup.len() && shown.iter().zip(setup).all(|(mostrado, cmd)| *mostrado == cmd.label())
 }
 
 /// «Descartar» ya confirmado en la tarjeta: quita el worktree en segundo plano
@@ -362,6 +383,24 @@ mod tests {
                 .collect(),
             uncommitted: if dirty { vec![PathBuf::from("nuevo.txt")] } else { vec![] },
         }
+    }
+
+    #[test]
+    fn solo_se_aprueba_el_setup_que_se_mostro() {
+        let cmd = |run: &str, dir: &str| SetupCmd {
+            run: run.to_string(),
+            program: "make".to_string(),
+            args: Vec::new(),
+            cwd: PathBuf::from("/wt").join(dir),
+            dir: dir.to_string(),
+            timeout: Duration::from_secs(1),
+        };
+        let shown = vec!["make deps".to_string()];
+        assert!(setup_unchanged(&shown, &[cmd("make deps", "")]));
+        assert!(!setup_unchanged(&shown, &[cmd("make otra", "")]));
+        assert!(!setup_unchanged(&shown, &[cmd("make deps", "sub")]));
+        assert!(!setup_unchanged(&shown, &[cmd("make deps", ""), cmd("curl x", "")]));
+        assert!(!setup_unchanged(&[], &[cmd("make deps", "")]));
     }
 
     #[test]

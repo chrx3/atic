@@ -1006,7 +1006,8 @@ pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
 /// Cuánto puede tardar Atic Code en contestar: lo que se espera al hijo y un margen.
 pub fn answer_limit(path: &str, body: &Value) -> Duration {
     match path {
-        "/v1/delegate" | "/v1/prompt" | "/v1/wait" => Duration::from_secs(wait_seconds(body) + WAIT_MARGIN),
+        // `spawn` contesta cuando el worktree (y su `setup`) está listo.
+        "/v1/delegate" | "/v1/spawn" | "/v1/prompt" | "/v1/wait" => Duration::from_secs(wait_seconds(body) + WAIT_MARGIN),
         _ => QUICK_LIMIT,
     }
 }

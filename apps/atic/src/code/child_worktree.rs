@@ -380,26 +380,15 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     if repo.join(".gitmodules").is_file() {
         notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
     }
-    // El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
-    // preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
-    // en el encargo; el fallo queda en el log.
-    let (env_extra, setup_note, setup_skipped) = match super::worktree_env::plan_env(&repo, &creado.path) {
-        Err(error) => return Err(error),
-        Ok(plan) => {
-            let report = super::worktree_env::prepare(&creado.path, &plan);
-            if report.setup_ok {
-                for note in &report.notes {
-                    tracing::info!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
-                }
-            } else {
-                for note in &report.notes {
-                    tracing::warn!("atic code: entorno del worktree «{}»: {note}", creado.path.display());
-                }
-            }
-            notes.extend(report.notes);
-            (report.extra_env, report.child_note, report.setup_skipped)
+    let env = match prepare_env(&repo, &creado.path) {
+        Ok(env) => env,
+        // Sin hijo que la use, la carpeta y la rama recién creadas quedarían de huérfanas.
+        Err(error) => {
+            discard_fresh(&repo, &creado.path, &branch);
+            return Err(error);
         }
     };
+    notes.extend(env.notes);
     Ok(BuildOutcome::Worktree(WorktreeBuilt {
         subdir: subdir_of(&req.parent_cwd, &repo),
         child: ChildWorktree {
@@ -410,12 +399,80 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
             owns: req.owns.clone(),
             keep: req.keep,
             integrate: req.integrate,
-            env_extra,
-            setup_note,
-            setup_skipped,
+            env_extra: env.env_extra,
+            setup_note: env.setup_note,
+            setup_skipped: env.setup_skipped,
         },
         notes,
     }))
+}
+
+/// Lo que dejó preparar el entorno de un worktree.
+struct PreparedEnv {
+    env_extra: Vec<(String, String)>,
+    setup_note: String,
+    setup_skipped: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// El entorno del worktree (fase 5): enlaces, copias, setup y variables. Si el
+/// preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
+/// en el encargo; el fallo queda en el log. Solo es error un plan que no vale.
+fn prepare_env(repo: &Path, path: &Path) -> Result<PreparedEnv, String> {
+    let plan = super::worktree_env::plan_env(repo, path)?;
+    let report = super::worktree_env::prepare(path, &plan);
+    for note in &report.notes {
+        if report.setup_ok {
+            tracing::info!("atic code: entorno del worktree «{}»: {note}", path.display());
+        } else {
+            tracing::warn!("atic code: entorno del worktree «{}»: {note}", path.display());
+        }
+    }
+    Ok(PreparedEnv { env_extra: report.extra_env, setup_note: report.child_note, setup_skipped: report.setup_skipped, notes: report.notes })
+}
+
+/// Quita un worktree y una rama que se acaban de crear y nadie usó. La rama no
+/// tiene commits propios, así que borrarla a la fuerza no pierde nada (con
+/// `-d` quedaría si partió de una base que no está en el checkout).
+fn discard_fresh(repo: &Path, path: &Path, branch: &str) {
+    if let Err(error) = worktrees::remove_worktree(repo, path, false) {
+        tracing::warn!("atic code: no pude quitar el worktree a medias «{}»: {error}", path.display());
+        return;
+    }
+    if let Err(error) = worktrees::delete_branch(repo, branch, true) {
+        tracing::warn!("atic code: no pude borrar la rama a medias «{branch}»: {error}");
+    }
+}
+
+/// Deja otra vez en disco el worktree de un hijo que se cerró, para darle otro
+/// turno (bloqueante: córrelo fuera del hilo de la interfaz). Se rearma desde su
+/// rama, o desde su base si la rama ya cayó, y se vuelve a preparar el entorno.
+pub fn restore_blocking(work: &ChildWorktree) -> Result<Restored, String> {
+    ensure_managed(&work.path)?;
+    let mut from_base = false;
+    if !work.path.is_dir() {
+        from_base = worktrees::restore_worktree(&work.repo_root, &work.base_commit, &work.path, &work.branch)
+            .map_err(|error| format!("no pude recrear su worktree en «{}»: {error}", work.path.display()))?;
+    }
+    let mut work = work.clone();
+    // El worktree ya está: si el entorno no se puede preparar, el hijo sigue sin él y se le dice.
+    match prepare_env(&work.repo_root, &work.path) {
+        Ok(env) => {
+            work.env_extra = env.env_extra;
+            work.setup_note = env.setup_note;
+            work.setup_skipped = env.setup_skipped;
+        }
+        Err(error) => work.setup_note = format!("El preparado falló: {error}"),
+    }
+    Ok(Restored { work, from_base })
+}
+
+/// El worktree recreado, con su entorno al día.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    pub work: ChildWorktree,
+    /// La rama ya no existía: se creó de nuevo desde la base.
+    pub from_base: bool,
 }
 
 /// La carpeta `dir` relativa a la raíz `repo` (vacía si es la raíz o no está dentro).
@@ -472,6 +529,24 @@ pub fn finish_child(work: &ChildWorktree, label: &str) -> WorktreeFinish {
         }
     }
     done
+}
+
+/// Lo que se hizo con el worktree al terminar un turno del hijo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnClose {
+    pub done: WorktreeFinish,
+    /// Falló sin dejar nada: se quitaron su worktree y su rama vacíos.
+    pub removed: bool,
+}
+
+/// El commit de seguridad de un turno y, si falló antes de cambiar nada, la
+/// limpieza de su worktree (su carpeta y su rama no sirven para nada).
+/// Bloqueante: es git, córrelo fuera del hilo de la interfaz.
+pub fn close_turn(work: &ChildWorktree, label: &str, failed: bool) -> TurnClose {
+    let done = finish_child(work, label);
+    let empty_failure = failed && done.ahead == 0 && done.files_total == 0 && !done.auto_committed;
+    let removed = empty_failure && matches!(cleanup_child(work), Cleanup::Removed { .. });
+    TurnClose { done, removed }
 }
 
 /// Archivos con pinta de basura commiteada (`__pycache__/`, `*.pyc`,
@@ -1594,6 +1669,78 @@ mod tests {
         // No se borró nada: el archivo sigue.
         assert!(dir.join("mio.txt").is_file(), "lo ocupado no se toca");
         let _ = std::fs::remove_dir_all(&dir);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn si_el_entorno_no_vale_no_quedan_ni_carpeta_ni_rama() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        std::fs::create_dir_all(repo.join(".atic")).unwrap();
+        std::fs::write(repo.join(".atic/worktree.json"), "{ esto no es json").unwrap();
+        let req = request(&repo, "roto");
+        let rama = worktrees::branch_name(&req.parent_key, &req.child_key, &req.label);
+        let error = build_blocking(&req).expect_err("el archivo no vale");
+        assert!(error.contains("worktree.json"), "{error}");
+        assert!(!worktrees::branch_exists(&repo, &rama).unwrap(), "quedó la rama");
+        assert_eq!(worktrees::list_worktrees(&repo).unwrap().len(), 1, "quedó el worktree");
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn un_hijo_cerrado_recupera_su_worktree_sin_duplicar_ramas() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "vuelve") else {
+            return;
+        };
+        let ramas = |repo: &Path| gg(repo, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
+        let con_hijo = ramas(&repo);
+        // Cerrado sin cambios: cayeron la carpeta y la rama; vuelve desde su base.
+        assert!(matches!(cleanup_child(&child), Cleanup::Removed { .. }));
+        let vuelto = restore_blocking(&child).expect("se recrea");
+        assert!(vuelto.from_base && child.path.join("base.txt").is_file());
+        assert_eq!(ramas(&repo), con_hijo);
+        // Con trabajo en su rama y la carpeta borrada a mano: vuelve desde la rama.
+        std::fs::write(child.path.join("trabajo.txt"), "x\n").unwrap();
+        worktrees::commit_all(&child.path, "trabajo del hijo").unwrap();
+        std::fs::remove_dir_all(&child.path).unwrap();
+        let vuelto = restore_blocking(&child).expect("se recrea");
+        assert!(!vuelto.from_base && child.path.join("trabajo.txt").is_file());
+        assert_eq!(ramas(&repo), con_hijo);
+        let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn al_cerrar_el_turno_solo_un_fallo_vacio_quita_el_worktree() {
+        let Some(repo) = repo_temporal() else {
+            eprintln!("salta: git no está instalado");
+            return;
+        };
+        let Some((child, _)) = hijo(&repo, "turno") else {
+            return;
+        };
+        // Terminó bien sin tocar nada: su carpeta sigue (se le puede pedir otro turno).
+        assert!(!close_turn(&child, "nada", false).removed);
+        assert!(child.path.is_dir());
+        // Falló sin dejar nada: se quita.
+        assert!(close_turn(&child, "nada", true).removed);
+        assert!(!child.path.exists());
+        // Falló con cambios: se commitean y se conserva.
+        let Some((otro, _)) = hijo(&repo, "turno") else {
+            return;
+        };
+        std::fs::write(otro.path.join("medio.txt"), "x\n").unwrap();
+        let cierre = close_turn(&otro, "a medias", true);
+        assert!(cierre.done.auto_committed && !cierre.removed && otro.path.is_dir());
+        let _ = worktrees::remove_worktree(&repo, &otro.path, true);
+        let _ = worktrees::delete_branch(&repo, &otro.branch, true);
         limpiar_repo(&repo);
     }
 

@@ -5576,6 +5576,11 @@ impl CodeView {
     /// Manda el siguiente mensaje en cola de `key`, si el turno ya terminó
     /// (`Chat::next_queued`: tras un «Detener» la cola espera).
     fn flush_queue(&mut self, key: &str, interrupted: bool, cx: &mut Context<Self>) {
+        // Un subagente que aún guarda su trabajo: la cola sale al terminar (`deliver_turn`), para
+        // que el turno siguiente no escriba dentro de su commit.
+        if self.delegate_defers_queue(key, interrupted) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
             return;
         };

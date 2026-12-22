@@ -409,14 +409,25 @@ impl Hub {
 
 }
 
+/// Espera en otro hilo a que el proceso salga y lo recoge (sin `wait` queda un zombi).
+/// Pregunta de a ratos para no retener el candado, que también usa la interfaz.
+fn reap(child: Arc<Mutex<Child>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut pause = Duration::from_millis(10);
+        while matches!(child.lock_or_recover().try_wait(), Ok(None)) {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    })
+}
+
 impl Drop for Session {
     /// Al cerrarse la ventana (o la conversación), un proceso en tubo propio se va con ella.
     /// Uno del daemon sigue: la próxima ventana lo retoma (se cierra con `kill`).
     fn drop(&mut self) {
-        if let Some(Pipe::Local { child, .. }) = self.pipe.get_mut() {
-            if let Ok(child) = child.get_mut() {
-                let _ = child.kill();
-            }
+        if let Some(Pipe::Local { child, .. }) = self.pipe.get() {
+            let _ = child.lock_or_recover().kill();
+            reap(child.clone());
         }
         // Al soltarse, `tree` se lleva al resto del árbol.
     }
@@ -511,7 +522,7 @@ struct Asked {
 enum Pipe {
     /// Un hijo de la pill, por sus tubos (sin daemon, o la sesión de prueba).
     Local {
-        child: Mutex<Child>,
+        child: Arc<Mutex<Child>>,
         #[cfg(windows)]
         tree: Option<Tree>,
         stdin: Mutex<ChildStdin>,
@@ -659,27 +670,32 @@ impl Session {
         let stdin = child.stdin.take().ok_or_else(|| tr("pill.code.acp.noStdin").to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| tr("pill.code.acp.noStdout").to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| tr("pill.code.acp.noStderr").to_string())?;
+        let child = Arc::new(Mutex::new(child));
+        let exit = child.clone();
         let pipe = Pipe::Local {
-            child: Mutex::new(child),
+            child,
             #[cfg(windows)]
             tree,
             stdin: Mutex::new(stdin),
         };
         if let Err(Pipe::Local { child, .. }) = self.pipe.set(pipe) {
             let _ = child.lock_or_recover().kill();
+            reap(child);
             return Err(tr("pill.code.acp.noStdin").into());
         }
         let reader = Arc::downgrade(self);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Some(session) = reader.upgrade() else {
-                    return;
+                    break;
                 };
                 session.output(&line);
             }
             if let Some(session) = reader.upgrade() {
                 session.exited(true);
             }
+            // Cerró su salida (terminó solo o lo cortaron): se recoge para no dejar un zombi.
+            reap(exit);
         });
         let tail = self.diag.clone();
         std::thread::spawn(move || {
@@ -718,6 +734,8 @@ impl Session {
                 if let Some(Pipe::Local { tree: Some(tree), .. }) = self.pipe.get() {
                     tree.kill();
                 }
+                // El `wait` va en otro hilo: `kill` corre en el de la interfaz.
+                reap(child.clone());
             }
             Some(Pipe::Daemon { sidecar, alive }) => {
                 if alive.swap(false, Ordering::SeqCst) {
@@ -1331,7 +1349,6 @@ struct Translator {
     /// Mientras se carga una sesión anterior: el agente repite su historial, que el
     /// chat ya tiene.
     muted: bool,
-    #[allow(dead_code)]
     key: String,
 }
 
@@ -1351,6 +1368,13 @@ impl Translator {
             muted: false,
             key: key.to_string(),
         }
+    }
+
+    /// El id del permiso en curso. Lleva la conversación porque las respuestas a medias se
+    /// guardan en mapas de toda la ventana; y sale solo de la clave y la cuenta, para que
+    /// `rebuild` rearme los mismos.
+    fn permission_id(&self) -> String {
+        format!("acp-perm-{}-{}", self.key, self.permissions)
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -1565,7 +1589,7 @@ impl Translator {
     /// Un pedido de permiso: la herramienta (si aún no se mostró) y la solicitud.
     fn permission(&mut self, params: &Value) -> (String, Vec<(&'static str, Value)>) {
         self.permissions += 1;
-        let request = format!("acp-perm-{}", self.permissions);
+        let request = self.permission_id();
         let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
         let mut events = if call.get("toolCallId").is_some() { self.tool(&call) } else { self.finish_message() };
         let id = call.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
@@ -1602,7 +1626,7 @@ impl Translator {
         }
         let form = form_fields(params.get("requestedSchema")?)?;
         self.permissions += 1;
-        let request = format!("acp-perm-{}", self.permissions);
+        let request = self.permission_id();
         let mut events = self.finish_message();
         events.push((
             "permission",
@@ -2574,6 +2598,19 @@ mod tests {
         assert_eq!(session.explain("boom".into()), "boom");
     }
 
+    /// Un tubo propio cortado se recoge: no queda ni como zombi.
+    #[cfg(unix)]
+    #[test]
+    fn un_proceso_cortado_no_queda_zombi() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().to_string();
+        let child = Arc::new(Mutex::new(child));
+        child.lock_or_recover().kill().unwrap();
+        reap(child.clone()).join().unwrap();
+        // `ps` también lista a los zombis: si no lo encuentra, ya se recogió.
+        assert!(!Command::new("ps").args(["-p", &pid]).output().unwrap().status.success(), "quedó el pid {pid}");
+    }
+
     /// Detener mientras la sesión abre: el mensaje no llega al agente, y el siguiente sí.
     #[test]
     fn detener_mientras_abre_no_manda_el_mensaje() {
@@ -2675,7 +2712,10 @@ mod tests {
             "toolCall": { "toolCallId": "t9", "title": "rm -rf build", "kind": "execute", "rawInput": { "command": "rm -rf build" } },
             "options": [{ "optionId": "a", "kind": "allow_once" }, { "optionId": "r", "kind": "reject_once" }]
         }));
-        assert_eq!(request, "acp-perm-1");
+        assert_eq!(request, "acp-perm-c-1");
+        // El mismo orden en otra conversación no repite el id.
+        let mut otra = Translator::new("c2", "Gemini");
+        assert_eq!(otra.permission(&json!({})).0, "acp-perm-c2-1");
         let permission = events_named(&events, "permission")[0];
         assert_eq!(permission["toolName"], "Bash");
         assert_eq!(permission["input"]["command"], "rm -rf build");
@@ -2984,7 +3024,7 @@ mod tests {
         ];
         let r = rebuild(agent, "c1", &lines);
         assert_eq!(events_named(&r.events, "permission")[0]["toolName"], "AskUserQuestion");
-        let asked = r.asked.get("acp-perm-1").unwrap();
+        let asked = r.asked.get("acp-perm-c1-1").unwrap();
         assert_eq!(asked.rpc_id, json!(0));
         assert!(asked.form.is_some());
         // Contestada antes de cerrarse la pill: ya no espera.
@@ -3022,7 +3062,7 @@ mod tests {
         // El segundo turno sigue abierto y su permiso espera respuesta: se puede contestar.
         assert!(r.translate.started.is_some());
         assert_eq!(events_named(&r.events, "permission")[0]["toolName"], "Bash");
-        let asked = r.asked.get("acp-perm-1").unwrap();
+        let asked = r.asked.get("acp-perm-c1-1").unwrap();
         assert_eq!(asked.rpc_id, json!("p1"));
 
         // Si la pill ya lo había contestado, el permiso no queda pendiente.
@@ -3030,7 +3070,7 @@ mod tests {
         answered.push(line("in", json!({ "jsonrpc": "2.0", "id": "p1", "result": { "outcome": { "outcome": "selected", "optionId": "a" } } })));
         let r = rebuild(agent, "c1", &answered);
         assert!(r.asked.is_empty());
-        assert_eq!(events_named(&r.events, "permission_cancel")[0]["requestId"], "acp-perm-1");
+        assert_eq!(events_named(&r.events, "permission_cancel")[0]["requestId"], "acp-perm-c1-1");
     }
 
     #[test]
