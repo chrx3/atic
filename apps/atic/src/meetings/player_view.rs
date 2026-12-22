@@ -492,12 +492,12 @@ impl MeetingsView {
         true
     }
 
-    /// Para la raíz de la ventana: las teclas del reproductor.
     /// Hay audio sonando en esta ventana.
     pub(super) fn audio_playing(&self) -> bool {
         self.player.engine.playing()
     }
 
+    /// Para la raíz de la ventana: las teclas del reproductor.
     pub(super) fn player_actions(div: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         div.on_action(cx.listener(|v, _: &PlayPause, _, cx| v.play_pause(cx)))
             .on_action(cx.listener(|v, _: &Back5, _, cx| v.nudge(-5_000, cx)))

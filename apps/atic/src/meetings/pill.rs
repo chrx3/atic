@@ -286,6 +286,7 @@ fn meeting_row(
 /// Lo que dice una reunión bajo su título y la acción que ofrece (si hay una).
 pub(super) fn row_status(s: &Studio, rec: &Recording, line: Option<String>) -> (String, Option<(&'static str, Job)>) {
     match (s.job(&rec.id), rec.status) {
+        (Some((Job::Transcribe, _)), _) if super::pipeline::queued(&rec.id) => (t("pill.meetings.queue.waiting").into(), None),
         (Some((Job::Transcribe, p)), _) => (tf("pill.meetings.pill.transcribingPct", &[("pct", &(p * 100.0).round())]), None),
         (Some((Job::Summarize, _)), _) => (t("pill.meetings.pill.summarizing").into(), None),
         (None, RecordingStatus::Transcribing) => (t("pill.meetings.pill.transcribing").into(), None),

@@ -440,6 +440,9 @@ impl Tone {
 /// primera línea del resumen).
 fn status_m3(s: &Studio, rec: &Recording, line: Option<String>) -> (String, Tone, Option<String>) {
     match (s.job(&rec.id), rec.status) {
+        (Some((Job::Transcribe, _)), _) if super::pipeline::queued(&rec.id) => {
+            (t("pill.meetings.queue.waiting").into(), Tone::Neutral, Some(duration(rec.duration_secs)))
+        }
         (Some((Job::Transcribe, p)), _) => {
             (tf("pill.meetings.pill.transcribingPct", &[("pct", &(p * 100.0).round())]), Tone::Busy, None)
         }
