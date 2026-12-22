@@ -26,11 +26,46 @@ pub struct FileInfo {
     pub size: u64,
 }
 
-/// Una reunión: su fila de la base y los archivos de su carpeta.
+/// Qué es lo que viaja en un [`Item`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Meeting,
+    /// Las capturas de pantalla (`captures/`).
+    Captures,
+    /// Textos: los fragmentos propios y el bloc.
+    Texts,
+    /// El tablero de Flip (`notes/atic-tablero`).
+    Board,
+    /// Los ajustes que sirven en otro equipo, sin claves ni dispositivos.
+    Settings,
+}
+
+/// Una reunión: su fila de la base y los archivos de su carpeta. Los demás datos
+/// (`kind`) viajan igual, con una fila de relleno: de ella solo vale el `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
+    #[serde(default)]
+    pub kind: Kind,
     pub recording: Recording,
     pub files: Vec<FileInfo>,
+    /// El id que le puso el celular, si vino de ahí (`phone-meetings.json`): así no
+    /// se duplica al vincular ese celular con el equipo nuevo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_id: Option<String>,
+}
+
+/// Lo que la persona eligió llevar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// `None`: sin reuniones.
+    pub meetings: Option<Scope>,
+    pub captures: bool,
+    pub texts: bool,
+    pub board: bool,
+    /// Lo único que cambia algo del que recibe: apagado por omisión en la interfaz.
+    pub settings: bool,
 }
 
 /// Lo que le falta de una reunión al equipo que recibe.
@@ -73,9 +108,17 @@ pub fn inventory(db: &Db, dirs: &AppDirs, scope: Scope) -> Result<Vec<Item>> {
             files.retain(|file| !is_audio(&file.name) && !tracks.iter().flatten().any(|track| *track == file.name));
         }
         recording.status = settled(recording.status);
-        items.push(Item { recording, files });
+        items.push(Item { kind: Kind::Meeting, recording, files, phone_id: None });
     }
     Ok(items)
+}
+
+/// Todo lo elegido: las reuniones y un [`Item`] por cada clase de datos que tenga algo.
+pub fn inventory_all(db: &Db, dirs: &AppDirs, selection: &Selection) -> Result<Vec<Item>> {
+    match selection.meetings {
+        Some(scope) => inventory(db, dirs, scope),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Lo que pesa todo lo ofrecido.
@@ -484,7 +527,7 @@ mod tests {
         let mut recording = Recording::new(Utc::now());
         recording.id = id.into();
         let files = files.iter().map(|(name, size)| FileInfo { name: (*name).into(), size: *size }).collect();
-        Item { recording, files }
+        Item { kind: Kind::Meeting, recording, files, phone_id: None }
     }
 
     #[test]
@@ -756,7 +799,7 @@ mod tests {
             rec.started_at = now - Duration::days(days_ago);
             side.db.delete_recording(id).unwrap();
             side.db.insert_recording(&rec).unwrap();
-            items.push(Item { recording: rec, files: vec![] });
+            items.push(Item { kind: Kind::Meeting, recording: rec, files: vec![], phone_id: None });
         }
         for days in [0, 30, 90, 3_650, u32::MAX] {
             let preview = crate::housekeeping::retention_preview(&side.db, &side.dirs, days).unwrap();

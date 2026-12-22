@@ -367,7 +367,12 @@ mod tests {
     }
 
     fn item(id: &str) -> atic_core::migrate::Item {
-        atic_core::migrate::Item { recording: atic_core::Recording { id: id.into(), ..atic_core::Recording::new(Default::default()) }, files: Vec::new() }
+        atic_core::migrate::Item {
+            kind: Default::default(),
+            recording: atic_core::Recording { id: id.into(), ..atic_core::Recording::new(Default::default()) },
+            files: Vec::new(),
+            phone_id: None,
+        }
     }
 
     async fn received(rx: &mut Rx) -> (String, PathBuf) {
