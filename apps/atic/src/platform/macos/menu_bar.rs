@@ -3,10 +3,14 @@
 //! para no taparlos al crecer hacia la izquierda.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSString;
 
@@ -42,6 +46,33 @@ const REREAD: Duration = Duration::from_secs(2);
 /// La app activa y hasta dónde llegan sus menús desde la orilla izquierda
 /// del monitor (`None`: no se pudo leer).
 static CACHE: Mutex<Option<(i32, Instant, Option<i32>)>> = Mutex::new(None);
+
+/// Cuántas veces cambió la app activa desde `start`.
+static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Anota cada cambio de app activa: preguntarle a `NSWorkspace` en cada sondeo
+/// de la pill costaba en el hilo principal.
+pub fn start() {
+    let block = RcBlock::new(|_note: *mut AnyObject| {
+        ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+    });
+    // SAFETY: el centro de avisos retiene el bloque; el observador queda todo
+    // el proceso.
+    unsafe {
+        let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let center: Retained<AnyObject> = msg_send![&workspace, notificationCenter];
+        let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+        let none: *const AnyObject = std::ptr::null();
+        let observer: Option<Retained<AnyObject>> =
+            msg_send![&center, addObserverForName: &*name, object: none, queue: none, usingBlock: &*block];
+        std::mem::forget(observer);
+    }
+}
+
+/// Cambia cada vez que otra app pasa adelante: ahí hay que releer los menús.
+pub fn app_menus_changes() -> u64 {
+    ACTIVATIONS.load(Ordering::Relaxed)
+}
 
 /// Lo que ocupan los menús de la app activa en la barra de `screen`: desde su
 /// orilla izquierda hasta el último (Ayuda). `None` si no se sabe: sin

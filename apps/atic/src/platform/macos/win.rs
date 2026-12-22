@@ -18,7 +18,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::geometry::{Edge, Rect};
 
-pub use super::menu_bar::app_menus;
+pub use super::menu_bar::{app_menus, app_menus_changes};
 
 /// Un rectángulo de pantalla en «físicos» (puntos, ver arriba), con los
 /// mismos campos que el `RECT` de Windows.
