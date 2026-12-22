@@ -158,9 +158,11 @@ impl Render for KeyHud {
 /// Pone la ventana al día: la abre mientras otro equipo controla este o hay un aviso, y la
 /// cierra cuando ya no. La pill la llama en su sondeo.
 pub fn tick(cx: &mut App) {
-    let status = computers::status();
+    // Sin `computers::status()`: lee `share.json` y arma todo el estado, y esto
+    // corre varias veces por segundo aun en reposo.
     let blocked = computers::blocked();
-    let wants = status.running && (status.controlled.is_some() || blocked.remote.is_some() || blocked.here.is_some());
+    let wants = computers::serving()
+        && (blocked.remote.is_some() || blocked.here.is_some() || computers::controlled_now());
     let open: Vec<WindowHandle<KeyHud>> = cx.windows().into_iter().filter_map(|w| w.downcast::<KeyHud>()).collect();
     if wants && open.is_empty() {
         let Some(rect) = place() else { return };

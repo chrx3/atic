@@ -126,6 +126,7 @@ fn merge_path(current: &str, login: &str) -> Option<String> {
 pub fn ready() {
     dock::start();
     hover_guard::start();
+    menu_bar::start();
 }
 
 /// `Atic Code.app`: el Dock (su ícono con la insignia) y sus avisos; lo demás es

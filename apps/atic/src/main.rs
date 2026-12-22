@@ -889,8 +889,8 @@ struct Pill {
     /// lógicos; `None` si no se sabe (`refresh_menus`).
     menus_end: Option<f32>,
     menus_checked: Instant,
-    /// La app de adelante cuando se leyeron (`refresh_menus`).
-    menus_app: Option<paste::Target>,
+    /// El `app_menus_changes` de la última lectura; `None`: hay que leerlos.
+    menus_seen: Option<u64>,
     /// El monitor, la escala y la esquina de la ventana con que se calcularon
     /// `monitor` y `work`.
     screen: Option<(win::Screen, f32, Option<(i32, i32)>)>,
@@ -1669,7 +1669,7 @@ impl Pill {
             fake_notch,
             menus_end: None,
             menus_checked: now,
-            menus_app: None,
+            menus_seen: None,
             screen,
             screen_checked: now,
             restore_home,
@@ -5503,16 +5503,18 @@ impl Pill {
     /// sin molestar, los ojos van a la izquierda si no los tapan
     /// (`quiet_eyes_left`).
     fn refresh_menus(&mut self, now: Instant) {
-        if self.notch.is_none() {
+        // Solo sirven para los ojos de «sin molestar» (`quiet_eyes_left`).
+        if self.notch.is_none() || !self.tab_size.quiet {
+            self.menus_seen = None;
             return;
         }
         // Leer los menús por Accesibilidad cuesta: solo al cambiar la app de
         // adelante y, por si cambian sus menús, cada tanto.
-        let app = paste::foreground_target();
-        if app == self.menus_app && now.duration_since(self.menus_checked) < MENUS_RECHECK {
+        let changes = win::app_menus_changes();
+        if !menus_due(self.menus_seen, changes, now.duration_since(self.menus_checked)) {
             return;
         }
-        self.menus_app = app;
+        self.menus_seen = Some(changes);
         self.menus_checked = now;
         let (Some(overlay), Some((screen, _, _))) = (self.overlay.as_ref(), self.screen.as_ref()) else {
             return;
@@ -7146,6 +7148,11 @@ fn write_drag_image(id: usize, bytes: &[u8]) -> std::io::Result<String> {
 fn home_file() -> Option<std::path::PathBuf> {
     // La de desarrollo guarda su lugar aparte: moverla no mueve la otra.
     crate::paths::file(if dev::on() { "home-dev.txt" } else { "home.txt" })
+}
+
+/// Hay que releer los menús: aún no se leen, cambió la app activa o pasó el plazo.
+fn menus_due(seen: Option<u64>, changes: u64, since_check: Duration) -> bool {
+    seen != Some(changes) || since_check >= MENUS_RECHECK
 }
 
 /// El monitor de la ventana en sus coordenadas lógicas: entero, sin la barra
@@ -9336,4 +9343,18 @@ fn main() {
             meetings::show(cx);
         }
     });
+}
+
+#[cfg(test)]
+mod menus_tests {
+    use super::{menus_due, Duration, MENUS_RECHECK};
+
+    #[test]
+    fn los_menus_se_releen_al_cambiar_de_app_o_cumplido_el_plazo() {
+        let soon = Duration::from_millis(16);
+        assert!(menus_due(None, 0, soon));
+        assert!(!menus_due(Some(3), 3, soon));
+        assert!(menus_due(Some(3), 4, soon));
+        assert!(menus_due(Some(3), 3, MENUS_RECHECK));
+    }
 }

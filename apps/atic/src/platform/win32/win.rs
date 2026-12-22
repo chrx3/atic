@@ -106,6 +106,11 @@ pub fn app_menus(_screen: &Screen) -> Option<RECT> {
     None
 }
 
+/// Cuándo releer `app_menus` (en Mac, al cambiar la app activa): aquí, nunca.
+pub fn app_menus_changes() -> u64 {
+    0
+}
+
 pub fn bring_to_front(window: &Window) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
