@@ -134,6 +134,8 @@ impl ScreenAudio {
                 output_device_id: config.output_device_id.clone(),
                 stt_tap: Some(tap),
                 english: false,
+                // El audio alineado es el crudo que arma `align` con el tap.
+                skip_wav: true,
             },
             events,
         )
@@ -157,13 +159,7 @@ impl ScreenAudio {
         self.done.store(true, Ordering::Release);
         let tracks = self.worker.join().map_err(|_| crate::i18n::t("pill.recording.audioCut").to_string())?;
         let tracks = tracks.map_err(|error| error.to_string())?;
-        // Los WAV de `atic-audio` no se usan: el audio alineado es el crudo.
-        let _ = std::fs::remove_file(self.dir.join("mic.wav"));
-        let _ = std::fs::remove_file(self.dir.join("system.wav"));
-        println!(
-            "grabar: audio {:.1} s (mic {}, sistema {})",
-            summary.duration_secs, summary.mic_written, summary.system_written
-        );
+        println!("grabar: audio {:.1} s", summary.duration_secs);
         let cap = (duration.as_secs_f64() * RATE as f64) as u64;
         let tracks: Vec<_> = tracks.into_iter().filter(|(_, frames)| *frames > 0).collect();
         if tracks.is_empty() {

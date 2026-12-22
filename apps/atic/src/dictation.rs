@@ -279,6 +279,7 @@ impl Dictation {
                 output_device_id: cfg.output_device_id.clone(),
                 stt_tap,
                 english: false,
+                skip_wav: false,
             },
             tx,
         )

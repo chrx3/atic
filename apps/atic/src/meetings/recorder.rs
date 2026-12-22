@@ -413,6 +413,7 @@ fn begin(paths: Paths, allow_bluetooth: bool) -> Result<Active, StartError> {
             output_device_id: config.output_device_id.clone(),
             stt_tap: tap,
             english: false,
+            skip_wav: false,
         },
         events,
     )

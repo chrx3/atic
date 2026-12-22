@@ -213,6 +213,9 @@ pub struct CaptureConfig {
     pub stt_tap: Option<SyncSender<AudioTapChunk>>,
     /// Copy de avisos hacia la UI.
     pub english: bool,
+    /// No escribir los WAV (`mic_wav` y `system_wav` se ignoran): para quien
+    /// solo usa `stt_tap`. Va en `false` salvo que se pida.
+    pub skip_wav: bool,
 }
 
 /// Pista de origen de un bloque de audio del tap.
@@ -1423,8 +1426,8 @@ fn control_loop(
     drop(mic_stream);
     drop(sys_stream);
 
-    let mic_written = mic_writer.is_some_and(|w| w.finish(Some(end)));
-    let system_written = sys_writer.is_some_and(|w| w.finish(Some(end)));
+    let mic_written = mic_writer.is_some_and(|w| w.finish(Some(end))) && !config.skip_wav;
+    let system_written = sys_writer.is_some_and(|w| w.finish(Some(end))) && !config.skip_wav;
 
     CaptureSummary {
         duration_secs,
@@ -1802,7 +1805,8 @@ const MAX_WAV_DATA: u64 = u32::MAX as u64 - 1024;
 
 /// Dónde se escribe una pista y por dónde avisa si no puede.
 pub(crate) struct TrackFile {
-    path: PathBuf,
+    /// `None`: no se escribe (solo interesa el tap).
+    path: Option<PathBuf>,
     events: Sender<CaptureEvent>,
     english: bool,
     /// [`MAX_WAV_DATA`]; las pruebas usan menos.
@@ -1812,7 +1816,7 @@ pub(crate) struct TrackFile {
 impl TrackFile {
     fn new(config: &CaptureConfig, path: &Path, events: &Sender<CaptureEvent>) -> Self {
         Self {
-            path: path.to_path_buf(),
+            path: (!config.skip_wav).then(|| path.to_path_buf()),
             events: events.clone(),
             english: config.english,
             max_data: MAX_WAV_DATA,
@@ -1850,6 +1854,9 @@ impl Track {
             events,
             english,
             outcome: Ok(0),
+        };
+        let Some(path) = path else {
+            return this;
         };
         let created = path
             .parent()
@@ -1975,7 +1982,7 @@ fn full_message(track: CaptureTrack, english: bool) -> String {
 /// Si el canal de audio se corta antes de la señal de cierre, se espera a esa
 /// señal igual: trae el instante final con que se completa la pista.
 ///
-/// Aunque la pista se cierre antes, el canal se sigue
+/// Aunque la pista se cierre antes (o no haya archivo) el canal se sigue
 /// vaciando: quien alimenta el tap no tiene por qué enterarse.
 pub(crate) fn spawn_writer(
     file: TrackFile,
@@ -2293,6 +2300,7 @@ mod tests {
                 output_device_id: String::new(),
                 stt_tap: None,
                 english: false,
+                skip_wav: false,
             },
             mpsc::channel().0,
         );
@@ -2387,7 +2395,7 @@ mod tests {
         let path = dir.join("mic.wav");
         let (tx, rx) = mpsc::channel::<TimedBuffer>();
         let writer = spawn_writer(
-            track_file(path.clone(), MAX_WAV_DATA).0,
+            track_file(Some(path.clone()), MAX_WAV_DATA).0,
             pcm16_spec(1, 48_000),
             48_000,
             1,
@@ -2406,7 +2414,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn track_file(path: PathBuf, max_data: u64) -> (TrackFile, Receiver<CaptureEvent>) {
+    fn track_file(path: Option<PathBuf>, max_data: u64) -> (TrackFile, Receiver<CaptureEvent>) {
         let (events, events_rx) = mpsc::channel();
         let file = TrackFile {
             path,
@@ -2436,7 +2444,7 @@ mod tests {
         let path = dir.join("system.wav");
         let (tx, rx) = mpsc::channel::<TimedBuffer>();
         // Caben 1000 cuadros estéreo (y tres bytes que no hacen un cuadro).
-        let (file, events) = track_file(path.clone(), 1000 * 4 + 3);
+        let (file, events) = track_file(Some(path.clone()), 1000 * 4 + 3);
         let writer = spawn_writer(
             file,
             pcm16_spec(2, 48_000),
@@ -2469,7 +2477,7 @@ mod tests {
         let path = dir.join("mic.wav");
         std::fs::create_dir_all(&path).unwrap();
         let (tx, rx) = mpsc::channel::<TimedBuffer>();
-        let (file, events) = track_file(path, MAX_WAV_DATA);
+        let (file, events) = track_file(Some(path), MAX_WAV_DATA);
         let writer = spawn_writer(
             file,
             pcm16_spec(1, 48_000),
@@ -2638,7 +2646,7 @@ mod tests {
 
         let (mic_tx, mic_rx) = mpsc::channel::<TimedBuffer>();
         let mic = spawn_writer(
-            track_file(mic_path.clone(), MAX_WAV_DATA).0,
+            track_file(Some(mic_path.clone()), MAX_WAV_DATA).0,
             pcm16_spec(1, 48_000),
             48_000,
             1,
@@ -2648,7 +2656,7 @@ mod tests {
         );
         let (sys_tx, sys_rx) = mpsc::channel::<TimedBuffer>();
         let sys = spawn_writer(
-            track_file(sys_path.clone(), MAX_WAV_DATA).0,
+            track_file(Some(sys_path.clone()), MAX_WAV_DATA).0,
             pcm16_spec(2, 48_000),
             48_000,
             2,

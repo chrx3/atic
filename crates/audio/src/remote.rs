@@ -1798,6 +1798,7 @@ mod tests {
             output_device_id: String::new(),
             stt_tap: tap,
             english: false,
+            skip_wav: false,
         }
     }
 
@@ -1820,6 +1821,34 @@ mod tests {
             .into_samples::<i16>()
             .map(|s| f32::from(s.unwrap()) / 32768.0)
             .collect()
+    }
+
+    /// Grabar la pantalla solo usa el tap: no queda ningún WAV.
+    #[test]
+    fn sesion_sin_wav_entrega_el_tap_y_no_escribe() {
+        let id = unique_id("sin-wav");
+        let mic = register(&id, "Celular sin archivo");
+        let mic_path = temp_wav("sin-wav");
+        let (tap_tx, tap_rx) = mpsc::sync_channel::<AudioTapChunk>(64);
+        let (events_tx, events_rx) = mpsc::channel::<CaptureEvent>();
+        let mut config = remote_config(mic_path.clone(), &id, Some(tap_tx));
+        config.skip_wav = true;
+        let handle = CaptureSession::start(config, events_tx).expect("arranca sin WAV");
+        thread::sleep(Duration::from_millis(40));
+
+        let packets = encode_tone_packets(10, 440.0);
+        for (i, packet) in packets.iter().enumerate() {
+            mic.push(i as u32, (i as u64) * 20_000, packet);
+        }
+        assert_eq!(wait_tap_count(&tap_rx, 10).len(), 10);
+
+        let summary = handle.stop();
+        assert!(!summary.mic_written);
+        assert!(!mic_path.exists());
+        assert!(!events_rx
+            .try_iter()
+            .any(|event| matches!(event, CaptureEvent::Error(_))));
+        let _ = std::fs::remove_dir_all(mic_path.parent().unwrap());
     }
 
     fn temp_wav(tag: &str) -> std::path::PathBuf {
