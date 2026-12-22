@@ -28,6 +28,16 @@ pub struct Saved {
     pub thumb: Option<Frame>,
     /// Se pidió audio y no quedó en el video: la pill se lo avisa al usuario.
     pub audio_lost: Option<AudioLost>,
+    /// Se cortó sola: lo guardado llega hasta ahí.
+    pub cut: Option<CutShort>,
+}
+
+/// Una grabación que se cortó antes de que la detuvieran.
+pub struct CutShort {
+    /// Qué falló.
+    pub reason: String,
+    /// La carpeta temporal, si se conservó (falló el escritor).
+    pub kept: Option<PathBuf>,
 }
 
 /// El audio de una grabación que no entró al video.
@@ -139,7 +149,11 @@ impl Recording {
         let Some((recorder, audio)) = parts else {
             return;
         };
-        let duration = self.clock.recorded();
+        // Cortada, la grabación dura hasta el corte, no hasta que se detuvo.
+        let cut = recorder.cut();
+        let recorded = self.clock.recorded();
+        let duration = cut.as_ref().map_or(recorded, |cut| cut.clamp(recorded));
+        let cut = cut.map(|cut| cut.reason);
         let shared = self.inner.clone();
         let _ = std::thread::Builder::new().name("grabar-cerrar".into()).spawn(move || {
             let (region, path, temp, audio_unavailable) = {
@@ -149,7 +163,7 @@ impl Recording {
                 (inner.region, inner.path.clone(), inner.temp.clone(), inner.audio_unavailable)
             };
             let result = if keep {
-                save(recorder, audio, duration, region, &path, &temp, audio_unavailable)
+                save(recorder, audio, duration, cut, region, &path, &temp, audio_unavailable)
             } else {
                 drop(recorder);
                 // El audio se cierra siempre: si no, el micrófono queda abierto.
@@ -165,7 +179,13 @@ impl Recording {
                 Err(error) if keep => Err(format!("{error} · {}", tf("pill.recording.keptTemp", &[("path", &temp.display().to_string())]))),
                 other => other,
             };
-            if result.is_ok() || !keep {
+            // Y si falló el escritor, también se queda aunque algo se haya rescatado.
+            let keeps = keep
+                && match &result {
+                    Ok(saved) => saved.as_ref().is_some_and(|saved| saved.cut.as_ref().is_some_and(|cut| cut.kept.is_some())),
+                    Err(_) => true,
+                };
+            if !keeps {
                 let _ = std::fs::remove_dir_all(&temp);
             }
             if let Ok(mut inner) = shared.lock() {
@@ -176,6 +196,13 @@ impl Recording {
 
     pub fn stopping(&self) -> bool {
         self.inner.lock().is_ok_and(|inner| inner.stopping)
+    }
+
+    /// Por qué se cortó sola, si se cortó: hay que detenerla para guardar lo grabado.
+    pub fn interrupted(&self) -> Option<String> {
+        let inner = self.inner.lock().ok()?;
+        let (recorder, _) = inner.parts.as_ref()?;
+        recorder.cut().map(|cut| cut.reason)
     }
 
     pub fn paused(&self) -> bool {
@@ -199,6 +226,7 @@ fn save(
     recorder: ScreenRecorder,
     audio: Option<ScreenAudio>,
     duration: std::time::Duration,
+    cut: Option<String>,
     region: PhysRect,
     path: &Path,
     temp: &Path,
@@ -207,13 +235,23 @@ fn save(
     let video = temp.join("video.mp4");
     let recorded = recorder.finish(duration);
     let mixed = audio.map(|audio| audio.finish(duration));
-    if !recorded? {
-        return Err("no llegó ningún cuadro de la pantalla".into());
+    // Si el escritor falló, lo que alcanzó a dejar en el temporal se intenta guardar igual.
+    let (recorded, failed) = match recorded {
+        Ok(recorded) => (recorded, None),
+        Err(error) => (true, Some(error)),
+    };
+    if !recorded {
+        let empty = "no llegó ningún cuadro de la pantalla";
+        return Err(cut.map_or_else(|| empty.into(), |reason| format!("{reason} · {empty}")));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let saved = |audio_lost: Option<AudioLost>| Ok(Some(Saved { path: path.to_path_buf(), thumb: thumb(region), audio_lost }));
+    let saved = |audio_lost: Option<AudioLost>| {
+        let kept = failed.is_some().then(|| temp.to_path_buf());
+        let cut = cut.clone().or_else(|| failed.clone()).map(|reason| CutShort { reason, kept });
+        Ok(Some(Saved { path: path.to_path_buf(), thumb: thumb(region), audio_lost, cut }))
+    };
     let mut audio_lost = audio_unavailable.then(|| AudioLost { kept: None, reason: "el audio no se pudo abrir".into() });
     match mixed {
         Some(Ok(Some(mixed))) => match atic_capture::stream::mux_pcm(&video, &mixed.path, mixed.frames, RATE, path) {
@@ -231,7 +269,10 @@ fn save(
         }
         Some(Ok(None)) | None => {}
     }
-    move_file(&video, path)?;
+    move_file(&video, path).map_err(|error| match &failed {
+        Some(cause) => format!("{cause} · {error}"),
+        None => error,
+    })?;
     saved(audio_lost)
 }
 

@@ -3979,6 +3979,8 @@
  "pill.recording.notStarted": "Couldn't start recording the screen",
  "pill.recording.notSavedShort": "Not saved",
  "pill.recording.notSaved": "Couldn't save the recording",
+ "pill.recording.cutShort": "Cut off",
+ "pill.recording.cut": "The recording was cut off: everything up to that point was saved",
  "pill.editor.timelineZoomIn": "Zoom in the timeline (+)",
  "pill.editor.timelineZoomOut": "Zoom out the timeline (-)",
  "pill.editor.timelineFit": "Fit the whole video (0)",

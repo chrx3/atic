@@ -3979,6 +3979,8 @@
  "pill.recording.notStarted": "No se pudo empezar a grabar la pantalla",
  "pill.recording.notSavedShort": "No se guardó",
  "pill.recording.notSaved": "No se pudo guardar la grabación",
+ "pill.recording.cutShort": "Se cortó",
+ "pill.recording.cut": "La grabación se cortó: se guardó lo grabado hasta ahí",
  "pill.editor.timelineZoomIn": "Acercar la línea de tiempo (+)",
  "pill.editor.timelineZoomOut": "Alejar la línea de tiempo (-)",
  "pill.editor.timelineFit": "Ajustar todo el video (0)",

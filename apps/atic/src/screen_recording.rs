@@ -108,6 +108,8 @@ pub enum Notice {
     NotStarted,
     /// No quedó ningún video.
     NotSaved,
+    /// La captura o el codificador se cortaron: quedó lo grabado hasta ahí.
+    CutShort,
 }
 
 impl Notice {
@@ -118,6 +120,7 @@ impl Notice {
             Notice::CursorLost => crate::i18n::t("pill.recording.cursorLostShort"),
             Notice::NotStarted => crate::i18n::t("pill.recording.notStartedShort"),
             Notice::NotSaved => crate::i18n::t("pill.recording.notSavedShort"),
+            Notice::CutShort => crate::i18n::t("pill.recording.cutShort"),
         }
     }
 
@@ -129,6 +132,7 @@ impl Notice {
             Notice::CursorLost => crate::i18n::t("pill.recording.cursorLost"),
             Notice::NotStarted => crate::i18n::t("pill.recording.notStarted"),
             Notice::NotSaved => crate::i18n::t("pill.recording.notSaved"),
+            Notice::CutShort => crate::i18n::t("pill.recording.cut"),
         }
     }
 }
@@ -145,6 +149,16 @@ fn notice_body(sentence: &str, detail: &str) -> String {
 /// El aviso del sistema, además del tab: con la vista en otra parte, el tab no basta.
 fn tell(notice: Notice, detail: &str) {
     crate::platform::tray_icon::notify(crate::i18n::t("pill.recording.failedTitle"), &notice_body(notice.text(), detail), true, None);
+}
+
+/// Avisa que lo guardado llega hasta el corte, con el motivo y el temporal si quedó.
+fn tell_cut(cut: &screen_record::CutShort) {
+    tracing::warn!(reason = %cut.reason, kept = ?cut.kept, "grabar: la grabación quedó cortada");
+    let detail = match &cut.kept {
+        Some(temp) => format!("{} · {}", cut.reason, crate::i18n::tf("pill.recording.keptTemp", &[("path", &temp.display().to_string())])),
+        None => cut.reason.clone(),
+    };
+    tell(Notice::CutShort, &detail);
 }
 
 /// Lo más que se espera al salir para que una grabación quede guardada.
@@ -419,6 +433,9 @@ impl crate::Pill {
                 if let Some(frame) = &saved.thumb {
                     save_thumb(&saved.path, frame);
                 }
+                if let Some(cut) = saved.cut.as_ref() {
+                    tell_cut(cut);
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -465,6 +482,14 @@ impl crate::Pill {
         // Pedida (`stop`/`discard`) o sola: sin aviso previo es que el stream se
         // cortó (en Windows, el hilo que graba murió).
         let requested = recording.stopping();
+        // Cortada, el reloj seguiría como si grabara: se detiene y se guarda lo que hay.
+        if !requested {
+            if let Some(reason) = recording.interrupted() {
+                tracing::warn!(%reason, "grabar: se cortó; se guarda lo grabado");
+                self.stop_screen_recording("corte", cx);
+                return;
+            }
+        }
         let Some(result) = recording.finished() else {
             let clock = self.screen_rec.clock();
             if clock != self.rec_clock {
@@ -484,6 +509,10 @@ impl crate::Pill {
             Ok(None) => println!("grabar: descartada"),
             Ok(Some(saved)) => {
                 println!("grabar: guardada en {}", saved.path.display());
+                if let Some(cut) = saved.cut.as_ref() {
+                    self.screen_rec.warn(Notice::CutShort);
+                    tell_cut(cut);
+                }
                 // El audio que no entró al video no se pierde en silencio: queda aparte y se avisa.
                 if let Some(lost) = saved.audio_lost.as_ref() {
                     tracing::warn!(reason = %lost.reason, kept = ?lost.kept, "grabar: la grabación quedó sin audio");

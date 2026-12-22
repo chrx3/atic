@@ -97,7 +97,7 @@ pub use player_macos::VideoPlayer;
 
 /// Grabar una zona de la pantalla a MP4 con ScreenCaptureKit y AVAssetWriter (macOS).
 #[cfg(target_os = "macos")]
-pub use record_macos::{mux_pcm, ScreenRecorder, Stamp};
+pub use record_macos::{mux_pcm, Cut, ScreenRecorder, Stamp};
 
 /// El video del celular decodificado por hardware (macOS), para `gpui::surface`.
 #[cfg(target_os = "macos")]

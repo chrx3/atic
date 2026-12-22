@@ -39,6 +39,21 @@ use crate::Rect;
 /// antes de empezar). Se llama desde el hilo de ScreenCaptureKit.
 pub type Stamp = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
 
+/// Una grabación que se cortó sola: la captura se detuvo o el escritor falló.
+#[derive(Clone, Debug)]
+pub struct Cut {
+    pub reason: String,
+    /// En qué momento del video fue; `None`: estaba en pausa.
+    pub at: Option<Duration>,
+}
+
+impl Cut {
+    /// Hasta dónde dura de verdad una grabación de `duration` que se cortó.
+    pub fn clamp(&self, duration: Duration) -> Duration {
+        self.at.map_or(duration, |at| duration.min(at))
+    }
+}
+
 const NV12: u32 = u32::from_be_bytes(*b"420v");
 const FPS: i32 = 60;
 /// `kAudioFormatMPEG4AAC` y `kAudioFormatLinearPCM`.
@@ -46,8 +61,10 @@ const AAC: u32 = u32::from_be_bytes(*b"aac ");
 const LPCM: u32 = u32::from_be_bytes(*b"lpcm");
 /// `kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked`.
 const PCM_FLAGS: u32 = 4 | 8;
-/// `AVAssetWriterStatusCompleted`.
+/// `AVAssetWriterStatusWriting`, `Completed` y `Failed`.
+const WRITER_WRITING: isize = 1;
 const WRITER_COMPLETED: isize = 2;
+const WRITER_FAILED: isize = 3;
 /// `AVAssetReaderStatusReading`.
 const READER_READING: isize = 1;
 const READER_FAILED: isize = 3;
@@ -243,6 +260,34 @@ struct Writer {
     frames: u64,
     /// Ya no se agregan cuadros (terminando o descartada).
     closed: bool,
+    /// Se cortó sola: queda anotado el primer motivo.
+    cut: Option<Cut>,
+}
+
+impl Writer {
+    fn status(&self) -> isize {
+        // SAFETY: getter de un escritor vivo.
+        unsafe { msg_send![&*self.writer.0, status] }
+    }
+
+    fn error(&self) -> String {
+        // SAFETY: getter de un escritor vivo.
+        let error: *mut AnyObject = unsafe { msg_send![&*self.writer.0, error] };
+        let text = error_text(error);
+        if text.is_empty() {
+            "AVAssetWriter falló".into()
+        } else {
+            text
+        }
+    }
+
+    fn mark_cut(&mut self, at: Option<Duration>, reason: String) {
+        // Terminando no es un corte, y el primer motivo es el que vale.
+        if !self.closed && self.cut.is_none() {
+            tracing::warn!(%reason, "grabar: la grabación se cortó");
+            self.cut = Some(Cut { reason, at });
+        }
+    }
 }
 
 struct Shared {
@@ -262,12 +307,18 @@ impl Shared {
         unsafe {
             let ready: Bool = msg_send![&*w.input.0, isReadyForMoreMediaData];
             if !ready.as_bool() {
+                // Un escritor que falló (disco lleno) queda «no listo» para siempre.
+                if w.status() == WRITER_FAILED {
+                    let reason = w.error();
+                    w.mark_cut(Some(at), reason);
+                    w.closed = true;
+                }
                 return;
             }
             let ok: Bool = msg_send![&*w.adaptor.0, appendPixelBuffer: pixels, withPresentationTime: time(at)];
             if !ok.as_bool() {
-                let error: *mut AnyObject = msg_send![&*w.writer.0, error];
-                tracing::warn!(error = error_text(error), "grabar: AVAssetWriter no aceptó el cuadro");
+                let reason = w.error();
+                w.mark_cut(Some(at), reason);
                 w.closed = true;
                 return;
             }
@@ -276,6 +327,24 @@ impl Shared {
         // SAFETY: se retiene para repetirlo al final; `Released` lo suelta.
         w.last_pixels = Some(Released(unsafe { CFRetain(pixels.cast()) }));
         w.frames += 1;
+    }
+}
+
+impl Shared {
+    /// La captura se detuvo sola.
+    fn stopped(&self, reason: String) {
+        let at = (self.stamp)();
+        self.writer.lock().unwrap_or_else(|e| e.into_inner()).mark_cut(at, reason);
+    }
+
+    fn cut(&self) -> Option<Cut> {
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Con la pantalla quieta no llegan cuadros: el fallo del escritor se ve aquí.
+        if !w.closed && w.cut.is_none() && w.status() == WRITER_FAILED {
+            let reason = w.error();
+            w.mark_cut((self.stamp)(), reason);
+        }
+        w.cut.clone()
     }
 }
 
@@ -310,7 +379,7 @@ define_class!(
     unsafe impl SCStreamDelegate for RecorderOutput {
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
-            tracing::warn!(error = %error.localizedDescription(), "grabar: la captura de la pantalla se detuvo");
+            self.ivars().shared.stopped(error.localizedDescription().to_string());
         }
     }
 );
@@ -339,8 +408,8 @@ unsafe impl Send for ScreenRecorder {}
 
 impl ScreenRecorder {
     /// Empieza a grabar `region` (en puntos, coordenadas globales con el origen arriba a
-    /// la izquierda, como CoreGraphics) a `path` (MP4). Con `exclude_self`, las ventanas
-    /// de esta app no salen en el video.
+    /// la izquierda, como CoreGraphics) a `path` (MP4). Con
+    /// `exclude_self`, las ventanas de esta app no salen en el video.
     pub fn start(region: Rect, path: &Path, exclude_self: bool, show_cursor: bool, stamp: Stamp) -> Result<Self, String> {
         if !available!(macos = 13.0) {
             return Err("ScreenCaptureKit pide macOS 13".into());
@@ -465,12 +534,24 @@ impl ScreenRecorder {
         }
     }
 
-    /// Para y cierra el MP4, que dura `duration` (el último cuadro se estira hasta ahí).
-    /// `Ok(false)` si no alcanzó a llegar ningún cuadro (no queda archivo).
+    /// Si la grabación se cortó sola, por qué y cuándo. Hay que preguntarlo de vez en
+    /// cuando: nadie más avisa.
+    pub fn cut(&self) -> Option<Cut> {
+        self.shared.cut()
+    }
+
+    /// Para y cierra el video, que dura `duration` (el último cuadro se estira hasta ahí).
+    /// `Ok(false)` si no alcanzó a llegar ningún cuadro (no queda archivo). Con `Err`, el
+    /// archivo se deja como está.
     pub fn finish(mut self, duration: Duration) -> Result<bool, String> {
         self.stop_capture();
         let mut w = self.shared.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.closed = true;
+        // Terminar un escritor que no está escribiendo lanza una excepción, y cancelarlo
+        // borraría lo que alcanzó a guardar.
+        if w.status() != WRITER_WRITING {
+            return Err(w.error());
+        }
         if w.frames == 0 {
             // SAFETY: cancelar un escritor vivo.
             unsafe {
@@ -589,7 +670,7 @@ fn create_writer(path: &Path, width: u32, height: u32, hevc: bool) -> Result<Wri
         }
         let zero = CMTime { value: 0, timescale: 1_000_000, flags: CMTimeFlags::Valid, epoch: 0 };
         let _: () = msg_send![&writer, startSessionAtSourceTime: zero];
-        Ok(Writer { writer: Obj(writer), input: Obj(input), adaptor: Obj(adaptor), last: None, last_pixels: None, frames: 0, closed: false })
+        Ok(Writer { writer: Obj(writer), input: Obj(input), adaptor: Obj(adaptor), last: None, last_pixels: None, frames: 0, closed: false, cut: None })
     }
 }
 
@@ -962,4 +1043,19 @@ fn graba_y_junta_de_verdad() {
     mux_pcm(&video, &raw, frames, rate, &out).expect("junta");
     assert!(std::fs::metadata(&out).unwrap().len() > 0);
     eprintln!("{}", out.display());
+}
+
+#[cfg(test)]
+mod pruebas_de_corte {
+    use super::*;
+
+    #[test]
+    fn la_duracion_no_pasa_del_corte() {
+        let cut = |at| Cut { reason: String::new(), at };
+        let ten = Duration::from_secs(10);
+        assert_eq!(cut(Some(Duration::from_secs(4))).clamp(ten), Duration::from_secs(4));
+        assert_eq!(cut(Some(Duration::from_secs(12))).clamp(ten), ten);
+        // En pausa el reloj ya está quieto.
+        assert_eq!(cut(None).clamp(ten), ten);
+    }
 }

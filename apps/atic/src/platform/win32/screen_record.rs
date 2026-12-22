@@ -70,6 +70,16 @@ pub struct Saved {
     pub thumb: Option<Frame>,
     /// Se pidió audio y no quedó en el video: la pill se lo avisa al usuario.
     pub audio_lost: Option<AudioLost>,
+    /// Se cortó sola: lo guardado llega hasta ahí.
+    pub cut: Option<CutShort>,
+}
+
+/// Una grabación que se cortó antes de que la detuvieran.
+pub struct CutShort {
+    /// Qué falló.
+    pub reason: String,
+    /// La carpeta temporal, si se conservó.
+    pub kept: Option<PathBuf>,
 }
 
 /// El audio de una grabación que no entró al video.
@@ -80,8 +90,9 @@ pub struct AudioLost {
     pub reason: String,
 }
 
-/// Lo que devuelve el hilo al guardar: el primer cuadro y el audio perdido.
-type Kept = (Option<Frame>, Option<AudioLost>);
+/// Lo que devuelve el hilo al guardar: el primer cuadro, el audio perdido y, si se
+/// cortó sola, por qué.
+type Kept = (Option<Frame>, Option<AudioLost>, Option<CutShort>);
 
 /// Una grabación en curso. `stop` la termina (o `discard`, sin guardar); el
 /// archivo queda listo cuando `finished` lo devuelve.
@@ -122,6 +133,11 @@ impl Recording {
 
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Aquí nada: al fallar, el hilo que graba guarda solo y lo dice en `Saved::cut`.
+    pub fn interrupted(&self) -> Option<String> {
+        None
     }
 
     pub fn paused(&self) -> bool {
@@ -165,12 +181,12 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let temp = std::env::temp_dir().join(format!("atic-grabar-{stamp}"));
-    let kept = temp.clone();
+    let written_in = temp.clone();
     std::thread::Builder::new()
         .name("grabar pantalla".into())
         .spawn(move || {
             let result = with_media_foundation(|| record(region, &path, &temp, audio, &flags, &ready_tx))
-                .map(|kept| kept.map(|(thumb, audio_lost)| Saved { path, thumb, audio_lost }));
+                .map(|kept| kept.map(|(thumb, audio_lost, cut)| Saved { path, thumb, audio_lost, cut }));
             // Si falló con la grabación ya andando, adentro quedan el video o el
             // audio: se conserva y se dice dónde.
             let started = !flags.clock.recorded().is_zero();
@@ -191,7 +207,7 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
             stop,
             discard,
             clock,
-            temp: kept,
+            temp: written_in,
             done,
         }),
         Ok(Err(error)) => Err(error),
@@ -243,7 +259,8 @@ struct Flags {
     show_cursor: bool,
 }
 
-/// Graba hasta que se pida parar. Devuelve el primer cuadro y, si se pidió
+/// Graba hasta que se pida parar, o hasta que la captura o el codificador fallen
+/// (entonces guarda lo que haya). Devuelve el primer cuadro y, si se pidió
 /// audio y no quedó en el video, qué pasó con él; `None` si se descartó (no
 /// quedó archivo).
 fn record(
@@ -286,50 +303,54 @@ fn record(
     };
     let started = Instant::now();
     clock.begin(started);
-    let mut duration = Duration::ZERO;
     let tick = Duration::from_secs(1) / FPS;
     let mut next = started;
-    let recorded = (|| {
-        while !flags.stop.load(Ordering::Relaxed) {
-            // En pausa los cuadros se leen igual (para no juntarlos) pero no van.
-            let at = clock.now();
-            if capture.grab()? {
-                if let Some(at) = at {
-                    encoder.push(&capture.nv12, at)?;
-                }
-            }
-            next += tick;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                // Atrasado (el codificador tardó): no se intenta recuperar.
-                next = now;
-            }
+    let mut cut = None;
+    while !flags.stop.load(Ordering::Relaxed) {
+        // En pausa los cuadros se leen igual (para no juntarlos) pero no van.
+        let at = clock.now();
+        let step = capture.grab().and_then(|fresh| match at {
+            Some(at) if fresh => encoder.push(&capture.nv12, at),
+            _ => Ok(()),
+        });
+        // Un fallo a media grabación no bota lo grabado: se cierra con lo que hay.
+        if let Err(error) = step {
+            tracing::warn!(%error, "grabar: la grabación se cortó");
+            cut = Some(error);
+            break;
         }
-        duration = clock.recorded();
-        if flags.discard.load(Ordering::Relaxed) {
-            return Ok(());
+        next += tick;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            // Atrasado (el codificador tardó): no se intenta recuperar.
+            next = now;
         }
-        encoder.finish(duration)
-    })();
+    }
+    let duration = clock.recorded();
+    let recorded = if flags.discard.load(Ordering::Relaxed) {
+        Ok(())
+    } else {
+        encoder.finish(duration).map_err(|error| match &cut {
+            Some(cause) => format!("{cause} · {error}"),
+            None => error,
+        })
+    };
     let thumb = capture.thumb.take();
     drop(capture);
     // El audio se cierra siempre: si no, el micrófono queda abierto.
-    // Con un error también va lo que se alcanzó a grabar: con cero, la mezcla borraba las pistas.
-    if recorded.is_err() {
-        duration = clock.recorded();
-    }
     let mixed = audio.map(|audio| audio.finish(duration));
     recorded?;
     if flags.discard.load(Ordering::Relaxed) {
         // La carpeta temporal se borra entera al salir.
         return Ok(None);
     }
+    let cut = cut.map(|reason| CutShort { reason, kept: None });
     let mut audio_lost = audio_unavailable.map(|error| AudioLost { kept: None, reason: format!("el audio no se pudo abrir: {error}") });
     match mixed {
         Some(Ok(Some(mixed))) => match mux(&video, &mixed.path, mixed.frames, path) {
-            Ok(()) => return Ok(Some((thumb, None))),
+            Ok(()) => return Ok(Some((thumb, None, cut))),
             Err(error) => {
                 tracing::warn!(%error, "grabar: no se pudo juntar el audio; queda sin él");
                 let _ = std::fs::remove_file(path);
@@ -343,7 +364,7 @@ fn record(
         }
         Some(Ok(None)) | None => {}
     }
-    move_file(&video, path).map(|()| Some((thumb, audio_lost)))
+    move_file(&video, path).map(|()| Some((thumb, audio_lost, cut)))
 }
 
 /// El audio que no entró al video queda como WAV en `.atic/<nombre>.audio.wav`, junto
