@@ -120,8 +120,8 @@ fn recording(studio: &Entity<Studio>, s: &Studio, ink: Ink, body: gpui::Div) -> 
     let caption = s
         .captions(1)
         .and_then(|(lines, partial, _)| partial.or_else(|| lines.last().cloned()))
-        .map(|line| (if line.me { t("page.meetings.me") } else { t("page.meetings.others") }, line.text));
-    let note = s.live_note();
+        .map(|line| (line.me, line.text));
+    let line = super::recorder::card_line(s.live_warning(), caption, s.live_note());
     let stop = studio.clone();
     body.child(head_row(t("pill.meetings.pill.recording"), s.elapsed().map(stopwatch), s.pulse(), ink))
         .child(
@@ -133,11 +133,11 @@ fn recording(studio: &Entity<Studio>, s: &Studio, ink: Ink, body: gpui::Div) -> 
                 .child(meter(t("page.meetings.me"), mic, tracks.mic, BLUE, ink))
                 .child(meter(t("pill.meetings.pill.others"), system, tracks.system, LILAC, ink)),
         )
-        .when(caption.is_some() || note.is_some(), |el| {
-            let (who, text) = match (caption, note) {
-                (Some((who, text)), _) => (who, text),
-                (None, Some(note)) => ("", note),
-                (None, None) => ("", String::new()),
+        .when_some(line, |el, (who, text)| {
+            let who = match who {
+                Some(true) => t("page.meetings.me"),
+                Some(false) => t("page.meetings.others"),
+                None => "",
             };
             el.child(
                 div()

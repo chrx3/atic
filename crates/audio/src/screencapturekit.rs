@@ -11,7 +11,6 @@
 //! común rellena los huecos y el arranque tardío con silencio, para que la
 //! pista no se desalinee del micrófono.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
@@ -34,7 +33,9 @@ use objc2_screen_capture_kit::{
     SCStreamOutput, SCStreamOutputType,
 };
 
-use crate::{AudioError, AudioTapChunk, CaptureEvent, CaptureTrack, Clock, LevelMeter, TimedBuffer};
+use crate::{
+    AudioError, AudioTapChunk, CaptureEvent, CaptureTrack, Clock, LevelMeter, TimedBuffer, TrackFile,
+};
 
 /// `kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment`.
 const ASSURE_ALIGNMENT: u32 = 1 << 0;
@@ -264,7 +265,7 @@ impl SystemAudioOutput {
 /// Bloquea hasta que `startCapture` confirma, igual que `CaptureSession::start`
 /// con el micrófono: los errores de arranque se propagan de inmediato.
 pub(crate) fn start(
-    path: &Path,
+    file: TrackFile,
     meter: LevelMeter,
     events: Sender<CaptureEvent>,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
@@ -366,8 +367,8 @@ pub(crate) fn start(
     // Lo que SCK haya entregado mientras tanto espera en el canal con su
     // instante: el escritor lo ubica igual.
     let writer = crate::spawn_writer(
-        path.to_path_buf(),
-        wav_spec(),
+        file,
+        crate::pcm16_spec(2, 48_000),
         48_000,
         2,
         crate::Stage::Plain,
@@ -572,15 +573,6 @@ unsafe fn list_to_f32(
         });
     }
     Some((out, channels))
-}
-
-fn wav_spec() -> hound::WavSpec {
-    hound::WavSpec {
-        channels: 2,
-        sample_rate: 48_000,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    }
 }
 
 #[cfg(test)]

@@ -77,7 +77,7 @@ const RN_FRAME: usize = DenoiseState::FRAME_SIZE;
 const RN_RATE: u32 = 48_000;
 
 /// Resampler lineal streaming: convierte `in_rate` → `out_rate`.
-struct LinearResampler {
+pub(crate) struct LinearResampler {
     /// Cuántas muestras de entrada avanzar por cada muestra de salida.
     step: f64,
     /// Posición fraccional dentro de `buf`.
@@ -86,7 +86,7 @@ struct LinearResampler {
 }
 
 impl LinearResampler {
-    fn new(in_rate: u32, out_rate: u32) -> Self {
+    pub(crate) fn new(in_rate: u32, out_rate: u32) -> Self {
         Self {
             step: in_rate as f64 / out_rate as f64,
             pos: 0.0,
@@ -94,7 +94,7 @@ impl LinearResampler {
         }
     }
 
-    fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+    pub(crate) fn push(&mut self, samples: &[f32]) -> Vec<f32> {
         if samples.is_empty() {
             return Vec::new();
         }
@@ -192,14 +192,9 @@ impl MicNoiseProcessor {
         }
     }
 
-    /// Especificación WAV de salida (siempre mono float32 al rate del dispositivo).
+    /// Especificación WAV de salida (siempre mono al rate del dispositivo).
     pub fn out_spec(&self) -> hound::WavSpec {
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: self.in_rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        }
+        crate::pcm16_spec(1, self.in_rate)
     }
 
     /// Procesa un buffer interleaved del dispositivo y devuelve mono filtrado

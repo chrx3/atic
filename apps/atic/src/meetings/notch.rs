@@ -640,7 +640,7 @@ fn body_m3(studio: &Entity<Studio>, scheme: Scheme, open: super::pill::OpenMeeti
                 .captions(1)
                 .and_then(|(lines, partial, _)| partial.or_else(|| lines.last().cloned()))
                 .map(|line| (line.me, line.text));
-            let note = s.live_note();
+            let line = super::recorder::card_line(s.live_warning(), caption, s.live_note());
             let stop = studio.clone();
             let mut card = card_m3(&scheme)
                 .child(head_m3(t("pill.meetings.pill.recording"), s.elapsed().map(stopwatch), s.pulse(), &scheme))
@@ -651,13 +651,14 @@ fn body_m3(studio: &Entity<Studio>, scheme: Scheme, open: super::pill::OpenMeeti
                         .child(meter_m3(me, mic, tracks.mic, scheme.primary, &scheme))
                         .child(meter_m3(t("pill.meetings.pill.others"), system, tracks.system, scheme.tertiary, &scheme)),
                 );
-            if caption.is_some() || note.is_some() {
-                let (who, text) = match (caption, note) {
-                    (Some((true, text)), _) => (Some((me, scheme.primary)), text),
-                    (Some((false, text)), _) => (Some((t("page.meetings.others"), scheme.tertiary)), text),
-                    (None, Some(note)) => (None, note),
-                    (None, None) => (None, String::new()),
-                };
+            if let Some((who, text)) = line {
+                let who = who.map(|mine| {
+                    if mine {
+                        (me, scheme.primary)
+                    } else {
+                        (t("page.meetings.others"), scheme.tertiary)
+                    }
+                });
                 card = card.child(
                     div()
                         .h(px(M3_CAPTION_H))

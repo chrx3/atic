@@ -16,7 +16,7 @@
 //! que se cambia) se rellenan y al detener las dos quedan del mismo largo.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -31,7 +31,7 @@ pub mod remote;
 mod screencapturekit;
 #[cfg(windows)]
 mod wasapi;
-use noise::MicNoiseProcessor;
+use noise::{LinearResampler, MicNoiseProcessor};
 
 pub use noise::NoiseLevel;
 pub use remote::RemoteMic;
@@ -213,6 +213,9 @@ pub struct CaptureConfig {
     pub stt_tap: Option<SyncSender<AudioTapChunk>>,
     /// Copy de avisos hacia la UI.
     pub english: bool,
+    /// No escribir los WAV (`mic_wav` y `system_wav` se ignoran): para quien
+    /// solo usa `stt_tap`. Va en `false` salvo que se pida.
+    pub skip_wav: bool,
 }
 
 /// Pista de origen de un bloque de audio del tap.
@@ -823,10 +826,30 @@ pub struct WavAnalysis {
     pub clipped: bool,
 }
 
+/// Qué largo de datos poner en el encabezado de un WAV cuyos datos parten en
+/// `start` y que mide `len`, en cuadros enteros de `block_align` bytes. El
+/// segundo valor es dónde cortar el archivo; `None`: hay más audio del que el
+/// encabezado puede contar (es de 32 bits) y no se corta nada.
+fn repaired_data_len(len: u64, start: u64, block_align: u64) -> (u64, Option<u64>) {
+    let available = len.saturating_sub(start) / block_align * block_align;
+    // El largo del RIFF, que también es de 32 bits, cuenta desde el byte 8.
+    let most = (u64::from(u32::MAX) - (start - 8)) / block_align * block_align;
+    if available > most {
+        (most, None)
+    } else {
+        (available, Some(start + available))
+    }
+}
+
 /// Corrige el largo que dice el encabezado de un WAV que no se cerró (la app
-/// se cayó grabando): el de los datos pasa a ser lo que de verdad hay en el
-/// archivo, sin el último cuadro si quedó a medias. Devuelve `true` si cambió
-/// algo. Un archivo que no es WAV o no tiene datos es un error.
+/// se cayó grabando) o cuyo contador dio la vuelta (más de 4 GiB): el de los
+/// datos pasa a ser lo que de verdad hay en el archivo, sin el último cuadro si
+/// quedó a medias. Devuelve `true` si cambió algo. Un archivo que no es WAV o
+/// no tiene datos es un error.
+///
+/// Con más de 4 GiB de datos el encabezado llega hasta donde alcanza y el
+/// resto se queda en el archivo, después del bloque de datos: los lectores lo
+/// ignoran, pero se puede rescatar leyéndolo como PCM crudo desde ahí.
 pub fn repair_wav_header(path: &Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
@@ -855,17 +878,17 @@ pub fn repair_wav_header(path: &Path) -> std::io::Result<bool> {
         }
         if &chunk[0..4] == b"data" {
             let start = offset + 8;
-            let actual = (len - start) / block_align * block_align;
-            let end = start + actual;
-            if size == actual && end == len {
+            let (data_len, cut) = repaired_data_len(len, start, block_align);
+            if size == data_len && cut.is_none_or(|end| end == len) {
                 return Ok(false);
             }
-            let data_size = u32::try_from(actual).map_err(|_| bad("el WAV pasa de 4 GiB"))?;
             file.seek(SeekFrom::Start(offset + 4))?;
-            file.write_all(&data_size.to_le_bytes())?;
+            file.write_all(&(data_len as u32).to_le_bytes())?;
             file.seek(SeekFrom::Start(4))?;
-            file.write_all(&((end - 8) as u32).to_le_bytes())?;
-            file.set_len(end)?;
+            file.write_all(&((start + data_len - 8) as u32).to_le_bytes())?;
+            if let Some(end) = cut {
+                file.set_len(end)?;
+            }
             file.sync_all()?;
             return Ok(true);
         }
@@ -1099,6 +1122,61 @@ impl Clock {
     }
 }
 
+/// Pasa los bloques de un micrófono de reemplazo al formato del que empezó la
+/// pista (el del WAV y el del tap).
+struct Adapter {
+    rate: u32,
+    channels: u16,
+    from_channels: usize,
+    /// Uno por canal de salida.
+    resamplers: Vec<LinearResampler>,
+}
+
+impl Adapter {
+    fn new(from: (u32, u16), to: (u32, u16)) -> Self {
+        let channels = to.1.max(1);
+        Self {
+            rate: to.0,
+            channels,
+            from_channels: usize::from(from.1.max(1)),
+            resamplers: (0..channels)
+                .map(|_| LinearResampler::new(from.0.max(1), to.0.max(1)))
+                .collect(),
+        }
+    }
+
+    /// A mono se promedia; si no, cada canal toma el suyo y los que faltan
+    /// repiten el último.
+    fn push(&mut self, interleaved: &[f32]) -> Vec<f32> {
+        let from = self.from_channels;
+        let to = self.resamplers.len();
+        let planes: Vec<Vec<f32>> = self
+            .resamplers
+            .iter_mut()
+            .enumerate()
+            .map(|(channel, resampler)| {
+                let plane: Vec<f32> = interleaved
+                    .chunks_exact(from)
+                    .map(|frame| {
+                        if to == 1 {
+                            frame.iter().sum::<f32>() / from as f32
+                        } else {
+                            frame[channel.min(from - 1)]
+                        }
+                    })
+                    .collect();
+                resampler.push(&plane)
+            })
+            .collect();
+        let frames = planes.iter().map(Vec::len).min().unwrap_or(0);
+        let mut out = Vec::with_capacity(frames * to);
+        for frame in 0..frames {
+            out.extend(planes.iter().map(|plane| plane[frame]));
+        }
+        out
+    }
+}
+
 /// Lo que pasa entre la línea de tiempo y el WAV.
 pub(crate) enum Stage {
     /// Tal cual llega.
@@ -1116,26 +1194,33 @@ struct Sink {
     track: CaptureTrack,
     started: bool,
     written: u64,
+    /// Muestras que caben en el WAV (cuadros enteros).
+    limit: u64,
+    /// Llegó al tope: no se escribe más.
+    full: bool,
 }
 
 impl Sink {
+    /// Escribe en PCM de 16 bits, sin pasar del tope: el contador de `hound`
+    /// es de 32 bits y al dar la vuelta dejaría un encabezado falso.
+    fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
+        let room = usize::try_from(self.limit - self.written).unwrap_or(usize::MAX);
+        for &sample in &samples[..samples.len().min(room)] {
+            self.writer.write_sample(to_pcm16(sample))?;
+            self.written += 1;
+        }
+        self.full |= samples.len() > room;
+        Ok(())
+    }
+
     fn push(&mut self, samples: &[f32]) -> Result<(), AudioError> {
         match &mut self.stage {
-            Stage::Plain => {
-                for &sample in samples {
-                    self.writer.write_sample(sample)?;
-                }
-                self.written += samples.len() as u64;
-            }
+            Stage::Plain => self.write(samples),
             Stage::Noise(proc) => {
                 let out = proc.process(samples);
-                for &sample in &out {
-                    self.writer.write_sample(sample)?;
-                }
-                self.written += out.len() as u64;
+                self.write(&out)
             }
         }
-        Ok(())
     }
 
     /// Silencio en trozos de cuadros enteros (la supresión de ruido baja a
@@ -1146,7 +1231,7 @@ impl Sink {
         }
         let zeros = vec![0.0f32; 4096 * self.channels];
         let mut left = samples;
-        while left > 0 {
+        while left > 0 && !self.full {
             let n = left.min(zeros.len());
             self.push(&zeros[..n])?;
             left -= n;
@@ -1184,10 +1269,8 @@ impl Sink {
 
     fn finish(mut self) -> Result<u64, AudioError> {
         if let Stage::Noise(proc) = &mut self.stage {
-            for sample in proc.flush() {
-                self.writer.write_sample(sample)?;
-                self.written += 1;
-            }
+            let tail = proc.flush();
+            self.write(&tail)?;
         }
         self.writer.finalize()?;
         Ok(self.written)
@@ -1260,6 +1343,7 @@ fn control_loop(
 
     let mut mic_stream = None;
     let mut mic_writer = None;
+    let mut mic_line = None;
     let mut mic_name = String::new();
     let mut sys_stream: Option<SystemStream> = None;
     let mut sys_writer = None;
@@ -1273,18 +1357,18 @@ fn control_loop(
     if want_mic {
         match start_mic_stream(
             &host,
-            &config.mic_wav,
+            TrackFile::new(&config, &config.mic_wav, &events),
             mic_meter.clone(),
             events.clone(),
             &config.noise_suppression,
             &config.mic_device_id,
             config.stt_tap.clone(),
             origin,
-            config.english,
         ) {
-            Ok((stream, writer, name)) => {
+            Ok((stream, writer, name, line)) => {
                 mic_stream = Some(stream);
                 mic_writer = Some(writer);
+                mic_line = line;
                 mic_name = name;
             }
             Err(err) => {
@@ -1306,7 +1390,7 @@ fn control_loop(
     if want_system {
         match try_start_system_stream(
             &host,
-            &config.system_wav,
+            TrackFile::new(&config, &config.system_wav, &events),
             sys_meter.clone(),
             events.clone(),
             &config.output_device_id,
@@ -1346,16 +1430,24 @@ fn control_loop(
     // desconexión la avisa el consumidor remoto y la pista sigue con silencio.
     let mic_is_remote = matches!(mic_stream, Some(MicStream::Remote(_)));
     let mut mic_checked = mic_stream.is_none() || mic_is_remote;
+    // Después del arranque: si el micrófono deja de entregar audio a mitad de
+    // sesión, se abre otro que siga en el mismo archivo.
+    let mut mic_watch = MicWatch::default();
+    let mut mic_lost = false;
+    let mut last_tick = Instant::now();
 
     loop {
         match stop_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                let tick = last_tick.elapsed();
+                last_tick = Instant::now();
                 if !mic_checked && started.elapsed() >= MIC_GRACE {
                     mic_checked = true;
                     if mic_meter.buffers() == 0 {
                         tracing::warn!(name = %mic_name, "el micrófono no entrega audio; buscando otro");
                         drop(mic_stream.take());
+                        mic_line = None;
                         if let Some(writer) = mic_writer.take() {
                             writer.finish(None);
                         }
@@ -1363,9 +1455,10 @@ fn control_loop(
                             &host, &config, &mic_meter, &events, &mic_name, origin,
                         );
                         let message = match replaced {
-                            Some((stream, writer, name)) => {
+                            Some((stream, writer, name, line)) => {
                                 mic_stream = Some(stream);
                                 mic_writer = Some(writer);
+                                mic_line = line;
                                 let message = if config.english {
                                     format!("«{mic_name}» isn't sending audio: recording with «{name}».")
                                 } else {
@@ -1383,6 +1476,33 @@ fn control_loop(
                         };
                         let _ = events.send(CaptureEvent::Error(message));
                     }
+                } else if let (true, Some(line)) = (mic_checked, &mic_line) {
+                    let failed = mic_stream.as_ref().is_some_and(MicStream::failed);
+                    if mic_watch.dead(mic_meter.buffers(), failed, tick) {
+                        tracing::warn!(name = %mic_name, failed, "el micrófono dejó de entregar audio; reabriendo");
+                        drop(mic_stream.take());
+                        mic_meter.clear();
+                        let reopened = reopen_mic(
+                            &host, &config, line, &mic_meter, &events, &mic_name, origin,
+                        );
+                        let message = match reopened {
+                            Some((stream, name)) => {
+                                mic_stream = Some(stream);
+                                mic_lost = false;
+                                let message = mic_back_message(&mic_name, &name, config.english);
+                                mic_name = name;
+                                Some(message)
+                            }
+                            // Se sigue intentando, pero se avisa una sola vez.
+                            None => (!std::mem::replace(&mut mic_lost, true))
+                                .then(|| mic_lost_message(&mic_name, config.english)),
+                        };
+                        if let Some(message) = message {
+                            let _ = events.send(CaptureEvent::Error(message));
+                        }
+                        mic_watch = MicWatch::default();
+                        last_tick = Instant::now();
+                    }
                 }
                 let mic = mic_meter.current();
                 let system = sys_meter.current();
@@ -1399,8 +1519,8 @@ fn control_loop(
     drop(mic_stream);
     drop(sys_stream);
 
-    let mic_written = mic_writer.is_some_and(|w| w.finish(Some(end)));
-    let system_written = sys_writer.is_some_and(|w| w.finish(Some(end)));
+    let mic_written = mic_writer.is_some_and(|w| w.finish(Some(end))) && !config.skip_wav;
+    let system_written = sys_writer.is_some_and(|w| w.finish(Some(end))) && !config.skip_wav;
 
     CaptureSummary {
         duration_secs,
@@ -1444,6 +1564,11 @@ impl LevelMeter {
         f32::from_bits(self.current.load(Ordering::Relaxed))
     }
 
+    /// Sin contar un buffer: el medidor no queda pegado en el último nivel.
+    fn clear(&self) {
+        self.current.store(0f32.to_bits(), Ordering::Relaxed);
+    }
+
     fn peak(&self) -> f32 {
         f32::from_bits(self.peak.load(Ordering::Relaxed))
     }
@@ -1454,28 +1579,117 @@ impl LevelMeter {
 /// que [`SystemStream`].
 #[allow(dead_code)]
 enum MicStream {
-    Cpal(cpal::Stream),
+    Cpal(LocalStream),
     Remote(remote::RemoteStreamGuard),
 }
 
+impl MicStream {
+    /// Si cpal avisó un error del stream. El remoto avisa por su cuenta.
+    fn failed(&self) -> bool {
+        match self {
+            Self::Cpal(local) => local.failed.load(Ordering::Relaxed),
+            Self::Remote(_) => false,
+        }
+    }
+}
+
+/// Un stream de cpal con sus dos banderas.
+struct LocalStream {
+    stream: cpal::Stream,
+    live: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Drop for LocalStream {
+    fn drop(&mut self) {
+        // El callback puede sobrevivir al `drop` (Core Audio): sin esto, un
+        // micrófono reemplazado podría seguir escribiendo en la pista.
+        self.live.store(false, Ordering::Relaxed);
+        let _ = self.stream.pause();
+    }
+}
+
+/// Por dónde un stream entrega sus bloques al escritor de la pista.
+struct Feed {
+    tx: Sender<TimedBuffer>,
+    /// Apagada: el stream se soltó y lo que llegue no va.
+    live: Arc<AtomicBool>,
+    /// Encendida: cpal avisó un error.
+    failed: Arc<AtomicBool>,
+    adapter: Option<Adapter>,
+}
+
+impl Feed {
+    fn new(tx: Sender<TimedBuffer>, adapter: Option<Adapter>) -> Self {
+        Self {
+            tx,
+            live: Arc::new(AtomicBool::new(true)),
+            failed: Arc::new(AtomicBool::new(false)),
+            adapter,
+        }
+    }
+}
+
+/// La entrada de la pista de micrófono: lo que necesita un reemplazo para
+/// seguir en el mismo archivo y la misma línea de tiempo.
+struct MicLine {
+    tx: Sender<TimedBuffer>,
+    rate: u32,
+    channels: u16,
+}
+
+/// Abre y arranca un micrófono local hacia `line`, convirtiendo a su formato
+/// si hace falta.
+fn open_local_mic(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+    line: &MicLine,
+    meter: LevelMeter,
+    events: Sender<CaptureEvent>,
+    stt_tap: Option<SyncSender<AudioTapChunk>>,
+    origin: Instant,
+) -> Result<LocalStream, AudioError> {
+    let format = (supported.sample_rate().0, supported.channels());
+    let target = (line.rate, line.channels);
+    let adapter = (format != target).then(|| Adapter::new(format, target));
+    let feed = Feed::new(line.tx.clone(), adapter);
+    let (live, failed) = (feed.live.clone(), feed.failed.clone());
+    let stream = build_capture_stream(
+        device,
+        supported,
+        feed,
+        meter,
+        events,
+        stt_tap,
+        CaptureTrack::Mic,
+        origin,
+    )?;
+    stream.play()?;
+    Ok(LocalStream {
+        stream,
+        live,
+        failed,
+    })
+}
+
+/// El [`MicLine`] es `None` en un micrófono remoto: no se reemplaza.
 #[allow(clippy::too_many_arguments)]
 fn start_mic_stream(
     host: &cpal::Host,
-    path: &Path,
+    file: TrackFile,
     meter: LevelMeter,
     events: Sender<CaptureEvent>,
     noise_suppression: &str,
     mic_device_id: &str,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
     origin: Instant,
-    english: bool,
-) -> Result<(MicStream, TrackWriter, String), AudioError> {
+) -> Result<(MicStream, TrackWriter, String, Option<MicLine>), AudioError> {
     // Micrófono remoto (`remote:<id>`): sin cpal, lo alimenta el hilo
     // consumidor desde el buffer de jitter. Si el id no está registrado, el
     // mismo error que un micrófono local que no está.
     if let Some(remote_id) = remote::parse_remote_id(mic_device_id) {
         let (guard, writer, name) = remote::start_remote_mic(
-            path,
+            file,
             meter,
             events,
             noise_suppression,
@@ -1483,11 +1697,9 @@ fn start_mic_stream(
             mic_device_id.trim(),
             stt_tap,
             origin,
-            english,
         )?;
-        return Ok((MicStream::Remote(guard), writer, name));
+        return Ok((MicStream::Remote(guard), writer, name, None));
     }
-    let _ = english;
     let device = resolve_input_device(host, mic_device_id)?;
     let supported = resolve_input_config(&device)?;
     let name = device.name().unwrap_or_default();
@@ -1507,7 +1719,7 @@ fn start_mic_stream(
         );
         let spec = proc.out_spec();
         spawn_writer(
-            path.to_path_buf(),
+            file,
             spec,
             rate,
             channels,
@@ -1517,8 +1729,8 @@ fn start_mic_stream(
         )
     } else {
         spawn_writer(
-            path.to_path_buf(),
-            wav_spec(&supported),
+            file,
+            pcm16_spec(channels, rate),
             rate,
             channels,
             Stage::Plain,
@@ -1526,18 +1738,9 @@ fn start_mic_stream(
             CaptureTrack::Mic,
         )
     };
-    let stream = build_capture_stream(
-        &device,
-        &supported,
-        tx,
-        meter,
-        events,
-        stt_tap,
-        CaptureTrack::Mic,
-        origin,
-    )?;
-    stream.play()?;
-    Ok((MicStream::Cpal(stream), writer, name))
+    let line = MicLine { tx, rate, channels };
+    let stream = open_local_mic(&device, &supported, &line, meter, events, stt_tap, origin)?;
+    Ok((MicStream::Cpal(stream), writer, name, Some(line)))
 }
 
 /// Micrófonos a probar cuando el elegido no entrega audio: los demás que
@@ -1565,40 +1768,136 @@ fn replace_dead_mic(
     events: &Sender<CaptureEvent>,
     dead_name: &str,
     origin: Instant,
-) -> Option<(MicStream, TrackWriter, String)> {
+) -> Option<(MicStream, TrackWriter, String, Option<MicLine>)> {
     let candidates = fallback_mics(list_input_devices().ok()?, dead_name);
     for candidate in candidates {
         let before = meter.buffers();
         let opened = start_mic_stream(
             host,
-            &config.mic_wav,
+            TrackFile::new(config, &config.mic_wav, events),
             meter.clone(),
             events.clone(),
             &config.noise_suppression,
             &candidate.id,
             config.stt_tap.clone(),
             origin,
-            config.english,
         );
-        let (stream, writer, name) = match opened {
+        let (stream, writer, name, line) = match opened {
             Ok(opened) => opened,
             Err(err) => {
                 tracing::warn!(name = %candidate.name, %err, "micrófono de reemplazo no abrió");
                 continue;
             }
         };
-        let deadline = Instant::now() + MIC_PROBE;
-        while Instant::now() < deadline && meter.buffers() == before {
-            thread::sleep(Duration::from_millis(50));
-        }
-        if meter.buffers() > before {
-            return Some((stream, writer, name));
+        if delivers(meter, before) {
+            return Some((stream, writer, name, line));
         }
         tracing::warn!(%name, "micrófono de reemplazo tampoco entrega audio");
         drop(stream);
         writer.finish(None);
     }
     None
+}
+
+/// Espera el primer buffer de un micrófono recién abierto.
+fn delivers(meter: &LevelMeter, before: u64) -> bool {
+    let deadline = Instant::now() + MIC_PROBE;
+    while Instant::now() < deadline && meter.buffers() == before {
+        thread::sleep(Duration::from_millis(50));
+    }
+    meter.buffers() > before
+}
+
+/// A diferencia de [`replace_dead_mic`] no toca el archivo: `mic.wav` ya tiene
+/// audio y el micrófono nuevo sigue en él.
+fn reopen_mic(
+    host: &cpal::Host,
+    config: &CaptureConfig,
+    line: &MicLine,
+    meter: &LevelMeter,
+    events: &Sender<CaptureEvent>,
+    dead_name: &str,
+    origin: Instant,
+) -> Option<(MicStream, String)> {
+    for candidate in reopen_candidates(list_input_devices().ok()?, dead_name) {
+        let before = meter.buffers();
+        let opened = resolve_input_device(host, &candidate.id).and_then(|device| {
+            let supported = resolve_input_config(&device)?;
+            open_local_mic(
+                &device,
+                &supported,
+                line,
+                meter.clone(),
+                events.clone(),
+                config.stt_tap.clone(),
+                origin,
+            )
+        });
+        match opened {
+            Ok(stream) => {
+                if delivers(meter, before) {
+                    return Some((MicStream::Cpal(stream), candidate.name));
+                }
+                tracing::warn!(name = %candidate.name, "micrófono de reemplazo no entrega audio");
+            }
+            Err(err) => {
+                tracing::warn!(name = %candidate.name, %err, "micrófono de reemplazo no abrió");
+            }
+        }
+    }
+    None
+}
+
+/// Los de [`fallback_mics`] y, al final, el mismo que se cortó si sigue ahí
+/// (un error pasajero, o se volvió a enchufar).
+fn reopen_candidates(devices: Vec<InputDeviceInfo>, dead_name: &str) -> Vec<InputDeviceInfo> {
+    let same: Vec<_> = devices
+        .iter()
+        .filter(|d| d.name == dead_name && remote::parse_remote_id(&d.id).is_none())
+        .cloned()
+        .collect();
+    let mut candidates = fallback_mics(devices, dead_name);
+    candidates.extend(same);
+    candidates
+}
+
+/// Cuánto lleva sin entregar audio el micrófono de la sesión.
+#[derive(Default)]
+struct MicWatch {
+    buffers: u64,
+    quiet: Duration,
+}
+
+impl MicWatch {
+    /// `tick`: lo que pasó desde la vuelta anterior. Se suma a lo más
+    /// [`MIC_TICK_MAX`], así un computador que estuvo dormido no cuenta como
+    /// micrófono muerto.
+    fn dead(&mut self, buffers: u64, failed: bool, tick: Duration) -> bool {
+        if buffers != self.buffers {
+            self.buffers = buffers;
+            self.quiet = Duration::ZERO;
+            return false;
+        }
+        self.quiet += tick.min(MIC_TICK_MAX);
+        self.quiet >= if failed { MIC_FAILED_QUIET } else { MIC_STALL }
+    }
+}
+
+fn mic_back_message(dead: &str, name: &str, english: bool) -> String {
+    match (dead == name, english) {
+        (true, true) => format!("«{name}» cut out and was reopened."),
+        (true, false) => format!("«{name}» se cortó y se volvió a abrir."),
+        (false, true) => format!("«{dead}» stopped: recording with «{name}»."),
+        (false, false) => format!("«{dead}» se cortó: se graba con «{name}»."),
+    }
+}
+
+fn mic_lost_message(dead: &str, english: bool) -> String {
+    if english {
+        format!("«{dead}» stopped and no other microphone works.")
+    } else {
+        format!("«{dead}» se cortó y ningún otro micrófono responde.")
+    }
 }
 
 /// Una entrada escuchada por [`InputMonitor`].
@@ -1676,7 +1975,7 @@ pub fn monitor_inputs() -> Result<InputMonitor, AudioError> {
                         let stream = build_capture_stream(
                             &device,
                             &supported,
-                            tx.clone(),
+                            Feed::new(tx.clone(), None),
                             meter.clone(),
                             events.clone(),
                             None,
@@ -1712,13 +2011,20 @@ pub fn monitor_inputs() -> Result<InputMonitor, AudioError> {
 const MIC_GRACE: Duration = Duration::from_secs(3);
 /// Plazo para cada micrófono de reemplazo.
 const MIC_PROBE: Duration = Duration::from_secs(2);
+/// Sin buffers por este rato, el micrófono se da por cortado. Hace falta además
+/// del error del stream: Core Audio no avisa si se desconecta el predeterminado.
+const MIC_STALL: Duration = Duration::from_secs(5);
+/// Con error del stream basta menos (uno pasajero no lo detiene).
+const MIC_FAILED_QUIET: Duration = Duration::from_millis(500);
+/// Lo más que suma una vuelta del hilo de captura al silencio de un micrófono.
+const MIC_TICK_MAX: Duration = Duration::from_millis(250);
 
 /// Intenta abrir la pista de sistema: loopback WASAPI en Windows,
 /// ScreenCaptureKit en macOS. En Mac `output_device_id` se ignora (SCK captura
 /// la mezcla del display elegido).
 fn try_start_system_stream(
     host: &cpal::Host,
-    path: &Path,
+    file: TrackFile,
     meter: LevelMeter,
     events: Sender<CaptureEvent>,
     output_device_id: &str,
@@ -1730,7 +2036,7 @@ fn try_start_system_stream(
     {
         let _ = (host, output_device_id);
         let (guard, writer) =
-            crate::screencapturekit::start(path, meter, events, stt_tap, english, origin)?;
+            crate::screencapturekit::start(file, meter, events, stt_tap, english, origin)?;
         return Ok((SystemStream::Sck(guard), writer));
     }
 
@@ -1747,11 +2053,12 @@ fn try_start_system_stream(
         // El loopback de WASAPI tampoco entrega nada mientras no suena
         // audio: la línea de tiempo rellena esos huecos.
         let (tx, rx) = mpsc::channel::<TimedBuffer>();
+        let (rate, channels) = (supported.sample_rate().0, supported.channels());
         let writer = spawn_writer(
-            path.to_path_buf(),
-            wav_spec(&supported),
-            supported.sample_rate().0,
-            supported.channels(),
+            file,
+            pcm16_spec(channels, rate),
+            rate,
+            channels,
             Stage::Plain,
             rx,
             CaptureTrack::System,
@@ -1759,7 +2066,7 @@ fn try_start_system_stream(
         let stream = build_capture_stream(
             &device,
             &supported,
-            tx,
+            Feed::new(tx, None),
             meter,
             events,
             stt_tap,
@@ -1775,6 +2082,181 @@ fn try_start_system_stream(
 /// hound: vuelca el búfer y corrige el largo del encabezado).
 const WAV_CHECKPOINT: Duration = Duration::from_secs(5);
 
+/// Tope de bytes de audio en un WAV: sus largos son de 32 bits. Con margen para
+/// el encabezado.
+const MAX_WAV_DATA: u64 = u32::MAX as u64 - 1024;
+
+/// Dónde se escribe una pista y por dónde avisa si no puede.
+pub(crate) struct TrackFile {
+    /// `None`: no se escribe (solo interesa el tap).
+    path: Option<PathBuf>,
+    events: Sender<CaptureEvent>,
+    english: bool,
+    /// [`MAX_WAV_DATA`]; las pruebas usan menos.
+    max_data: u64,
+}
+
+impl TrackFile {
+    fn new(config: &CaptureConfig, path: &Path, events: &Sender<CaptureEvent>) -> Self {
+        Self {
+            path: (!config.skip_wav).then(|| path.to_path_buf()),
+            events: events.clone(),
+            english: config.english,
+            max_data: MAX_WAV_DATA,
+        }
+    }
+}
+
+/// La pista abierta y cómo terminó.
+struct Track {
+    sink: Option<Sink>,
+    path: PathBuf,
+    events: Sender<CaptureEvent>,
+    english: bool,
+    outcome: Result<u64, AudioError>,
+}
+
+impl Track {
+    fn open(
+        file: TrackFile,
+        spec: hound::WavSpec,
+        rate: u32,
+        channels: u16,
+        stage: Stage,
+        track: CaptureTrack,
+    ) -> Self {
+        let TrackFile {
+            path,
+            events,
+            english,
+            max_data,
+        } = file;
+        let mut this = Self {
+            sink: None,
+            path: PathBuf::new(),
+            events,
+            english,
+            outcome: Ok(0),
+        };
+        let Some(path) = path else {
+            return this;
+        };
+        let created = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(AudioError::from)
+            .and_then(|()| Ok(hound::WavWriter::create(&path, spec)?));
+        this.path = path;
+        match created {
+            Ok(writer) => {
+                let out = u64::from(spec.channels.max(1));
+                this.sink = Some(Sink {
+                    writer,
+                    stage,
+                    timeline: Timeline::new(rate, channels),
+                    channels: usize::from(channels.max(1)),
+                    track,
+                    started: false,
+                    written: 0,
+                    limit: max_data / u64::from(spec.bits_per_sample / 8) / out * out,
+                    full: false,
+                });
+            }
+            Err(error) => {
+                tracing::error!(?track, %error, "no se pudo crear el WAV de la pista");
+                this.warn(broken_message(track, this.english));
+                this.outcome = Err(error);
+            }
+        }
+        this
+    }
+
+    fn warn(&self, message: String) {
+        let _ = self.events.send(CaptureEvent::Error(message));
+    }
+
+    /// Aplica `op` al WAV. Si falla (disco lleno) o llega al tope, la pista se
+    /// cierra con lo grabado y se avisa; lo que llegue después se descarta.
+    fn apply(&mut self, op: impl FnOnce(&mut Sink) -> Result<(), AudioError>) {
+        let Some(sink) = &mut self.sink else {
+            return;
+        };
+        let result = op(sink);
+        let full = sink.full;
+        match result {
+            Ok(()) if !full => {}
+            Ok(()) => {
+                let track = sink.track;
+                tracing::warn!(?track, "la pista llegó al tope de un WAV: se cierra");
+                self.warn(full_message(track, self.english));
+                self.close();
+            }
+            Err(error) => self.broken(error),
+        }
+    }
+
+    /// Cierra bien lo que haya.
+    fn close(&mut self) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        let track = sink.track;
+        self.outcome = sink.finish();
+        if let Err(error) = &self.outcome {
+            tracing::error!(?track, %error, "no se pudo cerrar la pista");
+            self.warn(broken_message(track, self.english));
+            self.fix_header();
+        }
+    }
+
+    fn broken(&mut self, error: AudioError) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        let track = sink.track;
+        tracing::error!(?track, %error, "no se pudo escribir la pista: se cierra con lo grabado");
+        self.warn(broken_message(track, self.english));
+        // Sin el resto de la supresión de ruido: con el disco lleno no cabe.
+        let _ = sink.writer.finalize();
+        self.fix_header();
+        self.outcome = Err(error);
+    }
+
+    /// Tras una falla, que el encabezado diga lo que de verdad hay en disco.
+    fn fix_header(&self) {
+        if let Err(error) = repair_wav_header(&self.path) {
+            tracing::warn!(%error, "no se pudo corregir el encabezado del WAV");
+        }
+    }
+}
+
+fn track_name(track: CaptureTrack, english: bool) -> &'static str {
+    match (track, english) {
+        (CaptureTrack::Mic, true) => "your microphone",
+        (CaptureTrack::Mic, false) => "tu micrófono",
+        (CaptureTrack::System, true) => "the computer audio",
+        (CaptureTrack::System, false) => "el audio del computador",
+    }
+}
+
+fn broken_message(track: CaptureTrack, english: bool) -> String {
+    let name = track_name(track, english);
+    if english {
+        format!("Stopped saving {name}: check your disk space.")
+    } else {
+        format!("Se dejó de guardar {name}: revisa el espacio en disco.")
+    }
+}
+
+fn full_message(track: CaptureTrack, english: bool) -> String {
+    let name = track_name(track, english);
+    if english {
+        format!("Stopped saving {name}: the file reached 4 GB.")
+    } else {
+        format!("Se dejó de guardar {name}: el archivo llegó a 4 GB.")
+    }
+}
+
 /// Hilo escritor: recibe bloques con su instante, los ubica en la línea de
 /// tiempo de la sesión (silencio en los huecos) y los vuelca a un WAV,
 /// finalizándolo cuando se le pide cerrar.
@@ -1782,8 +2264,11 @@ const WAV_CHECKPOINT: Duration = Duration::from_secs(5);
 /// `rate` y `channels` son los de los bloques que llegan (antes de `stage`).
 /// Si el canal de audio se corta antes de la señal de cierre, se espera a esa
 /// señal igual: trae el instante final con que se completa la pista.
+///
+/// Aunque la pista se cierre antes (o no haya archivo) el canal se sigue
+/// vaciando: quien alimenta el tap no tiene por qué enterarse.
 pub(crate) fn spawn_writer(
-    path: PathBuf,
+    file: TrackFile,
     spec: hound::WavSpec,
     rate: u32,
     channels: u16,
@@ -1793,21 +2278,8 @@ pub(crate) fn spawn_writer(
 ) -> TrackWriter {
     let (done_tx, done) = mpsc::channel::<Option<Duration>>();
     let join = thread::spawn(move || {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let writer = hound::WavWriter::create(&path, spec)?;
-        let mut sink = Sink {
-            writer,
-            stage,
-            timeline: Timeline::new(rate, channels),
-            channels: usize::from(channels.max(1)),
-            track,
-            started: false,
-            written: 0,
-        };
+        let mut file = Track::open(file, spec, rate, channels, stage, track);
         let mut checkpoint = Instant::now();
-        let mut failed = false;
         let end = loop {
             match done.try_recv() {
                 Ok(end) => break end,
@@ -1815,15 +2287,7 @@ pub(crate) fn spawn_writer(
                 Err(TryRecvError::Empty) => {}
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(buffer) => {
-                    // Disco lleno o similar: se deja de escribir, pero lo ya
-                    // grabado se cierra bien y la pista no se pierde.
-                    if let Err(error) = sink.place(&buffer) {
-                        tracing::error!(track = ?sink.track, %error, "no se pudo escribir la pista: se cierra con lo grabado");
-                        failed = true;
-                        break None;
-                    }
-                }
+                Ok(buffer) => file.apply(|sink| sink.place(&buffer)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break done.recv().ok().flatten(),
             }
@@ -1831,26 +2295,25 @@ pub(crate) fn spawn_writer(
             // grabando, el WAV se puede leer hasta aquí (y no dice largo 0).
             if checkpoint.elapsed() >= WAV_CHECKPOINT {
                 checkpoint = Instant::now();
-                if let Err(error) = sink.writer.flush() {
-                    tracing::warn!(track = ?sink.track, %error, "no se pudo actualizar el encabezado del WAV");
+                if let Some(sink) = &mut file.sink {
+                    if let Err(error) = sink.writer.flush() {
+                        tracing::warn!(track = ?sink.track, %error, "no se pudo actualizar el encabezado del WAV");
+                    }
                 }
             }
         };
-        if failed {
-            // Sin el resto de la supresión de ruido: con el disco lleno no
-            // cabe, y bastaría para no cerrar el archivo.
-            sink.writer.finalize()?;
-            return Ok(sink.written);
-        }
         // Lo que quedó encolado antes del cierre no se pierde.
         while let Ok(buffer) = rx.try_recv() {
-            sink.place(&buffer)?;
+            file.apply(|sink| sink.place(&buffer));
         }
         if let Some(end) = end {
-            let tail = sink.timeline.pad_to(end);
-            sink.silence(tail)?;
+            file.apply(|sink| {
+                let tail = sink.timeline.pad_to(end);
+                sink.silence(tail)
+            });
         }
-        sink.finish()
+        file.close();
+        file.outcome
     });
     TrackWriter {
         done: done_tx,
@@ -1858,13 +2321,19 @@ pub(crate) fn spawn_writer(
     }
 }
 
-fn wav_spec(cfg: &cpal::SupportedStreamConfig) -> hound::WavSpec {
+/// Las pistas van en PCM de 16 bits: en float32 el audio del sistema pasaba los
+/// 4 GiB de un WAV a las 3 horas.
+pub(crate) fn pcm16_spec(channels: u16, sample_rate: u32) -> hound::WavSpec {
     hound::WavSpec {
-        channels: cfg.channels(),
-        sample_rate: cfg.sample_rate().0,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
+        channels,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
     }
+}
+
+fn to_pcm16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
 }
 
 /// Construye el stream de entrada, eligiendo la conversión a f32 según el
@@ -1872,7 +2341,7 @@ fn wav_spec(cfg: &cpal::SupportedStreamConfig) -> hound::WavSpec {
 fn build_capture_stream(
     device: &cpal::Device,
     supported: &cpal::SupportedStreamConfig,
-    tx: Sender<TimedBuffer>,
+    feed: Feed,
     meter: LevelMeter,
     events: Sender<CaptureEvent>,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
@@ -1886,7 +2355,7 @@ fn build_capture_stream(
         cpal::SampleFormat::F32 => build_typed::<f32>(
             device,
             &config,
-            tx,
+            feed,
             meter,
             events,
             stt_tap,
@@ -1899,7 +2368,7 @@ fn build_capture_stream(
         cpal::SampleFormat::I16 => build_typed::<i16>(
             device,
             &config,
-            tx,
+            feed,
             meter,
             events,
             stt_tap,
@@ -1912,7 +2381,7 @@ fn build_capture_stream(
         cpal::SampleFormat::U16 => build_typed::<u16>(
             device,
             &config,
-            tx,
+            feed,
             meter,
             events,
             stt_tap,
@@ -1925,7 +2394,7 @@ fn build_capture_stream(
         cpal::SampleFormat::I32 => build_typed::<i32>(
             device,
             &config,
-            tx,
+            feed,
             meter,
             events,
             stt_tap,
@@ -1938,7 +2407,7 @@ fn build_capture_stream(
         cpal::SampleFormat::U8 => build_typed::<u8>(
             device,
             &config,
-            tx,
+            feed,
             meter,
             events,
             stt_tap,
@@ -1956,7 +2425,7 @@ fn build_capture_stream(
 fn build_typed<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    tx: Sender<TimedBuffer>,
+    feed: Feed,
     meter: LevelMeter,
     events: Sender<CaptureEvent>,
     stt_tap: Option<SyncSender<AudioTapChunk>>,
@@ -1970,11 +2439,20 @@ where
     T: cpal::SizedSample + Send + 'static,
 {
     let ch = channels.max(1) as usize;
+    let Feed {
+        tx,
+        live,
+        failed,
+        mut adapter,
+    } = feed;
     let mut clock = Clock::new();
     let mut first_capture: Option<cpal::StreamInstant> = None;
     let stream = device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
+            if !live.load(Ordering::Relaxed) {
+                return;
+            }
             // Dónde cae este bloque en la sesión: por la hora de llegada
             // menos lo que dura (el callback llega cuando el bloque ya se
             // llenó) y, desde el segundo bloque, por el reloj del hardware
@@ -2003,6 +2481,14 @@ where
             };
             meter.observe(rms);
 
+            let (sample_rate, channels) = match &mut adapter {
+                Some(adapter) => {
+                    buf = adapter.push(&buf);
+                    (adapter.rate, adapter.channels)
+                }
+                None => (sample_rate, channels),
+            };
+
             if let Some(tap) = &stt_tap {
                 let _ = tap.try_send(AudioTapChunk {
                     track,
@@ -2016,8 +2502,12 @@ where
             let _ = tx.send(TimedBuffer { at, samples: buf });
         },
         move |err| {
-            tracing::error!(%err, "error en stream de captura");
-            let _ = events.send(CaptureEvent::Error(err.to_string()));
+            tracing::error!(%err, ?track, "error en stream de captura");
+            failed.store(true, Ordering::Relaxed);
+            // El micrófono lo avisa el hilo de captura, al reemplazarlo.
+            if track == CaptureTrack::System {
+                let _ = events.send(CaptureEvent::Error(err.to_string()));
+            }
         },
         None,
     )?;
@@ -2114,6 +2604,7 @@ mod tests {
                 output_device_id: String::new(),
                 stt_tap: None,
                 english: false,
+                skip_wav: false,
             },
             mpsc::channel().0,
         );
@@ -2208,8 +2699,8 @@ mod tests {
         let path = dir.join("mic.wav");
         let (tx, rx) = mpsc::channel::<TimedBuffer>();
         let writer = spawn_writer(
-            path.clone(),
-            float_spec(1, 48_000),
+            track_file(Some(path.clone()), MAX_WAV_DATA).0,
+            pcm16_spec(1, 48_000),
             48_000,
             1,
             Stage::Plain,
@@ -2227,13 +2718,175 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn float_spec(channels: u16, sample_rate: u32) -> hound::WavSpec {
-        hound::WavSpec {
-            channels,
-            sample_rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
+    fn track_file(path: Option<PathBuf>, max_data: u64) -> (TrackFile, Receiver<CaptureEvent>) {
+        let (events, events_rx) = mpsc::channel();
+        let file = TrackFile {
+            path,
+            events,
+            english: false,
+            max_data,
+        };
+        (file, events_rx)
+    }
+
+    fn avisos(events: &Receiver<CaptureEvent>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                CaptureEvent::Error(message) => Some(message),
+                CaptureEvent::Levels { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Regresión: el contador de `hound` es de 32 bits y al pasarse daba la
+    /// vuelta: una reunión de 3 h 10 se leía como de minutos.
+    #[test]
+    fn al_tope_del_wav_se_cierra_bien_y_se_avisa() {
+        let dir = std::env::temp_dir().join(format!("atic-audio-tope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("system.wav");
+        let (tx, rx) = mpsc::channel::<TimedBuffer>();
+        // Caben 1000 cuadros estéreo (y tres bytes que no hacen un cuadro).
+        let (file, events) = track_file(Some(path.clone()), 1000 * 4 + 3);
+        let writer = spawn_writer(
+            file,
+            pcm16_spec(2, 48_000),
+            48_000,
+            2,
+            Stage::Plain,
+            rx,
+            CaptureTrack::System,
+        );
+        for k in 0..10u64 {
+            tx.send(TimedBuffer { at: ms(k * 10), samples: vec![0.5; 960] }).unwrap();
         }
+        assert!(writer.finish(Some(ms(5_000))));
+
+        let reader = hound::WavReader::open(&path).unwrap();
+        assert_eq!(reader.duration(), 1000);
+        // El encabezado dice justo lo que hay.
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 44 + 4000);
+        assert!(!repair_wav_header(&path).unwrap());
+        assert_eq!(avisos(&events), [full_message(CaptureTrack::System, false)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regresión: si no se podía escribir, el hilo terminaba y solo quedaba
+    /// una línea en el log.
+    #[test]
+    fn si_no_se_puede_escribir_se_avisa_y_el_canal_se_sigue_vaciando() {
+        let dir = std::env::temp_dir().join(format!("atic-audio-falla-{}", std::process::id()));
+        // Donde va el WAV hay una carpeta: no se puede crear.
+        let path = dir.join("mic.wav");
+        std::fs::create_dir_all(&path).unwrap();
+        let (tx, rx) = mpsc::channel::<TimedBuffer>();
+        let (file, events) = track_file(Some(path), MAX_WAV_DATA);
+        let writer = spawn_writer(
+            file,
+            pcm16_spec(1, 48_000),
+            48_000,
+            1,
+            Stage::Plain,
+            rx,
+            CaptureTrack::Mic,
+        );
+        let message = match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(CaptureEvent::Error(message)) => message,
+            other => panic!("esperaba el aviso: {other:?}"),
+        };
+        assert_eq!(message, broken_message(CaptureTrack::Mic, false));
+        tx.send(TimedBuffer { at: Duration::ZERO, samples: vec![0.5; 480] })
+            .expect("el canal sigue abierto: el tap del remoto depende de esto");
+        assert!(!writer.finish(None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn el_encabezado_llega_hasta_donde_alcanza_sin_cortar() {
+        // Cabe: se recorta solo el cuadro a medias.
+        assert_eq!(repaired_data_len(44 + 4003, 44, 4), (4000, Some(4044)));
+        // No cabe en 32 bits: hasta el último cuadro que entra, sin cortar.
+        let most = (u64::from(u32::MAX) - 36) / 8 * 8;
+        assert_eq!(repaired_data_len(5_000_000_000, 44, 8), (most, None));
+        assert!(most + 36 <= u64::from(u32::MAX));
+    }
+
+    /// Un WAV que ya dio la vuelta se recupera. El archivo es disperso: no
+    /// ocupa los 4 GiB (en NTFS sí lo haría).
+    #[cfg(unix)]
+    #[test]
+    fn repara_un_wav_de_mas_de_4_gib_sin_cortarlo() {
+        let dir = std::env::temp_dir().join(format!("atic-audio-4g-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("system.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        writer.write_sample(0.5f32).unwrap();
+        writer.write_sample(0.5f32).unwrap();
+        writer.finalize().unwrap();
+        let len = u64::from(u32::MAX) + 100_000;
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+
+        assert!(repair_wav_header(&path).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        let reader = hound::WavReader::open(&path).unwrap();
+        assert!(u64::from(reader.duration()) * 8 > u64::from(u32::MAX) - 100);
+        assert!(!repair_wav_header(&path).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn el_microfono_cortado_se_detecta_y_el_que_entrega_no() {
+        let tick = Duration::from_millis(100);
+        let mut watch = MicWatch::default();
+        // Entregando, aunque cpal haya avisado un error pasajero.
+        for buffers in 1..100 {
+            assert!(!watch.dead(buffers, true, tick));
+        }
+        // Con error basta medio segundo sin audio.
+        let dead_at = (1..).find(|_| watch.dead(99, true, tick)).unwrap();
+        assert_eq!(dead_at, 5);
+        // Sin error (Core Audio con el predeterminado) se espera más.
+        let mut watch = MicWatch::default();
+        watch.dead(7, false, tick);
+        let dead_at = (1..).find(|_| watch.dead(7, false, tick)).unwrap();
+        assert_eq!(dead_at, 50);
+        // Al despertar el computador, una vuelta larga no basta.
+        let mut watch = MicWatch::default();
+        watch.dead(7, false, tick);
+        assert!(!watch.dead(7, false, Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn al_reabrir_el_microfono_cortado_va_al_final() {
+        let devices = vec![
+            device("Micrófono USB", true),
+            device("Micrófono interno", false),
+            device("Auriculares (Hands-Free)", false),
+        ];
+        let names: Vec<_> = reopen_candidates(devices, "Micrófono USB")
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["Micrófono interno", "Micrófono USB"]);
+    }
+
+    #[test]
+    fn el_reemplazo_entra_con_el_formato_de_la_pista() {
+        // 48 kHz mono a 44,1 kHz estéreo: un segundo sigue durando un segundo.
+        let mut adapter = Adapter::new((48_000, 1), (44_100, 2));
+        let frames: usize = (0..100)
+            .map(|_| {
+                let out = adapter.push(&[0.25; 480]);
+                assert!(out.iter().all(|s| *s == 0.25));
+                out.len() / 2
+            })
+            .sum();
+        assert!((44_095..=44_105).contains(&frames), "{frames}");
+        // Estéreo a mono: se promedia.
+        let mut adapter = Adapter::new((48_000, 2), (48_000, 1));
+        assert_eq!(adapter.push(&[0.25, 0.75, 0.5, 1.0]), [0.5, 0.75]);
     }
 
     fn ms(n: u64) -> Duration {
@@ -2350,8 +3003,8 @@ mod tests {
 
         let (mic_tx, mic_rx) = mpsc::channel::<TimedBuffer>();
         let mic = spawn_writer(
-            mic_path.clone(),
-            float_spec(1, 48_000),
+            track_file(Some(mic_path.clone()), MAX_WAV_DATA).0,
+            pcm16_spec(1, 48_000),
             48_000,
             1,
             Stage::Plain,
@@ -2360,8 +3013,8 @@ mod tests {
         );
         let (sys_tx, sys_rx) = mpsc::channel::<TimedBuffer>();
         let sys = spawn_writer(
-            sys_path.clone(),
-            float_spec(2, 48_000),
+            track_file(Some(sys_path.clone()), MAX_WAV_DATA).0,
+            pcm16_spec(2, 48_000),
             48_000,
             2,
             Stage::Plain,
@@ -2396,22 +3049,25 @@ mod tests {
         assert_eq!(mic_reader.duration(), 120_000);
         assert_eq!(sys_reader.duration(), 120_000);
 
-        let sys_samples: Vec<f32> =
-            sys_reader.into_samples::<f32>().map(Result::unwrap).collect();
+        assert_eq!(mic_reader.spec().bits_per_sample, 16);
+        assert_eq!(sys_reader.spec(), pcm16_spec(2, 48_000));
+        let (half, quarter) = (to_pcm16(0.5), to_pcm16(0.25));
+        let sys_samples: Vec<i16> =
+            sys_reader.into_samples::<i16>().map(Result::unwrap).collect();
         let at = |ms: usize| sys_samples[ms * 48 * 2];
-        assert_eq!(at(599), 0.0);
-        assert_eq!(at(600), 0.5);
-        assert_eq!(at(799), 0.5);
-        assert_eq!(at(800), 0.0);
-        assert_eq!(at(1_799), 0.0);
-        assert_eq!(at(1_800), 0.5);
-        assert_eq!(at(2_000), 0.0);
-        let mic_samples: Vec<f32> =
-            mic_reader.into_samples::<f32>().map(Result::unwrap).collect();
-        assert_eq!(mic_samples[19 * 48], 0.0);
-        assert_eq!(mic_samples[20 * 48], 0.25);
-        assert_eq!(mic_samples[1_020 * 48 - 1], 0.25);
-        assert_eq!(mic_samples[1_020 * 48], 0.0);
+        assert_eq!(at(599), 0);
+        assert_eq!(at(600), half);
+        assert_eq!(at(799), half);
+        assert_eq!(at(800), 0);
+        assert_eq!(at(1_799), 0);
+        assert_eq!(at(1_800), half);
+        assert_eq!(at(2_000), 0);
+        let mic_samples: Vec<i16> =
+            mic_reader.into_samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(mic_samples[19 * 48], 0);
+        assert_eq!(mic_samples[20 * 48], quarter);
+        assert_eq!(mic_samples[1_020 * 48 - 1], quarter);
+        assert_eq!(mic_samples[1_020 * 48], 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
