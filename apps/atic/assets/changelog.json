@@ -28,6 +28,11 @@
           "kind": "improved",
           "es": "En Reuniones lo que importas queda arriba, puedes ordenar la lista y cada fila muestra de qué se trata",
           "en": "In Meetings, what you import shows up on top, you can sort the list and each row shows what it's about"
+        },
+        {
+          "kind": "new",
+          "es": "En Reuniones puedes buscar por fecha, y al elegir un resultado llegas directo a la frase que buscabas",
+          "en": "In Meetings you can search by date, and picking a result takes you straight to the phrase you were looking for"
         }
       ]
     },

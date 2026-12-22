@@ -7,13 +7,13 @@
 //! Transcripción: ahí es donde se busca qué dijo quién; el resumen se lee de
 //! una mirada.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    actions, div, point, prelude::*, px, svg, App, Bounds, ClickEvent, Context, Entity, Focusable,
-    HighlightStyle, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString, StyledText,
+    actions, canvas, div, point, prelude::*, px, svg, AnyElement, App, Bounds, ClickEvent, Context, Entity,
+    Focusable, HighlightStyle, KeyBinding, NoAction, Pixels, ScrollHandle, SharedString, StyledText,
     Subscription, Window,
 };
 
@@ -23,22 +23,21 @@ use gpui_m3::theme::type_scale::TypeScaleExt;
 use super::{hsla, MeetingsView, Tab, AMBER, ITEM, KEY_CONTEXT, MUTED, TEXT};
 use crate::text_input::{self, TextInput};
 
-actions!(meetings_find, [OpenFind, FindNext, FindPrev, CloseFind, FindSwallow]);
+actions!(meetings_find, [OpenFind, FindEnter, FindNext, FindPrev, CloseFind, FindSwallow]);
 
 /// El campo de búsqueda: Enter y las flechas saltan, Esc cierra, y ni
-/// Espacio ni ↑/↓ ni Tab llegan al reproductor o a la lista.
+/// Espacio ni ↑/↓ llegan al reproductor o a la lista. Tab pasa a sus botones.
 const FIND_CONTEXT: &str = "MeetingsFind";
 
 pub fn bind_keys(cx: &mut App) {
     let find = Some(FIND_CONTEXT);
     cx.bind_keys([
         KeyBinding::new(&crate::keymap::primary("ctrl-f"), OpenFind, Some(KEY_CONTEXT)),
-        KeyBinding::new("enter", FindNext, find),
+        KeyBinding::new("enter", FindEnter, find),
         KeyBinding::new("down", FindNext, find),
         KeyBinding::new("shift-enter", FindPrev, find),
         KeyBinding::new("up", FindPrev, find),
         KeyBinding::new("escape", CloseFind, find),
-        KeyBinding::new("tab", FindSwallow, find),
         KeyBinding::new(&crate::keymap::primary("ctrl-z"), FindSwallow, find),
         // Sin acción: la tecla sigue de largo hasta el campo (el texto).
         KeyBinding::new("space", NoAction, find),
@@ -160,6 +159,87 @@ pub struct Find {
     bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// Hay que llevar la coincidencia actual a la vista al pintar.
     reveal: Rc<RefCell<bool>>,
+    /// Lo abrió la búsqueda de la lista y nadie lo ha tocado: se va con ella.
+    aimed: bool,
+}
+
+/// Deja la altura `y` de la ventana a un tercio desde arriba del detalle, si no
+/// se ve ya.
+fn bring_into_view(scroll: &ScrollHandle, y: Pixels, window: &mut Window) {
+    let view = scroll.bounds();
+    let offset = scroll.offset();
+    let max = scroll.max_offset();
+    let margin = px(40.);
+    if y >= view.top() + margin && y <= view.bottom() - margin * 2. {
+        return;
+    }
+    let target = (offset.y - (y - view.top() - view.size.height / 3.0)).clamp(-max.y, px(0.));
+    scroll.set_offset(point(offset.x, target));
+    // Mientras se pinta, `refresh` no hace nada: se pide el cuadro siguiente.
+    gpui_m3::motion::request_animation_frame(window);
+}
+
+// --- Lo buscado en el resumen -----------------------------------------------------------
+
+/// Lo que se resalta en el resumen y a dónde hay que bajar para verlo.
+#[derive(Clone)]
+pub(super) struct SummaryMark {
+    query: Vec<char>,
+    reveal: Rc<Cell<bool>>,
+    scroll: ScrollHandle,
+}
+
+impl SummaryMark {
+    pub(super) fn new(query: &str, scroll: ScrollHandle) -> Self {
+        Self { query: fold_query(query), reveal: Rc::new(Cell::new(true)), scroll }
+    }
+}
+
+// Las tarjetas del resumen las arman funciones libres (también desde `actions`):
+// la marca les llega así mientras se dibuja. El `bool`: ya hay quién la muestre.
+thread_local! {
+    static MARK: RefCell<Option<(SummaryMark, bool)>> = const { RefCell::new(None) };
+}
+
+/// Arma `draw` con `mark` puesta.
+pub(super) fn with_mark<R>(mark: Option<SummaryMark>, draw: impl FnOnce() -> R) -> R {
+    MARK.with(|cell| *cell.borrow_mut() = mark.map(|m| (m, false)));
+    let out = draw();
+    MARK.with(|cell| *cell.borrow_mut() = None);
+    out
+}
+
+/// Los resaltados de un texto del resumen y, en el primero que tenga, lo que lo
+/// lleva a la vista (va como hijo de su contenedor).
+pub(super) fn marked(text: &str) -> Option<(Vec<(Range<usize>, HighlightStyle)>, Option<AnyElement>)> {
+    MARK.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let (mark, probed) = cell.as_mut()?;
+        let found = find_in(text, &mark.query);
+        let first = found.first()?.start as f32 / text.len().max(1) as f32;
+        let style = HighlightStyle {
+            background_color: Some(hsla(AMBER).opacity(0.3)),
+            color: Some(hsla(TEXT)),
+            ..Default::default()
+        };
+        let probe = (!std::mem::replace(probed, true)).then(|| {
+            let (reveal, scroll) = (mark.reveal.clone(), mark.scroll.clone());
+            canvas(
+                move |bounds, window, _| {
+                    if reveal.replace(false) {
+                        bring_into_view(&scroll, bounds.top() + bounds.size.height * first, window);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element()
+        });
+        Some((found.into_iter().map(|range| (range, style)).collect(), probe))
+    })
 }
 
 impl MeetingsView {
@@ -192,7 +272,7 @@ impl MeetingsView {
         self.find.current = self.find.current.min(self.find.hits.len().saturating_sub(1));
     }
 
-    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail.as_ref().is_none_or(|d| d.blocks.is_empty()) {
             cx.propagate();
             return;
@@ -200,20 +280,69 @@ impl MeetingsView {
         self.set_tab(Tab::Transcript, cx);
         if let Some((input, _)) = &self.find.input {
             window.focus(&input.focus_handle(cx), cx);
+            // Venía relleno por la lista: ahora es de quien lo abre, y lo que
+            // escriba lo reemplaza.
+            if std::mem::take(&mut self.find.aimed) {
+                window.dispatch_action(Box::new(text_input::SelectAll), cx);
+            }
             return;
         }
+        let input = self.new_find_input(cx);
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn new_find_input(&mut self, cx: &mut Context<Self>) -> Entity<TextInput> {
         let input = cx.new(|cx| TextInput::new(t("page.meetings.searchTranscriptAria"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
+        // Solo avisa lo que escribe la persona (`set_text` no).
         let changed = cx.subscribe(&input, |v, _, _: &text_input::Changed, cx| {
+            v.find.aimed = false;
             v.sync_find(cx);
             cx.notify();
         });
-        window.focus(&input.focus_handle(cx), cx);
-        self.find.input = Some((input, changed));
+        self.find.input = Some((input.clone(), changed));
+        input
+    }
+
+    /// La búsqueda de la lista pone la suya, sin quitar el foco. Uno que la
+    /// persona abrió o editó, con algo escrito, se respeta.
+    pub(super) fn aim_find(&mut self, query: &str, cx: &mut Context<Self>) {
+        let existing = self.find.input.as_ref().map(|(input, _)| input.clone());
+        let input = match existing {
+            Some(input) => {
+                if !self.find.aimed && !input.read(cx).text().is_empty() {
+                    None
+                } else {
+                    Some(input)
+                }
+            }
+            None => {
+                let input = self.new_find_input(cx);
+                self.find.aimed = true;
+                Some(input)
+            }
+        };
+        if let Some(input) = input {
+            let query = SharedString::from(query.to_string());
+            input.update(cx, |input, cx| input.set_text(query, cx));
+        }
+        self.sync_find(cx);
+        *self.find.reveal.borrow_mut() = true;
         cx.notify();
+    }
+
+    /// Se va lo que puso la búsqueda de la lista (si nadie lo tocó).
+    pub(super) fn drop_aimed_find(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.find.aimed) && self.find.input.take().is_some() {
+            self.find.hits.clear();
+            self.find.key = None;
+            cx.notify();
+        }
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.input.take().is_some() {
+            self.find.aimed = false;
             self.find.hits.clear();
             self.find.key = None;
             window.focus(&self.focus, cx);
@@ -293,17 +422,7 @@ impl MeetingsView {
             let Some(block) = cells.borrow().get(ix).copied() else {
                 return;
             };
-            let view = scroll.bounds();
-            let offset = scroll.offset();
-            let max = scroll.max_offset();
-            let y = block.top() + block.size.height * frac;
-            let margin = px(40.);
-            if y >= view.top() + margin && y <= view.bottom() - margin * 2. {
-                return;
-            }
-            let target = (offset.y - (y - view.top() - view.size.height / 3.0)).clamp(-max.y, px(0.));
-            scroll.set_offset(point(offset.x, target));
-            window.refresh();
+            bring_into_view(&scroll, block.top() + block.size.height * frac, window);
         })
     }
 
@@ -323,10 +442,19 @@ impl MeetingsView {
         };
         let bar = div()
             .key_context(FIND_CONTEXT)
+            .on_action(cx.listener(|v, _: &FindEnter, window, cx| {
+                // Con el foco en uno de sus botones, Enter lo aprieta.
+                if super::on_control(window, cx) {
+                    cx.propagate();
+                } else {
+                    v.find_step(1, cx);
+                }
+            }))
             .on_action(cx.listener(|v, _: &FindNext, _, cx| v.find_step(1, cx)))
             .on_action(cx.listener(|v, _: &FindPrev, _, cx| v.find_step(-1, cx)))
             .on_action(cx.listener(|v, _: &CloseFind, window, cx| v.close_find(window, cx)))
             .on_action(cx.listener(|_, _: &FindSwallow, _, _| {}))
+            .max_w(px(super::READ_W))
             .h(px(40.))
             .pl(px(14.))
             .pr(px(4.))

@@ -25,7 +25,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use super::stretch::{self, Stretch};
 use crate::i18n::{t, tf};
 
-/// Qué se escucha. Como en la web: «Todos» suma las dos pistas.
+/// Qué se escucha. Como en la web: «todo» suma las dos pistas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Track {
     Mix,
@@ -36,9 +36,9 @@ pub enum Track {
 impl Track {
     pub fn label(self) -> &'static str {
         match self {
-            Track::Mix => t("page.meetings.all"),
-            Track::Mic => t("page.meetings.me"),
-            Track::System => t("page.meetings.others"),
+            Track::Mix => t("pill.meetings.player.audioAll"),
+            Track::Mic => t("pill.meetings.player.audioMe"),
+            Track::System => t("pill.meetings.player.audioOthers"),
         }
     }
 }
