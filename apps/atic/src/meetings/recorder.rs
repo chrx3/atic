@@ -301,6 +301,21 @@ fn repair_oversized(recordings: &std::path::Path) {
     }
 }
 
+/// La única línea bajo los medidores (vistazo y notch): un problema de la
+/// captura gana a los subtítulos; si no, la última frase y, sin ella, la nota.
+/// El `bool` dice si la frase es mía.
+pub(super) fn card_line(
+    problem: Option<String>,
+    caption: Option<(bool, String)>,
+    note: Option<String>,
+) -> Option<(Option<bool>, String)> {
+    match (problem, caption) {
+        (Some(problem), _) => Some((None, problem)),
+        (None, Some((me, text))) => Some((Some(me), text)),
+        (None, None) => note.map(|note| (None, note)),
+    }
+}
+
 /// El título por omisión, con la hora local (el de `Recording::new` usa UTC).
 /// Mismo formato que Atic, para que la lista se lea pareja.
 pub fn local_title(started: DateTime<Local>) -> String {
@@ -604,8 +619,16 @@ impl Studio {
         let Phase::Recording(active) = &self.phase else {
             return None;
         };
-        let warning = active.levels.warning.lock().ok().and_then(|w| w.clone());
-        warning.or_else(|| active.note.clone())
+        self.live_warning().or_else(|| active.note.clone())
+    }
+
+    /// Un problema de la captura en curso (una pista que falla, un micrófono
+    /// que se cortó).
+    pub fn live_warning(&self) -> Option<String> {
+        let Phase::Recording(active) = &self.phase else {
+            return None;
+        };
+        active.levels.warning.lock().ok().and_then(|w| w.clone())
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -1453,6 +1476,17 @@ mod tests {
         assert_eq!(kept_duration(600.0, [Some(120.0), Some(90.0)]), 120.0);
         assert_eq!(kept_duration(600.0, [None, Some(600.02)]), 600.0);
         assert_eq!(kept_duration(600.0, [None, None]), 0.0);
+    }
+
+    #[test]
+    fn un_problema_de_la_captura_gana_a_los_subtitulos() {
+        let caption = || Some((true, "hola".to_string()));
+        let note = || Some("Bluetooth".to_string());
+        let problem = Some("disco lleno".to_string());
+        assert_eq!(card_line(problem, caption(), note()), Some((None, "disco lleno".into())));
+        assert_eq!(card_line(None, caption(), note()), Some((Some(true), "hola".into())));
+        assert_eq!(card_line(None, None, note()), Some((None, "Bluetooth".into())));
+        assert_eq!(card_line(None, None, None), None);
     }
 
     #[test]
