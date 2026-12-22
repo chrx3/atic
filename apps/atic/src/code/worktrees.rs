@@ -921,6 +921,28 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Vuelve a crear en `path` el worktree de un hijo que se quitó: con su rama si
+/// sigue, y si no (cayó por estar fusionada) la crea de nuevo desde `base_ref`.
+/// Nunca duplica ramas. Devuelve si hubo que partir de la base.
+pub fn restore_worktree(repo: &Path, base_ref: &str, path: &Path, branch: &str) -> Result<bool> {
+    let repo = repo_root(repo)?;
+    // Si la carpeta la borraron a mano, su registro viejo bloquea el `add`: se quita solo ese
+    // (falla sin más si no había registro).
+    if !path.exists() {
+        let _ = git(&repo).arg("worktree").arg("remove").arg("--force").arg(path).output();
+    }
+    if !branch_exists(&repo, branch)? {
+        create_worktree(&repo, base_ref, path, branch)?;
+        return Ok(true);
+    }
+    preparar_destino(&repo, path)?;
+    let estado = git(&repo).arg("worktree").arg("add").arg(path).arg(branch).output().map_err(|error| GitError::SinGit(error.to_string()))?;
+    if !estado.status.success() {
+        return Err(fallo_estado(estado.status, &estado.stderr));
+    }
+    Ok(false)
+}
+
 /// Borra la rama (`-d`, o `-D` si `force`). No borra la que tiene en uso algún
 /// worktree (incluido el principal).
 pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<()> {

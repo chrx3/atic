@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::{AcpConfig, AcpOption, Chat};
-use super::child_worktree::{ChildWorktree, Integrate, IsolateOpts, Isolation};
+use super::child_worktree::{ChildWorktree, Integrate, IsolateOpts, Isolation, TurnClose};
 use super::config::{ModelMode, ModelPrefs, ModelRef, ModelSpend};
 use super::hub::{self, Caller, HubCall, HubFault, HubReply};
 use super::{acp, child_worktree, integrate, loose_dir, model_spend, worktrees, CodeView, LOOSE};
@@ -287,9 +287,40 @@ pub struct Delegation {
     pub owns: Vec<String>,
     /// Su worktree y rama aislados, si delegó con aislamiento.
     pub worktree: Option<ChildWorktree>,
+    /// Hay algo suyo corriendo en segundo plano: todavía no está libre.
+    pub hold: Option<Hold>,
+}
+
+/// Lo que corre en segundo plano para un hijo aislado.
+pub enum Hold {
+    /// Terminó su turno y se está guardando su trabajo (commit de seguridad)
+    /// antes de entregar el resultado.
+    Finishing {
+        /// Otro turno que terminó entre medio: se entrega después de este.
+        again: Option<(Ended, Option<String>)>,
+        /// Un hermano esperaba este commit para integrar solo.
+        auto: bool,
+        /// Su cola pidió salir entre medio (con «lo detuvieron»): sale al terminar.
+        queue: Option<bool>,
+    },
+    /// Se está recreando su worktree para darle otro turno (el número
+    /// distingue este intento de uno anterior que se cortó).
+    Restoring(u64),
 }
 
 impl Delegation {
+    /// Trabaja en algo que aún no se ve como turno en curso.
+    fn held(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Deja de recrear su worktree (lo cortaron o lo cerraron).
+    fn cancel_restore(&mut self) {
+        if matches!(self.hold, Some(Hold::Restoring(_))) {
+            self.hold = None;
+        }
+    }
+
     /// Hay alguien esperando el turno en curso.
     fn pending(&self) -> bool {
         self.wake || !self.waiters.is_empty()
@@ -338,6 +369,7 @@ impl Delegation {
             last: tag.last,
             owns: tag.owns,
             worktree: tag.worktree,
+            hold: None,
         })
     }
 }
@@ -377,6 +409,21 @@ struct DelegationTag {
 
 fn unix_millis() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Lo que se sabe de un turno al terminar, para entregarlo aunque la conversación
+/// se cierre mientras se guarda su trabajo.
+struct FinishedTurn {
+    key: String,
+    ended: Ended,
+    reply: String,
+    title: String,
+    parent: String,
+    backend: String,
+    role: Option<String>,
+    elapsed: Duration,
+    /// Alguien esperaba este turno.
+    pending: bool,
 }
 
 /// Cómo terminó el turno de un hijo.
@@ -1863,7 +1910,7 @@ impl CodeView {
             .filter(|chat| sees(caller, &chat.key, delegation_of))
             .filter(|chat| backend.is_none_or(|b| b == backend_of(chat.acp)))
             .map(|chat| {
-                let mut session = json!({ "session": chat.key, "backend": backend_of(chat.acp), "cwd": chat.cwd, "running": chat.busy, "label": chat.title });
+                let mut session = json!({ "session": chat.key, "backend": backend_of(chat.acp), "cwd": chat.cwd, "running": chat.busy || chat.delegation.as_ref().is_some_and(Delegation::held), "label": chat.title });
                 if let Some(delegation) = &chat.delegation {
                     session["parent"] = json!(delegation.parent);
                     session["role"] = json!(delegation.role);
@@ -2653,6 +2700,7 @@ impl CodeView {
             last: None,
             owns: opts.owns.clone(),
             worktree,
+            hold: None,
         });
         self.chats.push(chat);
         let note = (!notes.is_empty()).then(|| notes.join("; "));
@@ -3038,7 +3086,87 @@ impl CodeView {
             }
         };
         let wait = (external || request.mode.as_deref() == Some("wait")).then(|| wait_for(request.wait_s));
-        self.start_child_turn(&request.session, request.text, cx);
+        // Cerrado con `atic_close` sin trabajo pendiente: su worktree se quitó y hay que rearmarlo.
+        let missing = self.chats.iter().find(|c| c.key == request.session).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone()).filter(|work| !work.path.is_dir());
+        match missing {
+            Some(work) => self.restore_then_prompt(work, request, wait, reply, cx),
+            None => {
+                self.start_child_turn(&request.session, request.text, cx);
+                self.answer_started(&request.session, wait, None, reply, cx);
+            }
+        }
+    }
+
+    /// Recrea en segundo plano el worktree del hijo y recién ahí le manda el turno.
+    fn restore_then_prompt(&mut self, work: ChildWorktree, request: PromptBody, wait: Option<u64>, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        // Un proceso que siga abierto está parado en la carpeta que ya no existe.
+        if self.chats.iter().any(|c| c.key == request.session && c.live) {
+            self.retire(&request.session, cx);
+        }
+        let attempt = NEXT_WAITER.fetch_add(1, Ordering::Relaxed);
+        let Some(delegation) = self.chats.iter_mut().find(|c| c.key == request.session).and_then(|c| c.delegation.as_mut()) else {
+            let _ = reply.send(Err(HubFault::new("not_found", format!("no hay una tarea delegada «{}»", request.session))));
+            return;
+        };
+        delegation.hold = Some(Hold::Restoring(attempt));
+        let scan = cx.background_executor().spawn(async move { child_worktree::restore_blocking(&work) });
+        cx.spawn(async move |this, cx| {
+            let restored = scan.await;
+            let _ = this.update(cx, |view, cx| view.finish_restore(attempt, request, wait, reply, restored, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_restore(
+        &mut self,
+        attempt: u64,
+        request: PromptBody,
+        wait: Option<u64>,
+        reply: mpsc::Sender<HubReply>,
+        restored: Result<child_worktree::Restored, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.key == request.session) else {
+            // Se cerró la conversación entre medio: nadie va a usar la carpeta.
+            if let Ok(restored) = restored {
+                let _ = child_worktree::cleanup_child(&restored.work);
+            }
+            let _ = reply.send(Err(HubFault::new("not_found", "esa conversación ya se cerró")));
+            return;
+        };
+        let Some(delegation) = chat.delegation.as_mut().filter(|d| matches!(d.hold, Some(Hold::Restoring(id)) if id == attempt)) else {
+            let _ = reply.send(Err(HubFault::new("cancelled", "se cortó antes de recrear su worktree: no le mandé nada")));
+            return;
+        };
+        delegation.hold = None;
+        let restored = match restored {
+            Ok(restored) => restored,
+            Err(message) => {
+                // Quien esperaba con `atic_wait` no puede quedarse colgado.
+                let result = outcome(&request.session, &delegation.backend, "failed", &message, None, Duration::ZERO, Vec::new());
+                for (_, waiter) in delegation.waiters.drain(..) {
+                    let _ = waiter.send(Ok(result.clone()));
+                }
+                let _ = reply.send(Err(HubFault::new("worktree_failed", message)));
+                cx.notify();
+                return;
+            }
+        };
+        let mut text = request.text;
+        if restored.from_base {
+            let base = restored.work.base_commit.get(..7).unwrap_or(&restored.work.base_commit);
+            text = format!("Tu rama ya no existía: recreé tu worktree desde la base {base}. Revisa su estado antes de seguir.\n\n{text}");
+        }
+        if !restored.work.setup_note.is_empty() {
+            text.push_str(&format!("\n\n{}. Sigue sin él y cuenta al terminar qué te faltó.", restored.work.setup_note));
+        }
+        // La subcarpeta donde trabajaba puede no estar en el commit: queda en la raíz.
+        if !chat.cwd.is_dir() {
+            chat.cwd = restored.work.path.clone();
+        }
+        delegation.worktree = Some(restored.work);
+        self.start_child_turn(&request.session, text, cx);
         self.answer_started(&request.session, wait, None, reply, cx);
     }
 
@@ -3050,17 +3178,15 @@ impl CodeView {
         }
         let queued = self.queued_children.iter().any(|(key, _)| *key == request.session);
         let chat = self.owned_mut(caller, &request.session)?;
-        // Un hijo aislado sin su worktree (se cerró o se borró) ya no puede trabajar.
-        if let Some(work) = chat.delegation.as_ref().and_then(|d| d.worktree.clone()) {
-            if !work.path.is_dir() {
-                return Err(bad_request(format!("su worktree «{}» ya no existe: delega de nuevo si lo necesitas", work.path.display())));
-            }
+        // Falló sin dejar nada y se quitó su worktree (`deliver_turn`): no hay dónde trabajar.
+        if chat.delegation.as_ref().is_some_and(|d| d.worktree.is_none()) && !chat.cwd.is_dir() && child_worktree::ensure_managed(&chat.cwd).is_ok() {
+            return Err(bad_request(format!("su worktree «{}» ya no existe: delega de nuevo si lo necesitas", chat.cwd.display())));
         }
         let external = chat.delegation.as_ref().is_some_and(|d| d.external);
         if queued {
             return Err(HubFault::new("busy", "el subagente sigue en cola esperando un cupo: espera su resultado o córtalo con atic_cancel"));
         }
-        if chat.busy {
+        if chat.busy || chat.delegation.as_ref().is_some_and(Delegation::held) {
             return Err(HubFault::new("busy", "el subagente sigue trabajando: espera su resultado o córtalo con atic_cancel"));
         }
         Ok(external)
@@ -3091,7 +3217,7 @@ impl CodeView {
             let _ = reply.send(Ok(outcome(&chat.key, &delegation.backend, "permission_required", "", Some(hint), elapsed, pending_permissions(chat))));
             return;
         }
-        if chat.busy || queued {
+        if chat.busy || queued || delegation.held() {
             self.add_waiter(&request.session, reply, wait_for(request.wait_s), cx);
             return;
         }
@@ -3139,6 +3265,15 @@ impl CodeView {
         let chat = self.owned_mut(caller, &request.session)?;
         if let Some(delegation) = chat.delegation.as_mut() {
             delegation.wake = false;
+            // Aún recreando su worktree no hay turno que cortar: no se le manda nada.
+            if matches!(delegation.hold, Some(Hold::Restoring(_))) {
+                delegation.cancel_restore();
+                let result = outcome(&request.session, &delegation.backend, "cancelled", "", None, Duration::ZERO, Vec::new());
+                for (_, waiter) in delegation.waiters.drain(..) {
+                    let _ = waiter.send(Ok(result.clone()));
+                }
+                return Ok(json!({ "session": request.session, "status": "cancelled" }));
+            }
         }
         // Los que esperan reciben `cancelled` al llegar el resultado.
         self.interrupt_chat(&request.session, cx);
@@ -3158,6 +3293,9 @@ impl CodeView {
             return Err(HubFault::new("not_found", "no hay una tarea delegada con esa clave"));
         };
         delegation.wake = false;
+        // Con git corriendo en su carpeta no se la puede quitar ahora.
+        let held = delegation.held();
+        delegation.cancel_restore();
         let waiters = std::mem::take(&mut delegation.waiters);
         let (backend, elapsed) = (delegation.backend.clone(), delegation.started.elapsed());
         for (_, waiter) in waiters {
@@ -3171,7 +3309,9 @@ impl CodeView {
         // El worktree se quita solo si no tiene trabajo sin fusionar; si lo
         // hay, se conserva y se avisa. Jamás `--force` automático.
         let mut closed = json!({ "session": request.session, "status": "closed" });
-        if let Some(work) = worktree {
+        if held {
+            closed["note"] = json!("todavía estaba guardando o recreando su worktree: lo conservo");
+        } else if let Some(work) = worktree {
             match child_worktree::cleanup_child(&work) {
                 child_worktree::Cleanup::Removed { branch, branch_deleted } => {
                     tracing::debug!(branch = %branch, branch_deleted = branch_deleted, "atic code: worktree del subagente borrado");
@@ -3445,7 +3585,7 @@ impl CodeView {
                 && repo.as_ref().is_some_and(|repo| worktrees::is_ancestor(repo, &trabajo.branch, &rama).unwrap_or(false));
             if fusionado {
                 fusionados.push(chat.key.clone());
-            } else if !chat.busy && !en_cola(&chat.key) && delegacion.last.is_some() {
+            } else if !chat.busy && !delegacion.held() && !en_cola(&chat.key) && delegacion.last.is_some() {
                 pendientes.push(chat.key.clone());
             }
         }
@@ -3524,7 +3664,7 @@ impl CodeView {
                 omitidos.push(format!("{}: descartado", chat.key));
                 continue;
             }
-            if chat.busy || en_cola(&chat.key) {
+            if chat.busy || delegacion.held() || en_cola(&chat.key) {
                 omitidos.push(format!("{}: sigue trabajando", chat.key));
                 continue;
             }
@@ -3750,6 +3890,19 @@ impl CodeView {
         if en_cola {
             return;
         }
+        // Un hermano que aún guarda su trabajo: se integra cuando termine él.
+        let mut guardando = false;
+        for chat in &mut self.chats {
+            if let Some(delegacion) = chat.delegation.as_mut().filter(|d| d.parent == parent) {
+                if let Some(Hold::Finishing { auto, .. }) = delegacion.hold.as_mut() {
+                    *auto = true;
+                    guardando = true;
+                }
+            }
+        }
+        if guardando {
+            return;
+        }
         let hay_terminados = self.chats.iter().any(|chat| {
             let Some(delegacion) = chat.delegation.as_ref() else {
                 return false;
@@ -3803,6 +3956,9 @@ impl CodeView {
             let Some(chat) = self.chats.iter().find(|chat| &chat.key == sesion) else {
                 return Err(HubFault::new("not_found", format!("no hay una tarea delegada «{sesion}»")));
             };
+            if (borrar_rama || quitar_worktree) && chat.delegation.as_ref().is_some_and(Delegation::held) {
+                return Err(HubFault::new("busy", format!("«{sesion}» todavía está guardando su trabajo: espera su resultado antes de borrar")));
+            }
             let padre = chat.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default();
             let trabajo = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
             let sin = match trabajo.as_ref() {
@@ -3867,22 +4023,25 @@ impl CodeView {
 
 
     /// Terminó el turno de una conversación: si es un hijo, su resultado va a quien lo
-    /// espera o despierta al padre.
+    /// espera o despierta al padre. El de un hijo aislado se entrega después de su
+    /// commit de seguridad, que corre en segundo plano.
     pub(super) fn delegate_finished(&mut self, key: &str, ended: Ended, error: Option<String>, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key && c.delegation.is_some()) else {
             return;
         };
+        match chat.delegation.as_mut().and_then(|d| d.hold.as_mut()) {
+            // Aún se guarda el turno anterior: este se entrega al terminar aquel.
+            Some(Hold::Finishing { again, .. }) => {
+                *again = Some((ended, error));
+                return;
+            }
+            // Recreando su worktree no hay turno suyo que cerrar.
+            Some(Hold::Restoring(_)) => return,
+            None => {}
+        }
         unwatch(key, None);
         let mut reply = clip_reply(&chat.last_reply());
         let title = chat.title.clone();
-        // El commit de seguridad y el estado de su worktree (si va aislado):
-        // se clona para no retener el préstamo durante los `git`.
-        let isolated = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
-        // Fase 3: el padre para la integración (orden de término) y si este hijo
-        // pedía integrarse solo al terminar.
-        let integra_padre = isolated.is_some().then(|| chat.delegation.as_ref().map(|d| d.parent.clone())).flatten();
-        let integra_auto = isolated.as_ref().is_some_and(|w| w.integrate == Integrate::Auto);
-        let parent_of_child = chat.delegation.as_ref().map(|d| d.parent.clone());
         let Some(delegation) = chat.delegation.as_mut() else {
             return;
         };
@@ -3894,16 +4053,49 @@ impl CodeView {
                 reply = format!("Error: {reason}");
             }
         }
-        let mut result = outcome(key, &delegation.backend, ended.as_str(), &reply, None, delegation.started.elapsed(), Vec::new());
-        // Hijo aislado: commit de seguridad si dejó cambios, y su estado para
-        // el padre y el usuario (rama, carpeta, adelante, archivos, auto o no).
-        if let Some(work) = isolated {
-            let done = child_worktree::finish_child(&work, &title);
-            // Falló sin dejar nada (ni commits ni cambios): su carpeta y su rama no sirven
-            // para nada, así que se quitan en vez de dejarlas de huérfanas.
-            let empty_failure = matches!(ended, Ended::Failed) && done.ahead == 0 && done.files_total == 0 && !done.auto_committed;
-            if empty_failure && matches!(child_worktree::cleanup_child(&work), child_worktree::Cleanup::Removed { .. }) {
-                delegation.worktree = None;
+        let turn = FinishedTurn {
+            key: key.to_string(),
+            ended,
+            reply,
+            title,
+            parent: delegation.parent.clone(),
+            backend: delegation.backend.clone(),
+            role: delegation.role.clone(),
+            elapsed: delegation.started.elapsed(),
+            pending: delegation.pending(),
+        };
+        let Some(work) = delegation.worktree.clone() else {
+            self.deliver_turn(turn, None, cx);
+            return;
+        };
+        delegation.hold = Some(Hold::Finishing { again: None, auto: false, queue: None });
+        let (label, failed) = (turn.title.clone(), matches!(ended, Ended::Failed));
+        let scan = cx.background_executor().spawn(async move {
+            let closed = child_worktree::close_turn(&work, &label, failed);
+            (work, closed)
+        });
+        cx.spawn(async move |this, cx| {
+            let closed = scan.await;
+            let _ = this.update(cx, |view, cx| view.deliver_turn(turn, Some(closed), cx));
+        })
+        .detach();
+    }
+
+    /// Entrega el resultado de un turno: a quien lo espera o al padre, libera su cupo
+    /// y, si va aislado, lo apunta para la integración. La conversación del hijo pudo
+    /// cerrarse mientras se guardaba: el padre igual recibe su resultado.
+    fn deliver_turn(&mut self, turn: FinishedTurn, closed: Option<(ChildWorktree, child_worktree::TurnClose)>, cx: &mut Context<Self>) {
+        let FinishedTurn { key, ended, mut reply, title, parent, backend, role, elapsed, pending } = turn;
+        let mut result = outcome(&key, &backend, ended.as_str(), &reply, None, elapsed, Vec::new());
+        // Fase 3: si el hijo pedía integrarse solo al terminar.
+        let integra_auto = closed.as_ref().is_some_and(|(work, _)| work.integrate == Integrate::Auto);
+        let isolated = closed.is_some();
+        let mut removed = false;
+        // Hijo aislado: su estado para el padre y el usuario (rama, carpeta,
+        // adelante, archivos, auto o no).
+        if let Some((work, TurnClose { done, removed: gone })) = closed {
+            removed = gone;
+            if removed {
                 let note = "Falló antes de cambiar nada: quité su worktree y su rama vacíos.";
                 reply = if reply.trim().is_empty() { note.to_string() } else { format!("{reply}\n\n{note}") };
                 result["text"] = json!(reply);
@@ -3917,63 +4109,82 @@ impl CodeView {
                     json!({ "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total, "auto_commit": done.auto_committed });
             }
         }
-        delegation.last = Some(result.clone());
-        let mut delivered = false;
-        for (_, waiter) in delegation.waiters.drain(..) {
-            delivered |= waiter.send(Ok(result.clone())).is_ok();
-        }
-        let wake = std::mem::take(&mut delegation.wake);
-        let woken = (!delivered && wake).then(|| {
-            let message = wake_message(key, &title, &delegation.backend, delegation.role.as_deref(), ended.as_str(), delegation.started.elapsed(), &reply);
-            (delegation.parent.clone(), message)
-        });
-        if let Some((parent, message)) = woken {
+        let mut hold = None;
+        let wake = match self.chats.iter_mut().find(|c| c.key == key).and_then(|c| c.delegation.as_mut()) {
+            Some(delegation) => {
+                hold = delegation.hold.take();
+                if removed {
+                    delegation.worktree = None;
+                }
+                delegation.last = Some(result.clone());
+                let mut delivered = false;
+                for (_, waiter) in delegation.waiters.drain(..) {
+                    delivered |= waiter.send(Ok(result.clone())).is_ok();
+                }
+                std::mem::take(&mut delegation.wake) && !delivered
+            }
+            // Cerrada entre medio: sus esperas se fueron con ella.
+            None => pending,
+        };
+        if wake {
+            let message = wake_message(&key, &title, &backend, role.as_deref(), ended.as_str(), elapsed, &reply);
             self.wake_parent(&parent, message, cx);
         }
         // El hijo terminó: su cupo es del siguiente en la cola.
         self.start_queued(cx);
-        // Fase 3: se apunta el orden de término y, si el hijo pedía
-        // `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona solo.
         // Si era el agente que resolvía conflictos, lo que ya quedó fusionado deja de estar en conflicto.
-        if let Some(padre) = parent_of_child.as_deref() {
-            if !integrate::resolver_finished(padre, key).is_empty() {
-                cx.notify();
+        if !integrate::resolver_finished(&parent, &key).is_empty() {
+            cx.notify();
+        }
+        let (again, sibling_waits, queue) = match hold {
+            Some(Hold::Finishing { again, auto, queue }) => (again, auto, queue),
+            _ => (None, false, None),
+        };
+        // Fase 3: se apunta el orden de término y, si el hijo (o un hermano que esperaba
+        // este commit) pedía `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona.
+        if isolated {
+            integrate::note_finished(&parent, &key);
+            if integra_auto || sibling_waits {
+                self.maybe_auto_integrate(&parent, cx);
             }
         }
-        if let Some(padre) = integra_padre {
-            integrate::note_finished(&padre, key);
-            if integra_auto {
-                self.maybe_auto_integrate(&padre, cx);
-            }
+        self.sync_tag(&key);
+        // Otro turno terminó mientras tanto: se guarda y entrega ahora.
+        if let Some((ended, error)) = again {
+            self.delegate_finished(&key, ended, error, cx);
         }
+        // La cola que esperaba el commit.
+        if let Some(interrupted) = queue {
+            self.flush_queue(&key, interrupted, cx);
+        }
+        cx.notify();
+    }
+
+    /// ¿Espera la cola de `key` porque aún se guarda su turno? Si es así, queda anotado
+    /// para mandarla al terminar (`deliver_turn`).
+    pub(super) fn delegate_defers_queue(&mut self, key: &str, interrupted: bool) -> bool {
+        let hold = self.chats.iter_mut().find(|c| c.key == key).and_then(|c| c.delegation.as_mut()).and_then(|d| d.hold.as_mut());
+        let Some(Hold::Finishing { queue, .. }) = hold else {
+            return false;
+        };
+        *queue = Some(interrupted);
+        true
     }
 
     /// El proceso de un hijo se cerró a mitad de turno: lo que esperaba recibe `failed`.
+    /// Su worktree se queda (el cierre por inactividad también pasa por aquí, y el hijo
+    /// se vuelve a levantar con otro turno): lo quitan `atic_close`, cerrar la
+    /// conversación y la purga de huérfanos.
     pub(super) fn delegate_lost(&mut self, key: &str, cx: &mut Context<Self>) {
-        let pending = self.chats.iter().any(|c| c.key == key && c.delegation.as_ref().is_some_and(Delegation::pending));
+        let pending = self.chats.iter().any(|c| c.key == key && c.delegation.as_ref().is_some_and(|d| d.pending() && !d.held()));
         if pending {
             self.delegate_finished(key, Ended::Failed, None, cx);
-        }
-        // Lo que quedó en su worktree se conserva si no está fusionado; si no,
-        // se quita. Solo se anota: el padre ya recibió su rama y su carpeta.
-        if let Some(note) = self.cleanup_child_worktree(key) {
-            tracing::info!(key = %key, "{note}");
-        }
-    }
-
-    /// Quita el worktree del hijo si ya no tiene trabajo sin fusionar (nunca
-    /// con `--force`): lo sin fusionar se conserva y se avisa con el motivo.
-    fn cleanup_child_worktree(&mut self, key: &str) -> Option<String> {
-        let work = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone())?;
-        match child_worktree::cleanup_child(&work) {
-            child_worktree::Cleanup::Removed { .. } => None,
-            child_worktree::Cleanup::Kept { reason } => Some(format!("se conserva su worktree en «{}»: {}", work.path.display(), reason)),
         }
     }
 
     /// Las conversaciones delegadas con alguien esperando su turno.
     pub(super) fn delegations_pending(&self) -> Vec<String> {
-        self.chats.iter().filter(|c| c.delegation.as_ref().is_some_and(Delegation::pending)).map(|c| c.key.clone()).collect()
+        self.chats.iter().filter(|c| c.delegation.as_ref().is_some_and(|d| d.pending() && !d.held())).map(|c| c.key.clone()).collect()
     }
 
     /// El resultado de un hijo entra a la conversación padre como mensaje del usuario:
@@ -4064,6 +4275,7 @@ impl CodeView {
             .filter_map(|chat| {
                 let delegation = chat.delegation.as_mut().filter(|d| d.parent == parent)?;
                 delegation.wake = false;
+                delegation.cancel_restore();
                 (chat.busy && chat.live).then(|| chat.key.clone())
             })
             .collect();
@@ -4094,7 +4306,7 @@ impl CodeView {
         }
         let permission = chat.permissions.first().map(permission_tool);
         let last = chat.delegation.as_ref().and_then(|d| d.last.as_ref()).and_then(|v| v.get("status")).and_then(Value::as_str);
-        child_state(chat.busy, permission.as_deref(), last)
+        child_state(chat.busy || chat.delegation.as_ref().is_some_and(Delegation::held), permission.as_deref(), last)
     }
 }
 
@@ -4329,6 +4541,7 @@ mod tests {
                 setup_note: String::new(),
                 setup_skipped: Vec::new(),
             }),
+            hold: None,
         };
         let env = mcp_env("c2", Some(&delegation), None);
         assert_eq!(env[0], ("ATIC_SESSION".to_string(), "c2".to_string()));
@@ -5000,6 +5213,7 @@ mod tests {
             last: None,
             owns: Vec::new(),
             worktree: None,
+            hold: None,
         };
         let tag = delegation.to_tag();
         // Viaja como JSON (el daemon lo guarda tal cual).
@@ -5104,6 +5318,7 @@ mod tests {
             last: None,
             owns: vec!["apps/x.rs".into()],
             worktree: Some(worktree.clone()),
+            hold: None,
         };
         let tag = delegation.to_tag();
         let back = Delegation::from_tag(&tag).expect("el tag con worktree vuelve");

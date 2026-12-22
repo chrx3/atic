@@ -1586,6 +1586,7 @@ mod tests {
             last: None,
             owns: Vec::new(),
             worktree: None,
+            hold: None,
         });
         chat
     }
