@@ -3666,7 +3666,7 @@ mod subagent_tests {
 
 #[cfg(test)]
 mod dedupe_tests {
-    use super::{dedupe_sessions, SessionInfo};
+    use super::{dedupe_sessions, shelf_enter, shelf_rows, RowEnter, SessionInfo, SHELF_ENTERS, SHELF_PAGE};
 
     #[test]
     fn una_repisa_larga_arma_una_tanda_y_la_elegida() {
