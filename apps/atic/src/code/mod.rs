@@ -2657,7 +2657,7 @@ impl CodeView {
             let mut chat = Chat::new(key.clone(), workspace, dir);
             chat.session_id = session_id;
             // La cuenta con que se abrió (tag del proceso o lo anotado al recibir la sesión).
-            if let Some(account) = session.get("tag").and_then(|t| t.get("account")).and_then(Value::as_str).map(str::to_string).or_else(|| chat.session_id.as_deref().and_then(|s| self.configs.account_for_session(s)).map(str::to_string)) {
+            if let Some(account) = session.get("tag").and_then(|t| t.get("account")).and_then(Value::as_str).map(str::to_string).or_else(|| chat.session_id.as_deref().and_then(|s| self.saved_account(accounts::AccountProvider::Claude, s))) {
                 chat.account = Some(account);
             }
             if let Some(title) = session.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
@@ -2977,6 +2977,41 @@ impl CodeView {
         let _ = self.sidecar.call("setTag", json!({ "key": key, "tag": tag }));
     }
 
+    /// La cuenta con que se guardó `session`: la anotada al abrirla o, si no se anotó (la de
+    /// siempre, o una de antes de fijarla), la de la carpeta donde está su archivo.
+    fn saved_account(&self, provider: accounts::AccountProvider, session: &str) -> Option<String> {
+        self.configs
+            .account_for_session(session)
+            .map(str::to_string)
+            .or_else(|| accounts::account_holding(provider, session, &accounts::session_homes(provider, &self.configs.accounts)))
+    }
+
+    /// La cuenta que rige `chat`, la haya fijado ya o no (`accounts::effective`).
+    fn effective_account(&self, chat: &Chat) -> String {
+        let provider = accounts::AccountProvider::from_cli(chat.acp);
+        let project = self.configs.get(chat.workspace).accounts.get(provider.id()).cloned();
+        // Una rama del Rewind vive en la carpeta de la sesión de la que sale.
+        let session = chat.listed_session().or(chat.fork.as_ref().map(|(session, _)| session.as_str()));
+        accounts::effective(provider, chat.account.as_deref(), || session.and_then(|s| self.saved_account(provider, s)), project.as_deref(), &self.configs.accounts)
+    }
+
+    /// Fija en el chat `key` la cuenta que lo rige: el historial se lee en la misma carpeta que
+    /// usa su proceso, y cambiar después la predeterminada no lo mueve. Devuelve la que tenía,
+    /// por si la sesión no llega a abrir.
+    fn pin_account(&mut self, key: &str) -> Option<String> {
+        let chat = self.chats.iter().find(|c| c.key == key)?;
+        let before = chat.account.clone();
+        // Los demás agentes no tienen varias cuentas.
+        if !matches!(chat.acp, None | Some("codex")) {
+            return before;
+        }
+        let account = self.effective_account(chat);
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
+            chat.account = Some(account);
+        }
+        before
+    }
+
     /// El env de la cuenta que rige el chat `key` (para `params["env"]` y procesos).
     pub(super) fn account_env_for_key(&self, key: &str) -> Vec<(String, String)> {
         let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
@@ -3005,7 +3040,7 @@ impl CodeView {
         if chat.acp.is_some() {
             return None;
         }
-        self.account_dir_for(accounts::AccountProvider::Claude, chat.account.as_deref()?)
+        self.account_dir_for(accounts::AccountProvider::Claude, &self.effective_account(chat))
     }
 
     /// La carpeta de Codex del chat `key`, si usa una cuenta extra (`None` es la de siempre).
@@ -3014,7 +3049,7 @@ impl CodeView {
         if !matches!(chat.acp, Some("codex")) {
             return None;
         }
-        self.account_dir_for(accounts::AccountProvider::Codex, chat.account.as_deref()?)
+        self.account_dir_for(accounts::AccountProvider::Codex, &self.effective_account(chat))
     }
 
     /// La conversación visible es un chat suelto.
@@ -3814,9 +3849,7 @@ impl CodeView {
             None => chat.session_id = Some(info.session_id.clone()),
         }
         chat.title = info.title.clone();
-        if let Some(account) = self.configs.account_for_session(&info.session_id).map(str::to_string) {
-            chat.account = Some(account);
-        }
+        chat.account = self.saved_account(accounts::AccountProvider::from_cli(chat.acp), &info.session_id);
         self.chats.push(chat);
         // Si es la madre de subagentes que siguieron trabajando tras reiniciar la pill, vuelven a ella.
         for child in delegate::relink_children(&mut self.chats) {
@@ -3952,7 +3985,8 @@ impl CodeView {
         let agent = origin.and_then(|cli| (cli != "claude").then(|| acp::agent(cli)).flatten().map(|a| a.cli));
         // Claude y Codex las lee el sidecar en la carpeta de la cuenta con que se abrió la
         // sesión previa, no la del chat actual: sin `key`, `request` no pone la de este chat.
-        let account = self.configs.account_for_session(&session).unwrap_or_default().to_string();
+        let provider = accounts::AccountProvider::from_cli(agent);
+        let account = self.saved_account(provider, &session).unwrap_or_default();
         let params = match agent {
             None => json!({ "sessionId": session, "dir": dir, "agent": agent, "configDir": self.account_dir_for(accounts::AccountProvider::Claude, &account) }),
             Some("codex") => json!({ "sessionId": session, "dir": dir, "agent": agent, "codexHome": self.account_dir_for(accounts::AccountProvider::Codex, &account) }),
@@ -4251,6 +4285,10 @@ impl CodeView {
         if chat.live {
             return;
         }
+        let account_before = self.pin_account(key);
+        let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
+            return;
+        };
         let workspace = self.workspaces.get(chat.workspace);
         // Un hijo aislado solo ve su worktree: ni las demás carpetas del
         // proyecto llegan a sus directorios adicionales.
@@ -4444,6 +4482,11 @@ impl CodeView {
                     chat.live = false;
                     chat.busy = false;
                     chat.starting = false;
+                    // Sin sesión todavía, el próximo intento vuelve a elegir la cuenta: quien
+                    // cambió la predeterminada por un «sin sesión» no queda pegado a la vieja.
+                    if chat.listed_session().is_none() {
+                        chat.account = account_before;
+                    }
                     // Una tarjeta con el paso siguiente, no el texto crudo: el
                     // turno que la esperaba falla con la misma causa y se fusiona.
                     let agent = chat.acp;
@@ -4739,7 +4782,8 @@ impl CodeView {
         let rename = self.chats.iter_mut().find(|c| c.key == key).and_then(|chat| chat.take_rename().map(|r| (chat.workspace, r)));
         if let Some((workspace, (session_id, title))) = rename {
             if let Some(dir) = self.workspace_dir(workspace) {
-                self.request("renameSession", json!({ "sessionId": session_id, "title": title, "dir": dir }), cx, move |view, _, cx| {
+                let config_dir = self.config_dir_for_key(&key);
+                self.request("renameSession", json!({ "sessionId": session_id, "title": title, "dir": dir, "configDir": config_dir }), cx, move |view, _, cx| {
                     view.load_history_for(workspace, cx);
                 });
             }
@@ -5275,7 +5319,7 @@ impl CodeView {
         }
         let from_provider = origin_acp.unwrap_or("claude").to_string();
         let to_provider = target_cli.unwrap_or("claude").to_string();
-        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
+        let prev_account = origin_account.as_deref().filter(|id| *id != "default").map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
         let seed = TransferSeed {
             from_provider,
             from_label: origin_label,
@@ -5375,7 +5419,7 @@ impl CodeView {
             return Some(key.to_string());
         }
         let from_provider = origin_acp.unwrap_or("claude").to_string();
-        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(provider, id));
+        let prev_account = origin_account.as_deref().filter(|id| *id != "default").map(|id| self.account_display_name(provider, id));
         let seed = TransferSeed {
             from_provider: from_provider.clone(),
             from_label: origin_label,
@@ -5630,7 +5674,7 @@ impl CodeView {
             migrate::render_prompt(&package)
         );
         let from_provider = origin_acp.unwrap_or("claude").to_string();
-        let prev_account = origin_account.as_deref().map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
+        let prev_account = origin_account.as_deref().filter(|id| *id != "default").map(|id| self.account_display_name(accounts::AccountProvider::from_cli(origin_acp), id));
         let seed = TransferSeed {
             from_provider: from_provider.clone(),
             from_label: origin_label,

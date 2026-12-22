@@ -1601,6 +1601,7 @@
  "pill.code.profile.saveFailed": "No se pudo guardar la foto",
  "pill.code.profile.yourName": "Tu nombre",
  "pill.code.rewind.filesDetail": " ({files} archivos)",
+ "pill.code.rewind.noMessages": "no se encontraron sus mensajes",
  "pill.code.rewind.nothingToRestore": "No hay cambios de código que restaurar en ese punto",
  "pill.code.rewind.readFailed": "No se pudo leer la conversación: {error}",
  "pill.code.rewind.restored": "Código restaurado{detail}",

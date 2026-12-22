@@ -155,17 +155,28 @@ impl CodeView {
         chat.want_effort = from.want_effort.clone();
         chat.sent_model = from.sent_model.clone();
         chat.fork = Some((session.clone(), at.clone()));
+        // Sigue en la cuenta de la original: en otra carpeta su sesión no existe.
+        chat.account = Some(self.effective_account(from));
         let dir = chat.cwd.clone();
         self.chats.push(chat);
         self.history_page = false;
         self.select_chat(key.clone(), window, cx);
         self.ensure_live(&key, cx);
-        self.request("sessionMessages", json!({ "sessionId": session, "dir": dir }), cx, move |view, reply, _| {
+        self.request("sessionMessages", json!({ "sessionId": session, "dir": dir, "key": key.clone() }), cx, move |view, reply, _| {
             let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
                 return;
             };
             match reply {
-                Ok(messages) => chat.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), Some(&at)),
+                Ok(messages) => {
+                    let messages = messages.as_array().map(Vec::as_slice).unwrap_or_default();
+                    // El título de la rama (el de la original o «al margen») gana al primer mensaje.
+                    let title = chat.title.clone();
+                    chat.load_history(&view.models, messages, Some(&at));
+                    chat.title = title;
+                    if messages.is_empty() {
+                        chat.notice(tf("pill.code.rewind.readFailed", &[("error", &t("pill.code.rewind.noMessages"))]), true);
+                    }
+                }
                 Err(error) => chat.notice(tf("pill.code.rewind.readFailed", &[("error", &error)]), true),
             }
             if view.panes.pane_of(key.clone()).is_some() {
