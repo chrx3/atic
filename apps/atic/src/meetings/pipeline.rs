@@ -263,8 +263,13 @@ fn run_transcribe(
             if let Some(previous) = &previous {
                 carry_speaker_names(previous, &mut t);
             }
-            t.save(&paths.transcript_path(id))
-                .map_err(|e| fail(tf("pill.meetings.pipeline.saveTranscriptFailed", &[("error", &e)])))
+            let saved = t.save(&paths.transcript_path(id))
+                .map_err(|e| fail(tf("pill.meetings.pipeline.saveTranscriptFailed", &[("error", &e)])));
+            // Los trozos de Groq se guardan hasta que la completa está en disco.
+            if saved.is_ok() {
+                atic_transcribe::discard_groq_partials(&tracks);
+            }
+            saved
         }
         Err(e) => Err(fail(e)),
     };

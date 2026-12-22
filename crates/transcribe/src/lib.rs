@@ -3,6 +3,7 @@
 //! Fase 2: gestor de modelos (descarga bajo demanda), decodificación de WAV a
 //! mono 16 kHz y transcripción por pista con fusión de segmentos.
 
+mod checkpoint;
 pub mod cloud;
 pub mod decode;
 pub mod error;
@@ -17,8 +18,8 @@ use std::sync::Arc;
 use atic_core::{Speaker, Transcript};
 
 pub use cloud::{
-    normalize_groq_whisper_model, transcribe_groq, transcribe_groq_pcm, transcribe_groq_recording,
-    GROQ_DICTATION_MODEL, GROQ_WHISPER_MODELS,
+    discard_groq_partials, normalize_groq_whisper_model, transcribe_groq, transcribe_groq_pcm,
+    transcribe_groq_recording, GROQ_DICTATION_MODEL, GROQ_WHISPER_MODELS,
 };
 pub use error::{Result, TranscribeError};
 pub use import::import_audio_to_wav;

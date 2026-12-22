@@ -8,6 +8,7 @@ use std::time::Duration;
 use atic_core::{Segment, Speaker, Transcript};
 use serde::Deserialize;
 
+use crate::checkpoint::{self, Checkpoint};
 use crate::decode::{self, WHISPER_RATE};
 use crate::error::{Result, TranscribeError};
 use crate::TrackInput;
@@ -27,7 +28,6 @@ pub const GROQ_WHISPER_MODELS: &[(&str, &str)] = &[
 const GROQ_CHUNK_SAMPLES: usize = 10 * 60 * WHISPER_RATE as usize;
 /// Receta oficial de Groq: ~10 s de solape para no cortar palabras.
 const GROQ_OVERLAP_SAMPLES: usize = 10 * WHISPER_RATE as usize;
-const GROQ_OVERLAP_MS: i64 = (GROQ_OVERLAP_SAMPLES as i64 * 1000) / WHISPER_RATE as i64;
 
 /// Timeout por request y cuánto esperar ante un 429 antes de rendirse.
 #[derive(Clone, Copy)]
@@ -143,6 +143,10 @@ pub fn transcribe_groq_pcm(
 
 /// Transcribe una grabación completa por Groq: cada pista a 16 kHz, troceada,
 /// con `verbose_json` para conservar marcas de tiempo (Yo / Otros).
+///
+/// Cada trozo terminado queda guardado al lado del WAV y un reintento retoma
+/// desde ahí. Cuando ya guardaste la transcripción, llama a
+/// [`discard_groq_partials`].
 pub fn transcribe_groq_recording(
     api_key: &str,
     tracks: &[TrackInput<'_>],
@@ -167,10 +171,25 @@ pub fn transcribe_groq_recording(
         }
         let base = idx as f32 / track_count;
         let prog = progress.clone();
-        let (segs, detected) =
-            transcribe_groq_samples(key, &samples, track.speaker, language, model, move |p| {
-                prog(base + p / track_count)
-            })?;
+        let mut done = Checkpoint::open(track.wav, model, language, GROQ_CHUNK_SAMPLES, GROQ_OVERLAP_SAMPLES);
+        let (segs, detected) = transcribe_groq_samples(
+            &samples,
+            track.speaker,
+            (GROQ_CHUNK_SAMPLES, GROQ_OVERLAP_SAMPLES),
+            &mut done,
+            &mut |bytes| {
+                post_groq_transcription(
+                    key,
+                    bytes,
+                    "chunk.wav",
+                    language,
+                    model,
+                    GroqFormat::VerboseJson,
+                    MEETING_CALL,
+                )
+            },
+            move |p| prog(base + p / track_count),
+        )?;
         if transcript.language.is_none() {
             transcript.language = detected;
         }
@@ -182,25 +201,36 @@ pub fn transcribe_groq_recording(
     Ok(transcript)
 }
 
+/// Borra los trozos guardados de estas pistas: la transcripción completa ya
+/// está en disco.
+pub fn discard_groq_partials(tracks: &[TrackInput<'_>]) {
+    for track in tracks {
+        checkpoint::discard(track.wav);
+    }
+}
+
+/// Una pista, trozo por trozo: los que ya están en `done` no se suben de nuevo.
+/// `send` sube el WAV de un trozo y devuelve la respuesta.
 fn transcribe_groq_samples(
-    api_key: &str,
     samples: &[f32],
     speaker: Speaker,
-    language: Option<&str>,
-    model: &str,
-    on_progress: impl Fn(f32) + Send + Sync + 'static,
+    (chunk_len, overlap): (usize, usize),
+    done: &mut Checkpoint,
+    send: &mut dyn FnMut(Vec<u8>) -> Result<String>,
+    on_progress: impl Fn(f32),
 ) -> Result<(Vec<Segment>, Option<String>)> {
     if samples.is_empty() {
         return Ok((Vec::new(), None));
     }
 
-    let starts = chunk_starts(samples.len(), GROQ_CHUNK_SAMPLES, GROQ_OVERLAP_SAMPLES);
+    let overlap_ms = samples_to_ms(overlap);
+    let starts = chunk_starts(samples.len(), chunk_len, overlap);
     let chunk_count = starts.len().max(1) as f32;
     let mut all = Vec::new();
     let mut detected_lang = None;
 
     for (idx, &chunk_start) in starts.iter().enumerate() {
-        let chunk_end = (chunk_start + GROQ_CHUNK_SAMPLES).min(samples.len());
+        let chunk_end = (chunk_start + chunk_len).min(samples.len());
         let chunk = &samples[chunk_start..chunk_end];
         let offset_ms = samples_to_ms(chunk_start);
         let duration_ms = samples_to_ms(chunk.len()).max(1);
@@ -216,20 +246,20 @@ fn transcribe_groq_samples(
         }
 
         let bytes = pcm_f32_mono_to_wav_bytes(chunk, WHISPER_RATE)?;
-        let body = post_groq_transcription(
-            api_key,
-            bytes,
-            "chunk.wav",
-            language,
-            model,
-            GroqFormat::VerboseJson,
-            MEETING_CALL,
-        )?;
+        let audio = checkpoint::audio_hash(&bytes);
+        let (body, fresh) = match done.get(chunk_start, audio) {
+            Some(body) => (body.to_string(), false),
+            None => (send(bytes)?, true),
+        };
         let (segs, lang) = segments_from_verbose_json(&body, speaker, offset_ms, duration_ms)?;
+        // Solo se guarda lo que se entendió.
+        if fresh {
+            done.put(chunk_start, audio, body);
+        }
         if detected_lang.is_none() {
             detected_lang = lang;
         }
-        append_chunk_segments(&mut all, segs, idx, offset_ms, GROQ_OVERLAP_MS);
+        append_chunk_segments(&mut all, segs, idx, offset_ms, overlap_ms);
     }
 
     on_progress(1.0);
@@ -572,6 +602,63 @@ fn segments_from_verbose_json(
 mod tests {
     use super::*;
 
+    /// Trozos chicos (1.000 muestras, 100 de solape) sobre tres trozos de audio.
+    const PLAN: (usize, usize) = (1_000, 100);
+
+    /// Un intento de transcribir: devuelve los textos y cuántos trozos subió.
+    /// Desde la subida `fail_at` (contando desde 1), Groq falla.
+    fn attempt(wav: &Path, samples: &[f32], model: &str, language: Option<&str>, fail_at: usize) -> (Result<Vec<String>>, usize) {
+        let mut done = Checkpoint::open(wav, model, language, PLAN.0, PLAN.1);
+        let mut sent = 0;
+        let result = transcribe_groq_samples(
+            samples,
+            Speaker::Me,
+            PLAN,
+            &mut done,
+            &mut |_| {
+                sent += 1;
+                if sent >= fail_at {
+                    return Err(TranscribeError::BadResponse("429".into()));
+                }
+                Ok(format!(r#"{{"segments":[{{"start":1.0,"end":2.0,"text":"subida {sent}"}}]}}"#))
+            },
+            |_| {},
+        );
+        (result.map(|(segments, _)| segments.into_iter().map(|s| s.text).collect()), sent)
+    }
+
+    #[test]
+    fn retoma_desde_el_ultimo_trozo_guardado() {
+        let dir = std::env::temp_dir().join(format!("atic-groq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("mic.wav");
+        let mut samples: Vec<f32> = (0..2_500).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+
+        // El cupo se acaba en el tercer trozo: los dos primeros quedan.
+        let (result, sent) = attempt(&wav, &samples, "turbo", None, 3);
+        assert!(result.is_err());
+        assert_eq!(sent, 3);
+        assert!(dir.join("mic.groq-partial.json").exists());
+
+        let (result, sent) = attempt(&wav, &samples, "turbo", None, 99);
+        assert_eq!(sent, 1, "solo sube el que faltaba");
+        assert_eq!(result.unwrap(), ["subida 1", "subida 2", "subida 1"]);
+
+        // Otro audio en un trozo: ese se sube de nuevo.
+        samples[2_400] += 0.25;
+        assert_eq!(attempt(&wav, &samples, "turbo", None, 99).1, 1);
+        // Otro modelo u otro idioma: todo de nuevo.
+        assert_eq!(attempt(&wav, &samples, "large", None, 99).1, 3);
+        assert_eq!(attempt(&wav, &samples, "large", Some("es"), 99).1, 3);
+        // Otro corte en trozos tampoco sirve.
+        let other = Checkpoint::open(&wav, "large", Some("es"), PLAN.0, PLAN.1 + 1);
+        assert!(other.get(0, checkpoint::audio_hash(&pcm_f32_mono_to_wav_bytes(&samples[..1_000], WHISPER_RATE).unwrap())).is_none());
+
+        discard_groq_partials(&[TrackInput { wav: &wav, speaker: Speaker::Me }]);
+        assert!(!dir.join("mic.groq-partial.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn espera_mas_en_cada_corte_de_red() {
         let secs: Vec<u64> = (1..=5).map(|n| network_wait(n).as_secs()).collect();
@@ -638,7 +725,7 @@ mod tests {
                 text: "después".into(),
             },
         ];
-        append_chunk_segments(&mut out, next, 1, 600_000, GROQ_OVERLAP_MS);
+        append_chunk_segments(&mut out, next, 1, 600_000, samples_to_ms(GROQ_OVERLAP_SAMPLES));
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].text, "después");
     }
