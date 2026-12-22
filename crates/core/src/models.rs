@@ -62,6 +62,10 @@ pub struct Recording {
     pub id: String,
     pub title: String,
     pub started_at: DateTime<Utc>,
+    /// Cuándo entró a Atic: en una importada, el día en que se agregó y no el del
+    /// audio. `None` en filas anteriores a este dato (ver [`Recording::added`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<DateTime<Utc>>,
     pub duration_secs: i64,
     pub mic_path: Option<String>,
     pub system_path: Option<String>,
@@ -77,10 +81,28 @@ impl Recording {
             id,
             title,
             started_at,
+            added_at: Some(started_at),
             duration_secs: 0,
             mic_path: None,
             system_path: None,
             status: RecordingStatus::Recorded,
         }
+    }
+
+    /// Cuándo se agregó; si no se sabe, cuándo fue.
+    pub fn added(&self) -> DateTime<Utc> {
+        self.added_at.unwrap_or(self.started_at)
+    }
+
+    /// ¿Llegó después de grabarse (importada, del celular)? Las grabadas aquí
+    /// se agregan en el mismo momento en que empiezan.
+    pub fn arrived_later(&self) -> bool {
+        self.added() - self.started_at > chrono::Duration::minutes(1)
+    }
+
+    /// Desde cuándo cuenta la limpieza por antigüedad: un audio viejo recién
+    /// importado no está vencido.
+    pub fn kept_since(&self) -> DateTime<Utc> {
+        self.added().max(self.started_at)
     }
 }

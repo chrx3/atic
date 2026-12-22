@@ -383,6 +383,8 @@ pub struct Config {
     pub clipboard_retention_days: u32,
     /// Comprimir solo, y sin pérdida, el audio de las reuniones y las imágenes guardadas.
     pub compress_storage: bool,
+    /// Orden de la lista de Reuniones: `added` (agregadas hace poco) | `date` | `name` | `duration`.
+    pub meetings_sort: String,
     /// Incluir el cursor del sistema en las capturas.
     pub capture_include_cursor: bool,
     /// Acción al hacer clic en la miniatura: `preview` (abrir imagen) |
@@ -525,6 +527,7 @@ impl Default for Config {
             capture_retention_hours: 24,
             clipboard_retention_days: 0,
             compress_storage: true,
+            meetings_sort: "added".into(),
             capture_include_cursor: false,
             capture_click_action: "preview".to_string(),
             ui_theme: "system".to_string(),
@@ -635,6 +638,7 @@ struct ConfigFile {
     capture_retention_hours: Option<u32>,
     clipboard_retention_days: Option<u32>,
     compress_storage: Option<bool>,
+    meetings_sort: Option<String>,
     capture_include_cursor: Option<bool>,
     capture_click_action: Option<String>,
     ui_theme: Option<String>,
@@ -770,6 +774,7 @@ impl Default for ConfigFile {
             capture_retention_hours: None,
             clipboard_retention_days: None,
             compress_storage: None,
+            meetings_sort: None,
             capture_include_cursor: None,
             capture_click_action: None,
             ui_theme: None,
@@ -1044,6 +1049,10 @@ impl From<ConfigFile> for Config {
             capture_retention_hours: f.capture_retention_hours.unwrap_or(24),
             clipboard_retention_days: f.clipboard_retention_days.unwrap_or(0),
             compress_storage: f.compress_storage.unwrap_or(true),
+            meetings_sort: f
+                .meetings_sort
+                .filter(|sort| matches!(sort.as_str(), "added" | "date" | "name" | "duration"))
+                .unwrap_or_else(|| "added".into()),
             capture_include_cursor: f.capture_include_cursor.unwrap_or(false),
             capture_click_action: match f.capture_click_action.as_deref() {
                 Some("location") => "location".into(),

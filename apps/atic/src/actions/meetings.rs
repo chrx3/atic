@@ -551,6 +551,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             started_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            added_at: None,
             duration_secs: 1800,
             mic_path: None,
             system_path: None,

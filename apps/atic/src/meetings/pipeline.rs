@@ -239,6 +239,11 @@ fn finish<T>(tx: &UnboundedSender<Update>, job: impl FnOnce() -> Result<T, Failu
     let _ = tx.unbounded_send(Update::Done(result));
 }
 
+/// ¿Espera su turno para transcribirse?
+pub(super) fn queued(_id: &str) -> bool {
+    false
+}
+
 /// ¿Hay un trabajo de Atic en curso según la base? Sirve para no ofrecer
 /// «Transcribir» mientras la app vieja ya lo está haciendo.
 pub fn busy(status: RecordingStatus) -> bool {

@@ -166,6 +166,7 @@ pub(super) fn import_as(src: &Path, recordings_dir: &Path, db: &Db, title: Optio
         return Err(tf("pill.meetings.import.notFound", &[("name", &name)]));
     }
     let mut rec = Recording::new(started);
+    rec.added_at = Some(Utc::now());
     if let Some(title) = title {
         rec.title = title;
     }

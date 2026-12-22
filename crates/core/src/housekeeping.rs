@@ -130,7 +130,7 @@ pub fn retention_preview(db: &Db, dirs: &AppDirs, days: u32) -> Result<Retention
     let mut items = Vec::new();
     let mut bytes = 0u64;
     for recording in recordings {
-        if recording.started_at >= cutoff {
+        if recording.kept_since() >= cutoff {
             continue;
         }
         let item_bytes = directory_bytes(&dirs.recording_dir(&recording.id));
@@ -234,6 +234,23 @@ fn directory_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_audio_viejo_recien_importado_no_esta_vencido() {
+        let root = std::env::temp_dir().join(format!("atic-vencidas-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs::at(root.clone());
+        let db = Db::open(&dirs.db_path()).unwrap();
+        let old = Utc::now() - Duration::days(200);
+        let kept = Recording { added_at: Some(Utc::now()), ..Recording::new(old) };
+        let gone = Recording::new(old);
+        db.insert_recording(&kept).unwrap();
+        db.insert_recording(&gone).unwrap();
+        assert_eq!(db.get_recording(&kept.id).unwrap().unwrap().added_at, kept.added_at);
+        let ids: Vec<_> = retention_preview(&db, &dirs, 30).unwrap().items.into_iter().map(|item| item.id).collect();
+        assert_eq!(ids, [gone.id]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn con_las_pistas_retenidas_no_hay_turno_para_comprimir() {

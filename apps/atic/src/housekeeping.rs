@@ -35,6 +35,7 @@ fn run() {
     let mut skipped = Vec::new();
     match Db::open(&dirs.db_path()) {
         Ok(db) => {
+            fill_added(&db, &dirs.recordings_dir());
             skipped = recover_cut_recordings(&db, &dirs.recordings_dir(), SystemTime::now());
             housekeeping::recover_orphaned_statuses(&db, &dirs);
             housekeeping::run_auto_cleanup(&db, &dirs, &config);
@@ -61,6 +62,26 @@ fn run() {
             Err(error) => tracing::warn!(%error, "no se abrió la base para recuperar grabaciones"),
         }
     }
+}
+
+/// A las reuniones de antes de que se anotara cuándo se agregaron se les pone la
+/// fecha en que se creó su carpeta. Va antes de la limpieza por antigüedad.
+fn fill_added(db: &Db, recordings: &Path) {
+    let Ok(rows) = db.list_recordings() else {
+        return;
+    };
+    for rec in rows.into_iter().filter(|rec| rec.added_at.is_none()) {
+        let born = std::fs::metadata(recordings.join(&rec.id)).and_then(|meta| meta.created()).ok();
+        if let Err(error) = db.fill_added_at(&rec.id, added_from(&rec, born.map(DateTime::from))) {
+            tracing::warn!(%error, id = %rec.id, "no se pudo anotar cuándo se agregó");
+        }
+    }
+}
+
+/// Una grabada aquí crea su carpeta al empezar; una importada, mucho después de
+/// la fecha del audio.
+fn added_from(rec: &Recording, born: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    born.filter(|born| *born - rec.started_at > chrono::Duration::hours(1)).unwrap_or(rec.started_at)
 }
 
 /// Lo que se escribió hace menos que esto puede ser de un trabajo en curso
@@ -208,6 +229,7 @@ fn cut_recording(dir: &Path, id: String, now: SystemTime) -> Option<Recording> {
         id,
         title: format!("{} {}", tf("pill.meetings.recorder.defaultTitle", &[("when", &when)]), t("pill.meetings.recoveredTag")),
         started_at,
+        added_at: Some(started_at),
         duration_secs: secs.round() as i64,
         mic_path: mic.then(|| "mic.wav".into()),
         system_path: system.then(|| "system.wav".into()),
@@ -272,6 +294,15 @@ mod tests {
         let started = DateTime::<Utc>::from(old - Duration::from_secs(3));
         assert!((rec.started_at - started).num_seconds() == 0, "{} != {started}", rec.started_at);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn se_agrego_cuando_nacio_la_carpeta_si_fue_mucho_despues() {
+        let rec = Recording::new(Utc::now() - chrono::Duration::days(20));
+        let (near, late) = (rec.started_at + chrono::Duration::minutes(2), Utc::now());
+        assert_eq!(added_from(&rec, None), rec.started_at);
+        assert_eq!(added_from(&rec, Some(near)), rec.started_at);
+        assert_eq!(added_from(&rec, Some(late)), late);
     }
 
     #[test]

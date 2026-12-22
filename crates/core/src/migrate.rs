@@ -349,6 +349,8 @@ pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) 
             let mut recording = item.recording.clone();
             recording.status = settled(recording.status);
             recording.duration_secs = recording.duration_secs.max(0);
+            // De una versión anterior llega sin esto: que no parezcan todas de hoy.
+            recording.added_at = Some(recording.added());
             recording.mic_path = recording.mic_path.filter(|name| is_transferable(name));
             recording.system_path = recording.system_path.filter(|name| is_transferable(name));
             db.insert_recording(&recording)?;
@@ -502,7 +504,7 @@ pub fn retention_would_delete(items: &[Item], days: u32, now: DateTime<Utc>) -> 
     let Some(cutoff) = crate::housekeeping::retention_cutoff(days, now) else {
         return 0;
     };
-    items.iter().filter(|item| item.kind == Kind::Meeting && item.recording.started_at < cutoff).count()
+    items.iter().filter(|item| item.kind == Kind::Meeting && item.recording.kept_since() < cutoff).count()
 }
 
 /// Un estado en curso no viaja: en el otro equipo no hay quién lo avance.

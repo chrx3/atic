@@ -49,6 +49,8 @@ const MIGRATION_4: &str = "ALTER TABLE agent_threads ADD COLUMN remote_host_id T
 
 const MIGRATION_5: &str = "ALTER TABLE agent_threads ADD COLUMN parent TEXT;";
 
+const MIGRATION_6: &str = "ALTER TABLE recordings ADD COLUMN added_at TEXT;";
+
 /// Un hilo de agente tal como se guarda.
 #[derive(Debug, Clone)]
 pub struct AgentThreadRow {
@@ -107,6 +109,7 @@ impl Db {
             (3, MIGRATION_3),
             (4, MIGRATION_4),
             (5, MIGRATION_5),
+            (6, MIGRATION_6),
         ] {
             if current < version {
                 self.apply_migration(version, sql)?;
@@ -208,8 +211,8 @@ impl Db {
     pub fn insert_recording(&self, rec: &Recording) -> Result<()> {
         self.conn.execute(
             "INSERT INTO recordings
-                (id, title, started_at, duration_secs, mic_path, system_path, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (id, title, started_at, duration_secs, mic_path, system_path, status, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 rec.id,
                 rec.title,
@@ -218,6 +221,7 @@ impl Db {
                 rec.mic_path,
                 rec.system_path,
                 rec.status.as_str(),
+                rec.added_at.map(|at| at.to_rfc3339()),
             ],
         )?;
         Ok(())
@@ -225,7 +229,7 @@ impl Db {
 
     pub fn list_recordings(&self) -> Result<Vec<Recording>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, started_at, duration_secs, mic_path, system_path, status
+            "SELECT id, title, started_at, duration_secs, mic_path, system_path, status, added_at
              FROM recordings
              ORDER BY started_at DESC",
         )?;
@@ -241,7 +245,7 @@ impl Db {
         let rec = self
             .conn
             .query_row(
-                "SELECT id, title, started_at, duration_secs, mic_path, system_path, status
+                "SELECT id, title, started_at, duration_secs, mic_path, system_path, status, added_at
                  FROM recordings WHERE id = ?1",
                 params![id],
                 row_to_recording,
@@ -301,6 +305,15 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Anota cuándo se agregó una grabación que no lo tenía. `true` si lo anotó.
+    pub fn fill_added_at(&self, id: &str, added_at: DateTime<Utc>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE recordings SET added_at = ?2 WHERE id = ?1 AND added_at IS NULL",
+            params![id, added_at.to_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_recording(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
@@ -314,6 +327,11 @@ fn row_to_recording(row: &Row<'_>) -> rusqlite::Result<Recording> {
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
 
+    let added_at = row
+        .get::<_, Option<String>>("added_at")?
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
     let status_raw: String = row.get("status")?;
     let status = RecordingStatus::parse(&status_raw).unwrap_or(RecordingStatus::Error);
 
@@ -321,6 +339,7 @@ fn row_to_recording(row: &Row<'_>) -> rusqlite::Result<Recording> {
         id: row.get("id")?,
         title: row.get("title")?,
         started_at,
+        added_at,
         duration_secs: row.get("duration_secs")?,
         mic_path: row.get("mic_path")?,
         system_path: row.get("system_path")?,
@@ -533,7 +552,7 @@ mod agent_thread_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "la versión no tendría que haber subido");
+        assert_eq!(version, 6, "la versión no tendría que haber subido");
 
         // Y la base sigue usable: reabrirla no explota.
         drop(db);

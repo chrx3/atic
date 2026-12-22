@@ -38,6 +38,7 @@ const CONFIG: &[&str] = &[
     "sound_wheel_tick",
     "record_tracks",
     "transcribe_tracks",
+    "meetings_sort",
     "detect_meetings",
     "clipboard_history",
     "launcher_currency",

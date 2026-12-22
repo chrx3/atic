@@ -383,6 +383,7 @@ mod tests {
             id: "r1".into(),
             title: "Plan <Q4> & cierre".into(),
             started_at: Utc::now(),
+            added_at: None,
             duration_secs: 125,
             mic_path: None,
             system_path: None,

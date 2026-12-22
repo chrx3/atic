@@ -115,6 +115,7 @@ fn rec(id: &str, title: &str, when: chrono::DateTime<Utc>, mins: i64, status: Re
         id: id.into(),
         title: title.into(),
         started_at: when,
+        added_at: Some(when),
         duration_secs: mins * 60 + 17,
         mic_path: Some("mic.wav".into()),
         system_path: Some("system.wav".into()),
