@@ -1,4 +1,5 @@
-//! Buscar en la lista y los encabezados de día que quedan pegados arriba.
+//! Lo que la lista muestra (buscar, ordenar) y los encabezados que quedan
+//! pegados arriba.
 //!
 //! La búsqueda mira el título y también lo que se dijo y lo que se resumió:
 //! al releer la lista se arma (fuera del hilo de UI) un índice con el texto de
@@ -15,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use atic_core::Recording;
 use chrono::{Local, NaiveDate};
 use gpui::{
     actions, div, point, prelude::*, px, svg, AnyElement, App, ClickEvent, Context, Entity,
@@ -23,11 +25,12 @@ use gpui::{
 };
 
 use super::data::Source;
+use super::order::{self, Slot, SortBy, TitleKind};
+use super::row_peek::{self, Preview};
 use super::summary::{self, Block as SummaryBlock, Section};
 use super::text::{self, Block};
-use super::{hsla, MeetingsView, FAINT, KEY_CONTEXT, MUTED, SURFACE, TEXT};
+use super::{hsla, MeetingsView, FAINT, KEY_CONTEXT, MUTED, TEXT};
 use crate::i18n::{t, tf};
-use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use crate::text_input::{self, TextInput};
 
 actions!(meetings_search, [FocusSearch, ClearSearch, LeaveSearch]);
@@ -111,6 +114,11 @@ pub(crate) struct Doc {
     stamp: Stamp,
     text: String,
     norm: String,
+    /// El comienzo del resumen o, si no hay, de lo que se dijo: la segunda línea
+    /// de la fila (ver `row_peek::pick`).
+    pub(super) line: Option<SharedString>,
+    /// Transcrita, pero sin nada que alguien haya dicho.
+    pub(super) silent: bool,
 }
 
 /// Las fechas de la transcripción y del resumen al leerlos.
@@ -118,7 +126,7 @@ type Stamp = (Option<SystemTime>, Option<SystemTime>);
 
 impl Doc {
     pub(crate) fn new(text: String) -> Self {
-        Self { stamp: (None, None), norm: normalize(&text), text }
+        Self { stamp: (None, None), norm: normalize(&text), text, line: None, silent: false }
     }
 }
 
@@ -257,14 +265,15 @@ fn build_index(source: Source, ids: Vec<String>, old: Arc<HashMap<String, Arc<Do
             .flatten()
             .map(|s| summary::parse(&s.body, t("page.summary.title")))
             .unwrap_or_default();
-        let blocks = source
-            .transcript(&id)
-            .ok()
-            .flatten()
-            .map(|t| text::blocks(&t.segments))
-            .unwrap_or_default();
+        let transcript = source.transcript(&id).ok().flatten();
+        let blocks = transcript.as_ref().map(|t| text::blocks(&t.segments)).unwrap_or_default();
         let mut doc = Doc::new(doc_text(&sections, &blocks));
         doc.stamp = stamp;
+        match row_peek::pick(&sections, &blocks, transcript.is_some()) {
+            Preview::Summary(line) | Preview::Transcript(line) => doc.line = Some(line.into()),
+            Preview::Silent => doc.silent = true,
+            Preview::Nothing => {}
+        }
         docs.insert(id, Arc::new(doc));
     }
     docs
@@ -272,12 +281,51 @@ fn build_index(source: Source, ids: Vec<String>, old: Arc<HashMap<String, Arc<Do
 
 // --- Estado --------------------------------------------------------------------------
 
-/// Lo que va en la lista, en orden: encabezados de día y filas (índice en
-/// `items`). Son los hijos directos del scroll.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Slot {
-    Day(NaiveDate),
-    Row(usize),
+/// El título como sale en la lista: el de fábrica y los nombres de archivo de
+/// WhatsApp no dicen nada (ver `order::title_kind`).
+pub(super) fn list_title(title: &str) -> String {
+    match order::title_kind(title) {
+        TitleKind::Factory => t("pill.meetings.list.recording").into(),
+        TitleKind::WhatsApp => t("pill.meetings.list.whatsapp").into(),
+        TitleKind::Own => title.into(),
+    }
+}
+
+/// Los textos de una fila, armados al cambiar los datos, el orden o la
+/// búsqueda: así no se rehacen en cada cuadro.
+#[derive(Clone)]
+pub(super) struct RowText {
+    /// El título verdadero con que se armó `title`: al renombrar cambia antes de releer.
+    pub raw: SharedString,
+    pub title: SharedString,
+    /// La hora (en grupos por día) o la fecha corta (por nombre y duración).
+    pub when: SharedString,
+    pub duration: SharedString,
+    /// «audio del 11 dic», en las que llegaron después de grabarse.
+    pub audio_of: Option<SharedString>,
+}
+
+impl RowText {
+    pub(super) fn new(rec: &Recording, by: SortBy, today: NaiveDate) -> Self {
+        let started = rec.started_at.with_timezone(&Local);
+        let later = rec.arrived_later();
+        let when = match by {
+            // Ordenando por agregadas, la hora es la de cuando llegó.
+            SortBy::Added if later => rec.added().with_timezone(&Local).format("%H:%M").to_string(),
+            SortBy::Added | SortBy::Date => started.format("%H:%M").to_string(),
+            SortBy::Name | SortBy::Duration => text::short_date(started.date_naive(), today),
+        };
+        Self {
+            raw: rec.title.clone().into(),
+            title: list_title(&rec.title).into(),
+            when: when.into(),
+            duration: text::duration(rec.duration_secs).into(),
+            audio_of: later.then(|| {
+                let date = text::short_date(started.date_naive(), today);
+                tf("pill.meetings.list.audioOf", &[("date", &date)]).into()
+            }),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -290,6 +338,11 @@ pub(super) struct Search {
     epoch: u64,
     /// Las filas que se ven, en orden (índices en `items`); todas sin búsqueda.
     visible: Vec<usize>,
+    /// Los hijos del scroll: esas filas con sus encabezados.
+    slots: Vec<Slot>,
+    /// Los textos de cada reunión, por su índice en `items`.
+    pub(super) rows: Vec<RowText>,
+    pub(super) sort: SortBy,
     snippets: HashMap<usize, Snippet>,
     pub(super) scroll: ScrollHandle,
 }
@@ -334,21 +387,26 @@ impl MeetingsView {
                 if !v.search.terms.is_empty() {
                     v.apply_search(false, cx);
                 }
+                // La segunda línea de las filas sale del índice.
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// Recalcula lo que se ve. `follow`: si la elegida quedó fuera, se elige
-    /// la primera que coincide (al escribir; al releer no se mueve nada).
+    /// Recalcula lo que se ve y en qué orden. `follow`: si la elegida quedó
+    /// fuera, se elige la primera que coincide (al escribir; al releer no se
+    /// mueve nada).
     pub(super) fn apply_search(&mut self, follow: bool, cx: &mut Context<Self>) {
         let search = &mut self.search;
         search.snippets.clear();
         search.visible.clear();
+        let order = order::arrange(&self.items, search.sort, list_title);
         if search.terms.is_empty() {
-            search.visible.extend(0..self.items.len());
+            search.visible = order;
         } else {
-            for (ix, rec) in self.items.iter().enumerate() {
+            for ix in order {
+                let rec = &self.items[ix];
                 match find(&rec.title, search.docs.get(&rec.id).map(|d| &**d), &search.terms) {
                     Some(Hit::Title) => search.visible.push(ix),
                     Some(Hit::Content(snippet)) => {
@@ -359,6 +417,9 @@ impl MeetingsView {
                 }
             }
         }
+        search.slots = order::slots(&self.items, &search.visible, search.sort, list_title);
+        let today = Local::now().date_naive();
+        search.rows = self.items.iter().map(|rec| RowText::new(rec, search.sort, today)).collect();
         let first = search.visible.first().copied();
         let outside = !self.selected.is_some_and(|ix| self.search.visible.contains(&ix));
         if follow && outside && first.is_some() {
@@ -376,30 +437,57 @@ impl MeetingsView {
         !self.search.terms.is_empty()
     }
 
-    /// Los hijos del scroll de la lista: un encabezado al cambiar de día.
-    pub(super) fn list_slots(&self) -> Vec<Slot> {
-        let mut slots = Vec::with_capacity(self.search.visible.len() + 8);
-        let mut current: Option<NaiveDate> = None;
-        for &ix in &self.search.visible {
-            let Some(rec) = self.items.get(ix) else { continue };
-            let day = rec.started_at.with_timezone(&Local).date_naive();
-            if current != Some(day) {
-                current = Some(day);
-                slots.push(Slot::Day(day));
-            }
-            slots.push(Slot::Row(ix));
-        }
-        slots
+    /// Los hijos del scroll de la lista: un encabezado al cambiar de grupo.
+    pub(super) fn list_slots(&self) -> &[Slot] {
+        &self.search.slots
     }
 
-    /// Deja la fila a la vista. Subiendo se lleva al hijo anterior (su
-    /// encabezado o la fila de arriba): así no queda bajo el encabezado fijo.
-    pub(super) fn reveal_row(&self, ix: usize, up: bool) {
-        let Some(child) = self.list_slots().iter().position(|s| *s == Slot::Row(ix)) else {
+    /// El hijo del scroll que le toca a ese puesto de `list_slots`: el único
+    /// lugar que sabe que el indicador de la elegida va antes.
+    pub(super) fn scroll_child(&self, slot: usize) -> usize {
+        order::scroll_child(slot, crate::theme::expressive().is_some())
+    }
+
+    fn child_of_row(&self, ix: usize) -> Option<usize> {
+        let slot = self.search.slots.iter().position(|s| *s == Slot::Row(ix))?;
+        Some(self.scroll_child(slot))
+    }
+
+    /// Deja a la vista una fila de una lista recién rearmada (al importar o al
+    /// cambiar el orden). Parte desde arriba: la fila queda donde ya se ve o
+    /// contra el borde de abajo, nunca bajo el encabezado fijo. `_up` se
+    /// conserva por quien llama.
+    pub(super) fn reveal_row(&self, ix: usize, _up: bool) {
+        let Some(child) = self.child_of_row(ix) else {
             return;
         };
-        let target = if up { child.saturating_sub(1) } else { child };
-        self.search.scroll.scroll_to_item(target);
+        let scroll = &self.search.scroll;
+        scroll.set_offset(point(px(0.), px(0.)));
+        // Se aplica al medir la lista nueva.
+        scroll.scroll_to_item(child);
+    }
+
+    /// Como `reveal_row` con la lista ya medida (↑/↓): se mueve lo justo.
+    pub(super) fn keep_row_in_view(&self, ix: usize) {
+        let Some(child) = self.child_of_row(ix) else {
+            return;
+        };
+        let handle = &self.search.scroll;
+        let Some(bounds) = handle.bounds_for_item(child) else {
+            handle.scroll_to_item(child);
+            return;
+        };
+        let view = handle.bounds();
+        let offset = handle.offset();
+        let scroll = order::reveal_scroll(
+            f32::from(bounds.top() - view.top()),
+            f32::from(bounds.bottom() - view.top()),
+            f32::from(view.size.height),
+            -f32::from(offset.y),
+            STUCK_H,
+            LIST_PAD,
+        );
+        handle.set_offset(point(offset.x, px(-scroll)));
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -519,23 +607,20 @@ impl MeetingsView {
         )
     }
 
-    /// La línea con el pedazo donde aparece lo buscado. Una sola: con texto
-    /// que se parte en dos, GPUI deja la línea de abajo (hora y estado) del
-    /// ancho del pedazo y el estado se corre a la izquierda.
-    pub(super) fn snippet_line(&self, ix: usize) -> Option<AnyElement> {
+    /// El pedazo donde aparece lo buscado, con las palabras marcadas. Ocupa la
+    /// segunda línea de la fila.
+    pub(super) fn snippet_line(&self, ix: usize) -> Option<StyledText> {
         let snippet = self.search.snippets.get(&ix)?;
         let bright = HighlightStyle { color: Some(hsla(TEXT)), ..Default::default() };
         Some(
-            div()
-                .truncate()
-                .type_style(type_scale::BODY_SMALL)
-                .text_color(hsla(MUTED))
-                .child(
-                    StyledText::new(SharedString::from(snippet.text.clone()))
-                        .with_highlights(snippet.marks.iter().map(|r| (r.clone(), bright))),
-                )
-                .into_any_element(),
+            StyledText::new(SharedString::from(snippet.text.clone()))
+                .with_highlights(snippet.marks.iter().map(|r| (r.clone(), bright))),
         )
+    }
+
+    /// El pedazo indexado de una reunión; `None` mientras no se ha leído.
+    pub(super) fn doc(&self, id: &str) -> Option<&Doc> {
+        self.search.docs.get(id).map(|d| &**d)
     }
 
     /// Nada coincide.
@@ -633,13 +718,14 @@ impl MeetingsView {
     /// ahí). GPUI no tiene `sticky`: se calcula con las medidas del cuadro
     /// anterior y el scroll de ahora (que sí está al día), así no se atrasa ni
     /// parpadea.
+    /// `days`: el puesto de cada encabezado en `list_slots` y su texto.
     pub(super) fn sticky_day(&self, days: &[(usize, String)]) -> Option<(AnyElement, f32)> {
         let handle = &self.search.scroll;
         let origin = handle.bounds().top();
         let mut tops = Vec::with_capacity(days.len());
-        for (n, (child, _)) in days.iter().enumerate() {
-            let bounds = handle.bounds_for_item(*child)?;
-            let pt = if n == 0 && *child == 0 { FIRST_PT } else { DAY_PT };
+        for (n, (slot, _)) in days.iter().enumerate() {
+            let bounds = handle.bounds_for_item(self.scroll_child(*slot))?;
+            let pt = if n == 0 && *slot == 0 { FIRST_PT } else { DAY_PT };
             tops.push((f32::from(bounds.top() - origin), pt));
         }
         let scroll = -f32::from(handle.offset().y);

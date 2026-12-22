@@ -30,6 +30,10 @@ use crate::i18n::t;
 use gpui_m3::theme::corner;
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 
+/// El alto de la línea de abajo de una fila (body-small).
+const LINE_H: f32 = 16.0;
+/// Lo que se le hace sitio a ▶ y ⋯ con el cursor encima.
+const ACTIONS_W: f32 = 54.0;
 /// Cuánto tiene que quedarse el cursor para que salga el vistazo: menos y
 /// aparecería al cruzar la lista de pasada.
 const DWELL: Duration = Duration::from_millis(450);
@@ -298,14 +302,16 @@ impl MeetingsView {
         )
     }
 
-    /// Termina una fila: fondo con transición, la línea de abajo (`meta`)
-    /// cruzándose con las acciones y, si toca, el vistazo al lado.
+    /// Termina una fila: fondo con transición, la línea de abajo (`text` y, a la
+    /// derecha, `duration`, que se cruza con las acciones) y, si toca, el vistazo
+    /// al lado.
     pub(super) fn row_reveal(
         &self,
         rec: &Recording,
         on: bool,
         row: gpui::Stateful<gpui::Div>,
-        meta: gpui::Div,
+        text: gpui::Div,
+        duration: gpui::Div,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actions = self.row_actions(rec, cx);
@@ -330,12 +336,6 @@ impl MeetingsView {
             (None, Some(t)) => (t.control.opacity(0.0), t.control),
             (None, None) if on => (hsla(SURFACE_ON), hsla(SURFACE_ON)),
             (None, None) => (hsla(SURFACE), hsla(SURFACE_HOVER)),
-        };
-        // Expressive: el título con la letra del esquema y, elegida, en el color
-        // sobre el contenedor; la línea de abajo (body-small) en `muted`.
-        let meta = match &expressive {
-            Some(t) => meta.text_color(if on { t.on_accent_soft.opacity(0.8) } else { t.muted }),
-            None => meta,
         };
         let id = rec.id.clone();
         let glide = expressive.is_some().then(|| {
@@ -374,12 +374,18 @@ impl MeetingsView {
                     }
                     None => el,
                 };
-                // Lo que se va se corre un poco a la izquierda y lo que llega
-                // entra desde la derecha: se leen como un solo gesto.
-                let line = match actions {
+                // La duración se va un poco a la izquierda y las acciones entran
+                // desde la derecha: se leen como un solo gesto. La línea no cambia
+                // de alto: con el cursor, el texto solo se corta un poco antes.
+                let tail = match actions {
                     Some(actions) => div()
                         .relative()
-                        .child(meta.opacity(1.0 - h.over).ml(px(-4. * h.over)))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .when(h.over >= 0.05, |el| el.min_w(px(ACTIONS_W)))
+                        .child(duration.opacity(1.0 - h.over).mr(px(4. * h.over)))
                         .child(
                             div()
                                 .absolute()
@@ -392,8 +398,15 @@ impl MeetingsView {
                                 .when(h.over < 0.05, |el| el.invisible())
                                 .child(actions),
                         ),
-                    None => div().child(meta),
+                    None => div().child(duration),
                 };
+                let line = div()
+                    .h(px(LINE_H))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(text.flex_1().min_w_0())
+                    .child(tail.flex_none());
                 // Solo con el cursor encima de verdad: si la lista se corre
                 // bajo un cursor quieto (↑/↓, una grabación que llega), la
                 // fila no recibe el «salió» y el vistazo quedaba pegado.
@@ -443,7 +456,7 @@ impl MeetingsView {
                     .text_color(hsla(TEXT))
                     .line_clamp(2)
                     .text_ellipsis()
-                    .child(SharedString::from(rec.title.clone())),
+                    .child(SharedString::from(super::search::list_title(&rec.title))),
             )
             .child(div().type_style(type_scale::BODY_SMALL).text_color(hsla(MUTED)).child(when))
             .when_some(body, |el, body| {

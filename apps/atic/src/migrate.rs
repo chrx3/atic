@@ -2087,6 +2087,7 @@ mod tests {
         let now = Utc::now();
         let mut old = item("vieja", &[("mic.wav", 1)]);
         old.recording.started_at = now - chrono::Duration::days(100);
+        old.recording.added_at = Some(old.recording.started_at);
         let shots = data("capturas", Kind::Captures, &[("a.png", 1)]);
         // Las demás clases traen una fila de relleno: su fecha no cuenta.
         let mut texts = data("textos", Kind::Texts, &[("scratchpad.json", 1)]);
