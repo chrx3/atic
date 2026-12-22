@@ -280,9 +280,6 @@ fn run_transcribe(
     let status = if outcome.is_ok() { status_after(Job::Transcribe, true, false) } else { settled_on_disk(paths, id) };
     set_status(paths, id, status);
     drop(held);
-    if outcome.is_ok() {
-        crate::housekeeping::compress_soon(dir, paths.config_path());
-    }
     outcome
 }
 
