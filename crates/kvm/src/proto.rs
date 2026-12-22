@@ -2,6 +2,7 @@
 //! (`[u32 BE][JSON]`), en un solo bi-stream por sesión.
 
 use anyhow::{bail, Context, Result};
+use atic_core::migrate::{Item, Want};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -167,6 +168,53 @@ pub enum Msg {
     ClipMeta { seq: u64, kind: crate::clip::ClipItemKind, size: u64, ts: u64 },
     /// Quien recibe ya dejó en su portapapeles lo copiado con ese número.
     ClipAck { seq: u64 },
+    /// El traspaso de reuniones a otro equipo (solo a quien anunció [`CAP_MIGRATE`]).
+    Migrate { msg: MigrateMsg },
+}
+
+/// Lo que se dicen dos equipos para pasar reuniones de uno a otro. Todo lo que
+/// llega es de afuera: no se usa como ruta y tiene topes
+/// ([`MigrateMsg::within_limits`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum MigrateMsg {
+    /// Del que manda: lo que puede mandar.
+    Offer { session: u64, items: Vec<Item> },
+    /// Del que recibe: si acepta, y lo que le falta.
+    Answer { session: u64, accept: bool, want: Vec<Want> },
+    /// Del que recibe: ya importó la reunión (o no pudo).
+    ItemDone { session: u64, item: String, ok: bool, reason: Option<String> },
+    /// Del que manda: ya no va nada más.
+    Finished { session: u64 },
+    /// Cualquiera de los dos.
+    Cancel { session: u64 },
+    /// De una versión más nueva: no se entiende y se ignora.
+    #[serde(other)]
+    Other,
+}
+
+/// Lo más de reuniones que se ofrecen (o se piden) de una vez.
+pub const MAX_MIGRATE_ITEMS: usize = 20_000;
+/// Lo más de archivos de una reunión.
+pub const MAX_MIGRATE_FILES: usize = 5_000;
+
+impl MigrateMsg {
+    /// Si las listas caben en los topes. Se mira al mandar y al recibir.
+    pub fn within_limits(&self) -> bool {
+        match self {
+            MigrateMsg::Offer { items, .. } => items.len() <= MAX_MIGRATE_ITEMS && items.iter().all(|i| i.files.len() <= MAX_MIGRATE_FILES),
+            MigrateMsg::Answer { want, .. } => want.len() <= MAX_MIGRATE_ITEMS && want.iter().all(|w| w.files.len() <= MAX_MIGRATE_FILES),
+            _ => true,
+        }
+    }
+}
+
+/// [`Msg`] se compara entero, y lo que viaja en un `Offer` no trae `PartialEq`:
+/// se compara lo que iría por el cable.
+impl PartialEq for MigrateMsg {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
 }
 
 /// Lo que se le puede pedir a otro equipo ([`Msg::Ask`]).
@@ -250,9 +298,12 @@ pub const CAP_XFER2: &str = "xfer2";
 pub const CAP_LAYOUT3: &str = "layout3";
 /// Manda y entiende [`Msg::ClipMeta`] y [`Msg::ClipAck`] del portapapeles.
 pub const CAP_CLIP2: &str = "clip2";
+/// Entiende [`Msg::Migrate`] y los envíos `Purpose::Migration`. A quien no la
+/// anuncia no se le manda nada de eso (leería un propósito que no conoce).
+pub const CAP_MIGRATE: &str = "migrate";
 /// Lo que entiende esta versión (va en el saludo).
 pub fn caps() -> Vec<String> {
-    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_ASK.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into()]
+    vec![CAP_LAYOUT2.into(), CAP_PING.into(), CAP_HELD.into(), CAP_CLIP_STREAM.into(), CAP_BLOCKED.into(), CAP_SCREEN.into(), CAP_YIELD.into(), CAP_SCREEN_CONTROL.into(), CAP_ASK.into(), CAP_APPROACH.into(), CAP_LAYOUT3.into(), CAP_XFER2.into(), CAP_CLIP2.into(), CAP_MIGRATE.into()]
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -360,6 +411,31 @@ pub fn clean_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Los mensajes del traspaso van y vuelven, uno de una versión más nueva se
+    /// lee como `Other` y los topes dejan fuera las listas desmesuradas.
+    #[test]
+    fn los_mensajes_del_traspaso_van_y_vuelven_con_topes() {
+        for msg in [
+            MigrateMsg::Offer { session: 1, items: vec![] },
+            MigrateMsg::Answer { session: u64::MAX, accept: true, want: vec![Want { id: "a".into(), files: vec!["mic.wav".into()] }] },
+            MigrateMsg::ItemDone { session: 1, item: "a".into(), ok: false, reason: Some("sin espacio".into()) },
+            MigrateMsg::Finished { session: 1 },
+            MigrateMsg::Cancel { session: 1 },
+        ] {
+            let msg = Msg::Migrate { msg };
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.starts_with(r#"{"t":"migrate","msg":{"t":""#), "{json}");
+            assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), msg);
+        }
+        assert_eq!(serde_json::from_str::<MigrateMsg>(r#"{"t":"del_futuro","session":1}"#).unwrap(), MigrateMsg::Other);
+        assert_ne!(MigrateMsg::Cancel { session: 1 }, MigrateMsg::Cancel { session: 2 });
+
+        let want = |n: usize, files: usize| MigrateMsg::Answer { session: 1, accept: true, want: vec![Want { id: "a".into(), files: vec![String::new(); files] }; n] };
+        assert!(want(1, MAX_MIGRATE_FILES).within_limits());
+        assert!(!want(1, MAX_MIGRATE_FILES + 1).within_limits());
+        assert!(!want(MAX_MIGRATE_ITEMS + 1, 0).within_limits());
+    }
 
     #[tokio::test]
     async fn los_mensajes_van_y_vuelven_iguales() {
