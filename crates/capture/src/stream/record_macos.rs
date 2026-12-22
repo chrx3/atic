@@ -1088,7 +1088,17 @@ mod pruebas_de_corte {
         fn CVPixelBufferCreate(allocator: *const c_void, width: usize, height: usize, format: u32, attributes: *const c_void, out: *mut *mut CVBuffer) -> i32;
     }
 
+    /// La carpeta de una prueba, que se borra al terminar.
+    struct Dir(std::path::PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct Fake {
+        _dir: Dir,
         shared: Shared,
         /// El reloj de la grabación, en milisegundos.
         clock: Arc<AtomicU64>,
@@ -1109,7 +1119,8 @@ mod pruebas_de_corte {
         let clock = Arc::new(AtomicU64::new(0));
         let now = clock.clone();
         let shared = Shared { writer: Mutex::new(writer), stamp: Box::new(move || Some(Duration::from_millis(now.load(Ordering::Relaxed)))) };
-        Fake { shared, clock, video, out: dir.join("final.mp4") }
+        let out = dir.join("final.mp4");
+        Fake { _dir: Dir(dir), shared, clock, video, out }
     }
 
     impl Fake {
