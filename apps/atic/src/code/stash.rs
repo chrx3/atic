@@ -72,10 +72,7 @@ pub struct Stash {
 
 impl Stash {
     pub fn load() -> Self {
-        crate::paths::file("code-stash.json")
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        crate::paths::file("code-stash.json").and_then(|path| atic_core::load_json(&path)).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -88,7 +85,7 @@ impl Stash {
         };
         match serde_json::to_string(self) {
             Ok(text) => {
-                if let Err(error) = std::fs::write(&path, text) {
+                if let Err(error) = atic_core::write_swap(&path, text.as_bytes()) {
                     tracing::warn!(%error, "atic code: no se guardaron los borradores");
                 }
             }

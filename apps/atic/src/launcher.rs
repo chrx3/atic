@@ -955,15 +955,12 @@ fn store_file() -> Option<PathBuf> {
 
 impl Store {
     fn load() -> Self {
-        store_file()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        store_file().and_then(|path| atic_core::load_json(&path)).unwrap_or_default()
     }
 
     fn save(&self) {
         if let (Some(path), Ok(raw)) = (store_file(), serde_json::to_string_pretty(self)) {
-            let _ = std::fs::write(path, raw);
+            let _ = atic_core::write_swap(&path, raw.as_bytes());
         }
     }
 }

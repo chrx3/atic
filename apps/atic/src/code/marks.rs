@@ -71,10 +71,7 @@ pub struct Marks {
 
 impl Marks {
     pub fn load() -> Self {
-        crate::paths::file(FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        crate::paths::file(FILE).and_then(|path| atic_core::load_json(&path)).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -91,7 +88,7 @@ impl Marks {
         };
         match serde_json::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(error) = std::fs::write(&path, text) {
+                if let Err(error) = atic_core::write_swap(&path, text.as_bytes()) {
                     tracing::warn!(%error, "atic code: no se guardaron las marcas");
                 }
             }

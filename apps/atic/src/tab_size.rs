@@ -456,7 +456,7 @@ pub(crate) fn save(size: &TabSize) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(size) {
-        let _ = std::fs::write(path, bytes);
+        let _ = atic_core::write_atomic(&path, &bytes);
     }
 }
 

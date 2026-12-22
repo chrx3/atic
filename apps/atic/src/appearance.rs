@@ -551,7 +551,7 @@ fn file() -> Option<PathBuf> {
 
 fn load() -> Appearance {
     let bytes = file().and_then(|path| std::fs::read(path).ok());
-    let mut look: Appearance = bytes.as_deref().and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
+    let mut look: Appearance = file().and_then(|path| atic_core::load_json(&path)).unwrap_or_default();
     // Una versión de prueba de macOS puso Liquid Glass en la pill y bajó su
     // tinte en reposo a 15 % (dejó `material` en el archivo): se repone.
     if bytes.as_deref().is_some_and(|bytes| String::from_utf8_lossy(bytes).contains("\"material\"")) {
@@ -594,7 +594,7 @@ fn save(look: &Appearance) {
     }
     match serde_json::to_vec_pretty(look) {
         Ok(bytes) => {
-            if let Err(error) = std::fs::write(&path, bytes) {
+            if let Err(error) = atic_core::write_atomic(&path, &bytes) {
                 eprintln!("apariencia: no se pudo guardar {}: {error}", path.display());
             }
         }

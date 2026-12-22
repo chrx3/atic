@@ -24,7 +24,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Escribe `bytes` en `path` de forma atómica.
 ///
@@ -68,9 +68,78 @@ pub fn write_atomic_str(path: &Path, text: &str) -> std::io::Result<()> {
     write_atomic(path, text.as_bytes())
 }
 
+/// Como [`write_atomic`], sin esperar a que baje al disco: para lo que se guarda seguido
+/// desde el hilo de la interfaz (borradores, marcas), donde `sync_all` se notaría.
+///
+/// Si el proceso muere, queda el archivo viejo entero o el nuevo entero. Un corte de luz sí
+/// podría dejarlo dañado; para eso está [`load_json`], que aparta el dañado en vez de pisarlo.
+pub fn write_swap(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("atic-tmp");
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// Cuántas copias de un archivo dañado se guardan.
+const BROKEN_COPIES: usize = 3;
+
+/// Deja una copia de `path` al lado (`<nombre>.invalido`, `.invalido-2`…): quien no lo pudo
+/// leer va a escribir encima, y así lo del usuario se puede recuperar. La misma versión se
+/// copia una sola vez, y las copias anteriores no se pisan.
+pub fn keep_broken(path: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(path).ok()?;
+    let name = path.file_name()?.to_str()?;
+    for n in 1..=BROKEN_COPIES {
+        let copy = path.with_file_name(if n == 1 { format!("{name}.invalido") } else { format!("{name}.invalido-{n}") });
+        match std::fs::read(&copy) {
+            Ok(old) if old == bytes => return Some(copy),
+            Ok(_) => continue,
+            Err(_) => return std::fs::copy(path, &copy).ok().map(|_| copy),
+        }
+    }
+    None
+}
+
+/// Lee un JSON del usuario. `None` si no existe o no se entiende; en ese caso queda una copia
+/// ([`keep_broken`]) antes de que el próximo guardado lo reemplace.
+pub fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let copy = keep_broken(path);
+            tracing::warn!(%error, archivo = %path.display(), copia = ?copy, "archivo ilegible: se parte de cero");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_json_danado_se_aparta_y_no_se_pierde() {
+        let dir = temp_dir();
+        let path = dir.join("datos.json");
+        std::fs::write(&path, r#"{"a": 1,"#).unwrap();
+        assert_eq!(load_json::<serde_json::Value>(&path), None);
+        assert_eq!(load_json::<serde_json::Value>(&path), None);
+        write_swap(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("datos.json.invalido")).unwrap(), r#"{"a": 1,"#);
+        assert!(!dir.join("datos.json.invalido-2").exists(), "la misma versión se copia una vez");
+        // Otro daño distinto no pisa la primera copia.
+        std::fs::write(&path, "otro").unwrap();
+        assert_eq!(load_json::<serde_json::Value>(&path), None);
+        assert_eq!(std::fs::read_to_string(dir.join("datos.json.invalido")).unwrap(), r#"{"a": 1,"#);
+        assert_eq!(std::fs::read_to_string(dir.join("datos.json.invalido-2")).unwrap(), "otro");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("atic-atomic-{}", uuid::Uuid::new_v4()));

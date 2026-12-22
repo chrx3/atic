@@ -104,8 +104,19 @@ impl Drafts {
 
     /// Lee los borradores de `dir`; los vencidos se borran, con sus imágenes.
     fn load_from(dir: PathBuf, now: u64) -> Self {
-        let file: DiskFile = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         let images = dir.join(IMAGES);
+        let path = dir.join(FILE);
+        let file: DiskFile = atic_core::load_json(&path).unwrap_or_else(|| {
+            // Existe y no se entiende: `load_json` dejó una copia. Sus imágenes se apartan
+            // también, o la limpieza de abajo las borraría por no tener borrador.
+            if path.exists() {
+                let kept = (1..=3).map(|n| dir.join(format!("{IMAGES}.invalido-{n}"))).find(|to| !to.exists());
+                if let Some(to) = kept {
+                    let _ = std::fs::rename(&images, to);
+                }
+            }
+            DiskFile::default()
+        });
         let mut slots = HashMap::new();
         let mut dropped = false;
         for (id, disk) in file.drafts {
@@ -220,7 +231,7 @@ impl Drafts {
         }
         match serde_json::to_string(&file) {
             Ok(text) => {
-                if let Err(error) = std::fs::write(dir.join(FILE), text) {
+                if let Err(error) = atic_core::write_swap(&dir.join(FILE), text.as_bytes()) {
                     tracing::warn!(%error, "atic code: no se guardaron los borradores de las conversaciones");
                 }
             }
@@ -565,6 +576,25 @@ mod tests {
         assert!(matches!(&content.attachments[0], Attachment::Image { name, media_type: "image/png", .. } if name == "captura.png"));
         assert!(matches!(&content.attachments[1], Attachment::Pasted { lines: 2, .. }));
         assert!(back.get("c9-x").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn un_archivo_danado_no_borra_los_borradores_ni_sus_imagenes() {
+        let dir = temp_dir("danado");
+        let mut drafts = Drafts { dir: Some(dir.clone()), ..Default::default() };
+        let mut content = text("con imagen");
+        content.attachments.push(image_attachment(png()));
+        drafts.put("sesion-1", content, true, 1_000);
+        drafts.write_if_dirty(1_000);
+        let whole = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(dir.join(FILE), cut).unwrap();
+
+        let back = Drafts::load_from(dir.clone(), 1_001);
+        assert!(back.get("sesion-1").is_none());
+        assert_eq!(std::fs::read_to_string(dir.join(format!("{FILE}.invalido"))).unwrap(), cut);
+        assert_eq!(std::fs::read_dir(dir.join(format!("{IMAGES}.invalido-1"))).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

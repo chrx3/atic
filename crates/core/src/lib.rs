@@ -20,7 +20,7 @@ pub mod transcript;
 pub use config::{Config, SshHost};
 pub use db::{AgentThreadRow, Db};
 pub use error::{Error, Result};
-pub use fs_atomic::{write_atomic, write_atomic_str};
+pub use fs_atomic::{keep_broken, load_json, write_atomic, write_atomic_str, write_swap};
 pub use models::{Recording, RecordingStatus};
 pub use paths::AppDirs;
 pub use secrets::SecretKind;

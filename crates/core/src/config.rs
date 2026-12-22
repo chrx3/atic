@@ -1109,17 +1109,10 @@ impl Config {
     }
 
     /// Carga la configuración desde disco; si no existe o está corrupta,
-    /// devuelve los valores por defecto (sin fallar).
+    /// devuelve los valores por defecto (sin fallar). La corrupta queda copiada
+    /// al lado (`config.json.invalido`): el próximo guardado la reemplaza.
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str::<ConfigFile>(&text)
-                .map(Config::from)
-                .unwrap_or_else(|err| {
-                    tracing::warn!(%err, "config.json inválido, usando valores por defecto");
-                    Config::default()
-                }),
-            Err(_) => Config::default(),
-        }
+        crate::fs_atomic::load_json::<ConfigFile>(path).map(Config::from).unwrap_or_default()
     }
 
     /// Persiste la configuración a disco (JSON con formato legible).
@@ -1138,6 +1131,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn una_config_invalida_no_se_pierde_al_guardar_encima() {
+        let dir = std::env::temp_dir().join(format!("atic-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broken = r#"{"language": "en",}"#;
+        std::fs::write(&path, broken).unwrap();
+        Config::load(&path).save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("config.json.invalido")).unwrap(), broken);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn migrates_legacy_claude_fields() {

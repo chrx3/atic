@@ -250,21 +250,17 @@ fn local_file() -> Option<PathBuf> {
 
 impl Local {
     fn load() -> Self {
-        local_file()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        local_file().and_then(|path| atic_core::load_json(&path)).unwrap_or_default()
     }
 
     fn save(&self) {
         let Some(path) = local_file() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, raw);
+            if let Err(error) = atic_core::write_atomic_str(&path, &raw) {
+                tracing::warn!(%error, "textos: no se guardaron los propios");
+            }
         }
     }
 }

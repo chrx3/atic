@@ -56,11 +56,10 @@ fn file(name: &str) -> Option<PathBuf> {
 
 impl Workspaces {
     pub fn load() -> Self {
-        let read = |name: &str| file(name).and_then(|path| std::fs::read_to_string(path).ok());
-        let mut spaces: Self = match read("space-workspaces.json") {
-            Some(text) => serde_json::from_str(&text).unwrap_or_default(),
+        let mut spaces: Self = match file("space-workspaces.json").filter(|path| path.exists()) {
+            Some(path) => atic_core::load_json(&path).unwrap_or_default(),
             None => {
-                let old: Option<OldFolders> = read("space-folders.json").and_then(|t| serde_json::from_str(&t).ok());
+                let old: Option<OldFolders> = file("space-folders.json").and_then(|path| atic_core::load_json(&path));
                 let mut spaces = Self::default();
                 if let Some(old) = old.filter(|old| !old.list.is_empty()) {
                     spaces.create(old.list);
@@ -83,7 +82,7 @@ impl Workspaces {
         };
         match serde_json::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(error) = std::fs::write(&path, text) {
+                if let Err(error) = atic_core::write_atomic_str(&path, &text) {
                     tracing::warn!(%error, "espacio: no se guardaron los espacios");
                 }
             }
