@@ -227,6 +227,14 @@ pub fn import(db: &Db, dirs: &AppDirs, item: &Item, want: &Want, staged: &Path) 
             here(&item.recording.mic_path).as_deref(),
             here(&item.recording.system_path).as_deref(),
         )?;
+        // Con los textos que llegaron ya no está «sin transcribir»: si no, alguien la
+        // transcribiría de nuevo encima de lo copiado.
+        let reached = moved.iter().filter_map(|name| reached_by(name)).max_by_key(|status| rank(*status));
+        if let (Some(reached), Some(row)) = (reached, db.get_recording(id)?) {
+            if rank(reached) > rank(row.status) && row.status == settled(row.status) {
+                db.update_status(id, reached)?;
+            }
+        }
         Ok(if filled || !moved.is_empty() { Imported::Completed } else { Imported::AlreadyThere })
     };
     let result = apply();
@@ -277,6 +285,23 @@ fn settled(status: RecordingStatus) -> RecordingStatus {
         RecordingStatus::Transcribing => RecordingStatus::Recorded,
         RecordingStatus::Summarizing => RecordingStatus::Transcribed,
         other => other,
+    }
+}
+
+/// El estado al que llega una reunión que recibe este archivo.
+fn reached_by(name: &str) -> Option<RecordingStatus> {
+    match name {
+        "transcript.json" => Some(RecordingStatus::Transcribed),
+        "summary.json" => Some(RecordingStatus::Summarized),
+        _ => None,
+    }
+}
+
+fn rank(status: RecordingStatus) -> u8 {
+    match status {
+        RecordingStatus::Error | RecordingStatus::Recorded | RecordingStatus::Transcribing => 0,
+        RecordingStatus::Transcribed | RecordingStatus::Summarizing => 1,
+        RecordingStatus::Summarized => 2,
     }
 }
 
@@ -494,6 +519,17 @@ mod tests {
         assert_eq!(to.read("propia", "mic.wav").as_deref(), Some("la mía"));
 
         assert!(wanted(&to.db, &to.dirs, &items).unwrap().is_empty());
+    }
+
+    #[test]
+    fn los_textos_que_llegan_suben_el_estado_de_una_que_ya_estaba() {
+        let (from, to) = (Side::new(), Side::new());
+        from.add("aaaa-1", &FILES);
+        to.add("aaaa-1", &[("mic.wav", "audio-mic")]);
+        to.db.update_status("aaaa-1", RecordingStatus::Recorded).unwrap();
+        assert_eq!(migrate(&from, &to, Scope::Full), [Imported::Completed]);
+        // Llegó la transcripción, no un resumen.
+        assert_eq!(to.row("aaaa-1").unwrap().status, RecordingStatus::Transcribed);
     }
 
     #[test]
