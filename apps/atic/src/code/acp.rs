@@ -409,14 +409,25 @@ impl Hub {
 
 }
 
+/// Espera en otro hilo a que el proceso salga y lo recoge (sin `wait` queda un zombi).
+/// Pregunta de a ratos para no retener el candado, que también usa la interfaz.
+fn reap(child: Arc<Mutex<Child>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut pause = Duration::from_millis(10);
+        while matches!(child.lock_or_recover().try_wait(), Ok(None)) {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    })
+}
+
 impl Drop for Session {
     /// Al cerrarse la ventana (o la conversación), un proceso en tubo propio se va con ella.
     /// Uno del daemon sigue: la próxima ventana lo retoma (se cierra con `kill`).
     fn drop(&mut self) {
-        if let Some(Pipe::Local { child, .. }) = self.pipe.get_mut() {
-            if let Ok(child) = child.get_mut() {
-                let _ = child.kill();
-            }
+        if let Some(Pipe::Local { child, .. }) = self.pipe.get() {
+            let _ = child.lock_or_recover().kill();
+            reap(child.clone());
         }
         // Al soltarse, `tree` se lleva al resto del árbol.
     }
@@ -511,7 +522,7 @@ struct Asked {
 enum Pipe {
     /// Un hijo de la pill, por sus tubos (sin daemon, o la sesión de prueba).
     Local {
-        child: Mutex<Child>,
+        child: Arc<Mutex<Child>>,
         #[cfg(windows)]
         tree: Option<Tree>,
         stdin: Mutex<ChildStdin>,
@@ -659,27 +670,32 @@ impl Session {
         let stdin = child.stdin.take().ok_or_else(|| tr("pill.code.acp.noStdin").to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| tr("pill.code.acp.noStdout").to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| tr("pill.code.acp.noStderr").to_string())?;
+        let child = Arc::new(Mutex::new(child));
+        let exit = child.clone();
         let pipe = Pipe::Local {
-            child: Mutex::new(child),
+            child,
             #[cfg(windows)]
             tree,
             stdin: Mutex::new(stdin),
         };
         if let Err(Pipe::Local { child, .. }) = self.pipe.set(pipe) {
             let _ = child.lock_or_recover().kill();
+            reap(child);
             return Err(tr("pill.code.acp.noStdin").into());
         }
         let reader = Arc::downgrade(self);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Some(session) = reader.upgrade() else {
-                    return;
+                    break;
                 };
                 session.output(&line);
             }
             if let Some(session) = reader.upgrade() {
                 session.exited(true);
             }
+            // Cerró su salida (terminó solo o lo cortaron): se recoge para no dejar un zombi.
+            reap(exit);
         });
         let tail = self.diag.clone();
         std::thread::spawn(move || {
@@ -718,6 +734,8 @@ impl Session {
                 if let Some(Pipe::Local { tree: Some(tree), .. }) = self.pipe.get() {
                     tree.kill();
                 }
+                // El `wait` va en otro hilo: `kill` corre en el de la interfaz.
+                reap(child.clone());
             }
             Some(Pipe::Daemon { sidecar, alive }) => {
                 if alive.swap(false, Ordering::SeqCst) {
@@ -2578,6 +2596,19 @@ mod tests {
         // Cerrada a propósito, no hay nada que explicar.
         session.kill();
         assert_eq!(session.explain("boom".into()), "boom");
+    }
+
+    /// Un tubo propio cortado se recoge: no queda ni como zombi.
+    #[cfg(unix)]
+    #[test]
+    fn un_proceso_cortado_no_queda_zombi() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().to_string();
+        let child = Arc::new(Mutex::new(child));
+        child.lock_or_recover().kill().unwrap();
+        reap(child.clone()).join().unwrap();
+        // `ps` también lista a los zombis: si no lo encuentra, ya se recogió.
+        assert!(!Command::new("ps").args(["-p", &pid]).output().unwrap().status.success(), "quedó el pid {pid}");
     }
 
     /// Detener mientras la sesión abre: el mensaje no llega al agente, y el siguiente sí.
