@@ -15,6 +15,7 @@ use std::thread;
 use atic_core::{secrets, Config, RecordingStatus, SecretKind, Speaker, Summary, Transcript};
 use atic_mailer::{self as mailer, OutgoingMail, SmtpConfig};
 use atic_summarize::{self as summarize, SummarizerConfig, SummaryTemplate};
+use atic_transcribe::track::track_path;
 use atic_transcribe::TrackInput;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 
@@ -219,11 +220,13 @@ fn run_transcribe(
 
     let want = cfg.effective_transcribe_tracks();
     let dir = paths.recording_dir(id);
-    let mic = (want != "system" && rec.mic_path.is_some()).then(|| dir.join("mic.wav"));
-    let system = (want != "mic" && rec.system_path.is_some()).then(|| dir.join("system.wav"));
+    // Mientras se leen no se comprimen ni cambian de nombre.
+    let held = atic_core::housekeeping::hold_tracks();
+    let mic = (want != "system" && rec.mic_path.is_some()).then(|| track_path(&dir, "mic")).flatten();
+    let system = (want != "mic" && rec.system_path.is_some()).then(|| track_path(&dir, "system")).flatten();
     let mut tracks = Vec::new();
     for (path, speaker) in [(&mic, Speaker::Me), (&system, Speaker::Others)] {
-        if let Some(wav) = path.as_deref().filter(|p| p.exists()) {
+        if let Some(wav) = path.as_deref() {
             tracks.push(TrackInput { wav, speaker });
         }
     }
@@ -276,6 +279,10 @@ fn run_transcribe(
     // Si falla, la transcripción anterior (y su resumen) siguen ahí.
     let status = if outcome.is_ok() { status_after(Job::Transcribe, true, false) } else { settled_on_disk(paths, id) };
     set_status(paths, id, status);
+    drop(held);
+    if outcome.is_ok() {
+        crate::housekeeping::compress_soon(dir, paths.config_path());
+    }
     outcome
 }
 

@@ -256,6 +256,8 @@ pub fn export(
     dest: &Path,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Summary> {
+    // Comprimir una pista a mitad de la copia la dejaría fuera.
+    let _tracks = crate::housekeeping::hold_tracks();
     let previous = check_destination(dest)?;
     let scratch = migrate::copy_scratch(dirs);
     let result = export_into(db, dirs, selection, computer, dest, previous, &scratch, progress);
@@ -475,6 +477,20 @@ fn meeting_job(dirs: &AppDirs, dest: &Path, old: Option<&Item>, mut item: Item, 
         }
     }
     for file in std::mem::take(&mut item.files) {
+        // La misma pista en el otro formato ya está en la copia: no se guarda dos
+        // veces ni se toca la que hay.
+        if let Some(twin) = migrate::track_twin(&file.name) {
+            if listed.iter().any(|have| have.name == twin) {
+                continue;
+            }
+            // O quedó, sin anotarse, de una vez que se cortó: `copy_file` solo le
+            // pone el nombre a lo que llegó entero.
+            let noted = old.is_some_and(|old| old.files.iter().any(|have| have.name == twin));
+            if let Some(meta) = regular_file(&dir.join(twin)).filter(|_| !noted) {
+                listed.push(FileInfo { name: twin.into(), size: meta.len() });
+                continue;
+            }
+        }
         if let Some(at) = listed.iter().position(|have| have.name.eq_ignore_ascii_case(&file.name)) {
             // El texto que cambió en este mismo equipo (otro resumen, por ejemplo) se
             // actualiza; el audio no cambia.

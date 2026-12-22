@@ -673,6 +673,30 @@ mod tests {
     }
 
     #[test]
+    fn comprimir_la_pista_no_pierde_el_avance() {
+        let dir = std::env::temp_dir().join(format!("atic-groq-flac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("mic.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for i in 0..7_500 * 2 {
+            writer.write_sample(((i as f32 * 0.01).sin() * 9_000.0) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        // Con el WAV el cupo se acaba en el tercer trozo.
+        let (result, _) = attempt(&wav, &decode::load_wav_mono_16k(&wav).unwrap(), "turbo", None, 3);
+        assert!(result.is_err());
+        let flac = crate::track::compress(&wav, &|| true).unwrap().expect("convenía").path;
+        // Desde el FLAC los trozos son los mismos: sube solo el que faltaba.
+        let (result, sent) = attempt(&flac, &decode::load_wav_mono_16k(&flac).unwrap(), "turbo", None, 99);
+        assert_eq!((result.is_ok(), sent), (true, 1));
+        discard_groq_partials(&[TrackInput { wav: &flac, speaker: Speaker::Me }]);
+        assert!(!dir.join("mic.groq-partial.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn espera_mas_en_cada_corte_de_red() {
         let secs: Vec<u64> = (1..=5).map(|n| network_wait(n).as_secs()).collect();
         assert_eq!(secs, vec![2, 6, 18, 54, 60]);

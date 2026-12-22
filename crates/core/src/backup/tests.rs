@@ -289,6 +289,56 @@ fn un_guardado_cortado_sin_manifiesto_se_retoma() {
 }
 
 #[test]
+fn la_copia_no_guarda_dos_veces_una_pista_comprimida() {
+    let (from, to) = (Side::new(), Side::new());
+    from.meeting("aaaa-1", &[("mic.wav", "audio sin comprimir"), ("transcript.json", "texto")]);
+    let usb = from.root.join("usb");
+    from.export(&usb).unwrap();
+
+    // Aquí la pista se comprimió después de guardar la copia.
+    std::fs::remove_file(from.at("recordings/aaaa-1/mic.wav")).unwrap();
+    from.put("recordings/aaaa-1/mic.flac", "comprimido");
+    let folder = usb.join("reuniones/aaaa-1");
+    // Con la lista al día y también si la copia anterior se cortó antes de anotarla.
+    for unlisted in [false, true] {
+        if unlisted {
+            std::fs::remove_file(usb.join(MANIFEST)).unwrap();
+            std::fs::write(usb.join(MARKER), "").unwrap();
+        }
+        from.export(&usb).unwrap();
+        assert!(!folder.join("mic.flac").exists(), "unlisted={unlisted}");
+        assert_eq!(std::fs::read_to_string(folder.join("mic.wav")).unwrap(), "audio sin comprimir");
+        let backup = open(&usb).unwrap();
+        let item = backup.items.iter().find(|item| item.recording.id == "aaaa-1").unwrap();
+        let names: Vec<_> = item.files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["mic.wav", "transcript.json"]);
+        assert_eq!(item.recording.mic_path.as_deref(), Some("mic.wav"));
+    }
+
+    // En el que ya la tiene comprimida, traer la copia no la repite.
+    to.meeting("aaaa-1", &[("mic.flac", "comprimido"), ("transcript.json", "texto")]);
+    let only = Selection { meetings: Some(Scope::Full), captures: false, texts: false, board: false, settings: false };
+    let summary = to.import(&usb, &only);
+    assert_eq!((summary.passed, summary.already, summary.failed), (0, 1, 0));
+    assert!(!to.at("recordings/aaaa-1/mic.wav").exists());
+}
+
+#[test]
+fn una_copia_nueva_lleva_la_pista_comprimida() {
+    let (from, to) = (Side::new(), Side::new());
+    from.meeting("aaaa-1", &[("mic.wav", "audio")]);
+    std::fs::remove_file(from.at("recordings/aaaa-1/mic.wav")).unwrap();
+    from.put("recordings/aaaa-1/mic.flac", "comprimido");
+    let usb = from.root.join("usb");
+    from.export(&usb).unwrap();
+    assert_eq!(std::fs::read_to_string(usb.join("reuniones/aaaa-1/mic.flac")).unwrap(), "comprimido");
+    let only = Selection { meetings: Some(Scope::Full), captures: false, texts: false, board: false, settings: false };
+    assert_eq!(to.import(&usb, &only).passed, 1);
+    assert_eq!(to.text("recordings/aaaa-1/mic.flac"), "comprimido");
+    assert_eq!(to.db.get_recording("aaaa-1").unwrap().unwrap().mic_path.as_deref(), Some("mic.wav"));
+}
+
+#[test]
 fn guardar_encima_suma_sin_borrar() {
     let (from, to) = (Side::new(), Side::new());
     from.fill();

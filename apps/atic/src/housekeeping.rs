@@ -1,13 +1,15 @@
 //! Lo que Atic hace al arrancar y, con `native_pill`, le toca a la pill:
-//! reparar grabaciones que quedaron a medio transcribir o resumir, y borrar
-//! las grabaciones y capturas viejas según Ajustes. En un hilo aparte: toca
-//! el disco y la base.
+//! reparar grabaciones que quedaron a medio transcribir o resumir, borrar las
+//! grabaciones y capturas viejas según Ajustes, y comprimir a FLAC el audio de
+//! las reuniones. En un hilo aparte: toca el disco y la base.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use atic_core::{housekeeping, AppDirs, Config, Db, Recording, RecordingStatus};
+use atic_core::{housekeeping, AppDirs, Config, Db, MutexExt, Recording, RecordingStatus};
+use atic_transcribe::track::{compress, track_path, TrackReader};
 use chrono::{DateTime, Local, Utc};
 
 use crate::i18n::{t, tf};
@@ -52,14 +54,100 @@ fn run() {
             "limpieza automática de capturas"
         );
     }
-    if skipped.is_empty() {
+    // Al reabrir Atic justo después de una caída, el audio todavía es "reciente".
+    if !skipped.is_empty() {
+        std::thread::sleep(SETTLED + Duration::from_secs(5));
+        match Db::open(&dirs.db_path()) {
+            Ok(db) => recover_skipped(&db, &dirs.recordings_dir(), &skipped, SystemTime::now()),
+            Err(error) => tracing::warn!(%error, "no se abrió la base para recuperar grabaciones"),
+        }
+    }
+    compress_recordings(&dirs);
+}
+
+/// Desde cuándo se comprime el audio de una reunión sin transcribir.
+const UNTRANSCRIBED_DAYS: i64 = 1;
+
+/// Comprime lo que quedó pendiente de las reuniones que ya no se están
+/// trabajando. Las transcritas, al tiro; el resto, al día de grabadas.
+fn compress_recordings(dirs: &AppDirs) {
+    let config = dirs.config_path();
+    if !Config::load(&config).compress_storage {
         return;
     }
-    // Al reabrir Atic justo después de una caída, el audio todavía es "reciente".
-    std::thread::sleep(SETTLED + Duration::from_secs(5));
-    match Db::open(&dirs.db_path()) {
-        Ok(db) => recover_skipped(&db, &dirs.recordings_dir(), &skipped, SystemTime::now()),
-        Err(error) => tracing::warn!(%error, "no se abrió la base para recuperar grabaciones"),
+    let recordings = match Db::open(&dirs.db_path()).and_then(|db| db.list_recordings()) {
+        Ok(recordings) => recordings,
+        Err(error) => {
+            tracing::warn!(%error, "no se pudo revisar qué audio comprimir");
+            return;
+        }
+    };
+    let now = Utc::now();
+    for rec in recordings {
+        if ready_to_compress(&rec, now) {
+            compress_tracks(&dirs.recording_dir(&rec.id), &config);
+        }
+    }
+}
+
+fn ready_to_compress(rec: &Recording, now: DateTime<Utc>) -> bool {
+    match rec.status {
+        RecordingStatus::Transcribed | RecordingStatus::Summarized => true,
+        RecordingStatus::Recorded | RecordingStatus::Error => {
+            now - rec.started_at > chrono::Duration::days(UNTRANSCRIBED_DAYS)
+        }
+        RecordingStatus::Transcribing | RecordingStatus::Summarizing => false,
+    }
+}
+
+/// Recién transcrita una reunión: comprime su audio en otro hilo.
+pub(crate) fn compress_soon(dir: PathBuf, config: PathBuf) {
+    let started = std::thread::Builder::new()
+        .name("comprimir-audio".into())
+        .spawn(move || compress_tracks(&dir, &config));
+    if let Err(error) = started {
+        tracing::warn!(%error, "no arrancó la compresión del audio");
+    }
+}
+
+/// Una pista a la vez en este proceso: cada una ocupa un núcleo y el disco.
+static COMPRESSING: Mutex<()> = Mutex::new(());
+
+/// Alguien está usando las pistas (transcripción, copia o traspaso): se corta y
+/// se vuelve a intentar después.
+fn tracks_in_use() -> bool {
+    housekeeping::tracks_held() || crate::migrate::busy() || crate::backup::working()
+}
+
+fn compress_tracks(dir: &Path, config: &Path) {
+    for stem in ["mic", "system"] {
+        loop {
+            while tracks_in_use() {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            let _one = COMPRESSING.lock_or_recover();
+            // Se pudo apagar mientras se esperaba.
+            if !Config::load(config).compress_storage {
+                return;
+            }
+            let Some(wav) = track_path(dir, stem).filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
+            else {
+                break;
+            };
+            let Some(_turn) = housekeeping::compress_turn() else {
+                continue;
+            };
+            match compress(&wav, &|| !tracks_in_use()) {
+                Ok(Some(done)) => {
+                    tracing::info!(path = %done.path.display(), before = done.before, after = done.after, "audio comprimido");
+                }
+                // Cortada porque la pidieron: después.
+                Ok(None) if tracks_in_use() => continue,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, path = %wav.display(), "no se pudo comprimir el audio"),
+            }
+            break;
+        }
     }
 }
 
@@ -67,11 +155,11 @@ fn run() {
 /// (una reunión del celular que se importa al arrancar), no de una caída.
 const SETTLED: Duration = Duration::from_secs(120);
 
-/// Largo y fecha de cada pista (`mic.wav`, `system.wav`), si existe.
-type TrackStamps = [Option<(u64, Option<SystemTime>)>; 2];
+/// Largo y fecha de cada pista, en cualquiera de sus formatos, si existe.
+type TrackStamps = [Option<(u64, Option<SystemTime>)>; 4];
 
 fn track_stamps(dir: &Path) -> TrackStamps {
-    ["mic.wav", "system.wav"]
+    ["mic.wav", "system.wav", "mic.flac", "system.flac"]
         .map(|name| std::fs::metadata(dir.join(name)).ok().map(|meta| (meta.len(), meta.modified().ok())))
 }
 
@@ -164,34 +252,41 @@ fn cut_recording(dir: &Path, id: String, now: SystemTime) -> Option<Recording> {
     }
     let mut secs = 0.0f64;
     let mut created: Option<SystemTime> = None;
-    let mut track = |name: &str| -> bool {
-        let path = dir.join(name);
+    let mut track = |stem: &str| -> bool {
+        let Some(path) = track_path(dir, stem) else {
+            return false;
+        };
         let Ok(meta) = std::fs::metadata(&path) else {
             return false;
         };
-        if let Err(error) = atic_audio::repair_wav_header(&path) {
-            tracing::warn!(%error, path = %path.display(), "no se pudo reparar el WAV cortado");
-            return false;
+        let wav = path.extension().is_some_and(|ext| ext == "wav");
+        if wav {
+            if let Err(error) = atic_audio::repair_wav_header(&path) {
+                tracing::warn!(%error, path = %path.display(), "no se pudo reparar el WAV cortado");
+                return false;
+            }
         }
-        let Ok(reader) = hound::WavReader::open(&path) else {
+        let Ok(reader) = TrackReader::open(&path) else {
             return false;
         };
-        let spec = reader.spec();
-        let frames = f64::from(reader.duration());
-        if frames == 0.0 || spec.sample_rate == 0 {
+        let (frames, rate) = (reader.frames(), reader.sample_rate());
+        if frames == 0 || rate == 0 {
             return false;
         }
-        secs = secs.max(frames / f64::from(spec.sample_rate));
-        // Se crea al empezar a grabar: es la hora de inicio.
-        let born = meta.created().ok().or_else(|| meta.modified().ok().map(|m| m - Duration::from_secs_f64(frames / f64::from(spec.sample_rate))));
+        let length = frames as f64 / f64::from(rate);
+        secs = secs.max(length);
+        // El WAV se crea al empezar a grabar: es la hora de inicio. Al comprimirlo
+        // se conserva la fecha de modificación, no la de creación.
+        let from_end = || meta.modified().ok().map(|m| m - Duration::from_secs_f64(length));
+        let born = if wav { meta.created().ok().or_else(from_end) } else { from_end() };
         created = match (created, born) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         true
     };
-    let mic = track("mic.wav");
-    let system = track("system.wav");
+    let mic = track("mic");
+    let system = track("system");
     if !mic && !system {
         return None;
     }
@@ -242,6 +337,46 @@ mod tests {
         assert_eq!(rec.system_path, None);
         assert_eq!(rec.status, RecordingStatus::Recorded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recupera_una_que_quedo_comprimida_y_sin_fila() {
+        let dir = std::env::temp_dir().join(format!("atic-comprimida-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mic = dir.join("mic.wav");
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(&mic, spec).unwrap();
+        for _ in 0..48_000 {
+            writer.write_sample(100i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options().write(true).open(&mic).unwrap().set_modified(old).unwrap();
+        assert!(compress(&mic, &|| true).unwrap().is_some());
+
+        let rec = cut_recording(&dir, "r2".into(), SystemTime::now()).expect("la recupera");
+        assert_eq!(rec.duration_secs, 3);
+        assert_eq!(rec.mic_path.as_deref(), Some("mic.wav"));
+        let started = DateTime::<Utc>::from(old - Duration::from_secs(3));
+        assert!((rec.started_at - started).num_seconds() == 0, "{} != {started}", rec.started_at);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn se_comprime_lo_transcrito_y_lo_que_ya_tiene_un_dia() {
+        let now = Utc::now();
+        let mut rec = Recording::new(now);
+        for (status, today, later) in [
+            (RecordingStatus::Summarized, true, true),
+            (RecordingStatus::Transcribed, true, true),
+            (RecordingStatus::Recorded, false, true),
+            (RecordingStatus::Error, false, true),
+            (RecordingStatus::Transcribing, false, false),
+        ] {
+            rec.status = status;
+            assert_eq!(ready_to_compress(&rec, now), today, "{status:?}");
+            assert_eq!(ready_to_compress(&rec, now + chrono::Duration::days(2)), later, "{status:?}");
+        }
     }
 
     #[test]
