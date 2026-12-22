@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use atic_core::Segment;
 use chrono::{Datelike, NaiveDate, Weekday};
 
-use crate::i18n::{t, tf};
+use crate::i18n::{english, t, tf};
 
 const MONTHS: [&str; 12] = [
     "pill.meetings.text.month1",
@@ -29,6 +29,21 @@ fn month(index: usize) -> &'static str {
     t(MONTHS[index])
 }
 
+const SHORT_MONTHS: [&str; 12] = [
+    "pill.meetings.list.month1",
+    "pill.meetings.list.month2",
+    "pill.meetings.list.month3",
+    "pill.meetings.list.month4",
+    "pill.meetings.list.month5",
+    "pill.meetings.list.month6",
+    "pill.meetings.list.month7",
+    "pill.meetings.list.month8",
+    "pill.meetings.list.month9",
+    "pill.meetings.list.month10",
+    "pill.meetings.list.month11",
+    "pill.meetings.list.month12",
+];
+
 fn weekday(day: Weekday) -> &'static str {
     match day {
         Weekday::Mon => t("pill.meetings.text.weekdayMon"),
@@ -42,14 +57,46 @@ fn weekday(day: Weekday) -> &'static str {
 }
 
 /// El encabezado de un día en la lista: relativo mientras sirve (hoy, ayer, el
-/// día de la semana) y absoluto después. El año solo si no es el corriente.
+/// día de la semana con su número) y absoluto después. El año solo si no es el
+/// corriente.
 pub fn day_label(day: NaiveDate, today: NaiveDate) -> String {
     match (today - day).num_days() {
         0 => t("format.dayToday").into(),
         1 => t("format.dayYesterday").into(),
-        2..=6 => weekday(day.weekday()).into(),
+        2..=6 => tf("pill.meetings.list.weekdayDay", &[("weekday", &weekday(day.weekday())), ("day", &day.day())]),
         _ => long_date(day, today),
     }
+}
+
+/// «11 dic», o «11 dic 2025» si no es de este año.
+pub fn short_date(day: NaiveDate, today: NaiveDate) -> String {
+    let month = t(SHORT_MONTHS[day.month0() as usize]);
+    if day.year() == today.year() {
+        tf("pill.meetings.list.shortDate", &[("day", &day.day()), ("month", &month)])
+    } else {
+        tf("pill.meetings.list.shortDateYear", &[("day", &day.day()), ("month", &month), ("year", &day.year())])
+    }
+}
+
+/// Una fecha metida en una frase: en español, «viernes 11» va en minúscula; en
+/// inglés los días y los meses conservan la mayúscula.
+pub fn in_sentence(date: &str) -> String {
+    let mut chars = date.chars();
+    match chars.next() {
+        Some(first) if !english() => first.to_lowercase().chain(chars).collect(),
+        _ => date.to_string(),
+    }
+}
+
+/// «Agregada hoy», «Agregada el viernes», «Agregada el 11 de diciembre».
+pub fn added_label(day: NaiveDate, today: NaiveDate) -> String {
+    let when = match (today - day).num_days() {
+        0 => return t("pill.meetings.list.addedToday").into(),
+        1 => return t("pill.meetings.list.addedYesterday").into(),
+        2..=6 => in_sentence(weekday(day.weekday())),
+        _ => long_date(day, today),
+    };
+    tf("pill.meetings.list.addedOn", &[("day", &when)])
 }
 
 /// «19 de septiembre», o «19 de septiembre de 2025» si no es de este año.
@@ -233,10 +280,22 @@ mod tests {
         let today = day(2026, 10, 4); // domingo
         assert_eq!(day_label(day(2026, 10, 4), today), "Hoy");
         assert_eq!(day_label(day(2026, 10, 3), today), "Ayer");
-        assert_eq!(day_label(day(2026, 10, 1), today), "Jueves");
+        assert_eq!(day_label(day(2026, 10, 1), today), "Jueves 1");
         assert_eq!(day_label(day(2026, 9, 19), today), "19 de septiembre");
         assert_eq!(day_label(day(2025, 12, 2), today), "2 de diciembre de 2025");
         assert_eq!(full_date(day(2026, 9, 17), today), "Jueves 17 de septiembre");
+    }
+
+    #[test]
+    fn short_dates_and_when_it_was_added() {
+        let today = day(2026, 10, 4); // domingo
+        assert_eq!(short_date(day(2026, 9, 19), today), "19 sep");
+        assert_eq!(short_date(day(2025, 12, 2), today), "2 dic 2025");
+        assert_eq!(in_sentence("Viernes 11 de diciembre"), "viernes 11 de diciembre");
+        assert_eq!(added_label(today, today), "Agregada hoy");
+        assert_eq!(added_label(day(2026, 10, 3), today), "Agregada ayer");
+        assert_eq!(added_label(day(2026, 10, 2), today), "Agregada el viernes");
+        assert_eq!(added_label(day(2026, 9, 19), today), "Agregada el 19 de septiembre");
     }
 
     #[test]

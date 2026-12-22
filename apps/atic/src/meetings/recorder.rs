@@ -989,8 +989,8 @@ impl MeetingsView {
 
     // --- Dibujo -------------------------------------------------------------------
 
-    /// Expressive: grabar es el botón flotante extendido de M3, abajo en la
-    /// lista (sube si está el aviso de «Deshacer»).
+    /// Expressive: grabar es el botón flotante extendido de M3, en un pie fijo de
+    /// la lista: no tapa filas. `None` sin poder grabar (no hay pie).
     pub(super) fn record_fab(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if crate::theme::expressive().is_none() || !self.can_record(cx) {
             return None;
@@ -1020,9 +1020,12 @@ impl MeetingsView {
         };
         Some(
             div()
-                .absolute()
-                .right(px(16.))
-                .bottom(px(if self.undo_shown() { 68. } else { 16. }))
+                .flex_none()
+                .h(px(super::FOOT_H))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .justify_end()
                 .child(fab)
                 .into_any_element(),
         )

@@ -39,14 +39,17 @@ pub(crate) use pill::{actions_row, button, head_row};
 
 /// El rojo de grabar: el punto del tab y el de la ventana.
 pub const RECORD_RED: u32 = RED;
+/// El orden de la lista y sus grupos.
+mod order;
 mod row_peek;
 pub(crate) mod search;
+mod sort_menu;
 mod import;
 pub(crate) mod summary;
 pub(crate) mod text;
 
 use atic_core::{Recording, RecordingStatus};
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use gpui_m3::theme::type_scale::{self, TypeScaleExt};
 use gpui::{
     actions, div, point, prelude::*, px, size, svg, App, Bounds, ClickEvent, Context, ElementId,
@@ -89,6 +92,7 @@ pub fn bind_keys(cx: &mut App) {
     player_view::bind_keys(cx);
     settings::bind_keys(cx);
     search::bind_keys(cx);
+    sort_menu::bind_keys(cx);
 }
 
 // Medidas y colores: los del Mando (ver `space/mando.rs`), planos y sin bordes.
@@ -98,6 +102,10 @@ const LIST_W: f32 = 320.0;
 const R_PANEL: f32 = 20.0;
 const R_CARD: f32 = 16.0;
 const R_ITEM: f32 = 14.0;
+/// El alto de una fila de la lista: con o sin cursor, con o sin búsqueda.
+const ROW_H: f32 = 58.0;
+/// El pie de la lista, donde va el botón de grabar.
+const FOOT_H: f32 = 72.0;
 
 // Los colores son los del tema (`theme`): cambian con él.
 use crate::theme::{AMBER, BODY, FAINT, GREEN, INK, ITEM, MUTED, SURFACE, SURFACE_HOVER, SURFACE_ON, TEXT};
@@ -292,6 +300,7 @@ pub fn show_meeting(id: String, cx: &mut App) {
         view.reload(cx);
         if let Some(ix) = view.items.iter().position(|r| r.id == id) {
             view.select(ix, cx);
+            view.reveal_row(ix, false);
         }
     });
 }
@@ -384,6 +393,7 @@ pub struct MeetingsView {
     speakers: speakers::Speakers,
     /// Buscar en la lista (Ctrl+K) e importar audio (ver `search`, `import`).
     search: search::Search,
+    sort_menu: sort_menu::SortMenu,
     imports: import::Imports,
     /// Elegir y probar el micrófono (ver `mic_picker`).
     mic_picker: Option<mic_picker::MicPicker>,
@@ -460,6 +470,7 @@ impl MeetingsView {
             find: Default::default(),
             speakers: Default::default(),
             search: Default::default(),
+            sort_menu: Default::default(),
             imports: Default::default(),
             mic_picker: None,
             list_w: LIST_W,
@@ -473,6 +484,7 @@ impl MeetingsView {
         };
         view.install_recorder(window, cx);
         view.install_search(cx);
+        view.search.sort = order::SortBy::from_config(&view.saved_sort());
         view.reload(cx);
         view.follow_savings(cx);
         view
@@ -495,14 +507,32 @@ impl MeetingsView {
         }
         self.refresh_silent(cx);
         self.refresh_summary_ready();
+        // Antes de elegir: la primera es la primera que se ve, en su orden.
+        self.refresh_search(cx);
         let index = previous
             .and_then(|id| self.items.iter().position(|r| r.id == id))
+            .or_else(|| self.visible_rows().first().copied())
             .or((!self.items.is_empty()).then_some(0));
         // Misma reunión: se relee sin mover la pestaña ni el scroll.
         let keep_place = index.is_some() && index == self.selected;
         self.load_detail(index, !keep_place);
-        self.refresh_search(cx);
         cx.notify();
+    }
+
+    /// El orden guardado; con los datos de prueba, el que pida la demo.
+    fn saved_sort(&self) -> String {
+        match self.source.as_ref().and_then(|s| s.paths()) {
+            Some(paths) => atic_core::Config::load(&paths.config_path()).meetings_sort,
+            None => data::demo_list().unwrap_or_default(),
+        }
+    }
+
+    /// Lo excepcional de una reunión (ver `order::flag`). `silent`: ya se sabe
+    /// que no se oyó nada.
+    fn flag(&self, rec: &Recording, silent: bool) -> Option<order::Flag> {
+        let demo_queued = self.source.as_ref().is_some_and(|s| s.paths().is_none()) && rec.id == data::DEMO_QUEUED;
+        let queued = pipeline::queued(&rec.id) || demo_queued;
+        order::flag(rec.status, queued, silent || self.ops.is_silent(&rec.id))
     }
 
     /// Dónde está hoy una reunión en la lista.
@@ -546,16 +576,7 @@ impl MeetingsView {
                 .items
                 .iter()
                 .find(|r| r.id == old.id)
-                .map(|r| {
-                    let local = r.started_at.with_timezone(&Local);
-                    let meta = format!(
-                        "{} · {} · {}",
-                        text::full_date(local.date_naive(), today),
-                        local.format("%H:%M"),
-                        text::duration(r.duration_secs)
-                    );
-                    (r.title.clone(), meta)
-                })
+                .map(|r| (r.title.clone(), header_meta(r, today)))
                 .unwrap_or_default();
             let scroll_y = f32::from(self.detail_scroll.offset().y);
             self.ghost = Some(Ghost { detail: old, tab: self.tab, title, meta, scroll_y });
@@ -596,7 +617,7 @@ impl MeetingsView {
         };
         let ix = rows[next as usize];
         self.select(ix, cx);
-        self.reveal_row(ix, delta < 0);
+        self.keep_row_in_view(ix);
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -617,6 +638,7 @@ impl MeetingsView {
         let Some(paths) = self.source.as_ref().and_then(|s| s.paths()).cloned() else {
             return;
         };
+        self.close_sort_menu(window, cx);
         let view = cx.new(|cx| settings::SettingsView::new(paths, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             settings::SettingsEvent::Close => {
@@ -687,29 +709,34 @@ impl Render for MeetingsView {
             .child(match &self.settings {
                 // Los ajustes ocupan el cuerpo entero; la barra (y grabar) siguen.
                 Some((view, _)) => div().flex_1().min_h_0().child(view.clone()).into_any_element(),
-                None => div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    // Entre los paneles, lo mismo que al borde; en Atic, pegados, la
-                    // línea de 1 px que deja ver el fondo los separa.
-                    .gap(px(match gutter() { 0. => 1., g if g < GUTTER => g, _ => 12. }))
-                    .px(px(gutter()))
-                    .pb(px(gutter()))
-                    .relative()
-                    // La lista con el botón flotante de grabar encima (Expressive).
-                    .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .flex()
-                            .child(crate::coach::anchor("meetings.list", self.list(window, cx)))
-                            // Un solo dueño del ancla «meetings.record»: el botón de la barra.
-                            .children(self.record_fab(cx)),
-                    )
-                    .child(crate::coach::anchor("meetings.detail", self.detail_panel(cx)))
-                    .children(self.undo_toast(cx))
-                    .into_any_element(),
+                None => {
+                    // Grabar va en un pie de la lista: no tapa ninguna fila.
+                    let foot = self.record_fab(cx);
+                    let foot_h = if foot.is_some() { FOOT_H } else { 0. };
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        // Entre los paneles, lo mismo que al borde; en Atic, pegados, la
+                        // línea de 1 px que deja ver el fondo los separa.
+                        .gap(px(match gutter() { 0. => 1., g if g < GUTTER => g, _ => 12. }))
+                        .px(px(gutter()))
+                        .pb(px(gutter()))
+                        .relative()
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                // Un solo dueño del ancla «meetings.record»: el botón de la barra.
+                                .child(crate::coach::anchor("meetings.list", self.list(foot, window, cx))),
+                        )
+                        .child(crate::coach::anchor("meetings.detail", self.detail_panel(cx)))
+                        // El aviso de «Deshacer» flota sobre la lista, encima del pie.
+                        .when(self.undo_shown(), |el| {
+                            el.child(div().absolute().top_0().left_0().right_0().bottom(px(foot_h)).children(self.undo_toast(cx)))
+                        })
+                        .into_any_element()
+                }
             })
             .child(crate::glass_pieces::commit(crate::theme::is_light()))
             .children(coach)
@@ -809,7 +836,7 @@ impl MeetingsView {
             .pr(px(crate::theme::own_corner_inset()))
     }
 
-    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn list(&self, foot: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = Local::now().date_naive();
         let panel = div()
             .w(px(self.list_w))
@@ -843,15 +870,19 @@ impl MeetingsView {
                     .child(self.invite(cx))
                     .children(self.import_rows(cx)),
             };
-            return panel.children(self.drop_veil(cx));
+            return panel.children(foot).children(self.drop_veil(cx));
         }
-        let panel = panel.children(self.search_bar(cx)).children(self.import_rows(cx));
+        let panel = panel
+            .children(self.search_bar(cx))
+            .children((!self.visible_rows().is_empty()).then(|| self.sort_bar(cx)))
+            // Lo que se está importando, sobre la lista: ahí va a quedar.
+            .children(self.import_rows(cx));
         if self.visible_rows().is_empty() {
-            let panel = if self.searching() { panel.child(self.no_results(cx)) } else { panel };
-            return panel.children(self.drop_veil(cx));
+            let panel = if self.searching() { panel.child(self.no_results(cx)) } else { panel.child(div().flex_1()) };
+            return panel.children(foot).children(self.drop_veil(cx));
         }
         // Encabezados y filas son hijos directos del scroll: sus medidas dicen
-        // qué día va pegado arriba (ver `search::sticky_day`).
+        // qué grupo va pegado arriba (ver `search::sticky_day`).
         let mut column = div()
             .id("meetings-list")
             .size_full()
@@ -862,37 +893,37 @@ impl MeetingsView {
             .gap(px(2.))
             .px(px(8.))
             .pt(px(8.))
-            // La última fila no queda bajo el botón flotante de grabar.
-            .when(crate::theme::expressive().is_some(), |el| el.pb(px(72.)))
             // Expressive: la elegida es una píldora del contenedor del acento que se desliza
             // de una fila a otra (como la barra de Atic Code); pinta solo mientras viaja.
+            // Va primero: corre los índices de los demás hijos (ver `scroll_child`).
             .children(crate::theme::expressive().map(|t| {
                 crate::glide::indicator_marked(self.list_glide(cx), crate::glide::Look { fill: t.accent_soft, radius: row_radius(), edge: None })
             }));
-        let mut days = Vec::new();
-        for (child, slot) in self.list_slots().into_iter().enumerate() {
-            column = match slot {
-                search::Slot::Day(day) => {
-                    let label = text::day_label(day, today);
-                    days.push((child, label.clone()));
-                    column.child(search::day_header(label, child == 0))
+        let mut heads = Vec::new();
+        for (at, slot) in self.list_slots().iter().enumerate() {
+            column = match *slot {
+                order::Slot::Head(group) => {
+                    let label = group_label(group, today);
+                    heads.push((at, label.clone()));
+                    column.child(search::day_header(label, at == 0))
                 }
-                search::Slot::Row(ix) => column.child(self.row(ix, &self.items[ix], cx)),
+                order::Slot::Row(ix) => column.child(self.row(ix, &self.items[ix], cx)),
             };
         }
-        let (sticky, cut) = match self.sticky_day(&days) {
+        let (sticky, cut) = match self.sticky_day(&heads) {
             Some((header, cut)) => (Some(header), cut),
             None => (None, 0.),
         };
+        let has_foot = foot.is_some();
         panel
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    // El corte del scroll queda dentro de las esquinas del panel;
-                    // el encabezado fijo, empujado, sale por arriba sin tapar el
+                    // El corte del scroll queda dentro de las esquinas del panel (sin
+                    // pie); el encabezado fijo, empujado, sale por arriba sin tapar el
                     // buscador.
-                    .mb(px(8.))
+                    .when(!has_foot, |el| el.mb(px(8.)))
                     .relative()
                     .overflow_hidden()
                     // Las filas se cortan bajo el encabezado fijo: el de afuera
@@ -906,6 +937,7 @@ impl MeetingsView {
                     .children(sticky)
                     .child(gpui_m3::Scrollbar::new("meetings-list-bar", self.search.scroll.clone())),
             )
+            .children(foot)
             .children(self.drop_veil(cx))
     }
 
@@ -914,33 +946,35 @@ impl MeetingsView {
         crate::glide::named(format!("meetings-list-{}", cx.entity_id()))
     }
 
+    /// Una fila: el título y la hora (o la fecha); debajo, de qué se trata y
+    /// cuánto dura.
     fn row(&self, ix: usize, rec: &Recording, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.selected == Some(ix);
-        let (status, color) = status_label(rec.status, self.ops.is_silent(&rec.id));
-        let local = rec.started_at.with_timezone(&Local);
-        let meta = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .type_style(type_scale::BODY_SMALL)
-            .text_color(hsla(MUTED))
-            .child(format!("{} · {}", local.format("%H:%M"), text::duration(rec.duration_secs)))
-            .child(div().flex_1())
-            .child(dot(color))
-            .child(status);
+        // Lo secundario: la hora y la línea de abajo.
+        let quiet = match crate::theme::expressive() {
+            Some(t) if on => t.on_accent_soft.opacity(0.8),
+            Some(t) => t.muted,
+            None => hsla(MUTED),
+        };
+        let texts = self.search.rows.get(ix).cloned().unwrap_or_else(|| {
+            search::RowText::new(rec, self.search.sort, Local::now().date_naive())
+        });
+        // Recién renombrada, el título nuevo se ve antes de releer.
+        let title = if *texts.raw == *rec.title { texts.title } else { search::list_title(&rec.title).into() };
         // Por la reunión, no por la posición: la lista se corre cuando llega
         // una grabación o se borra una, y un clic o un hover viejo caía en la
         // fila vecina.
         let rec_id = rec.id.clone();
         let row = div()
             .id(ElementId::Name(format!("meeting-{}", rec.id).into()))
+            .h(px(ROW_H))
+            .flex_none()
             .px(px(12.))
-            // Con las líneas de la escala de M3 (20 + 16), el mismo alto de fila que antes.
-            .py(px(11.))
             .rounded(px(R_ITEM))
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .justify_center()
+            .gap(px(2.))
             .when(!on, |el| el.cursor_pointer())
             .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                 // Elegida con el mouse, el teclado vuelve a la lista.
@@ -951,14 +985,53 @@ impl MeetingsView {
             }))
             .child(
                 div()
-                    .truncate()
-                    .type_style(type_scale::TITLE_SMALL)
-                    .child(SharedString::from(rec.title.clone())),
-            )
-            // Coincide por lo que se dijo o se resumió: dónde aparece.
-            .children(self.snippet_line(ix));
-        // El fondo, la línea de abajo que se cruza con acciones y el vistazo.
-        self.row_reveal(rec, on, row, meta, cx)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().truncate().type_style(type_scale::TITLE_SMALL).child(title))
+                    .child(div().flex_none().type_style(type_scale::BODY_SMALL).text_color(quiet).child(texts.when)),
+            );
+
+        let doc = self.doc(&rec.id);
+        // Coincide por lo que se dijo o se resumió: el pedazo ocupa la línea entera.
+        let snippet = self.snippet_line(ix);
+        let found = snippet.is_some();
+        let flag = self.flag(rec, doc.is_some_and(|d| d.silent)).filter(|_| !found);
+        let audio_of = texts.audio_of.filter(|_| !found);
+        let line = match snippet {
+            Some(snippet) => Some(snippet.into_any_element()),
+            None => doc
+                .and_then(|d| d.line.clone())
+                // Sin nada que mostrar ni que avisar, el estado: la línea no queda vacía.
+                .or_else(|| (doc.is_some() && flag.is_none()).then(|| status_label(rec.status, false).0.into()))
+                .map(IntoElement::into_any_element),
+        };
+        let separator = || div().flex_none().child("·");
+        let mut parts = Vec::new();
+        if let Some(audio) = audio_of {
+            parts.push(div().flex_none().child(audio));
+        }
+        if let Some(flag) = flag {
+            let (label, color) = flag_label(flag);
+            parts.push(div().flex_none().flex().items_center().gap(px(5.)).child(dot(color)).child(label));
+        }
+        if let Some(line) = line {
+            parts.push(div().flex_1().min_w_0().truncate().child(line));
+        }
+        let mut text = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .type_style(type_scale::BODY_SMALL)
+            .text_color(quiet);
+        for (n, part) in parts.into_iter().enumerate() {
+            text = text.when(n > 0, |el| el.child(separator())).child(part);
+        }
+        let duration = div().type_style(type_scale::BODY_SMALL).text_color(quiet).child(texts.duration);
+        // El fondo, la duración que se cruza con acciones y el vistazo.
+        self.row_reveal(rec, on, row, text, duration, cx)
     }
 
     fn detail_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -978,36 +1051,39 @@ impl MeetingsView {
             return panel.child(empty("pick-one", "icons/audio-lines.svg", t("pill.meetings.pickOne").into(), t("pill.meetings.pickOneHint").into()));
         };
         let today = Local::now().date_naive();
-        let local = rec.started_at.with_timezone(&Local);
-        let (status, color) = status_label(rec.status, self.ops.is_silent(&rec.id));
         let expressive = crate::theme::expressive();
-        // Expressive: el estado en una píldora tonal de su color. En claro, el texto va en una
-        // versión oscura del color: el celeste de «Transcrita» sobre su propio tinte no se leía.
-        // «Grabada» y «Sin voz» tienen el punto en `outline`: su texto va en `on_surface_variant`,
-        // que sí llega a 4,5:1.
-        let ink = {
-            let mut ink = hsla(if color == FAINT { MUTED } else { color });
-            if crate::theme::is_light() {
-                ink.l = (ink.l * 0.55).min(0.38);
+        // El estado, solo si es excepcional: transcrita o resumida ya se ve abajo.
+        let silent = detail.has_transcript && detail.blocks.is_empty();
+        let status_el = self.flag(rec, silent).map(|flag| {
+            let (status, color) = flag_label(flag);
+            // Expressive: el estado en una píldora tonal de su color. En claro, el texto va en una
+            // versión oscura del color: el celeste de «Transcrita» sobre su propio tinte no se leía.
+            // «Grabada» y «Sin voz» tienen el punto en `outline`: su texto va en `on_surface_variant`,
+            // que sí llega a 4,5:1.
+            let ink = {
+                let mut ink = hsla(if color == FAINT { MUTED } else { color });
+                if crate::theme::is_light() {
+                    ink.l = (ink.l * 0.55).min(0.38);
+                }
+                ink
+            };
+            match &expressive {
+                Some(_) => div()
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(hsla(color).opacity(0.16))
+                    .type_style(type_scale::LABEL_MEDIUM)
+                    .text_color(ink)
+                    .child(dot(color))
+                    .child(status)
+                    .into_any_element(),
+                None => div().flex().items_center().gap(px(8.)).child(dot(color)).child(status).into_any_element(),
             }
-            ink
-        };
-        let status_el = match &expressive {
-            Some(_) => div()
-                .h(px(24.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded_full()
-                .bg(hsla(color).opacity(0.16))
-                .type_style(type_scale::LABEL_MEDIUM)
-                .text_color(ink)
-                .child(dot(color))
-                .child(status)
-                .into_any_element(),
-            None => div().flex().items_center().gap(px(8.)).child(dot(color)).child(status).into_any_element(),
-        };
+        });
         let header = div()
             .flex_none()
             .px(px(24.))
@@ -1028,28 +1104,21 @@ impl MeetingsView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
+                            // Alta como la píldora, esté o no: nada salta al cambiar de estado.
+                            .min_h(px(24.))
                             .type_style(type_scale::BODY_MEDIUM)
                             .text_color(hsla(MUTED))
-                            .child(format!(
-                                "{} · {} · {}",
-                                text::full_date(local.date_naive(), today),
-                                local.format("%H:%M"),
-                                text::duration(rec.duration_secs)
-                            ))
-                            .child(div().w(px(4.)))
-                            .child(status_el),
+                            .child(div().min_w_0().child(header_meta(rec, today)))
+                            .children(status_el.map(|el| div().ml(px(4.)).child(el))),
                     )
                     .children(self.notice_line(rec, cx)),
             )
             .child(self.header_actions(rec, detail, cx));
 
-        let transcript_label: SharedString = if detail.blocks.is_empty() {
-            t("page.meetings.transcriptTitle").into()
-        } else {
-            tf("pill.meetings.transcriptTab", &[("count", &detail.blocks.len())]).into()
-        };
+        let transcript_label: SharedString = t("page.meetings.transcriptTitle").into();
         let active = if self.tab == Tab::Summary { 0 } else { 1 };
         let tabs = div().flex_none().px(px(24.)).pb(px(14.)).flex();
         // Con estilo, los botones segmentados de gpui-m3 (traen su propio movimiento).
@@ -1536,6 +1605,49 @@ fn tab(
         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.set_tab(target, cx)))
         .child(label)
         .fx(id, move |el, h| if on { el } else { el.text_color(h.mix(hsla(MUTED), hsla(TEXT))) })
+}
+
+/// La línea bajo el título del detalle. En las que llegaron después de grabarse
+/// se distingue cuándo fue el audio de cuándo se agregó.
+fn header_meta(rec: &Recording, today: NaiveDate) -> String {
+    let local = rec.started_at.with_timezone(&Local);
+    let date = text::full_date(local.date_naive(), today);
+    let time = local.format("%H:%M").to_string();
+    let duration = text::duration(rec.duration_secs);
+    if !rec.arrived_later() {
+        return format!("{date} · {time} · {duration}");
+    }
+    let added = text::added_label(rec.added().with_timezone(&Local).date_naive(), today);
+    tf(
+        "pill.meetings.list.audioHeader",
+        &[("date", &text::in_sentence(&date)), ("time", &time), ("duration", &duration), ("added", &added)],
+    )
+}
+
+/// El encabezado de un grupo de la lista.
+fn group_label(group: order::Group, today: NaiveDate) -> String {
+    use order::{Group, Length};
+    match group {
+        Group::Day(day) => text::day_label(day, today),
+        Group::Initial(initial) => initial.to_string(),
+        Group::Length(Length::Over60) => t("pill.meetings.list.group.over60").into(),
+        Group::Length(Length::From30) => t("pill.meetings.list.group.from30").into(),
+        Group::Length(Length::From5) => t("pill.meetings.list.group.from5").into(),
+        Group::Length(Length::Under5) => t("pill.meetings.list.group.under5").into(),
+    }
+}
+
+/// Cómo se dice lo excepcional de una reunión y de qué color va su punto.
+fn flag_label(flag: order::Flag) -> (&'static str, u32) {
+    use order::Flag;
+    match flag {
+        Flag::NotTranscribed => (t("pill.meetings.list.status.notTranscribed"), FAINT),
+        Flag::Queued => (t("pill.meetings.list.status.queued"), FAINT),
+        Flag::Transcribing => (t("pill.meetings.list.status.transcribing"), AMBER),
+        Flag::Summarizing => (t("pill.meetings.list.status.summarizing"), AMBER),
+        Flag::Silent => (t("pill.meetings.noVoice"), FAINT),
+        Flag::Error => (t("page.meetings.status.error"), RED),
+    }
 }
 
 /// `silent`: transcrita, pero nadie habló (ver `pipeline::is_silent`).

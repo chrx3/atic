@@ -1,7 +1,8 @@
 //! De dónde salen las reuniones: los datos reales de Atic (la tabla
 //! `recordings` de `atic.db3` y `recordings/<id>/{transcript,summary}.json`) o,
 //! con `MEETINGS_DEMO=1`, unas de prueba en memoria para ver la ventana llena.
-//!
+//! En debug, `PILL_MEETINGS_DEMO=lista` hace lo mismo (con `lista:name`,
+//! `lista:duration` o `lista:date` la lista parte en ese orden).
 
 use std::path::PathBuf;
 
@@ -61,7 +62,7 @@ pub enum Source {
 
 impl Source {
     pub fn open() -> anyhow::Result<Self> {
-        if std::env::var_os("MEETINGS_DEMO").is_some() {
+        if std::env::var_os("MEETINGS_DEMO").is_some() || demo_list().is_some() {
             return Ok(Self::Demo);
         }
         Ok(Self::Atic(Paths::resolve()?))
@@ -104,6 +105,20 @@ impl Source {
 
 // --- Datos de prueba ---------------------------------------------------------------
 
+/// La de prueba que se muestra «En cola».
+pub(super) const DEMO_QUEUED: &str = "demo-cola";
+
+/// `PILL_MEETINGS_DEMO=lista[:orden]`, solo en debug: el orden pedido (vacío si
+/// no dice). `None`: no se pidió la demo.
+pub(super) fn demo_list() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let value = std::env::var("PILL_MEETINGS_DEMO").ok()?;
+    let (name, sort) = value.split_once(':').unwrap_or((value.as_str(), ""));
+    (name == "lista").then(|| sort.to_string())
+}
+
 fn at(days_ago: i64, hour: u32, minute: u32) -> chrono::DateTime<Utc> {
     let day = Local::now().date_naive() - Duration::days(days_ago);
     let local = day.and_hms_opt(hour, minute, 0).unwrap();
@@ -123,6 +138,16 @@ fn rec(id: &str, title: &str, when: chrono::DateTime<Utc>, mins: i64, status: Re
     }
 }
 
+/// Una que llegó después: el audio es de `when` y se agregó en `added`.
+fn imported(id: &str, title: &str, when: chrono::DateTime<Utc>, added: chrono::DateTime<Utc>, secs: i64, status: RecordingStatus) -> Recording {
+    Recording {
+        added_at: Some(added),
+        duration_secs: secs,
+        system_path: None,
+        ..rec(id, title, when, 0, status)
+    }
+}
+
 fn demo_recordings() -> Vec<Recording> {
     vec![
         rec("demo-1", "Planificación Q4 con el equipo de producto", at(0, 10, 30), 42, RecordingStatus::Summarized),
@@ -130,6 +155,13 @@ fn demo_recordings() -> Vec<Recording> {
         rec("demo-3", "Grabación 2026-10-03 16:40", at(1, 16, 40), 7, RecordingStatus::Recorded),
         rec("demo-4", "Revisión de diseño del notch", at(3, 11, 0), 63, RecordingStatus::Summarized),
         rec("demo-5", "Entrevista técnica", at(24, 15, 15), 51, RecordingStatus::Error),
+        rec("demo-busy", "Comité de obra", at(2, 10, 0), 34, RecordingStatus::Transcribing),
+        rec("demo-sum", "Ñuñoa: visita a terreno", at(4, 17, 20), 12, RecordingStatus::Summarizing),
+        rec("demo-mute", "Prueba del micrófono", at(8, 8, 45), 2, RecordingStatus::Transcribed),
+        imported("demo-wa1", "584123208987_s_whatsapp_net-A5F3C21B", at(11, 14, 42), at(0, 12, 10), 62, RecordingStatus::Transcribed),
+        imported("demo-wa2", "WhatsApp Audio 2026-12-05 at 09.12.33", at(17, 9, 12), at(1, 18, 0), 41, RecordingStatus::Recorded),
+        imported(DEMO_QUEUED, "PTT-20261201-WA0007", at(21, 19, 5), at(1, 17, 55), 185, RecordingStatus::Recorded),
+        imported("demo-imp", "Reunión con el contador", at(400, 16, 0), at(3, 10, 0), 4_520, RecordingStatus::Summarized),
     ]
 }
 
@@ -159,6 +191,10 @@ fn demo_transcript(id: &str) -> Option<Transcript> {
             (21_000, Speaker::Others, "Sí, un doce por ciento sobre el total anual."),
         ],
         "demo-5" => &[(0, Speaker::Me, "Cuéntame de un proyecto del que estés orgulloso.")],
+        "demo-sum" => &[(0, Speaker::Me, "Estamos en la obra de Ñuñoa: la losa del segundo piso ya está lista.")],
+        "demo-mute" => &[(0, Speaker::Me, "...")],
+        "demo-wa1" => &[(0, Speaker::Others, "Oye, te dejo el audio: mañana llegan los materiales temprano, ¿puedes recibirlos tú?")],
+        "demo-imp" => &[(0, Speaker::Me, "Veamos las facturas pendientes del año.")],
         _ => return None,
     };
     Some(Transcript {
@@ -179,6 +215,7 @@ fn demo_transcript(id: &str) -> Option<Transcript> {
 fn demo_summary(id: &str) -> Option<Summary> {
     let body = match id {
         "demo-1" => "## Resumen\nSe revisaron los tres frentes del trimestre (escritorio, móvil y sitio). Producto pidió priorizar los **resúmenes automáticos** y el envío por correo; ambos existen pero la ventana actual es lenta, por lo que se está rehaciendo en GPUI.\n\n## Temas tratados\n- Alcance del cuarto trimestre\n- Rendimiento de la ventana de reuniones\n- Isla de Android para el móvil\n\n## Decisiones\n- Congelar funciones nuevas en la app WebView; solo corrección de errores.\n- La ventana de reuniones nueva parte por la lectura (lista, transcripción, resumen).\n\n## Próximos pasos\n- [ ] Confirmar fecha de la isla de Android con el equipo móvil (viernes)\n- [ ] Enviar el acta de la reunión\n- [x] Compartir la lista de lo que usa hoy la app principal",
+        "demo-imp" => "## Resumen\nSe revisaron las facturas pendientes y quedó acordado cerrar el año antes del viernes.",
         "demo-4" => "**Resumen**\nRevisión del notch con Camila. Se validó el modelo de una sola forma que crece y se descartaron las tarjetas flotantes.\n\n**Acuerdos**\n1. Colores planos, sin bordes.\n2. Esquinas bien redondeadas y anidadas.\n\n**Tareas**\n- Ajustar la transparencia del panel con contenido",
         _ => return None,
     };
