@@ -444,6 +444,93 @@ mod tests {
         b.end();
     }
 
+    /// Todo el camino con dos bibliotecas de verdad: primero los textos, después el
+    /// audio. Llega con su título y su fecha, no toca lo que ya había y a la tercera
+    /// no queda nada por pasar.
+    #[tokio::test]
+    async fn las_reuniones_pasan_de_una_biblioteca_a_otra() {
+        use atic_core::migrate::{import, inventory, sources, staging_dir, wanted, Scope};
+        use atic_core::{AppDirs, Db, Recording, RecordingStatus};
+
+        let mut b = bench("bibliotecas").await;
+        let (mac, pc) = (b.mac.id(), b.pc.id());
+        let library = |name: &str| {
+            let dirs = AppDirs::at(b.base.join(name));
+            std::fs::create_dir_all(dirs.recordings_dir()).unwrap();
+            let db = Db::open(&dirs.db_path()).unwrap();
+            (dirs, db)
+        };
+        let (here, here_db) = library("datos-pc");
+        let (there, there_db) = library("datos-mac");
+        let add = |dirs: &AppDirs, db: &Db, id: &str, title: &str, mb: usize| {
+            let dir = dirs.recording_dir(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            archivo_grande(&dir.join("mic.wav"), mb);
+            std::fs::write(dir.join("transcript.json"), title).unwrap();
+            let recording = Recording {
+                id: id.into(),
+                title: title.into(),
+                duration_secs: 3_600,
+                mic_path: Some("mic.wav".into()),
+                status: RecordingStatus::Transcribed,
+                ..Recording::new(Default::default())
+            };
+            db.insert_recording(&recording).unwrap();
+        };
+        add(&here, &here_db, "uno", "Reunión de «diseño»", 12);
+        add(&here, &here_db, "dos", "Semanal", 3);
+        add(&there, &there_db, "propia", "La del trabajo", 1);
+
+        for (round, scope) in [(1, Scope::TextOnly), (2, Scope::Full), (3, Scope::Full)] {
+            let session = SESSION + round;
+            let offer = MigrateMsg::Offer { session, items: inventory(&here_db, &here, scope).unwrap() };
+            assert!(b.pc.migrate_send(&mac, offer));
+            let Event::Migrate { msg: MigrateMsg::Offer { items, .. }, .. } =
+                next(&mut b.mac_rx, |e| matches!(e, Event::Migrate { .. })).await
+            else {
+                unreachable!()
+            };
+            let want = wanted(&there_db, &there, &items).unwrap();
+            assert_eq!(want.len(), if round == 3 { 0 } else { 2 }, "vuelta {round}");
+            b.mac.migrate_accept(pc, session, Some(staging_dir(&there)));
+            assert!(b.mac.migrate_send(&pc, MigrateMsg::Answer { session, accept: true, want }));
+            let Event::Migrate { msg: MigrateMsg::Answer { want, .. }, .. } =
+                next(&mut b.pc_rx, |e| matches!(e, Event::Migrate { msg: MigrateMsg::Answer { .. }, .. })).await
+            else {
+                unreachable!()
+            };
+            for asked in &want {
+                b.pc.migrate_files(mac, session, asked.id.clone(), sources(&here, &items, asked).unwrap());
+            }
+            for _ in &want {
+                let Event::MigrateItemReceived { item: id, dir, .. } =
+                    next(&mut b.mac_rx, |e| matches!(e, Event::MigrateItemReceived { .. })).await
+                else {
+                    unreachable!()
+                };
+                let item = items.iter().find(|item| item.recording.id == id).unwrap();
+                let asked = want.iter().find(|asked| asked.id == id).unwrap();
+                import(&there_db, &there, item, asked, &dir).unwrap();
+            }
+            if round == 1 {
+                assert!(!there.recording_dir("uno").join("mic.wav").exists());
+            }
+        }
+
+        for id in ["uno", "dos"] {
+            let (sent, got) = (here_db.get_recording(id).unwrap().unwrap(), there_db.get_recording(id).unwrap().unwrap());
+            assert_eq!((got.title, got.started_at, got.duration_secs), (sent.title, sent.started_at, sent.duration_secs));
+            assert_eq!((got.mic_path, got.status), (sent.mic_path, sent.status));
+            for name in ["mic.wav", "transcript.json"] {
+                assert!(archivos_iguales(&here.recording_dir(id).join(name), &there.recording_dir(id).join(name)));
+            }
+        }
+        assert_eq!(there_db.get_recording("propia").unwrap().unwrap().title, "La del trabajo");
+        assert_eq!(there_db.list_recordings().unwrap().len(), 3);
+        assert_eq!(here_db.list_recordings().unwrap().len(), 2, "el original queda como estaba");
+        b.end();
+    }
+
     /// Sin archivos que mandar igual llega la reunión, con su carpeta vacía.
     #[tokio::test]
     async fn una_reunion_sin_archivos_llega_con_la_carpeta_vacia() {
