@@ -406,6 +406,8 @@ impl crate::Pill {
         };
         recording.stop();
         let since = Instant::now();
+        // Los `tell` de aquí pueden no alcanzar a salir: el aviso se entrega en una vuelta
+        // del loop que ya no llega. El log y el temporal quedan igual.
         let result = loop {
             if let Some(result) = recording.finished() {
                 break result;
