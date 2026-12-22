@@ -179,17 +179,25 @@ impl Active {
         let summary = handle.stop();
         self.live = None;
         let mut rec = self.recording.clone();
-        rec.duration_secs = summary.duration_secs.round() as i64;
         // Una pista que no se cerró bien (disco lleno, un pánico en la
         // captura) igual se queda si su WAV tiene audio: el escritor deja el
         // encabezado al día cada pocos segundos.
         let dir = self.paths.recording_dir(&rec.id);
-        if !summary.mic_written && !has_audio(&dir.join("mic.wav")) {
+        let (mic, system) = (dir.join("mic.wav"), dir.join("system.wav"));
+        // Cortada a la mala, el encabezado puede ir atrasado.
+        for (written, path) in [(summary.mic_written, &mic), (summary.system_written, &system)] {
+            if !written {
+                let _ = atic_audio::repair_wav_header(path);
+            }
+        }
+        if !summary.mic_written && !has_audio(&mic) {
             rec.mic_path = None;
         }
-        if !summary.system_written && !has_audio(&dir.join("system.wav")) {
+        if !summary.system_written && !has_audio(&system) {
             rec.system_path = None;
         }
+        rec.duration_secs =
+            kept_duration(summary.duration_secs, [wav_secs(&mic), wav_secs(&system)]).round() as i64;
         rec.status = RecordingStatus::Recorded;
         let saved = self
             .paths
@@ -254,6 +262,43 @@ fn recorder_redraw(last: Option<(Stage, Instant, u64)>, stage: Stage, key: u64, 
 /// Si el WAV se puede leer y tiene al menos una muestra (solo el encabezado).
 fn has_audio(path: &std::path::Path) -> bool {
     hound::WavReader::open(path).is_ok_and(|reader| reader.len() > 0)
+}
+
+/// El largo del audio de un WAV según su encabezado.
+fn wav_secs(path: &std::path::Path) -> Option<f64> {
+    let reader = hound::WavReader::open(path).ok()?;
+    let rate = reader.spec().sample_rate;
+    (rate > 0).then(|| f64::from(reader.duration()) / f64::from(rate))
+}
+
+/// La duración que se guarda: lo que duró la sesión, sin pasar de la pista más
+/// larga (una que se cortó por disco lleno tiene menos audio).
+fn kept_duration(session: f64, tracks: [Option<f64>; 2]) -> f64 {
+    session.min(tracks.into_iter().flatten().fold(0.0, f64::max))
+}
+
+/// Antes las pistas iban en float32 y pasados los 4 GiB (unas 3 h) el
+/// encabezado daba la vuelta: se leen como de minutos. Se corrigen hasta donde
+/// alcanza, sin cortar el audio.
+fn repair_oversized(recordings: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(recordings) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        for name in ["mic.wav", "system.wav"] {
+            let path = entry.path().join(name);
+            if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() > u64::from(u32::MAX)) {
+                continue;
+            }
+            match atic_audio::repair_wav_header(&path) {
+                Ok(true) => tracing::info!(path = %path.display(), "WAV de más de 4 GiB recuperado"),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "no se pudo recuperar el WAV")
+                }
+            }
+        }
+    }
 }
 
 /// El título por omisión, con la hora local (el de `Recording::new` usa UTC).
@@ -412,7 +457,7 @@ fn begin(paths: Paths, allow_bluetooth: bool) -> Result<Active, StartError> {
             mic_device_id,
             output_device_id: config.output_device_id.clone(),
             stt_tap: tap,
-            english: false,
+            english: crate::i18n::english(),
             skip_wav: false,
         },
         events,
@@ -491,6 +536,9 @@ fn begin(paths: Paths, allow_bluetooth: bool) -> Result<Active, StartError> {
 impl Studio {
     fn new(cx: &mut Context<Self>) -> Self {
         let paths = Source::open().ok().and_then(|source| source.paths().cloned());
+        if let Some(recordings) = paths.as_ref().map(Paths::recordings_dir) {
+            cx.background_spawn(async move { repair_oversized(&recordings) }).detach();
+        }
         // Si la app se cierra grabando, se guarda antes de salir.
         let quit = cx.on_app_quit(|studio: &mut Studio, _| {
             if let Phase::Recording(active) = &mut studio.phase {
@@ -1395,6 +1443,16 @@ mod tests {
         summary.duration_secs = 5.0;
         summary.system_peak_rms = 0.02;
         assert!(silent_warning(&summary).is_none());
+    }
+
+    /// Regresión: con el disco lleno se guardaba lo que duró la reunión,
+    /// aunque las pistas se hubieran cortado antes.
+    #[test]
+    fn la_duracion_no_pasa_de_la_pista_mas_larga() {
+        assert_eq!(kept_duration(600.0, [Some(600.0), Some(600.0)]), 600.0);
+        assert_eq!(kept_duration(600.0, [Some(120.0), Some(90.0)]), 120.0);
+        assert_eq!(kept_duration(600.0, [None, Some(600.02)]), 600.0);
+        assert_eq!(kept_duration(600.0, [None, None]), 0.0);
     }
 
     #[test]
