@@ -4211,16 +4211,9 @@ impl CodeView {
     }
 
     fn close_chat(&mut self, key: &str, cx: &mut Context<Self>) {
-        // Un hijo aislado se lleva su worktree solo si ya no tiene trabajo
-        // sin fusionar; si no, se conserva y se avisa.
-        let kept = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone()).map(|work| {
-            match child_worktree::cleanup_child(&work) {
-                child_worktree::Cleanup::Removed { .. } => None,
-                child_worktree::Cleanup::Kept { reason } => {
-                    Some(format!("Se conserva el worktree de ese subagente en «{}»: {}", work.path.display(), reason))
-                }
-            }
-        });
+        // Un hijo aislado se lleva su worktree solo si ya no tiene trabajo sin fusionar; si no,
+        // se conserva y se avisa. Es git: se revisa fuera del hilo, ya cerrada.
+        let work = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).and_then(delegate::Delegation::worktree_to_clean);
         match self.chats.iter().find(|c| c.key == key).and_then(close_request) {
             Some(Close::Session) => self.fire("close", json!({ "key": key }), cx),
             // Sin la sesión enganchada, el proceso del agente se lo pide directo: si no, al
@@ -4240,8 +4233,8 @@ impl CodeView {
             self.sync_draft(cx);
         }
         self.forget_in_panes(key);
-        if let Some(note) = kept.flatten() {
-            self.show_toast(note, cx);
+        if let Some(work) = work {
+            self.clean_closed_worktree(work, cx);
         }
         cx.notify();
     }

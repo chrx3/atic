@@ -410,7 +410,7 @@ impl CodeView {
             let work = work.clone();
             let yes = cx.listener(move |view, _: &ClickEvent, _, cx| {
                 view.expanded.remove(&yes_id);
-                wt::discard_worktree(work.clone(), cx);
+                wt::discard_worktree(view, work.clone(), cx);
             });
             let no_id = confirm_id.clone();
             let no = cx.listener(move |view, _: &ClickEvent, _, cx| {
