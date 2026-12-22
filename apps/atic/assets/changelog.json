@@ -31,8 +31,8 @@
         },
         {
           "kind": "new",
-          "es": "Elige varias reuniones para transcribirlas, exportarlas o eliminarlas de una vez, y tienes 12 segundos para deshacer",
-          "en": "Select several meetings to transcribe, export or delete them at once, and you get 12 seconds to undo"
+          "es": "En Reuniones buscas por fecha, llegas directo a la frase y eliges varias para transcribirlas, exportarlas o eliminarlas",
+          "en": "In Meetings you can search by date, jump straight to the phrase, and select several to transcribe, export or delete"
         }
       ]
     },

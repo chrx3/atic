@@ -18,6 +18,8 @@ mod player_view;
 mod savings;
 mod stretch;
 mod find;
+mod query;
+mod chip_menu;
 mod groq_guide;
 mod speakers;
 pub(crate) mod chime;
@@ -66,7 +68,7 @@ use data::Source;
 use summary::{Block as SummaryBlock, Kind, Section};
 use text::Block;
 
-actions!(meetings, [SelectPrev, SelectNext, ToggleTab, Reload]);
+actions!(meetings, [SelectPrev, SelectNext, ShowSummary, ShowTranscript, FocusNext, FocusPrev, LeaveControl, Reload]);
 
 const KEY_CONTEXT: &str = "Meetings";
 
@@ -86,7 +88,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", SelectPrev, context),
         KeyBinding::new("down", SelectNext, context),
-        KeyBinding::new("tab", ToggleTab, context),
+        KeyBinding::new(&crate::keymap::primary("ctrl-1"), ShowSummary, context),
+        KeyBinding::new(&crate::keymap::primary("ctrl-2"), ShowTranscript, context),
+        // Tab recorre los controles; Esc devuelve el teclado a la lista.
+        KeyBinding::new("tab", FocusNext, context),
+        KeyBinding::new("shift-tab", FocusPrev, context),
+        KeyBinding::new("escape", LeaveControl, context),
         KeyBinding::new("f5", Reload, context),
     ]);
     recorder::bind_keys(cx);
@@ -112,6 +119,14 @@ const FOOT_H: f32 = 72.0;
 /// La casilla de elegir y lo que le hace sitio al texto de la fila.
 const PICK_BOX: f32 = 18.0;
 const PICK_LEAD: f32 = PICK_BOX + 8.0;
+/// El ancho de lectura del resumen y la transcripción, alineados con el título.
+const READ_W: f32 = 760.0;
+
+/// El teclado está en un botón u otro control al que se llega con Tab (no en
+/// la lista, un campo de texto ni un menú).
+fn on_control(window: &Window, cx: &App) -> bool {
+    window.focused(cx).is_some_and(|focus| focus.tab_stop)
+}
 
 // Los colores son los del tema (`theme`): cambian con él.
 use crate::theme::{AMBER, BODY, FAINT, GREEN, INK, ITEM, MUTED, SURFACE, SURFACE_HOVER, SURFACE_ON, TEXT};
@@ -187,6 +202,8 @@ fn icon_button_in(
 ) -> gpui::AnyElement {
     if crate::theme::styled().is_some() {
         return gpui_m3::IconButton::new(id, icon)
+            // Se apreta en 40 px sin verse más grande.
+            .target(px(40.))
             .when(active, |el| el.selected(true))
             .when(!tip.is_empty(), |el| el.tooltip(tip))
             .on_click(on_click)
@@ -453,6 +470,14 @@ impl MeetingsView {
             }
         })
         .detach();
+        // Lo enfocado se fue de la pantalla (un botón que cumplió, un campo que
+        // se cerró): sin esto los atajos quedaban mudos hasta un clic.
+        cx.on_focus_lost(window, |view, window, cx| {
+            view.player.dismiss_menu();
+            let back = window.focus_lost_restore_target(cx).unwrap_or_else(|| view.focus.clone());
+            window.focus(&back, cx);
+        })
+        .detach();
         let (source, error) = match Source::open() {
             Ok(source) => (Some(source), None),
             Err(error) => (None, Some(tf("pill.meetings.noAtic", &[("error", &error)]))),
@@ -589,6 +614,8 @@ impl MeetingsView {
             self.ghost = Some(Ghost { detail: old, tab: self.tab, title, meta, scroll_y });
         }
         if fresh {
+            self.search.forget_aim();
+            self.player.dismiss_menu();
             self.tab = if sections.is_empty() { Tab::Transcript } else { Tab::Summary };
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -634,6 +661,23 @@ impl MeetingsView {
             self.tab = tab;
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
+        }
+    }
+
+    /// Tab y Shift+Tab: al control siguiente o al anterior, con su aro de foco.
+    fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_sort_menu(window, cx);
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+    }
+
+    /// Los atajos de la reunión valen igual con el foco en un botón.
+    fn leave_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if on_control(window, cx) {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -686,6 +730,9 @@ impl Render for MeetingsView {
         let window_w = f32::from(window.viewport_size().width);
         self.list_w = list_width(window_w);
         self.narrow = window_w < 1080.;
+        self.player.set_window_width(window_w);
+        // Antes del reproductor, que busca en la transcripción lo que aquí se ponga.
+        self.sync_aim(cx);
         self.sync_player(cx);
         self.sync_menu_focus(window, cx);
         self.sync_swap(window, cx);
@@ -703,10 +750,24 @@ impl Render for MeetingsView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|v, _: &SelectPrev, _, cx| v.step(-1, cx)))
             .on_action(cx.listener(|v, _: &SelectNext, _, cx| v.step(1, cx)))
-            .on_action(cx.listener(|v, _: &ToggleTab, _, cx| {
-                let next = if v.tab == Tab::Summary { Tab::Transcript } else { Tab::Summary };
-                v.set_tab(next, cx)
+            .on_action(cx.listener(|v, _: &ShowSummary, _, cx| v.set_tab(Tab::Summary, cx)))
+            .on_action(cx.listener(|v, _: &ShowTranscript, _, cx| v.set_tab(Tab::Transcript, cx)))
+            .on_action(cx.listener(|v, _: &FocusNext, window, cx| v.step_focus(true, window, cx)))
+            .on_action(cx.listener(|v, _: &FocusPrev, window, cx| v.step_focus(false, window, cx)))
+            .on_action(cx.listener(|v, _: &LeaveControl, window, cx| {
+                if on_control(window, cx) {
+                    window.focus(&v.focus, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
+            // Antes de que `actions` mire dónde está el teclado.
+            .capture_action(cx.listener(|v, _: &actions::RenameMeeting, window, cx| v.leave_control(window, cx)))
+            .capture_action(cx.listener(|v, _: &actions::OpenExport, window, cx| v.leave_control(window, cx)))
+            .capture_action(cx.listener(|v, _: &actions::CopySummary, window, cx| v.leave_control(window, cx)))
+            .capture_action(cx.listener(|v, _: &actions::OpenMore, window, cx| v.leave_control(window, cx)))
+            .capture_action(cx.listener(|v, _: &actions::ToggleSettings, window, cx| v.leave_control(window, cx)))
+            .capture_action(cx.listener(|v, _: &actions::GenerateSummary, window, cx| v.leave_control(window, cx)))
             .on_action(cx.listener(|v, _: &Reload, _, cx| v.reload(cx)))
             .map(|el| Self::player_actions(el, cx))
             .map(|el| Self::delete_actions(el, cx))
@@ -1150,25 +1211,39 @@ impl MeetingsView {
 
         let transcript_label: SharedString = t("page.meetings.transcriptTitle").into();
         let active = if self.tab == Tab::Summary { 0 } else { 1 };
-        let tabs = div().flex_none().px(px(24.)).pb(px(14.)).flex();
+        let tabs = div().flex_none().px(px(24.)).pb(px(14.)).flex().items_center().gap(px(8.));
         // Con estilo, los botones segmentados de gpui-m3 (traen su propio movimiento).
         let tabs = if crate::theme::styled().is_some() {
             let view = cx.entity().downgrade();
-            tabs.child(crate::glass_pieces::behind(div(), 20.).child(
-                gpui_m3::SegmentedButtons::new(
-                    "detail-tabs",
-                    [gpui_m3::Segment::label(t("page.summary.title")), gpui_m3::Segment::label(transcript_label)],
-                    active,
-                )
-                .sliding(crate::theme::sliding_segments())
-                .on_change(move |ix, _, cx| {
-                    let target = if ix == 0 { Tab::Summary } else { Tab::Transcript };
-                    let _ = view.update(cx, |v, cx| v.set_tab(target, cx));
-                }),
-            ))
+            let segments = gpui_m3::SegmentedButtons::new(
+                "detail-tabs",
+                [gpui_m3::Segment::label(t("page.summary.title")), gpui_m3::Segment::label(transcript_label)],
+                active,
+            )
+            .sliding(crate::theme::sliding_segments())
+            .on_change(move |ix, _, cx| {
+                let target = if ix == 0 { Tab::Summary } else { Tab::Transcript };
+                let _ = view.update(cx, |v, cx| v.set_tab(target, cx));
+            });
+            tabs.child(
+                div()
+                    .id("detail-tabs-tip")
+                    .tooltip(crate::hover::tip(crate::keymap::hint(t("pill.meetings.tabsTip"))))
+                    .child(crate::glass_pieces::behind(div(), 20.).child(segments)),
+            )
         } else {
             self.atic_tabs(tabs, active, transcript_label, cx)
         };
+        // La lupa de la transcripción, solo si hay dónde buscar.
+        let tabs = tabs.when(!detail.blocks.is_empty(), |el| {
+            el.child(icon_button(
+                "detail-find",
+                "icons/search.svg",
+                crate::keymap::hint(t("pill.meetings.find.open")),
+                false,
+                cx.listener(|v, _: &ClickEvent, window, cx| v.open_find(window, cx)),
+            ))
+        });
 
         let body = match self.tab {
             Tab::Summary => self.summary_body(rec, detail, cx),
@@ -1193,6 +1268,18 @@ impl MeetingsView {
         } else {
             motion::slide_in(ElementId::Name(format!("body-{}-{active}", rec.id).into()), dx, 0., body)
         };
+        // El texto, a lo ancho de lectura; los estados vacíos siguen centrados.
+        let reading = match self.tab {
+            Tab::Summary => !detail.sections.is_empty() || rec.status == RecordingStatus::Summarizing,
+            Tab::Transcript => !detail.blocks.is_empty(),
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_grow(1.)
+            .w_full()
+            .when(reading, |el| el.max_w(px(READ_W)))
+            .child(body);
         let ghost = frame.ghost.zip(self.ghost.as_ref());
         panel.child(header).child(tabs)
         // Buscar (Ctrl+F): fija arriba del contenido, no se va con el scroll.
@@ -1235,7 +1322,7 @@ impl MeetingsView {
                         .px(px(24.))
                         .overflow_hidden()
                         .opacity(opacity)
-                        .child(div().relative().top(px(ghost.scroll_y)).child(ghost_body(ghost)))
+                        .child(div().max_w(px(READ_W)).relative().top(px(ghost.scroll_y)).child(ghost_body(ghost)))
                 })),
         )
         // Su cabecera, sobre la nueva mientras esta todavía no se ve.
@@ -1273,7 +1360,7 @@ impl MeetingsView {
 
     /// Generar, leer, editar y mandar el resumen: ver `actions`.
     fn summary_body(&self, rec: &Recording, detail: &Detail, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.summary_view(rec, detail, cx)
+        find::with_mark(self.summary_mark(), || self.summary_view(rec, detail, cx))
     }
 
     fn transcript_body(&self, rec: &Recording, detail: &Detail, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1433,13 +1520,20 @@ fn section_shape(kind: Kind) -> gpui_m3::ShapeName {
 
 /// Un párrafo o un punto del resumen; `fades`, lo que todavía entra de él.
 fn body_text(text: String, fades: &[(std::ops::Range<usize>, f32)]) -> gpui::Div {
-    div()
+    let el = div()
         .flex_1()
         .min_w_0()
         .text_size(px(14.))
         .line_height(px(22.))
-        .text_color(hsla(BODY))
-        .child(fade::faded_text(SharedString::from(text), fades))
+        .text_color(hsla(BODY));
+    // Con lo que trajo la búsqueda resaltado (no mientras el texto entra).
+    match fades.is_empty().then(|| find::marked(&text)).flatten() {
+        Some((highlights, probe)) => el
+            .relative()
+            .child(gpui::StyledText::new(SharedString::from(text)).with_highlights(highlights))
+            .children(probe),
+        None => el.child(fade::faded_text(SharedString::from(text), fades)),
+    }
 }
 
 fn checkbox(done: bool) -> gpui::AnyElement {

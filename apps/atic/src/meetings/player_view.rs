@@ -44,6 +44,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     super::find::bind_keys(cx);
     super::speakers::bind_keys(cx);
+    super::chip_menu::bind_keys(cx);
 }
 
 /// Cada cuánto se lee la posición mientras suena.
@@ -51,6 +52,8 @@ const TICK: Duration = Duration::from_millis(33);
 /// Tras mover la rueda, la transcripción deja de seguir al audio un rato.
 const HANDS_OFF: Duration = Duration::from_secs(4);
 const BAR_H: f32 = 52.0;
+/// Bajo este ancho de ventana la pastilla no alcanza para el chip del audio.
+const TIGHT_WINDOW: f32 = 940.0;
 const WAVE_H: f32 = 30.0;
 const WAVE_BAR: f32 = 2.0;
 const WAVE_GAP: f32 = 2.0;
@@ -95,6 +98,10 @@ pub struct PlayerUi {
     loaded: Option<String>,
     /// La pista elegida a mano (si no, la por defecto).
     track: Option<Track>,
+    /// El menú de qué pista suena.
+    audio_menu: super::chip_menu::ChipMenu,
+    /// El detalle es angosto: ese chip no cabe en la pastilla.
+    tight: bool,
     info: HashMap<String, Info>,
     pending: Option<String>,
     ticking: bool,
@@ -121,6 +128,17 @@ pub struct PlayerUi {
     /// Lo último que el tick mandó a dibujar (el segundo del reloj y el píxel
     /// de la onda): sin cambios, el tick no vuelve a armar la ventana.
     drawn: Option<(u64, i64)>,
+}
+
+impl PlayerUi {
+    /// Según el ancho de la ventana (ver `player_bar`).
+    pub(super) fn set_window_width(&mut self, width: f32) {
+        self.tight = width < TIGHT_WINDOW;
+    }
+
+    pub(super) fn dismiss_menu(&mut self) {
+        self.audio_menu.dismiss();
+    }
 }
 
 /// Lo que muestra el globito de la onda: la hora y lo que se dice ahí.
@@ -499,7 +517,14 @@ impl MeetingsView {
 
     /// Para la raíz de la ventana: las teclas del reproductor.
     pub(super) fn player_actions(div: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        div.on_action(cx.listener(|v, _: &PlayPause, _, cx| v.play_pause(cx)))
+        div.on_action(cx.listener(|v, _: &PlayPause, window, cx| {
+            // Con el foco en un botón, Espacio lo aprieta.
+            if super::on_control(window, cx) {
+                cx.propagate();
+            } else {
+                v.play_pause(cx);
+            }
+        }))
             .on_action(cx.listener(|v, _: &Back5, _, cx| v.nudge(-5_000, cx)))
             .on_action(cx.listener(|v, _: &Forward5, _, cx| v.nudge(5_000, cx)))
             .on_action(cx.listener(|v, _: &Back15, _, cx| v.nudge(-15_000, cx)))
@@ -781,7 +806,8 @@ impl MeetingsView {
                         div()
                             .flex()
                             .flex_none()
-                            .gap(px(2.))
+                            // Aire para que sus áreas de clic (40) no se pisen.
+                            .gap(px(8.))
                             .child(skip("player-back", "icons/rotate-ccw.svg", t("pill.meetings.player.back15"), -15_000, cx))
                             .child(skip("player-fwd", "icons/rotate-cw.svg", t("pill.meetings.player.fwd15"), 15_000, cx)),
                     ),
@@ -809,50 +835,48 @@ impl MeetingsView {
                     .child(error),
             );
         }
-        if options.len() > 1 && styled {
+        // Qué pista suena (no filtra el texto): solo si hay dos.
+        let tracks = (options.len() > 1).then(|| {
             let current = options.iter().position(|&option| option == track).unwrap_or(0);
-            let labels = options.iter().map(|option| gpui_m3::Segment::label(option.label()));
-            let view = cx.entity().downgrade();
-            bar = bar.child(gpui_m3::SegmentedButtons::new("player-tracks", labels, current).sliding(crate::theme::sliding_segments()).on_change(
-                move |ix, _, cx| {
-                    if let Some(&option) = options.get(ix) {
-                        let _ = view.update(cx, |v, cx| v.set_track(option, cx));
-                    }
+            super::chip_menu::chip_menu(
+                &self.player.audio_menu,
+                super::chip_menu::Spec {
+                    id: "player-audio",
+                    tooltip: t("pill.meetings.player.audioTip"),
+                    title: t("pill.meetings.player.audioTitle"),
+                    options: options.iter().map(|option| option.label().into()).collect(),
+                    current,
+                    state: |v| &mut v.player.audio_menu,
+                    pick: |v, n, cx| {
+                        let track = v.player_info().and_then(|info| info.files.options().get(n).copied());
+                        if let Some(track) = track {
+                            v.set_track(track, cx);
+                        }
+                    },
                 },
-            ));
-        } else if options.len() > 1 {
-            let mut seg = div().flex().flex_none().gap(px(2.)).p(px(3.)).rounded(px(15.)).bg(hsla(0x1f1f1d));
-            for option in options {
-                let on = option == track;
-                let id: SharedString = format!("player-track-{}", option.label()).into();
-                seg = seg.child(
-                    div()
-                        .id(ElementId::Name(id.clone()))
-                        .h(px(24.))
-                        .px(px(11.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(12.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(!on, |el| el.cursor_pointer())
-                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.set_track(option, cx)))
-                        .child(option.label())
-                        .fx(ElementId::Name(format!("{id}-fx").into()), move |el, h| {
-                            if on {
-                                el.bg(hsla(0x3a3a37)).text_color(hsla(TEXT))
-                            } else {
-                                el.bg(h.mix(hsla(0x3a3a37).opacity(0.0), hsla(SURFACE_ON)))
-                                    .text_color(h.mix(hsla(MUTED), hsla(TEXT)))
-                            }
-                        }),
-                );
+                cx,
+            )
+        });
+        // Sin ancho para todo en una línea, el chip va encima de la pastilla.
+        let above = match tracks {
+            Some(chip) if self.player.tight => Some(chip),
+            Some(chip) => {
+                bar = bar.child(chip);
+                None
             }
-            bar = bar.child(seg);
-        }
+            None => None,
+        };
         // Flotante, con aire alrededor para su sombra.
         let inset = if floating.is_some() { 16. } else { 12. };
-        Some(div().flex_none().px(px(inset)).pb(px(inset)).child(bar).into_any_element())
+        Some(
+            div()
+                .flex_none()
+                .px(px(inset))
+                .pb(px(inset))
+                .when_some(above, |el, chip| el.child(div().flex().justify_end().pb(px(8.)).child(chip)))
+                .child(bar)
+                .into_any_element(),
+        )
     }
 
     fn cycle_speed(&mut self, cx: &mut Context<Self>) {

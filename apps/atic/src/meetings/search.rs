@@ -26,10 +26,11 @@ use gpui::{
 
 use super::data::Source;
 use super::order::{self, Slot, SortBy, TitleKind};
+use super::query;
 use super::row_peek::{self, Preview};
 use super::summary::{self, Block as SummaryBlock, Section};
 use super::text::{self, Block};
-use super::{hsla, MeetingsView, FAINT, KEY_CONTEXT, MUTED, TEXT};
+use super::{find, hsla, MeetingsView, Tab, FAINT, KEY_CONTEXT, MUTED, TEXT};
 use crate::i18n::{t, tf};
 use crate::text_input::{self, TextInput};
 
@@ -80,13 +81,22 @@ pub(crate) fn normalize(text: &str) -> String {
     text.chars().map(fold).collect()
 }
 
-/// Las palabras buscadas, normalizadas y sin signos en los bordes.
+/// Lo escrito, palabra por palabra: normalizadas y sin signos en los bordes.
+fn words(query: &str) -> Vec<String> {
+    normalize(query)
+        .split(' ')
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Las palabras buscadas, sin repetidas.
 pub(crate) fn terms(query: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in normalize(query).split(' ') {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-        if !word.is_empty() && !out.iter().any(|w| w == word) {
-            out.push(word.to_string());
+    for word in words(query) {
+        if !out.contains(&word) {
+            out.push(word);
         }
     }
     out
@@ -161,6 +171,33 @@ pub(crate) fn find(title: &str, doc: Option<&Doc>, terms: &[String]) -> Option<H
         (Some(at), Some(doc)) => Some(Hit::Content(snippet(&doc.text, &doc.norm, at, terms))),
         _ => Some(Hit::Title),
     }
+}
+
+/// Como `find`, para la lista: una fecha buscada también calza con la del audio
+/// o la de agregada (`dates`).
+fn find_listed(title: &str, doc: Option<&Doc>, asked: &[query::Clause], dates: &[NaiveDate]) -> Option<Hit> {
+    let words = query::pending(asked, dates);
+    if words.is_empty() {
+        return (!asked.is_empty()).then_some(Hit::Title);
+    }
+    find(title, doc, &words)
+}
+
+/// Los días por los que se encuentra una reunión: el del audio y el de agregada.
+fn dates(rec: &Recording) -> [NaiveDate; 2] {
+    [rec.started_at.with_timezone(&Local).date_naive(), rec.added().with_timezone(&Local).date_naive()]
+}
+
+/// Lo que se lee del resumen, en el orden en que se ve.
+fn summary_texts(sections: &[Section]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for block in sections.iter().flat_map(|s| &s.blocks) {
+        match block {
+            SummaryBlock::Paragraph(text) => out.push(text.as_str()),
+            SummaryBlock::List { items, .. } => out.extend(items.iter().map(|i| i.text.as_str())),
+        }
+    }
+    out
 }
 
 /// Letras de contexto antes de lo encontrado y largo del pedazo: una línea
@@ -333,6 +370,12 @@ pub(super) struct Search {
     input: Option<Entity<TextInput>>,
     _changed: Option<Subscription>,
     terms: Vec<String>,
+    /// Lo escrito con las repetidas y en orden: de ahí salen las fechas.
+    words: Vec<String>,
+    /// La reunión y lo buscado con que ya se fue a donde coincide (ver `sync_aim`).
+    aimed: Option<(String, Vec<String>)>,
+    /// Lo que se resalta en el resumen de esa reunión.
+    mark: Option<find::SummaryMark>,
     docs: Arc<HashMap<String, Arc<Doc>>>,
     /// Sube con cada relectura: un índice que llega tarde se descarta.
     epoch: u64,
@@ -347,17 +390,34 @@ pub(super) struct Search {
     pub(super) scroll: ScrollHandle,
 }
 
+impl Search {
+    /// La reunión se abre de nuevo desde arriba: se vuelve a ir a lo buscado.
+    pub(super) fn forget_aim(&mut self) {
+        self.aimed = None;
+        self.mark = None;
+    }
+}
+
 impl MeetingsView {
     pub(super) fn install_search(&mut self, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextInput::new(t("page.common.search"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let changed = cx.subscribe(&input, |v, input, _: &text_input::Changed, cx| {
-            let terms = terms(input.read(cx).text());
-            if terms != v.search.terms {
-                v.search.terms = terms;
+            let text = input.read(cx).text().to_string();
+            let words = words(&text);
+            if words != v.search.words {
+                v.search.terms = terms(&text);
+                v.search.words = words;
                 v.search.scroll.set_offset(point(px(0.), px(0.)));
                 v.apply_search(true, cx);
             }
         });
+        // `PILL_MEETINGS_QUERY=…` (solo en debug): abre buscando, para una captura.
+        if let Some(query) = std::env::var("PILL_MEETINGS_QUERY").ok().filter(|_| cfg!(debug_assertions)) {
+            input.update(cx, |input, cx| {
+                input.set_text(query, cx);
+                cx.emit(text_input::Changed);
+            });
+        }
         self.search.input = Some(input);
         self.search._changed = Some(changed);
     }
@@ -405,9 +465,10 @@ impl MeetingsView {
         if search.terms.is_empty() {
             search.visible = order;
         } else {
+            let asked = query::clauses(&search.words, crate::i18n::english(), Local::now().date_naive());
             for ix in order {
                 let rec = &self.items[ix];
-                match find(&rec.title, search.docs.get(&rec.id).map(|d| &**d), &search.terms) {
+                match find_listed(&rec.title, search.docs.get(&rec.id).map(|d| &**d), &asked, &dates(rec)) {
                     Some(Hit::Title) => search.visible.push(ix),
                     Some(Hit::Content(snippet)) => {
                         search.visible.push(ix);
@@ -426,6 +487,66 @@ impl MeetingsView {
             self.load_detail(first, true);
         }
         cx.notify();
+    }
+
+    /// Con una búsqueda activa, la reunión elegida se abre donde coincide: en
+    /// la transcripción con su buscador puesto o, si solo está en el resumen,
+    /// ahí resaltado. Se llama antes de dibujar y actúa una sola vez por
+    /// reunión y búsqueda: al volver a ella no la mueve. No toca el foco.
+    pub(super) fn sync_aim(&mut self, cx: &mut Context<Self>) {
+        if self.search.terms.is_empty() {
+            self.search.forget_aim();
+            self.drop_aimed_find(cx);
+            return;
+        }
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let (Some(rec), Some(detail)) = (self.items.get(ix), self.detail.as_ref()) else {
+            return;
+        };
+        if self.search.aimed.as_ref().is_some_and(|(id, words)| *id == detail.id && *words == self.search.words) {
+            return;
+        }
+        // Filtrada fuera (o el índice aún no llega): no hay a dónde ir.
+        if !self.search.visible.contains(&ix) {
+            self.search.mark = None;
+            self.drop_aimed_find(cx);
+            return;
+        }
+        let asked = query::clauses(&self.search.words, crate::i18n::english(), Local::now().date_naive());
+        let title = normalize(&rec.title);
+        // Lo que coincide por el título o la fecha no está «en» ningún lado.
+        let mut inside = query::pending(&asked, &dates(rec));
+        inside.retain(|word| !title.contains(word.as_str()));
+        let (mut spoken, mut written) = (None, None);
+        if !inside.is_empty() {
+            let phrases = [self.search.words.join(" "), inside.join(" ")];
+            let said: Vec<&str> = detail.blocks.iter().map(|b| b.text.as_str()).collect();
+            spoken = query::aim(&said, &phrases, &inside);
+            if spoken.is_none() {
+                written = query::aim(&summary_texts(&detail.sections), &phrases, &inside);
+            }
+        }
+        self.search.aimed = Some((detail.id.clone(), self.search.words.clone()));
+        self.search.mark = None;
+        match (spoken, written) {
+            (Some(found), _) => {
+                self.set_tab(Tab::Transcript, cx);
+                self.aim_find(&found, cx);
+            }
+            (None, Some(found)) => {
+                self.drop_aimed_find(cx);
+                self.set_tab(Tab::Summary, cx);
+                self.search.mark = Some(find::SummaryMark::new(&found, self.detail_scroll.clone()));
+            }
+            (None, None) => self.drop_aimed_find(cx),
+        }
+    }
+
+    /// Lo que hay que resaltar en el resumen que se dibuja.
+    pub(super) fn summary_mark(&self) -> Option<find::SummaryMark> {
+        self.search.mark.clone()
     }
 
     /// Las filas que se ven, en orden: lo que recorren ↑ y ↓.
@@ -532,7 +653,14 @@ impl MeetingsView {
                 v.clear_search_text(cx);
                 window.focus(&v.focus, cx);
             }))
-            .on_action(cx.listener(|v, _: &LeaveSearch, window, cx| window.focus(&v.focus, cx)))
+            .on_action(cx.listener(|v, _: &LeaveSearch, window, cx| {
+                // Con el foco en «Limpiar», Enter aprieta el botón.
+                if super::on_control(window, cx) {
+                    cx.propagate();
+                } else {
+                    window.focus(&v.focus, cx);
+                }
+            }))
             .flex_1()
             .min_w_0()
             .h(px(if expressive.is_some() { 48. } else { FIELD_H }))
@@ -778,6 +906,23 @@ mod tests {
         assert_eq!(terms("  Licencias,  ¿PRECIO? licencias "), t(&["licencias", "precio"]));
         assert_eq!(terms("q4"), t(&["q4"]));
         assert!(terms(" , ").is_empty());
+    }
+
+    #[test]
+    fn la_lista_tambien_encuentra_por_fecha() {
+        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let asked = |text: &str| query::clauses(&words(text), false, day(12, 22));
+        let doc = Doc::new("El presupuesto de diciembre.".into());
+        let december = [day(12, 11), day(12, 11)];
+        let november = [day(11, 3), day(11, 3)];
+        // Por la fecha, sin nada escrito: como por el título.
+        assert_eq!(find_listed("Llamada", None, &asked("11 dic"), &december), Some(Hit::Title));
+        assert_eq!(find_listed("Llamada", None, &asked("11 dic"), &november), None);
+        // Fuera de diciembre, lo que se dijo sigue encontrándose.
+        assert!(matches!(find_listed("Llamada", Some(&doc), &asked("diciembre"), &november), Some(Hit::Content(_))));
+        assert_eq!(find_listed("Llamada", Some(&doc), &asked("diciembre"), &december), Some(Hit::Title));
+        assert!(matches!(find_listed("Llamada", Some(&doc), &asked("diciembre presupuesto"), &december), Some(Hit::Content(_))));
+        assert_eq!(find_listed("Llamada", Some(&doc), &asked("diciembre licencias"), &december), None);
     }
 
     #[test]
