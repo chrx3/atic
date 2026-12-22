@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
@@ -463,7 +463,7 @@ async function startWithFakeClaude(env = {}) {
   mkdirSync(cwd);
   const projectDir = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
   const daemon = await startDaemon({ ATIC_CLAUDE_PATH: fake, CLAUDE_CONFIG_DIR: config, FAKE_PROJECT_DIR: projectDir, ...env });
-  return { ...daemon, cwd, transcript: join(projectDir, "0f0f0f0f-1111-4222-8333-444444444444.jsonl") };
+  return { ...daemon, dir, cwd, transcript: join(projectDir, "0f0f0f0f-1111-4222-8333-444444444444.jsonl") };
 }
 
 // Los eventos de la sesión `key` que llegan en `ms` (o hasta el primero que cumple `pred`).
@@ -621,3 +621,25 @@ test("una sesión de Claude delegada e inactiva se cierra y avisa", async () => 
     child.kill();
   }
 });
+
+test("la foto de una sesión lee el historial de la carpeta de su cuenta", async () => {
+  // El daemon arranca con una carpeta y el chat usa la de otra cuenta.
+  const { child, found, dir } = await startWithFakeClaude();
+  const cwd = join(realpathSync(dir), "proyecto");
+  const account = join(dir, "cuenta");
+  const env = { CLAUDE_CONFIG_DIR: account, FAKE_PROJECT_DIR: join(account, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-")) };
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "a1", cwd, env });
+    await call(pill, "send", { key: "a1", text: "hola" });
+    await collect(pill, "a1", 5000, isResult);
+    const again = await connect(found, { client: "code", since: 0 });
+    const [session] = (await again.next()).hello.sessions;
+    assert.deepEqual(session.messages.map((m) => m.type), ["user", "assistant"]);
+    await call(again, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+

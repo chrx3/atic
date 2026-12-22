@@ -41,6 +41,7 @@ import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./c
 import { createReplServer, GUIDE as REPL_GUIDE, pickCodeMode, withOriginalCodeMode } from "./repl.mjs";
 import net from "node:net";
 import { randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { open as openFile } from "node:fs/promises";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -91,22 +92,31 @@ function isDefaultConfigDir(dir) {
 // y lo devuelve como estaba. El SDK lee la carpeta del proceso, así que sin esto
 // el listado y la lectura siempre saldrían de la cuenta de siempre. En serie
 // (candado): dos llamadas con distinta cuenta a la vez pisarían el env global.
+// La cuenta de siempre también espera su turno: sin el candado leía la carpeta que
+// otra llamada tuviera puesta. Una llamada anidada ya lo tiene y no vuelve a
+// esperarlo (se quedaría esperándose a sí misma).
 // Lo que se lance entretanto usa `launchEnv`, que no ve este cambio.
 let configDirLock = Promise.resolve();
+const holdingConfigDir = new AsyncLocalStorage();
 export function withConfigDir(dir, fn) {
-  if (typeof dir !== "string" || !dir || isDefaultConfigDir(dir)) return fn();
-  const run = configDirLock.then(async () => {
+  const target = typeof dir === "string" && dir && !isDefaultConfigDir(dir) ? dir : STARTUP_CONFIG_DIR;
+  const scoped = async () => {
     const key = "CLAUDE_CONFIG_DIR";
     const prev = process.env[key];
     const had = Object.hasOwn(process.env, key);
-    process.env[key] = dir;
+    if (target === undefined) delete process.env[key];
+    else process.env[key] = target;
+    const lock = { held: true };
     try {
-      return await fn();
+      return await holdingConfigDir.run(lock, fn);
     } finally {
+      lock.held = false;
       if (had) process.env[key] = prev;
       else delete process.env[key];
     }
-  });
+  };
+  if (holdingConfigDir.getStore()?.held) return scoped();
+  const run = configDirLock.then(scoped);
   configDirLock = run.catch(() => {});
   return run;
 }
@@ -693,7 +703,8 @@ function endTurn(s) {
 // no se envíe nada: una conversación de hace días aparecería como "ahora". Se usa la hora del último
 // mensaje, leída del final del archivo.
 
-const defaultProjects = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+// Con la carpeta del arranque: `process.env` puede tener por un rato la de otra cuenta.
+const defaultProjects = () => join(STARTUP_CONFIG_DIR || join(homedir(), ".claude"), "projects");
 // La carpeta `projects` de una cuenta (`configDir` de la pill; sin él, la de siempre).
 const projectsOf = (configDir) => (typeof configDir === "string" && configDir ? join(configDir, "projects") : defaultProjects());
 const projectDir = (cwd, configDir) => join(projectsOf(configDir), String(cwd).replace(/[^a-zA-Z0-9]/g, "-"));
@@ -1490,14 +1501,14 @@ async function snapshot(client) {
       let title = null;
       if (s.sessionId) {
         try {
-          messages = await getSessionMessages(s.sessionId, { dir: s.cwd });
+          messages = await withConfigDir(s.configDir, () => getSessionMessages(s.sessionId, { dir: s.cwd }));
         } catch (e) {
           // Sin el motivo y la carpeta, un historial vacío no dice si la sesión es nueva
           // o se buscó donde no está (un `cwd` suelto deja el chat vacío): queda en el registro.
           dlog(`foto sin mensajes de ${s.key} (${s.sessionId ?? "sin sesión"}): ${e?.message ?? e} [dir=${s.cwd}]`);
         }
         try {
-          const info = await getSessionInfo(s.sessionId, { dir: s.cwd });
+          const info = await withConfigDir(s.configDir, () => getSessionInfo(s.sessionId, { dir: s.cwd }));
           title = info?.customTitle || info?.summary || null;
         } catch {
           /* sin datos */
