@@ -142,7 +142,9 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
 - **Ante un conflicto**, se aborta esa fusión (la rama del hijo queda intacta
   y lo ya fusionado sigue), y salvo `resolve_conflicts: false` se crea un
   hijo nuevo de rol `implementation` que trabaja en el worktree de
-  integración, resuelve los marcadores y commitea ahí mismo. Si prefieres
+  integración, repite ahí el `git merge --no-ff` de cada rama en conflicto,
+  la resuelve y commitea. Mientras haya una fusión a medias en esa carpeta
+  (`MERGE_HEAD`), Atic no fusiona ni aborta nada. Si prefieres
   resolverlo tú, abre esa carpeta, resuélvelo y commitea en la rama de
   integración; si la rama no sirve, sácala con `atic_discard`.
 - **Descartar es conservador.** `atic_discard` a secas solo saca sesiones de

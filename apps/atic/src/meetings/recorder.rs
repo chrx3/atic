@@ -137,7 +137,7 @@ struct Notice {
 struct Levels {
     mic: AtomicU32,
     system: AtomicU32,
-    warning: Mutex<Option<String>>,
+    warning: Mutex<Option<(String, Instant)>>,
 }
 
 /// Una grabación en curso. Si se suelta sin `finish` (se cerró la ventana o
@@ -300,6 +300,9 @@ fn repair_oversized(recordings: &std::path::Path) {
         }
     }
 }
+
+/// Cuánto tapa un problema de la captura a los subtítulos.
+const WARNING_OVER_CAPTIONS: Duration = Duration::from_secs(30);
 
 /// La única línea bajo los medidores (vistazo y notch): un problema de la
 /// captura gana a los subtítulos; si no, la última frase y, sin ella, la nota.
@@ -495,7 +498,7 @@ fn begin(paths: Paths, allow_bluetooth: bool) -> Result<Active, StartError> {
                     CaptureEvent::Error(message) => {
                         tracing::warn!(%message, "aviso de captura");
                         if let Ok(mut warning) = levels_bg.warning.lock() {
-                            *warning = Some(first_upper(message));
+                            *warning = Some((first_upper(message), Instant::now()));
                         }
                     }
                 }
@@ -619,16 +622,19 @@ impl Studio {
         let Phase::Recording(active) = &self.phase else {
             return None;
         };
-        self.live_warning().or_else(|| active.note.clone())
+        let warning = active.levels.warning.lock().ok().and_then(|w| w.as_ref().map(|(text, _)| text.clone()));
+        warning.or_else(|| active.note.clone())
     }
 
-    /// Un problema de la captura en curso (una pista que falla, un micrófono
-    /// que se cortó).
+    /// Un problema reciente de la captura en curso (una pista que falla, un
+    /// micrófono que se cortó). Pasado un rato deja ver los subtítulos y queda
+    /// en `live_note`.
     pub fn live_warning(&self) -> Option<String> {
         let Phase::Recording(active) = &self.phase else {
             return None;
         };
-        active.levels.warning.lock().ok().and_then(|w| w.clone())
+        let warning = active.levels.warning.lock().ok()?;
+        warning.as_ref().filter(|(_, at)| at.elapsed() < WARNING_OVER_CAPTIONS).map(|(text, _)| text.clone())
     }
 
     pub fn title(&self) -> Option<&str> {
