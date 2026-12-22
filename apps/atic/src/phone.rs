@@ -2823,11 +2823,7 @@ fn merge_from_phone(device_id: &str, items: Vec<ClipItem>, deleted: Vec<String>)
         let fingerprint = (item.kind == ClipKind::Text && !item.text.trim().is_empty())
             .then(|| atic_clipboard::fingerprint_text(item.text.trim()));
         let local = crate::clipboard_owner::with_history(|history, _| {
-            history
-                .items
-                .iter()
-                .find(|i| i.id == item.id || fingerprint.as_ref().is_some_and(|f| &i.fingerprint == f))
-                .map(|i| (i.id.clone(), i.pinned))
+            history.find(&item.id, fingerprint.as_deref()).map(|i| (i.id, i.pinned))
         });
         let Some(local) = local else { continue };
         if let Some((id, pinned)) = local {
@@ -2937,7 +2933,7 @@ fn thumbnail(id: &str, path: &str) -> Option<(Vec<u8>, u32, u32)> {
 /// La imagen entera: el PNG tal cual si es liviano; si no, reducida en JPEG.
 fn full_image(id: &str) -> Option<(String, Vec<u8>)> {
     let path = crate::clipboard_owner::with_history(|history, _| {
-        history.items.iter().find(|i| i.id == id).and_then(|i| i.image_path.clone())
+        history.find(id, None).and_then(|i| i.image_path)
     })??;
     let bytes = std::fs::read(&path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;

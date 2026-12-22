@@ -627,7 +627,11 @@ fn live_images(dirs: &AppDirs) -> Option<HashSet<(String, u64)>> {
             Err(_) => return None,
         }
     }
-    // El historial puede apuntar a imágenes de otras carpetas.
+    // El historial puede apuntar a imágenes de otras carpetas: el de ahora y el
+    // de versiones anteriores.
+    for (path, _) in atic_clipboard::Store::open(&dirs.clipboard_dir()).ok()?.images().ok()? {
+        add(Path::new(&path));
+    }
     match std::fs::read(dirs.clipboard_dir().join("history.json")) {
         Ok(raw) => {
             let items: Vec<serde_json::Value> = serde_json::from_slice(&raw).ok()?;

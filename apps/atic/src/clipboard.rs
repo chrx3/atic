@@ -3,16 +3,20 @@
 //! agrupados por día. El alto se ajusta a lo que hay que mostrar.
 //!
 //! Lee el historial real de Atic (`history.rs`); sin él, usa entradas de
-//! prueba. Con la pill nativa, favoritos y borrados van a `history.json`
+//! prueba. Con la pill nativa, favoritos y borrados van al historial
 //! (`clipboard_owner`); si no, a un archivo propio (`local.json`), porque el
-//! historial es de la app de Tauri.
+//! historial es de otro.
+//!
+//! El historial no tiene tope, así que en memoria hay solo lo que se está
+//! mirando: la primera página al abrir, más páginas al desplazarse y, al
+//! buscar, lo que calza en todo el historial (leído fuera del hilo de la UI).
 //!
 //! Las imágenes también se encuentran por el texto que tienen: lo lee el OCR
 //! del sistema en segundo plano (`ocr_index`).
 
 pub(crate) mod ocr_index;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,14 +25,15 @@ use gpui::{
     actions, div, img, list, prelude::*, px, rgb, svg, AnyElement, App, ClickEvent, Context,
     Entity, EventEmitter, FocusHandle, Focusable, Hsla, Image, ImageFormat, KeyBinding,
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    RenderImage, ScrollHandle, SharedString, StyledImage, Subscription, Window,
+    RenderImage, ScrollHandle, SharedString, StyledImage, Subscription, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::hover::{round_button, HoverExt};
 use crate::theme::SmallText;
 use gpui_m3::ShapeName;
-use crate::history;
+pub use atic_clipboard::fold;
+use crate::history::{self, Page, View, LIST_PAGE, STRIP_PAGE};
 use crate::i18n::t;
 use crate::secrets;
 use crate::text_input::{self, TextInput};
@@ -118,9 +123,16 @@ const HEADER_H_M3: f32 = 28.0;
 /// Lo que hay que mover el cursor con el botón apretado para que sea arrastre
 /// y no clic (`ClipboardHistoryList.svelte`).
 const DRAG_THRESHOLD: f32 = 6.0;
-/// Cada cuánto se mira si Atic reescribió `history.json` (su watcher corre a
-/// 450 ms).
+/// Cada cuánto se mira si cambió el historial (el watcher corre a 450 ms).
 const RELOAD_EVERY: Duration = Duration::from_millis(1000);
+/// Cuánto se espera a que se termine de escribir antes de buscar en todo.
+const SEARCH_DELAY: Duration = Duration::from_millis(80);
+/// A cuántas filas (o fichas) del final se pide la página siguiente.
+const ROWS_AHEAD: usize = 30;
+const TILES_AHEAD: usize = 10;
+const TILE_GAP: f32 = 6.0;
+/// Lo que se dibuja de la tira fuera de lo visible, a cada lado.
+const STRIP_OVERSCAN: f32 = 200.0;
 
 actions!(
     clipboard_panel,
@@ -184,7 +196,7 @@ pub enum Content {
 }
 
 /// Una imagen del historial. Las de Atic se leen del disco recién al pintarlas
-/// o pegarlas: son hasta 100 PNG de hasta 8 MB.
+/// o pegarlas: pueden ser miles.
 #[derive(Clone)]
 pub enum Picture {
     Embedded(Arc<Image>),
@@ -301,6 +313,30 @@ pub fn forget_previews() {
     }
 }
 
+/// Borra las miniaturas de estas imágenes, tengan el tamaño que tengan en el
+/// nombre.
+pub fn forget_thumbnails(images: &[&Path]) {
+    if images.is_empty() {
+        return;
+    }
+    let Some(dir) = crate::paths::data_dir().map(|dir| dir.join("thumbs")) else {
+        return;
+    };
+    let stems: HashSet<String> = images
+        .iter()
+        .filter_map(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+        .collect();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = name.strip_suffix(".png") else {
+            continue;
+        };
+        if stems.contains(name) || name.rsplit_once('-').is_some_and(|(stem, _)| stems.contains(stem)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Lado máximo de una miniatura del historial, en píxeles.
 const THUMB_PX: u32 = 480;
 
@@ -389,14 +425,16 @@ impl Entry {
     }
 
     pub fn new(id: usize, key: SharedString, content: Content, text: &str) -> Self {
-        let (shown, secret) = secrets::mask(text);
-        let shown: String = shown.chars().take(SHOWN_CHARS).collect();
+        let (masked, secret) = secrets::mask(text);
+        // Se busca en todo el texto, no solo en lo que se ve.
+        let folded = fold(&masked);
+        let shown: String = masked.chars().take(SHOWN_CHARS).collect();
         Self {
             id,
             key,
             content,
             preview: history::one_line(&shown),
-            folded: fold(&shown),
+            folded,
             shown: shown.into(),
             secret,
             created_ms: 0,
@@ -513,7 +551,24 @@ impl Colors {
 }
 
 pub struct ClipboardPanel {
+    /// Lo que se está mirando: la primera página o la de la búsqueda o el filtro,
+    /// con las que se hayan sumado al desplazarse.
     entries: Vec<Entry>,
+    /// La primera página de todo: lo que se ve al abrir y en los vistazos.
+    home: Vec<Entry>,
+    /// Quedan más para la tira y para la lista (de `home`).
+    home_more: (bool, bool),
+    /// Quedan más para la tira y para la lista de lo que se está mirando.
+    more_strip: bool,
+    more_list: bool,
+    /// Cuántas se han pedido.
+    strip_limit: usize,
+    list_limit: usize,
+    /// La carpeta del historial; `None` con los datos de prueba.
+    dir: Option<Arc<Path>>,
+    /// La lectura en curso; al reemplazarla, la anterior se descarta.
+    loading: Option<Task<()>>,
+    pending: bool,
     /// Índices en `entries` de la tira.
     strip: Vec<usize>,
     rows: Vec<Row>,
@@ -566,26 +621,32 @@ impl ClipboardPanel {
         let search_changed = cx.subscribe(&search, |panel, _, _: &text_input::Changed, cx| {
             panel.refilter(cx);
         });
-        let dir = history::dir();
-        let loaded = dir
-            .as_deref()
-            .and_then(|dir| history::load_if_changed(dir, None));
-        let seen = loaded.as_ref().map(|(stamp, _)| *stamp);
-        let entries = match loaded {
-            Some((_, entries)) => {
-                println!("clipboard: {} entradas de Atic", entries.len());
-                entries
-            }
+        let dir: Option<Arc<Path>> = history::dir().map(Into::into);
+        // El sello va antes de leer: lo que se escriba entremedio se relee.
+        let seen = dir.as_deref().map(history::stamp);
+        let (home, home_more) = match dir.as_deref() {
+            Some(dir) => history::load(dir, &View::home(), STRIP_PAGE, LIST_PAGE)
+                .map(|page| (page.entries, (page.more_strip, page.more_list)))
+                .unwrap_or_default(),
             None => {
-                println!("clipboard: sin history.json de Atic, datos de prueba");
-                mock_entries()
+                println!("clipboard: sin carpeta de Atic, datos de prueba");
+                (mock_entries(), (false, false))
             }
         };
-        if let Some(dir) = dir {
+        if let (Some(dir), Some(seen)) = (dir.clone(), seen) {
             Self::watch(dir, seen, cx);
         }
         let mut panel = Self {
             entries: Vec::new(),
+            home: Vec::new(),
+            home_more,
+            more_strip: home_more.0,
+            more_list: home_more.1,
+            strip_limit: STRIP_PAGE,
+            list_limit: LIST_PAGE,
+            dir,
+            loading: None,
+            pending: false,
             strip: Vec::new(),
             rows: Vec::new(),
             picks: Vec::new(),
@@ -606,7 +667,8 @@ impl ClipboardPanel {
             local: Local::load(),
             _search_changed: search_changed,
         };
-        panel.set_entries(entries, cx);
+        panel.home = panel.with_local(home);
+        panel.set_entries(panel.home.clone(), cx);
         panel
     }
 
@@ -616,32 +678,22 @@ impl ClipboardPanel {
         self.refilter(cx);
     }
 
-    /// Recarga cuando Atic reescribe el historial. Leer y parsear va en otro
-    /// hilo; aquí solo se cambian las entradas.
-    fn watch(dir: PathBuf, mut seen: Option<history::Stamp>, cx: &mut Context<Self>) {
-        let dir: Arc<Path> = dir.into();
+    /// Recarga cuando cambia el historial. Mirarlo y leerlo va en otro hilo.
+    fn watch(dir: Arc<Path>, mut seen: history::Stamp, cx: &mut Context<Self>) {
         let mut ocr_seen = ocr_index::generation();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(RELOAD_EVERY).await;
             let dir = dir.clone();
             let ocr_now = ocr_index::generation();
-            let loaded = cx
-                .background_spawn(async move { history::load_if_changed(&dir, seen) })
-                .await;
-            let alive = match loaded {
-                Some((stamp, entries)) => {
-                    seen = Some(stamp);
-                    this.update(cx, |panel, cx| {
-                        println!("clipboard: recargado, {} entradas", entries.len());
-                        panel.set_entries(entries, cx);
-                        // Lo leído mientras se cargaba el historial.
-                        panel.collect_ocr(cx);
-                    })
-                    .is_ok()
-                }
+            let now = cx.background_spawn(async move { history::stamp(&dir) }).await;
+            let alive = if now != seen {
+                seen = now;
+                this.update(cx, |panel, cx| panel.reload(cx)).is_ok()
+            } else if ocr_now != ocr_seen {
                 // Llegó el texto de alguna imagen: se suma sin releer.
-                None if ocr_now != ocr_seen => this.update(cx, |panel, cx| panel.collect_ocr(cx)).is_ok(),
-                None => this.upgrade().is_some(),
+                this.update(cx, |panel, cx| panel.collect_ocr(cx)).is_ok()
+            } else {
+                this.upgrade().is_some()
             };
             ocr_seen = ocr_now;
             if !alive {
@@ -651,17 +703,129 @@ impl ClipboardPanel {
         .detach();
     }
 
-    /// Cambia las entradas sin perder la elegida.
-    fn set_entries(&mut self, mut entries: Vec<Entry>, cx: &mut Context<Self>) {
-        let selected_key = self.selected_entry().map(|index| self.entries[index].key.clone());
-        entries.retain(|entry| !self.local.hidden.iter().any(|key| key.as_str() == entry.key.as_ref()));
+    /// Lo que se está buscando o filtrando.
+    fn view(&self, cx: &App) -> View {
+        View {
+            query: fold(self.search.read(cx).text()).trim().to_string(),
+            strip: self.filter != Filter::Text,
+            list: self.filter != Filter::Images,
+            favorites: self.favorites_only,
+        }
+    }
+
+    /// ¿Se está mirando la primera página de todo, la que ya está en `home`?
+    fn showing_home(&self, cx: &App) -> bool {
+        self.view(cx) == View::home() && self.strip_limit == STRIP_PAGE && self.list_limit == LIST_PAGE
+    }
+
+    /// Vuelve a leer la primera página y, si se está mirando otra cosa, eso.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_spawn(async move { history::load(&dir, &View::home(), STRIP_PAGE, LIST_PAGE) })
+                .await;
+            let Some(page) = page else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                panel.home_more = (page.more_strip, page.more_list);
+                panel.home = panel.with_local(page.entries);
+                if panel.showing_home(cx) {
+                    (panel.more_strip, panel.more_list) = panel.home_more;
+                    panel.set_entries(panel.home.clone(), cx);
+                    // Lo leído mientras se cargaba el historial.
+                    panel.collect_ocr(cx);
+                } else {
+                    panel.load(Duration::ZERO, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Pide a la base lo que se está mirando, en otro hilo.
+    fn load(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir.clone() else {
+            return;
+        };
+        let view = self.view(cx);
+        let (strip, list) = (self.strip_limit, self.list_limit);
+        self.pending = true;
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let page = cx.background_spawn(async move { history::load(&dir, &view, strip, list) }).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.pending = false;
+                if let Some(page) = page {
+                    panel.show(page, cx);
+                }
+            });
+        }));
+    }
+
+    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.more_strip = page.more_strip;
+        self.more_list = page.more_list;
+        let entries = self.with_local(page.entries);
+        self.set_entries(entries, cx);
+        self.collect_ocr(cx);
+    }
+
+    /// La página siguiente de la tira o de la lista.
+    fn load_more(&mut self, strip: bool, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        if strip && self.more_strip {
+            self.strip_limit += STRIP_PAGE;
+        } else if !strip && self.more_list {
+            self.list_limit += LIST_PAGE;
+        } else {
+            return;
+        }
+        self.load(Duration::ZERO, cx);
+    }
+
+    /// Si se llegó cerca del final de la lista o de la tira, pide más.
+    fn near_end(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        match pick {
+            Pick::Row(row) if row + ROWS_AHEAD >= self.rows.len() => self.load_more(false, cx),
+            Pick::Strip(slot) if slot + TILES_AHEAD >= self.strip.len() => self.load_more(true, cx),
+            _ => {}
+        }
+    }
+
+    /// Sin lo borrado aquí y con los favoritos puestos aquí (`local.json`).
+    fn with_local(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
+        if !self.local.hidden.is_empty() {
+            entries.retain(|entry| !self.local.hidden.iter().any(|key| key.as_str() == entry.key.as_ref()));
+        }
         for entry in &mut entries {
             if let Some(&pinned) = self.local.pins.get(entry.key.as_ref()) {
                 entry.pinned = pinned;
             }
         }
+        entries
+    }
+
+    /// Cambia las entradas sin perder la elegida ni mover la lista.
+    fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let selected_key = self.selected_entry().map(|index| self.entries[index].key.clone());
+        let pressed_key = self
+            .press
+            .and_then(|(index, at)| self.entries.get(index).map(|entry| (entry.key.clone(), at)));
         self.entries = entries;
+        self.press = pressed_key.and_then(|(key, at)| {
+            self.entries.iter().position(|entry| entry.key == key).map(|index| (index, at))
+        });
+        let top = self.list.logical_scroll_top();
         self.rebuild(cx);
+        self.list.scroll_to(top);
         self.selected = selected_key
             .and_then(|key| {
                 (0..self.picks.len()).find(|&pick| {
@@ -690,22 +854,29 @@ impl ClipboardPanel {
         if !changed || self.search.read(cx).text().trim().is_empty() {
             return;
         }
-        let selected_key = self.selected_entry().map(|index| self.entries[index].key.clone());
-        self.rebuild(cx);
-        self.selected = selected_key
-            .and_then(|key| (0..self.picks.len()).find(|&pick| self.entry_of(pick).is_some_and(|index| self.entries[index].key == key)))
-            .unwrap_or_else(|| self.first_pick());
-        cx.notify();
+        self.set_entries(self.entries.clone(), cx);
     }
 
     /// Filtro nuevo: la selección vuelve al primer texto (o a la primera
     /// imagen si solo hay imágenes). Así la vista previa de imagen no empuja la
     /// lista apenas se abre.
     fn refilter(&mut self, cx: &mut Context<Self>) {
+        (self.strip_limit, self.list_limit) = (STRIP_PAGE, LIST_PAGE);
+        // Lo que ya está a mano se filtra al tiro; lo del resto del historial
+        // llega después.
+        self.entries = self.home.clone();
+        (self.more_strip, self.more_list) = self.home_more;
+        self.press = None;
         self.rebuild(cx);
         self.selected = self.first_pick();
         self.list.scroll_to_reveal_item(0);
-        self.strip_scroll.scroll_to_item(0);
+        self.strip_scroll.set_offset(Point::default());
+        if self.view(cx) == View::home() {
+            self.loading = None;
+            self.pending = false;
+        } else {
+            self.load(SEARCH_DELAY, cx);
+        }
         cx.notify();
     }
 
@@ -768,11 +939,15 @@ impl ClipboardPanel {
             }
             push(&mut rows, index);
         }
-        if !favorites.is_empty() && !self.favorites_only {
-            rows.push(Row::Header(t("overlay.favorites")));
-        }
-        for &index in &favorites {
-            push(&mut rows, index);
+        // Los favoritos van después del último texto: mientras queden páginas,
+        // todavía no toca.
+        if self.favorites_only || !self.more_list {
+            if !favorites.is_empty() && !self.favorites_only {
+                rows.push(Row::Header(t("overlay.favorites")));
+            }
+            for &index in &favorites {
+                push(&mut rows, index);
+            }
         }
         self.rows = rows;
         self.list.reset(self.rows.len());
@@ -798,7 +973,9 @@ impl ClipboardPanel {
 
     /// Las últimas copiadas, para el vistazo.
     pub fn recent(&self, count: usize) -> Vec<Entry> {
-        self.entries.iter().take(count).cloned().collect()
+        let mut newest: Vec<&Entry> = self.home.iter().collect();
+        newest.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+        newest.into_iter().take(count).cloned().collect()
     }
 
     fn row_height(&self, row: usize) -> f32 {
@@ -866,13 +1043,71 @@ impl ClipboardPanel {
         }
         self.selected = pick;
         if reveal {
-            match self.picks.get(pick) {
-                Some(Pick::Row(row)) => self.list.scroll_to_reveal_item(*row),
-                Some(Pick::Strip(slot)) => self.strip_scroll.scroll_to_item(*slot),
+            match self.picks.get(pick).copied() {
+                Some(Pick::Row(row)) => self.list.scroll_to_reveal_item(row),
+                Some(Pick::Strip(slot)) => self.reveal_strip(slot),
                 None => {}
+            }
+            if let Some(&at) = self.picks.get(pick) {
+                self.near_end(at, cx);
             }
         }
         cx.notify();
+    }
+
+    fn tile_width(&self, slot: usize) -> f32 {
+        match self.entries[self.strip[slot]].content {
+            Content::Color(..) => SWATCH_W,
+            _ => THUMB_W,
+        }
+    }
+
+    /// Dónde empieza cada ficha de la tira, contando desde el relleno izquierdo.
+    fn strip_edges(&self) -> Vec<f32> {
+        let mut x = 0.0;
+        (0..self.strip.len())
+            .map(|slot| {
+                let at = x;
+                x += self.tile_width(slot) + TILE_GAP;
+                at
+            })
+            .collect()
+    }
+
+    /// Lo que se ve de la tira: desde dónde y cuánto.
+    fn strip_viewport(&self) -> (f32, f32) {
+        let scrolled = (-f32::from(self.strip_scroll.offset().x)).max(0.0);
+        let width = f32::from(self.strip_scroll.bounds().size.width);
+        (scrolled, if width > 0.0 { width } else { PANEL_W })
+    }
+
+    /// Las fichas que se dibujan: las visibles y un poco más a cada lado. Con
+    /// miles de imágenes, dibujarlas todas las decodificaría todas.
+    fn strip_window(&self, edges: &[f32]) -> std::ops::Range<usize> {
+        let (scrolled, width) = self.strip_viewport();
+        let from = scrolled - STRIP_OVERSCAN - THUMB_W - SIDE_PAD;
+        let to = scrolled + width + STRIP_OVERSCAN - SIDE_PAD;
+        let first = edges.partition_point(|&x| x < from).min(edges.len().saturating_sub(1));
+        let end = edges.partition_point(|&x| x <= to).max(first);
+        first..end
+    }
+
+    /// Desplaza la tira lo justo para que se vea la ficha `slot`.
+    fn reveal_strip(&self, slot: usize) {
+        let Some(&at) = self.strip_edges().get(slot) else {
+            return;
+        };
+        let (scrolled, width) = self.strip_viewport();
+        let (left, right) = (at, at + self.tile_width(slot) + SIDE_PAD * 2.);
+        let to = if left < scrolled {
+            left
+        } else if right > scrolled + width {
+            right - width
+        } else {
+            return;
+        };
+        let offset = self.strip_scroll.offset();
+        self.strip_scroll.set_offset(gpui::point(px(-to.max(0.0)), offset.y));
     }
 
     fn hover_pick(&mut self, target: Pick, cx: &mut Context<Self>) {
@@ -1149,11 +1384,15 @@ impl ClipboardPanel {
         let selected_key = self.entries[index].key.clone();
         let entry = &mut self.entries[index];
         entry.pinned = !entry.pinned;
-        if !crate::clipboard_owner::set_pinned(&entry.key, entry.pinned) {
+        let pinned = entry.pinned;
+        if !crate::clipboard_owner::set_pinned(&entry.key, pinned) {
             self.local
                 .pins
-                .insert(entry.key.to_string(), entry.pinned);
+                .insert(entry.key.to_string(), pinned);
             self.local.save();
+        }
+        for entry in self.home.iter_mut().filter(|entry| entry.key == selected_key) {
+            entry.pinned = pinned;
         }
         // La entrada cambia de grupo: la selección la sigue.
         self.rebuild(cx);
@@ -1166,7 +1405,7 @@ impl ClipboardPanel {
         cx.notify();
     }
 
-    /// Cuántas entradas se borraron aquí (siguen en `history.json`).
+    /// Cuántas entradas se borraron aquí (siguen en el historial).
     pub fn hidden_count(&self) -> usize {
         self.local.hidden.len()
     }
@@ -1175,21 +1414,13 @@ impl ClipboardPanel {
     pub fn unhide_all(&mut self, cx: &mut Context<Self>) {
         self.local.hidden.clear();
         self.local.save();
-        let Some(dir) = history::dir() else {
-            cx.notify();
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let loaded = cx.background_spawn(async move { history::load_if_changed(&dir, None) }).await;
-            if let Some((_, entries)) = loaded {
-                this.update(cx, |panel, cx| panel.set_entries(entries, cx)).ok();
-            }
-        })
-        .detach();
+        self.reload(cx);
+        cx.notify();
     }
 
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         let entry = self.entries.remove(index);
+        self.home.retain(|other| other.key != entry.key);
         if !crate::clipboard_owner::delete(&entry.key) {
             self.local.hidden.push(entry.key.to_string());
             self.local.save();
@@ -1415,11 +1646,16 @@ impl ClipboardPanel {
         let ring = colors.m3.map_or(text, |s| s.primary);
         let selected = self.picks.get(self.selected).copied();
         let phone_links = crate::phone::can_open_links();
-        let tiles = self
-            .strip
-            .iter()
-            .enumerate()
-            .map(|(slot, &index)| {
+        // Solo lo visible; lo demás lo ocupan dos espacios del mismo ancho.
+        let edges = self.strip_edges();
+        let drawn = self.strip_window(&edges);
+        let total = edges.last().map_or(0.0, |&x| x + self.tile_width(edges.len() - 1));
+        let spacer = |width: f32| div().flex_none().w(px(width.max(0.0))).h(px(STRIP_H));
+        let before = (drawn.start > 0).then(|| spacer(edges[drawn.start] - TILE_GAP));
+        let after = (drawn.end < edges.len()).then(|| spacer(total - edges[drawn.end]));
+        let tiles = drawn
+            .map(|slot| {
+                let index = self.strip[slot];
                 let entry = &self.entries[index];
                 let is_selected = selected == Some(Pick::Strip(slot));
                 let tile = div()
@@ -1579,12 +1815,14 @@ impl ClipboardPanel {
                 .id("clip-strip")
                 .flex_none()
                 .flex()
-                .gap(px(6.))
+                .gap(px(TILE_GAP))
                 .px(px(SIDE_PAD))
                 .mb(px(STRIP_PAD))
                 .overflow_x_scroll()
                 .track_scroll(&self.strip_scroll)
-                .children(tiles),
+                .children(before)
+                .children(tiles)
+                .children(after),
         )
     }
 
@@ -1928,9 +2166,9 @@ impl ClipboardPanel {
     }
 
     fn empty_message(&self) -> &'static str {
-        if self.entries.is_empty() {
+        if self.home.is_empty() {
             t("pill.clipboard.emptyHistory")
-        } else if self.favorites_only && !self.entries.iter().any(|entry| entry.pinned) {
+        } else if self.favorites_only && !self.entries.iter().chain(&self.home).any(|entry| entry.pinned) {
             crate::keymap::hint(t("pill.clipboard.noFavorites"))
         } else {
             t("pill.clipboard.noMatch")
@@ -1942,6 +2180,11 @@ impl Render for ClipboardPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // El estilo de la pill puede cambiar con el panel ya creado.
         self.colors = Colors::current();
+        // Cerca del final de la tira (al desplazarla), la página siguiente.
+        if self.more_strip && !self.strip.is_empty() {
+            let drawn = self.strip_window(&self.strip_edges());
+            self.near_end(Pick::Strip(drawn.end.saturating_sub(1)), cx);
+        }
         let (text, muted) = (self.colors.text, self.colors.muted);
         self.search.update(cx, |input, cx| input.set_colors(text, muted, text, cx));
         let colors = &self.colors;
@@ -1950,8 +2193,8 @@ impl Render for ClipboardPanel {
 
         let body = if let (true, Some(s)) = (self.picks.is_empty(), m3) {
             // El estado vacío de M3: una forma grande con el portapapeles.
-            let shape = if self.entries.is_empty() { ShapeName::Cookie9 } else { ShapeName::Clover4 };
-            let icon = if self.entries.is_empty() { "icons/clipboard.svg" } else { "icons/search.svg" };
+            let shape = if self.home.is_empty() { ShapeName::Cookie9 } else { ShapeName::Clover4 };
+            let icon = if self.home.is_empty() { "icons/clipboard.svg" } else { "icons/search.svg" };
             crate::hover::m3_empty_state(&s, shape, icon, self.empty_message())
                 .h(px(crate::hover::M3_EMPTY_H))
                 .flex_none()
@@ -1986,6 +2229,7 @@ impl Render for ClipboardPanel {
                                 list(
                                     self.list.clone(),
                                     cx.processor(|panel, row: usize, _, cx| {
+                                        panel.near_end(Pick::Row(row), cx);
                                         panel.render_row(row, chrono::Local::now(), cx)
                                     }),
                                 )
@@ -2069,23 +2313,7 @@ pub fn matches_query(folded: &str, query: &str) -> bool {
     folded.contains(query.trim()) || query.split_whitespace().all(|token| folded.contains(token))
 }
 
-/// Minúsculas y sin tildes, como `clipboardSearch.ts`.
-pub fn fold(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|ch| match ch {
-            'á' | 'à' | 'ä' | 'â' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            other => other,
-        })
-        .collect()
-}
-
-/// 100 entradas (el máximo de Atic) para probar sin el historial real.
+/// 100 entradas para probar sin la carpeta de Atic.
 fn mock_entries() -> Vec<Entry> {
     let texts = [
         "Reunión con el equipo de plataforma el jueves a las 10:30",

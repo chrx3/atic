@@ -4,8 +4,8 @@
 //! Cada imagen se lee una sola vez, en un hilo propio de baja prioridad (el
 //! OCR del sistema: Vision en macOS, `Windows.Media.Ocr` en Windows), y el
 //! resultado queda en `clipboard-ocr.json` de la carpeta de la pill, por la
-//! huella de la imagen. Va aparte de `history.json` porque ese archivo lo
-//! reescribe el watcher con cada copia (y en otros tiempos, la app de Tauri).
+//! huella de la imagen. Va aparte del historial porque es de la pill, que es
+//! quien tiene el OCR.
 //!
 //! Nada de esto corre en el hilo de la UI ni en el del watcher: `history.rs`
 //! pide la lectura al cargar el historial (en segundo plano) y el panel
@@ -103,7 +103,7 @@ fn save(texts: HashMap<String, String>) {
     }
 }
 
-/// La llave de una imagen: su huella de `history.json` (el contenido, o
+/// La llave de una imagen: su huella del historial (el contenido, o
 /// `capture:<archivo>` para las capturas) o, en entradas viejas sin huella,
 /// el nombre del archivo y su tamaño.
 pub fn key(fingerprint: &str, file_name: &str, size: u64) -> String {
@@ -160,6 +160,22 @@ pub fn store(key: &str, text: &str) {
         state.texts.clone()
     };
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    save(texts);
+}
+
+/// Olvida lo leído de las imágenes que se borraron.
+pub fn forget(keys: &[String]) {
+    let texts = {
+        let mut state = state();
+        let before = state.texts.len();
+        for key in keys {
+            state.texts.remove(key);
+        }
+        if state.texts.len() == before {
+            return;
+        }
+        state.texts.clone()
+    };
     save(texts);
 }
 

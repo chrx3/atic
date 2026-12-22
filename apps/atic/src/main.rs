@@ -1879,7 +1879,10 @@ impl Pill {
 
         // `PILL_OPEN=clipboard` abre el panel al arrancar: para revisar el
         // diseño con una captura sin tener que mover el mouse.
-        let open_on_start = std::env::var("PILL_OPEN").ok();
+        let open_on_start = std::env::var("PILL_OPEN")
+            .ok()
+            // `PILL_CLIP_DEMO=muchos` (solo en debug): el panel con datos falsos.
+            .or_else(|| history::demo_dir().map(|_| "clipboard".to_string()));
         let notch_on_start = open_on_start.as_deref().and_then(notch_tool_named);
         // `PILL_OPEN_SEQ=clipboard,textos,cerrar`: abre esas herramientas una
         // tras otra con el notch abierto (cada `PILL_OPEN_STEP_MS`, 1500 por
@@ -9353,6 +9356,10 @@ fn main() {
         // `PILL_OPEN=settings`: los Ajustes junto a la pill.
         if matches!(std::env::var("PILL_OPEN").as_deref(), Ok("settings" | "appearance")) {
             settings::open(cx);
+        }
+        // `PILL_CLIP_DEMO=ajustes` (solo en debug): Ajustes en Portapapeles.
+        if cfg!(debug_assertions) && std::env::var("PILL_CLIP_DEMO").as_deref() == Ok("ajustes") {
+            settings::open_at(settings::Section::Clipboard, cx);
         }
         // `PILL_OPEN=equipos`: «Mis equipos» con el primero abierto; `equipos:ver` además
         // abre la pantalla del equipo simulado (nunca la de uno de verdad).
