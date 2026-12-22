@@ -2969,6 +2969,12 @@ pub fn serving() -> bool {
     RUNNING.lock_or_recover().is_some()
 }
 
+/// Si otro equipo controla este (el `controlled` de [`status`]). Barato, para el
+/// sondeo de las teclas (`key_hud.rs`).
+pub fn controlled_now() -> bool {
+    STATE.lock_or_recover().live.controlled.is_some()
+}
+
 /// Cuándo fue algo, en palabras cortas: «ahora», «hace 2 min», «hace 3 h»,
 /// «hace 2 días» (para el «visto por última vez» de un equipo). Una hora que
 /// quedó en el futuro se dice «ahora».
