@@ -189,7 +189,7 @@ function note(s, event, data) {
   else if (event === "stream") {
     for (const op of data) {
       if (op.op === "message" && !op.parent) s.inflight = [];
-      if (s.inflight.length < 4000) s.inflight.push(op);
+      if (s.inflight.length < INFLIGHT_MAX) s.inflight.push(op);
     }
   } else if (event === "system") noteTask(s, data);
   else if (event === "assistant" && !data.parent) s.inflight = [];
@@ -203,6 +203,8 @@ function note(s, event, data) {
 // Lo que muestra el panel «Agentes»: sin esto, una pill que se reconecta ve 0 subagentes
 // aunque sigan trabajando.
 const MAX_TASKS = 200;
+// Los trozos del mensaje en curso que se guardan para la foto.
+const INFLIGHT_MAX = 4000;
 function noteTask(s, data) {
   const sub = data?.subtype;
   if (sub === "background_tasks_changed") {
@@ -1492,8 +1494,27 @@ function tick() {
   if (Date.now() - idleSince >= IDLE_EXIT_MS) quit();
 }
 
-// Las sesiones de un cliente, con lo necesario para rearmar sus chats.
-async function snapshot(client) {
+// Lo que esperaba en la cola de un cliente que se reconecta, sin lo que su foto ya trae:
+// repetirlo duplicaba el texto en curso y ponía cada permiso en dos tarjetas. `photos` dice,
+// por sesión, con qué número se armó (`seq`) y qué incluye. Todo lo demás (un `result`, lo
+// posterior, lo que la foto no trae) pasa igual. Pura.
+export function withoutPhotographed(queue, photos) {
+  return queue.flatMap((msg) => {
+    const photo = photos.get(msg.key);
+    if (!photo || msg.seq > photo.seq) return [msg];
+    if (msg.event === "assistant") return photo.uuids.has(msg.data?.uuid) ? [] : [msg];
+    if (msg.event === "permission") return photo.permissions.has(msg.data?.requestId) ? [] : [msg];
+    if (msg.event !== "stream") return [msg];
+    // Los trozos anteriores ya van en la foto: en el mensaje en curso o dentro de la respuesta
+    // entera. Salvo lo que no cupo del mensaje aún abierto (`open`).
+    const rest = photo.open ? msg.data.filter((op) => op.msg === photo.open && !photo.ops.has(op)) : [];
+    return rest.length ? [{ ...msg, data: rest }] : [];
+  });
+}
+
+// Las sesiones de un cliente, con lo necesario para rearmar sus chats. `from` es el último
+// número emitido al empezar; en `photos` queda lo que incluye cada una.
+async function snapshot(client, from, photos) {
   const list = [...sessions.values()].filter((s) => s.client === client);
   return Promise.all(
     list.map(async (s) => {
@@ -1516,14 +1537,31 @@ async function snapshot(client) {
       }
       const events = [];
       for (const kind of ["meta", "init", "remote"]) if (s.sticky[kind]) events.push({ event: kind, data: s.sticky[kind] });
-      for (const [id, data] of s.permData) if (s.permissions.has(id)) events.push({ event: "permission", data });
+      // Desde aquí no hay más esperas: la foto es la sesión tal como está en este número.
+      const photo = { seq, uuids: new Set(messages.map((m) => m.uuid)), permissions: new Set(), ops: new Set(), open: null };
+      photos.set(s.key, photo);
+      for (const [id, data] of s.permData) {
+        if (!s.permissions.has(id)) continue;
+        events.push({ event: "permission", data });
+        photo.permissions.add(id);
+      }
       // Las tareas antes que el mensaje en curso: su inicio y luego su último aviso.
       for (const task of s.tasks.values()) {
         if (task.started) events.push({ event: "system", data: task.started });
         if (task.last) events.push({ event: "system", data: task.last });
       }
       if (s.bgTasks) events.push({ event: "system", data: s.bgTasks });
-      if (s.inflight.length) events.push({ event: "stream", data: s.inflight });
+      // Respuestas que terminaron mientras se leía el historial: van aquí, antes del mensaje en curso.
+      for (const e of ring) {
+        if (e.seq <= from || e.msg.key !== s.key || e.msg.event !== "assistant" || photo.uuids.has(e.msg.data.uuid)) continue;
+        events.push({ event: "assistant", data: e.msg.data });
+        photo.uuids.add(e.msg.data.uuid);
+      }
+      // Copia: la sesión sigue escribiendo en la suya mientras se arman las demás fotos.
+      const inflight = [...s.inflight];
+      if (inflight.length) events.push({ event: "stream", data: inflight });
+      photo.ops = new Set(inflight);
+      if (inflight.length >= INFLIGHT_MAX) photo.open = s.currentMsg;
       const tag = tags.get(s.key)?.tag ?? null;
       const item = { key: s.key, sessionId: s.sessionId, cwd: s.cwd, busy: s.busy, unseen: s.unseen, title, messages, events, tag };
       s.unseen = false;
@@ -1547,13 +1585,14 @@ function attach(socket, hello) {
   const resumable = since > 0 && since >= first - 1 && since <= seq;
   const replay = resumable ? ring.filter((e) => e.seq > since && (e.client === null || e.client === name)).map((e) => e.msg) : [];
   (async () => {
-    const list = resumable ? [] : await snapshot(name);
+    const photos = new Map();
+    const list = resumable ? [] : await snapshot(name, seq, photos);
     const alive = [...sessions.values()].filter((s) => s.client === name).map((s) => s.key);
     // Los agentes ACP vivos; sus líneas solo en la foto (al reanudar llegan en lo reenviado).
     const agents = procSnapshot(name, !resumable);
     write(socket, { hello: { ok: true, version: VERSION, pid: process.pid, seq, fresh: !resumable, sessions: list, alive, procs: agents } });
     for (const m of replay) write(socket, m);
-    for (const m of conn.queue) write(socket, m);
+    for (const m of withoutPhotographed(conn.queue, photos)) write(socket, m);
     conn.queue = [];
     conn.holding = false;
   })();

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { freshFrom, shouldReap } from "./agent.mjs";
+import { freshFrom, shouldReap, withoutPhotographed } from "./agent.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
@@ -643,3 +643,27 @@ test("la foto de una sesión lee el historial de la carpeta de su cuenta", async
   }
 });
 
+test("al reconectar, de la cola sale solo lo que la foto ya trae", () => {
+  const delta = (msg, text) => ({ op: "delta", msg, index: 0, text });
+  const photographed = delta("m1", "Ho");
+  const beyond = delta("m2", "no cupo");
+  const event = (seq, name, data, key = "k") => ({ seq, key, event: name, data });
+  const photo = { seq: 10, uuids: new Set(["a1"]), permissions: new Set(["p1"]), ops: new Set([photographed]), open: null };
+  const queue = [
+    event(1, "stream", [photographed]),
+    event(2, "assistant", { uuid: "a1" }),
+    event(3, "assistant", { uuid: "sin-foto" }),
+    event(4, "permission", { requestId: "p1" }),
+    event(5, "permission", { requestId: "p2" }),
+    event(6, "result", {}),
+    event(7, "stream", [photographed], "otra"),
+    event(11, "stream", [delta("m1", "la")]),
+    event(12, "assistant", { uuid: "a1" }),
+  ];
+  const left = withoutPhotographed(queue, new Map([["k", photo]]));
+  assert.deepEqual(left.map((m) => m.seq), [3, 5, 6, 7, 11, 12]);
+  // Con la foto llena, lo que no cupo del mensaje abierto pasa.
+  const full = { ...photo, open: "m2" };
+  const [rest] = withoutPhotographed([event(8, "stream", [photographed, beyond])], new Map([["k", full]]));
+  assert.deepEqual(rest.data, [beyond]);
+});
