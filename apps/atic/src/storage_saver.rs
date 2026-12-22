@@ -451,10 +451,16 @@ fn compress_track(dirs: &AppDirs, paths: &Paths, id: &str, wav: &Path, stem: &st
     if !ready || crate::meetings::track_playing(wav) {
         return true;
     }
+    // Una copia o una transcripción que retiene las pistas va primero.
+    let Some(_turn) = atic_core::housekeeping::compress_turn() else {
+        return false;
+    };
     let cut = Cell::new(false);
     let checked: Cell<Option<Instant>> = Cell::new(None);
     let keep_going = || {
-        let mut go = !quitting() && !hold.wanted() && !crate::meetings::track_playing(wav);
+        let mut go = !quitting()
+            && !hold.wanted()
+            && !atic_core::housekeeping::tracks_held() && !crate::meetings::track_playing(wav);
         // Lo demás toca disco: una vez por segundo basta.
         if go && checked.get().is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             checked.set(Some(Instant::now()));
