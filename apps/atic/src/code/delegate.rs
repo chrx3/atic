@@ -1658,7 +1658,11 @@ impl CodeView {
             "/v1/cancel" => Some(self.hub_cancel(body, &caller, cx)),
             "/v1/close" => Some(self.hub_close(body, &caller, cx)),
             "/v1/permission" => Some(self.hub_permission(body, &caller, cx)),
-            "/v1/spawn" => Some(self.hub_spawn(body, &caller)),
+            "/v1/spawn" => {
+                self.hub_spawn(body, &caller, reply, cx);
+                cx.notify();
+                return;
+            }
             "/v1/rename" => Some(self.hub_rename(body, &caller)),
             "/v1/read" => Some(self.hub_read(body, &caller)),
             "/v1/worktrees" => Some(self.hub_worktrees(body, &caller)),
@@ -3213,53 +3217,81 @@ impl CodeView {
         Ok(json!({ "ok": true, "applied": applied }))
     }
 
-    /// Crea el hijo sin mandarle nada; el primer turno va con `atic_prompt`.
-    fn hub_spawn(&mut self, body: Value, caller: &Caller) -> HubReply {
+    /// Crea el hijo sin mandarle nada; el primer turno va con `atic_prompt`. Con
+    /// aislamiento, como `hub_delegate`: el worktree (y su `setup`) se prepara
+    /// fuera del hilo de la interfaz y se contesta al terminar.
+    fn hub_spawn(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        let (request, build) = match self.check_spawn(body, caller) {
+            Ok(checked) => checked,
+            Err(fault) => {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        };
+        let Some(build) = build else {
+            let _ = reply.send(self.create_child(&request, caller, false).map(|(key, ..)| json!({ "session": key })));
+            return;
+        };
+        let caller = caller.clone();
+        let child_key = build.child_key.clone();
+        let scan = cx.background_executor().spawn(async move { child_worktree::build_blocking(&build) });
+        cx.spawn(async move |this, cx| {
+            let built = scan.await;
+            let _ = this.update(cx, |view, cx| {
+                let _ = reply.send(view.finish_spawn(&request, &caller, child_key, built));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lo que se valida de un `spawn` antes de tocar el disco; con aislamiento, el
+    /// worktree a crear.
+    fn check_spawn(&mut self, body: Value, caller: &Caller) -> Result<(DelegateBody, Option<child_worktree::WorktreeRequest>), HubFault> {
         let request: DelegateBody = parse(body)?;
-        // `spawn` contesta en el acto y sin encargo: no hay qué dejar esperando al usuario.
+        // `spawn` no lleva encargo: no hay qué dejar esperando al usuario.
         if let Some((_, model)) = self.model_gate(caller, &request)? {
             return Err(HubFault::new("model_spends", format!("«{model}» gasta cuota o saldo: pídelo con atic_delegate, que le pregunta al usuario, o usa un modelo con `free: true`")));
         }
         let opts = parse_isolate_opts(&request)?;
-        match plan_isolation(&opts, request.role.as_deref())? {
-            IsolatePlan::Shared { .. } => {
-                let (key, _, _) = self.create_child(&request, caller, false)?;
-                Ok(json!({ "session": key }))
-            }
-            IsolatePlan::Worktree => {
-                // `spawn` contesta en el acto: el worktree se crea aquí mismo
-                // (un solo `git worktree add`); si falla, no queda ningún hijo.
-                let (parent_cwd, parent_id) = self.worktree_context(caller, &request, false)?;
-                let child_key = self.new_key();
-                let build = child_worktree::WorktreeRequest {
-                    parent_cwd,
-                    parent_key: parent_id,
-                    child_key: child_key.clone(),
-                    label: first_words(&request.text),
-                    base: opts.base.clone(),
-                    owns: opts.owns.clone(),
-                    keep: opts.keep,
-                    integrate: opts.integrate,
-                    explicit_worktree: opts.isolation == Some(Isolation::Worktree),
-                };
-                match child_worktree::build_blocking(&build) {
-                    Err(message) => Err(HubFault::new("worktree_failed", message)),
-                    Ok(child_worktree::BuildOutcome::SharedFallback { .. }) => {
-                        let (key, _, _) = self.create_child(&request, caller, false)?;
-                        Ok(json!({ "session": key }))
-                    }
-                    Ok(child_worktree::BuildOutcome::Worktree(built)) => {
-                        match self.create_child_with(&request, caller, false, Some(child_key), Some(built.clone())) {
-                            Ok((key, _, _)) => Ok(json!({ "session": key })),
-                            Err(fault) => {
-                                let _ = child_worktree::cleanup_child(&built.child);
-                                Err(fault)
-                            }
-                        }
-                    }
-                }
-            }
+        if let IsolatePlan::Shared { .. } = plan_isolation(&opts, request.role.as_deref())? {
+            return Ok((request, None));
         }
+        let (parent_cwd, parent_id) = self.worktree_context(caller, &request, false)?;
+        let build = child_worktree::WorktreeRequest {
+            parent_cwd,
+            parent_key: parent_id,
+            child_key: self.new_key(),
+            label: first_words(&request.text),
+            base: opts.base.clone(),
+            owns: opts.owns.clone(),
+            keep: opts.keep,
+            integrate: opts.integrate,
+            explicit_worktree: opts.isolation == Some(Isolation::Worktree),
+        };
+        Ok((request, Some(build)))
+    }
+
+    /// Terminó de crearse el worktree de un `spawn`: se abre al hijo con él (o
+    /// compartido si no había repo), sin dejar nada a medias si no se puede.
+    fn finish_spawn(
+        &mut self,
+        request: &DelegateBody,
+        caller: &Caller,
+        child_key: String,
+        built: Result<child_worktree::BuildOutcome, String>,
+    ) -> HubReply {
+        let created = match built.map_err(|message| HubFault::new("worktree_failed", message))? {
+            child_worktree::BuildOutcome::SharedFallback { .. } => self.create_child(request, caller, false),
+            child_worktree::BuildOutcome::Worktree(built) => {
+                let created = self.create_child_with(request, caller, false, Some(child_key), Some(built.clone()));
+                if created.is_err() {
+                    let _ = child_worktree::cleanup_child(&built.child);
+                }
+                created
+            }
+        };
+        created.map(|(key, ..)| json!({ "session": key }))
     }
 
     /// Un trozo de la última respuesta del hijo, sin darle otro turno: lo que `atic_delegate`
