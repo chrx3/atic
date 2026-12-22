@@ -268,7 +268,6 @@ fn edit_target(picture: &Picture) -> Option<PathBuf> {
 /// dibujar (`None`); el resultado queda guardado para no tocar el disco en
 /// cada cuadro. Si no se puede hacer, la imagen completa.
 pub fn preview(full: &Path) -> Option<Arc<Path>> {
-    static CACHE: std::sync::Mutex<Option<HashMap<PathBuf, Option<Arc<Path>>>>> = std::sync::Mutex::new(None);
     let mut cache = CACHE.lock().ok()?;
     let cache = cache.get_or_insert_with(HashMap::new);
     if let Some(found) = cache.get(full) {
@@ -291,6 +290,17 @@ pub fn preview(full: &Path) -> Option<Arc<Path>> {
     None
 }
 
+/// Lo que [`preview`] ya resolvió, para no tocar el disco en cada cuadro.
+static CACHE: std::sync::Mutex<Option<HashMap<PathBuf, Option<Arc<Path>>>>> = std::sync::Mutex::new(None);
+
+/// Las miniaturas cambiaron de nombre o se borraron (ahorro de espacio): se
+/// vuelven a buscar.
+pub fn forget_previews() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = None;
+    }
+}
+
 /// Lado máximo de una miniatura del historial, en píxeles.
 const THUMB_PX: u32 = 480;
 
@@ -298,8 +308,13 @@ const THUMB_PX: u32 = 480;
 /// cada imagen que dibuja y no la suelta: con 100 capturas de pantalla
 /// completas eran cientos de MB. La miniatura pesa una fracción.
 fn thumbnail_path(full: &Path) -> Option<PathBuf> {
+    thumbnail_for(full, std::fs::metadata(full).ok()?.len())
+}
+
+/// La miniatura que le toca a `full` pesando `size` bytes (el ahorro de espacio
+/// la renombra al achicar la imagen).
+pub fn thumbnail_for(full: &Path, size: u64) -> Option<PathBuf> {
     let stem = full.file_stem()?.to_string_lossy();
-    let size = std::fs::metadata(full).ok()?.len();
     Some(crate::paths::data_dir()?.join("thumbs").join(format!("{stem}-{size}.png")))
 }
 

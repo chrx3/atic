@@ -19,6 +19,7 @@ pub mod stream;
 pub mod monitors;
 pub mod convert;
 pub mod naming;
+pub mod recompress;
 pub mod retention;
 
 pub use error::{Error, Result};

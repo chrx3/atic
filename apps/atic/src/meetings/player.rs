@@ -106,6 +106,23 @@ impl Files {
     }
 }
 
+/// Las pistas que cada reproductor tiene cargadas (por su `Shared`): el ahorro
+/// de espacio no las toca.
+static LOADED: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+
+fn note_loaded(owner: &Arc<Shared>, paths: &[PathBuf]) {
+    let owner = Arc::as_ptr(owner) as usize;
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.retain(|(of, _)| *of != owner);
+    loaded.extend(paths.iter().map(|path| (owner, path.clone())));
+}
+
+/// ¿Algún reproductor tiene cargada esta pista, en el formato que sea?
+pub(crate) fn in_use(track: &Path) -> bool {
+    let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.iter().any(|(_, path)| path.parent() == track.parent() && path.file_stem() == track.file_stem())
+}
+
 // --- Lógica pura: canales, mezcla, remuestreo, picos -------------------------------
 
 pub type Frame = [f32; 2];
@@ -473,6 +490,7 @@ impl Player {
         if let Ok(mut slot) = self.shared.error.lock() {
             *slot = None;
         }
+        note_loaded(&self.shared, &paths);
         self.send(Cmd::Load { paths, at_ms, play });
     }
 
@@ -509,6 +527,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        note_loaded(&self.shared, &[]);
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.pos_ms.store(0, Ordering::Relaxed);
         self.shared.duration_ms.store(0, Ordering::Relaxed);
@@ -538,6 +557,7 @@ impl Drop for Player {
     /// Cerrar la ventana suelta el dispositivo: sin el canal el hilo termina
     /// y se lleva el stream.
     fn drop(&mut self) {
+        note_loaded(&self.shared, &[]);
         self.tx = None;
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();

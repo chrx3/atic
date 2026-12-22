@@ -13,6 +13,16 @@
           "kind": "new",
           "es": "Guarda una copia de tus datos en una carpeta, para un disco externo o AirDrop, y tráela desde Ajustes → General",
           "en": "Save a copy of your data to a folder, for an external drive or AirDrop, and bring it in from Settings → General"
+        },
+        {
+          "kind": "new",
+          "es": "Atic ocupa mucho menos: comprime solo el audio de tus reuniones y tus capturas, sin perder calidad",
+          "en": "Atic takes much less space: it compresses your meeting audio and captures on its own, without losing quality"
+        },
+        {
+          "kind": "improved",
+          "es": "El historial del portapapeles ya no tiene tope, y si quieres se borra solo lo más antiguo",
+          "en": "Clipboard history no longer has a limit, and it can delete the oldest items on its own if you want"
         }
       ]
     },

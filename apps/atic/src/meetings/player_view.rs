@@ -278,6 +278,12 @@ impl MeetingsView {
         .detach();
     }
 
+    /// El ahorro de espacio cambió pistas de formato: las que ya no están donde
+    /// se leyeron se vuelven a buscar.
+    pub(super) fn forget_moved_tracks(&mut self) {
+        self.player.info.retain(|_, info| info.files.paths(Track::Mix).iter().all(|path| path.is_file()));
+    }
+
     fn track_for(&self, info: &Info) -> Track {
         info.files.resolve_track(self.player.track.unwrap_or(Track::Mix))
     }

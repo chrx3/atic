@@ -128,6 +128,66 @@ fn settled_on_disk(paths: &Paths, id: &str) -> RecordingStatus {
 /// se podía transcribir dos veces a la vez (doble cupo de Groq).
 static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
+/// La que tiene tomada el ahorro de espacio y si un trabajo ya la está pidiendo.
+static HELD: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+fn take_running(id: &str) -> bool {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.get_or_insert_with(HashSet::new).insert(id.to_string())
+}
+
+fn free_running(id: &str) {
+    if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        running.remove(id);
+    }
+}
+
+/// Si la tiene el ahorro de espacio, le pide que la suelte.
+fn ask_to_give_way(id: &str) -> bool {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match held.as_mut().filter(|(held, _)| held == id) {
+        Some((_, wanted)) => {
+            *wanted = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// El mismo candado de [`Claim`] para el ahorro de espacio (`storage_saver`):
+/// nadie transcribe ni resume esa reunión mientras tanto. No toca su estado.
+pub(crate) struct Hold(String);
+
+/// `None` si la reunión ya tiene un trabajo en curso.
+pub(crate) fn hold(id: &str) -> Option<Hold> {
+    if !take_running(id) {
+        return None;
+    }
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_string(), false));
+    Some(Hold(id.to_string()))
+}
+
+impl Hold {
+    /// Alguien quiere transcribirla o resumirla: hay que soltarla.
+    pub(crate) fn wanted(&self) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(id, wanted)| *wanted && *id == self.0)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        free_running(&self.0);
+    }
+}
+
+/// ¿Se está transcribiendo o resumiendo algo? (Sin contar lo que tiene el ahorro.)
+pub(crate) fn working() -> bool {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(id, _)| id.clone());
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.as_ref().is_some_and(|running| running.iter().any(|id| Some(id) != held.as_ref()))
+}
+
 /// El trabajo de una reunión mientras dura. Al soltarse (también si el hilo
 /// entra en pánico) la libera y, si la base quedó en «Transcribiendo» o
 /// «Resumiendo», la deja como dice el disco.
@@ -137,12 +197,19 @@ struct Claim {
 }
 
 impl Claim {
+    /// Se llama desde el hilo del trabajo: puede esperar un momento a que el
+    /// ahorro de espacio suelte la reunión.
     fn take(paths: &Paths, id: &str) -> Result<Self, Failure> {
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if !running.get_or_insert_with(HashSet::new).insert(id.to_string()) {
-            return Err(fail(t("pill.meetings.pipeline.alreadyRunning")));
+        for _ in 0..200 {
+            if take_running(id) {
+                return Ok(Self { paths: paths.clone(), id: id.to_string() });
+            }
+            if !ask_to_give_way(id) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
         }
-        Ok(Self { paths: paths.clone(), id: id.to_string() })
+        Err(fail(t("pill.meetings.pipeline.alreadyRunning")))
     }
 }
 
@@ -157,9 +224,9 @@ impl Drop for Claim {
         if stuck {
             set_status(&self.paths, &self.id, settled_on_disk(&self.paths, &self.id));
         }
-        if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            running.remove(&self.id);
-        }
+        free_running(&self.id);
+        // Recién transcrita, su audio ya puede ocupar menos.
+        crate::storage_saver::nudge();
     }
 }
 

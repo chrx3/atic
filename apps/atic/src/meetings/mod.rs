@@ -13,7 +13,9 @@ pub(crate) mod export;
 pub(crate) mod pipeline;
 pub(crate) mod settings;
 mod player;
+pub(crate) use player::in_use as track_playing;
 mod player_view;
+mod savings;
 mod stretch;
 mod find;
 mod groq_guide;
@@ -272,6 +274,14 @@ pub(crate) fn reload_if_open(cx: &mut App) {
     }
 }
 
+/// ¿Se está importando un audio? (Para que el ahorro de espacio espere.)
+pub(crate) fn importing(cx: &mut App) -> bool {
+    cx.windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<MeetingsView>())
+        .any(|handle| handle.read(cx).is_ok_and(|view| view.imports.busy()))
+}
+
 /// Muestra la ventana con esa reunión elegida.
 pub fn show_meeting(id: String, cx: &mut App) {
     show(cx);
@@ -464,6 +474,7 @@ impl MeetingsView {
         view.install_recorder(window, cx);
         view.install_search(cx);
         view.reload(cx);
+        view.follow_savings(cx);
         view
     }
 
@@ -692,7 +703,7 @@ impl Render for MeetingsView {
                             .relative()
                             .flex_none()
                             .flex()
-                            .child(crate::coach::anchor("meetings.list", self.list(cx)))
+                            .child(crate::coach::anchor("meetings.list", self.list(window, cx)))
                             // Un solo dueño del ancla «meetings.record»: el botón de la barra.
                             .children(self.record_fab(cx)),
                     )
@@ -798,7 +809,7 @@ impl MeetingsView {
             .pr(px(crate::theme::own_corner_inset()))
     }
 
-    fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = Local::now().date_naive();
         let panel = div()
             .w(px(self.list_w))
@@ -811,7 +822,9 @@ impl MeetingsView {
             .map(|el| crate::glass_pieces::panel(el, panel_radius(), crate::theme::panel_bg(SURFACE)))
             // Encima de los días: lo que se está grabando.
             .children(self.mic_card(cx))
-            .children(self.live_card(cx));
+            .children(self.live_card(cx))
+            // Lo que se ahorró de espacio (ver `savings`).
+            .children(self.savings_card(window, cx));
         if self.items.is_empty() && !self.imports.busy() {
             let panel = match &self.error {
                 // El error con su acción: volver a leer las reuniones.
