@@ -3652,7 +3652,7 @@ impl CodeView {
 
     /// Un hijo nuevo de rol `implementation` que resuelve los choques en el
     /// worktree de integración, con la misma maquinaria que `create_child`: ya
-    /// está en esa carpeta y en esa rama, resuelve los marcadores y commitea.
+    /// está en esa carpeta y en esa rama, fusiona él cada rama y commitea.
     /// `None` si no se pudo crear (los conflictos ya se avisaron igual).
     fn lanzar_resolvedor(
         &mut self,
@@ -3663,18 +3663,11 @@ impl CodeView {
         conflictos: &[integrate::Conflicto],
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let ramas: Vec<String> = conflictos.iter().map(|conflicto| conflicto.branch.clone()).collect();
         let mut archivos: Vec<String> = conflictos.iter().flat_map(|conflicto| conflicto.files.iter().cloned()).collect();
         archivos.sort();
         archivos.dedup();
         let _ = parent;
-        let texto = format!(
-            "Resuelve los conflictos de la integración en «{}» (rama {}): al fusionar {} chocaron estos archivos: {}. Ya trabajas en esa carpeta y en esa rama: abre cada archivo, resuelve sus marcadores (<<<<<<<, ======= y >>>>>>>) quedándote con lo correcto de ambos lados, y commitea el resultado en esta misma rama. No hagas push, no cambies de rama ni toques otras ramas. Tu última respuesta lista qué archivos resolviste y qué decidiste en cada uno.",
-            ruta.display(),
-            integracion,
-            ramas.join(", "),
-            if archivos.is_empty() { "archivos sin listar".to_string() } else { archivos.join(", ") }
-        );
+        let texto = integrate::encargo_resolvedor(ruta, integracion, conflictos);
         let pedido = DelegateBody {
             backend: None,
             cwd: Some(ruta.to_string_lossy().into_owned()),

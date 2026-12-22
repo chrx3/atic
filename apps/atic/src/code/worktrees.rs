@@ -645,9 +645,26 @@ fn conflict_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(nombres(&salida(path, &["diff", "--name-only", "--diff-filter=U"])?))
 }
 
+/// ¿Quedó una fusión a medias en `path` (hay `MERGE_HEAD`)?
+fn merge_in_progress(path: &Path) -> bool {
+    git(path).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).output().is_ok_and(|salida| salida.status.success())
+}
+
+/// Una fusión a medias es de quien la está resolviendo: ni se fusiona encima ni se aborta.
+fn refuse_half_merge(path: &Path) -> Result<()> {
+    if merge_in_progress(path) {
+        return Err(GitError::Fallo(format!(
+            "«{}» tiene una fusión a medias (MERGE_HEAD): no fusioné ni aborté nada. Termínala (resuelve y commitea) o córtala con `git merge --abort` en esa carpeta, y vuelve a pedir la integración",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Fusiona `branch` en el worktree de `path` (`merge --no-ff --no-edit`, con
 /// mensaje «Fusionar <rama>»). Si ya estaba fusionada no toca nada; si choca,
-/// aborta y devuelve el conflicto (el worktree siempre queda limpio).
+/// aborta y devuelve el conflicto (el worktree siempre queda limpio). Con una
+/// fusión a medias de antes, es un error y no se toca.
 pub fn merge_one(path: &Path, branch: &str) -> Result<MergeOutcome> {
     if branch.trim().is_empty() {
         return Err(GitError::Fallo("la rama a fusionar no puede ir vacía".to_string()));
@@ -656,6 +673,7 @@ pub fn merge_one(path: &Path, branch: &str) -> Result<MergeOutcome> {
     if !branch_exists(&repo, branch)? {
         return Err(GitError::RamaNoExiste(branch.to_string()));
     }
+    refuse_half_merge(path)?;
     if is_ancestor(path, branch, "HEAD")? {
         return Ok(MergeOutcome::AlreadyMerged);
     }
@@ -722,6 +740,8 @@ fn commits_entre(repo: &Path, desde: &str, hasta: &str) -> Result<usize> {
 pub fn merge_all(repo: &Path, base_ref: &str, integration_branch: &str, integration_path: &Path, branches: &[String]) -> Result<MergeReport> {
     let repo = repo_root(repo)?;
     ensure_integration(&repo, base_ref, integration_path, integration_branch)?;
+    // Antes de la primera rama: con todas saltadas también tiene que avisar.
+    refuse_half_merge(integration_path)?;
     let mut report = MergeReport { integration_branch: integration_branch.to_string(), integration_path: integration_path.to_path_buf(), merged: Vec::new(), conflicts: Vec::new(), skipped: Vec::new() };
     // Sin duplicados, en el orden dado.
     let mut pendientes: Vec<String> = Vec::new();
@@ -1088,6 +1108,22 @@ mod tests {
         std::fs::write(dir.join("compartido.txt"), "uno\nC\ntres\n").unwrap();
         gg(dir, &["add", "-A"]);
         gg(dir, &["commit", "-m", "c"]);
+    }
+
+    #[test]
+    fn una_fusion_a_medias_no_se_toca() {
+        let dir = repo_o_salta!();
+        let base = current_branch(&dir).unwrap().expect("rama base");
+        armar_conflicto(&dir, &base);
+        gg(&dir, &["checkout", "rama-b"]);
+        // Alguien quedó resolviendo `rama-c`: hay MERGE_HEAD y marcadores.
+        let choque = git(&dir).args(["merge", "--no-ff", "rama-c"]).output().unwrap();
+        assert!(!choque.status.success(), "tenían que chocar");
+        let error = merge_one(&dir, "rama-a").expect_err("con una fusión a medias no se fusiona");
+        assert!(error.to_string().contains("MERGE_HEAD"), "{error}");
+        assert!(merge_in_progress(&dir), "la fusión a medias sigue ahí");
+        assert!(std::fs::read_to_string(dir.join("compartido.txt")).unwrap().contains("<<<<<<<"));
+        limpiar(&dir);
     }
 
     #[test]

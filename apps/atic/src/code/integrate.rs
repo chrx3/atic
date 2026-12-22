@@ -459,6 +459,21 @@ pub fn puede_descartar(sucio: bool, por_delante: usize, fusionado: bool, fuerza:
     Descarte::FaltaConfirmacion(partes.join(" y "))
 }
 
+/// El encargo del agente que resuelve los choques. Atic abortó cada fusión que
+/// chocó, así que en la carpeta no quedan marcadores: las tiene que correr él.
+pub fn encargo_resolvedor(ruta: &Path, rama: &str, conflictos: &[Conflicto]) -> String {
+    let fusiones: Vec<String> = conflictos.iter().map(|conflicto| format!("`git merge --no-ff --no-edit {}`", conflicto.branch)).collect();
+    let mut archivos: Vec<&str> = conflictos.iter().flat_map(|conflicto| conflicto.files.iter().map(String::as_str)).collect();
+    archivos.sort_unstable();
+    archivos.dedup();
+    let archivos = if archivos.is_empty() { "archivos sin listar".to_string() } else { archivos.join(", ") };
+    format!(
+        "Resuelve los conflictos de la integración en «{}» (rama {rama}). Atic intentó fusionar y abortó lo que chocó: la carpeta está limpia y todavía no hay marcadores. Ya trabajas en esa carpeta y en esa rama: corre tú, una por una y en este orden, {}. Se esperan choques en: {archivos}. En cada fusión resuelve los marcadores (<<<<<<<, ======= y >>>>>>>) quedándote con lo correcto de ambos lados y commitéala antes de pasar a la siguiente. Si encuentras una fusión a medias de antes, termínala primero. No hagas push, no cambies de rama ni modifiques otras ramas. Tu última respuesta lista qué archivos resolviste y qué decidiste en cada uno.",
+        ruta.display(),
+        fusiones.join(", después "),
+    )
+}
+
 /// El informe que despierta al padre tras fusionar, en español con tuteo: qué
 /// entró, qué chocó (con sus archivos y si hay resolvedor) y qué se omitió.
 /// El checkout del padre no se toca nunca: el conjunto queda en `ruta`.
@@ -489,7 +504,10 @@ pub fn aviso_fusion(
     if let Some(resolvedor) = resolvedor {
         lineas.push(format!("{resolvedor} está resolviéndolo en el worktree de integración."));
     } else if !conflictos.is_empty() {
-        lineas.push("Resuelve los marcadores en el worktree de integración o descarta con atic_discard.".to_string());
+        lineas.push(format!(
+            "Para resolverlos, en «{}» corre `git merge --no-ff` de cada rama que chocó y resuelve ahí, o descarta con atic_discard.",
+            ruta.display()
+        ));
     }
     for (rama, motivo) in omitidas {
         let motivo = match motivo.as_str() {
@@ -940,5 +958,15 @@ mod tests {
         assert!(aviso.contains("checkout no se tocó"), "{aviso}");
         let vacio = aviso_fusion("atic/integration/c1", Path::new("/x"), &[], &[], &[], None);
         assert!(vacio.contains("No fusioné ninguna rama"), "{vacio}");
+    }
+
+    #[test]
+    fn el_resolvedor_recibe_las_fusiones_en_orden() {
+        let chocada = |rama: &str| Conflicto { session: String::new(), branch: rama.to_string(), files: vec!["a.txt".to_string()] };
+        let texto = encargo_resolvedor(Path::new("/x/integration-c1"), "atic/integration/c1", &[chocada("atic/c1/c3-b"), chocada("atic/c1/c2-a")]);
+        let primera = texto.find("git merge --no-ff --no-edit atic/c1/c3-b").expect("corre la primera");
+        let segunda = texto.find("git merge --no-ff --no-edit atic/c1/c2-a").expect("y la segunda");
+        assert!(primera < segunda, "{texto}");
+        assert!(texto.contains("choques en: a.txt."), "{texto}");
     }
 }
