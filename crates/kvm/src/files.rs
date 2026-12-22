@@ -24,7 +24,23 @@ pub enum Purpose {
     Clipboard,
     /// Se arrastraron al borde (o se mandaron): quedan en Descargas.
     Drop,
+    /// Los archivos de una reunión que se pasa a este equipo: quedan en una
+    /// carpeta nueva dentro de la que abrió quien recibe
+    /// ([`crate::Service::migrate_accept`]), sin marca de descarga (son datos de
+    /// Atic). Solo a quien anunció [`CAP_MIGRATE`](crate::proto::CAP_MIGRATE).
+    Migration,
 }
+
+/// De qué traspaso y de qué reunión son los archivos de un envío.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateRef {
+    pub session: u64,
+    /// El id de la reunión: solo se devuelve en los avisos, jamás es una ruta.
+    pub item: String,
+}
+
+/// Lo más largo del id de reunión que se acepta.
+pub(crate) const MAX_ITEM_ID: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -51,6 +67,9 @@ pub struct Offer {
     /// envío siguiente.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_seq: Option<u64>,
+    /// Solo con [`Purpose::Migration`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate: Option<MigrateRef>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -133,7 +152,7 @@ pub fn collect(roots: &[PathBuf], purpose: Purpose) -> Result<(Offer, Vec<PathBu
         let name = root.file_name().and_then(|n| n.to_str()).context("un archivo sin nombre")?.to_string();
         walk(root, &name, &mut entries, &mut sources)?;
     }
-    let offer = Offer { purpose, entries, id: 0, clip_seq: None };
+    let offer = Offer { purpose, entries, id: 0, clip_seq: None, migrate: None };
     if offer.entries.len() > MAX_ENTRIES {
         bail!("son más de {MAX_ENTRIES} archivos");
     }
@@ -441,7 +460,7 @@ mod tests {
         assert_eq!(old.total(), 3);
         assert!(!serde_json::to_string(&old).unwrap().contains("\"id\""));
 
-        let new = Offer { purpose: Purpose::Drop, entries: old.entries.clone(), id: 42, clip_seq: None };
+        let new = Offer { purpose: Purpose::Drop, entries: old.entries.clone(), id: 42, clip_seq: None, migrate: None };
         let json = serde_json::to_string(&new).unwrap();
         assert!(json.contains("\"id\":42"), "{json}");
         assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), new);
@@ -495,6 +514,7 @@ mod tests {
             ],
             id: 0,
             clip_seq: None,
+            migrate: None,
         };
         assert_eq!(offer.total(), u64::MAX);
         assert!(offer.total() > MAX_TOTAL);
@@ -522,12 +542,25 @@ mod tests {
     /// anterior llega sin él.
     #[test]
     fn el_offer_lleva_el_seq_del_portapapeles_si_viene() {
-        let offer = Offer { purpose: Purpose::Clipboard, entries: vec![], id: 7, clip_seq: Some(99) };
+        let offer = Offer { purpose: Purpose::Clipboard, entries: vec![], id: 7, clip_seq: Some(99), migrate: None };
         let json = serde_json::to_string(&offer).unwrap();
         assert!(json.contains("\"clip_seq\":99"), "{json}");
         assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), offer);
         let old: Offer = serde_json::from_str(r#"{"purpose":"clipboard","entries":[]}"#).unwrap();
         assert_eq!(old.clip_seq, None);
+    }
+
+    /// La referencia del traspaso va solo cuando viene: un envío común se
+    /// escribe igual que antes.
+    #[test]
+    fn el_offer_lleva_la_referencia_del_traspaso_si_viene() {
+        let mut offer = Offer { purpose: Purpose::Drop, entries: vec![], id: 7, clip_seq: None, migrate: None };
+        assert!(!serde_json::to_string(&offer).unwrap().contains("migrate"));
+        offer.purpose = Purpose::Migration;
+        offer.migrate = Some(MigrateRef { session: 3, item: "a".into() });
+        let json = serde_json::to_string(&offer).unwrap();
+        assert!(json.contains(r#""purpose":"migration""#), "{json}");
+        assert_eq!(serde_json::from_str::<Offer>(&json).unwrap(), offer);
     }
 
     #[test]

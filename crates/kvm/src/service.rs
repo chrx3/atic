@@ -39,10 +39,12 @@ use crate::clip::{clip_record, files_preview, find_clip_seq, image_preview, path
 use crate::files::{self, Purpose, XferMsg, XFER_CANCELLED, XFER_FAILED};
 use crate::layout::{DeviceRect, Layout3, Rect, Side};
 use crate::link::{Node, PairingState, Peer, Session, PAIR_ALPN};
-use crate::proto::{Access, caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_ASK, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
+use crate::proto::{MigrateMsg, CAP_MIGRATE, Access, caps, clean_name, clean_text, encode_frame, read_frame, read_msg, write_frame, Blocked, Button, ControlState, Incoming, Msg, Os, YieldReason, CAP_APPROACH, CAP_ASK, CAP_BLOCKED, CAP_CLIP2, CAP_CLIP_STREAM, CAP_HELD, CAP_LAYOUT2, CAP_LAYOUT3, CAP_PING, CAP_SCREEN, CAP_SCREEN_CONTROL, CAP_XFER2, CAP_YIELD};
 use crate::source::{DragEdge, Grab, GrabExit};
 use crate::sys;
 use crate::target::{Target, LOCAL_USE_BUSY};
+
+mod migrate;
 
 /// Con qué equipo se comparte este mouse y teclado, y de qué lado de este está.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +206,19 @@ pub enum Event {
     DragArmed { id: EndpointId, name: String, count: usize },
     /// El arrastre al borde se desarmó o ya se soltó: apagar la pista.
     DragDisarmed,
+    /// Lo que dice el otro de un traspaso de reuniones ([`Service::migrate_send`]).
+    Migrate { id: EndpointId, name: String, msg: MigrateMsg },
+    /// Lado que recibe: los archivos de la reunión `item` ya están completos en
+    /// `dir`, una carpeta nueva dentro de la que se abrió con
+    /// [`Service::migrate_accept`].
+    MigrateItemReceived { id: EndpointId, session: u64, item: String, dir: PathBuf },
+    /// Avance de los archivos de una reunión, como [`Event::FilesProgress`].
+    MigrateProgress { id: EndpointId, session: u64, item: String, outgoing: bool, have: u64, total: u64, bps: u64 },
+    /// Lado que manda: los archivos de la reunión llegaron completos.
+    MigrateItemSent { id: EndpointId, session: u64, item: String },
+    /// Los archivos de la reunión no pasaron. Puede llegar después de un
+    /// `Cancel` del otro (su corte a veces llega antes que su aviso).
+    MigrateItemFailed { id: EndpointId, session: u64, item: String, outgoing: bool, reason: String },
 }
 
 /// Por dónde va el vínculo con otro equipo ahora.
@@ -445,6 +460,8 @@ struct Shared {
     /// el documento compartido): id, rectángulo, tamaño, sink y la cuenta de
     /// dónde va el cursor «allá» (el virtual no sabe de bordes).
     virtuals: Mutex<HashMap<EndpointId, Arc<VirtualEntry>>>,
+    /// El traspaso de reuniones: puertas, filas y cancelados.
+    migrate: Mutex<migrate::State>,
 }
 
 /// Un equipo virtual puesto y su sink.
@@ -503,6 +520,8 @@ impl Default for VirtualRuntime {
 struct XferHandle {
     cancel: CancelSignal,
     peer: EndpointId,
+    /// Si es de un traspaso de reuniones: cuál, y si sale de aquí.
+    migrate: Option<(u64, bool)>,
 }
 
 /// Un envío `xfer2` ya completado en este receptor: lo que hace falta para
@@ -526,6 +545,8 @@ struct PartialIncoming {
     /// El id local ya anunciado con `FilesIncoming`: se reusa al reanudar.
     local_xfer: u64,
     expires: Instant,
+    /// Si es de un traspaso de reuniones.
+    tag: Option<migrate::Tag>,
 }
 
 /// Si `(peer, wire)` ya terminó aquí (mismo contenido), dentro del plazo.
@@ -726,6 +747,8 @@ struct Link {
     approach: bool,
     /// El otro manda y entiende el protocolo de archivos `xfer2`.
     xfer2: bool,
+    /// El otro entiende el traspaso de reuniones ([`CAP_MIGRATE`], con `xfer2`).
+    migrate: bool,
 }
 
 /// Por qué sesión salió el cursor hacia el otro equipo y qué se ha oído de allá desde entonces.
@@ -1396,6 +1419,7 @@ impl Service {
             drag_collecting: Mutex::new(None),
             drag_epoch: AtomicU64::new(0),
             virtuals: Mutex::new(HashMap::new()),
+            migrate: Mutex::default(),
         });
         // Lo que llegó para pegar en una sesión anterior ya no hace falta.
         let _ = std::fs::remove_dir_all(shared.node.dir().join("clip"));
@@ -1542,6 +1566,7 @@ impl Service {
             self.set_share(*id, false)?;
         }
         self.stop_screen(Some(*id));
+        migrate::close(&self.shared, Some(*id), None, true);
         // El control de su pantalla termina en `Off` (lo mandó `stop_screen`
         // por el cambio de vista) y el de la suya para este equipo también:
         // sin esto, lo anotado quedaría para un equipo que ya no existe.
@@ -1587,7 +1612,7 @@ impl Service {
             // Fuera del runtime también vale: un hilo que borra lo que este
             // envío creó, sin seguir enlaces.
             let _ = std::thread::Builder::new().name("atic-kvm-forget".into()).spawn(move || remove_roots_sync(&roots));
-            let _ = self.shared.events.send(Event::FilesCancelled { xfer: partial.local_xfer, outgoing: false, by_peer: false });
+            migrate::xfer_event(&self.shared, partial.tag.as_ref(), Event::FilesCancelled { xfer: partial.local_xfer, outgoing: false, by_peer: false });
         }
         self.shared.node.forget(id)?;
         lock(&self.shared.layouts).remove(id);
@@ -1652,7 +1677,7 @@ impl Service {
             } else {
                 let _ = std::thread::Builder::new().name("atic-kvm-cancel".into()).spawn(move || remove_roots_sync(&roots));
             }
-            let _ = self.shared.events.send(Event::FilesCancelled { xfer, outgoing: false, by_peer: false });
+            migrate::xfer_event(&self.shared, partial.tag.as_ref(), Event::FilesCancelled { xfer, outgoing: false, by_peer: false });
         }
     }
 
@@ -2188,6 +2213,7 @@ impl Service {
     /// Antes de salir: el cursor vuelve a este equipo y deja de compartir.
     pub fn stop(&self) {
         let _ = self.share(None);
+        migrate::close(&self.shared, None, None, true);
         for (_, link) in lock(&self.shared.links).drain() {
             link.conn.close(0u32.into(), b"");
         }
@@ -3066,9 +3092,10 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
     let approach_cap = caps.iter().any(|c| c == CAP_APPROACH);
     let layout3_cap = caps.iter().any(|c| c == CAP_LAYOUT3);
     let xfer2_cap = caps.iter().any(|c| c == CAP_XFER2);
+    let migrate_cap = xfer2_cap && caps.iter().any(|c| c == CAP_MIGRATE);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let link_id = shared.next_link.fetch_add(1, Ordering::Relaxed);
-    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, ask: ask_cap, shares_clipboard: true, approach: approach_cap, xfer2: xfer2_cap };
+    let link = Link { id: link_id, tx: tx.clone(), conn: conn.clone(), outgoing, layout2, layout3: layout3_cap, held, clip_stream, clip2, screen, screen_control, ask: ask_cap, shares_clipboard: true, approach: approach_cap, xfer2: xfer2_cap, migrate: migrate_cap };
     // `None`: sobra (ya hay una mejor). `Some(old)`: queda esta; `old`, la que reemplazó.
     let registered = {
         let mut links = lock(&shared.links);
@@ -3362,6 +3389,7 @@ async fn run_session(shared: Arc<Shared>, peer: EndpointId, session: Session, ou
                 }
             }
             Msg::Hello { .. } => {}
+            Msg::Migrate { msg } => migrate::heard(&shared, peer, &name, msg, &tx),
             msg => {
                 let entering = matches!(msg, Msg::Enter { .. });
                 let leaving = matches!(msg, Msg::Leave);
@@ -3686,6 +3714,8 @@ struct OutJob {
     /// `Resume`, reanuda si se corta y solo termina con el `Ack`.
     xfer2: bool,
     cancel: CancelSignal,
+    /// Si es de un traspaso de reuniones.
+    tag: Option<migrate::Tag>,
 }
 
 /// Cómo terminó UN intento de mandar (de `xfer2` o de antes de él). Lo
@@ -3712,7 +3742,7 @@ enum SendAttempt {
 async fn tell_paused_cancel(shared: &Shared, job: &OutJob) {
     let deadline = Instant::now() + XFER_KEEP_INCOMING;
     while Instant::now() < deadline && shared.node.peer(&job.peer).is_some() {
-        let link = lock(&shared.links).get(&job.peer).filter(|l| l.xfer2 && l.conn.close_reason().is_none()).map(|l| l.conn.clone());
+        let link = lock(&shared.links).get(&job.peer).filter(|l| l.xfer2 && (job.tag.is_none() || l.migrate) && l.conn.close_reason().is_none()).map(|l| l.conn.clone());
         let Some(conn) = link else {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
@@ -3766,9 +3796,9 @@ async fn send_files(shared: Arc<Shared>, peer: EndpointId, paths: Vec<PathBuf>, 
     let local = shared.next_xfer.fetch_add(1, Ordering::Relaxed);
     let count = offer.entries.iter().filter(|e| !e.dir).count();
     let cancel = CancelSignal::new();
-    lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer });
+    lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer, migrate: None });
     let _ = shared.events.send(Event::FilesSending { xfer: local, id: peer, name: name.clone(), count, bytes, purpose });
-    run_outgoing(shared, OutJob { peer, local, name, count, total: bytes, offer, sources, fingerprints, xfer2, cancel }).await;
+    run_outgoing(shared, OutJob { peer, local, name, count, total: bytes, offer, sources, fingerprints, xfer2, cancel, tag: None }).await;
 }
 
 /// El id del cable de un envío `xfer2`: aleatorio y distinto de cero (un
@@ -3794,18 +3824,19 @@ fn fail(shared: &Shared, xfer: Option<u64>, reason: String) {
 }
 
 /// Quita el envío de los en curso y avisa su evento final.
-fn end_xfer(shared: &Shared, local: u64, event: Event) {
+fn end_xfer(shared: &Shared, local: u64, tag: Option<&migrate::Tag>, event: Event) {
     lock(&shared.xfers).remove(&local);
-    let _ = shared.events.send(event);
+    migrate::xfer_event(shared, tag, event);
 }
 
 /// Avisa el avance si toca (a lo más 4 por segundo; el primero y el final,
 /// siempre), con los bytes por segundo promediados.
-fn emit_progress(shared: &Shared, xfer: u64, outgoing: bool, have: u64, total: u64, meter: &mut ProgressMeter) {
+fn emit_progress(shared: &Shared, job: &OutJob, have: u64, meter: &mut ProgressMeter) {
     let now = Instant::now();
+    let total = job.total;
     if meter.due(now, have, total) {
         let bps = meter.mark(now, have);
-        let _ = shared.events.send(Event::FilesProgress { xfer, outgoing, have, total, bps });
+        migrate::xfer_event(shared, job.tag.as_ref(), Event::FilesProgress { xfer: job.local, outgoing: true, have, total, bps });
     }
 }
 
@@ -3846,12 +3877,19 @@ fn is_cancel_read(e: &anyhow::Error) -> bool {
 /// se corta a mitad guarda el trabajo ([`Event::FilesPaused`]) y lo reintenta
 /// solo cuando vuelve a haber vínculo con ese equipo (una sesión nueva), con
 /// el mismo id del cable; vencidos [`XFER_RESUME_WAIT`], falla. Sin `xfer2`,
-/// un intento y nada más, como siempre.
-async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
+/// un intento y nada más, como siempre. Devuelve `true` si se dio por perdido
+/// el enlace (no volvió a tiempo, o el equipo se olvidó).
+async fn run_outgoing(shared: Arc<Shared>, job: OutJob) -> bool {
+    let tag = job.tag.as_ref();
     let mut pause = PauseTracker::new();
     loop {
         // El vínculo de ESTE intento: si se corta, se espera uno distinto a
         // este, aunque la sesión nueva ya esté arriba cuando volvamos aquí.
+        // A quien no entiende el traspaso no se le manda nada de él.
+        if tag.is_some() && lock(&shared.links).get(&job.peer).is_some_and(|l| !l.migrate) {
+            end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason: "el otro equipo no puede recibir reuniones: actualiza Atic allá".into() });
+            return false;
+        }
         let link = lock(&shared.links).get(&job.peer).map(|l| (l.conn.clone(), l.xfer2, l.id));
         let (attempt, attempt_link) = match &link {
             Some((conn, peer_xfer2, link_id)) if job.xfer2 && *peer_xfer2 => (send_attempt_xfer2(&shared, &job, conn.clone()).await, Some(*link_id)),
@@ -3860,36 +3898,36 @@ async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
         };
         match attempt {
             SendAttempt::Done => {
-                end_xfer(&shared, job.local, Event::FilesSent { xfer: job.local, id: job.peer, name: job.name.clone(), count: job.count });
-                return;
+                end_xfer(&shared, job.local, tag, Event::FilesSent { xfer: job.local, id: job.peer, name: job.name.clone(), count: job.count });
+                return false;
             }
             SendAttempt::CancelledHere => {
-                end_xfer(&shared, job.local, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
-                return;
+                end_xfer(&shared, job.local, tag, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
+                return false;
             }
             SendAttempt::CancelledByPeer => {
-                end_xfer(&shared, job.local, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: true });
-                return;
+                end_xfer(&shared, job.local, tag, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: true });
+                return false;
             }
             SendAttempt::Failed(e) => {
-                end_xfer(&shared, job.local, Event::FilesFailed { xfer: Some(job.local), reason: format!("{e:#}") });
-                return;
+                end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason: format!("{e:#}") });
+                return false;
             }
             SendAttempt::FailedPeer(reason) => {
-                end_xfer(&shared, job.local, Event::FilesFailed { xfer: Some(job.local), reason });
-                return;
+                end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason });
+                return false;
             }
             SendAttempt::Disconnected(e, have) => {
                 if !job.xfer2 {
-                    end_xfer(&shared, job.local, Event::FilesFailed { xfer: Some(job.local), reason: format!("{e:#}") });
-                    return;
+                    end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason: format!("{e:#}") });
+                    return false;
                 }
                 // A guardar el trabajo: se reintenta con la sesión NUEVA que
                 // aparezca con este equipo (la que se cortó no sirve). La
                 // espera no pasa de `XFER_RESUME_WAIT` desde el corte; si el
                 // intento avanzó, la pausa vuelve a partir de cero.
                 if pause.al_cortarse(have, attempt_link.is_some() && have > 0, Instant::now()) {
-                    let _ = shared.events.send(Event::FilesPaused { xfer: job.local, outgoing: true });
+                    migrate::xfer_event(&shared, tag, Event::FilesPaused { xfer: job.local, outgoing: true });
                 }
                 tracing::info!("el envío {} a «{}» quedó pausado: {e:#}", job.local, job.name);
                 let failed_link = attempt_link;
@@ -3897,17 +3935,17 @@ async fn run_outgoing(shared: Arc<Shared>, job: OutJob) {
                 let mut connecting: Option<oneshot::Receiver<()>> = None;
                 loop {
                     if shared.node.peer(&job.peer).is_none() {
-                        end_xfer(&shared, job.local, Event::FilesFailed { xfer: Some(job.local), reason: "ese equipo se olvidó: el envío no puede seguir".into() });
-                        return;
+                        end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason: "ese equipo se olvidó: el envío no puede seguir".into() });
+                        return true;
                     }
                     if job.cancel.is_cancelled() {
-                        end_xfer(&shared, job.local, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
+                        end_xfer(&shared, job.local, tag, Event::FilesCancelled { xfer: job.local, outgoing: true, by_peer: false });
                         tell_paused_cancel(&shared, &job).await;
-                        return;
+                        return false;
                     }
                     if pause.vencio(Instant::now(), XFER_RESUME_WAIT) {
-                        end_xfer(&shared, job.local, Event::FilesFailed { xfer: Some(job.local), reason: "se cortó la conexión y no se pudo reanudar a tiempo".into() });
-                        return;
+                        end_xfer(&shared, job.local, tag, Event::FilesFailed { xfer: Some(job.local), reason: "se cortó la conexión y no se pudo reanudar a tiempo".into() });
+                        return true;
                     }
                     if lock(&shared.links).get(&job.peer).is_some_and(|l| failed_link != Some(l.id)) {
                         break;
@@ -3950,7 +3988,7 @@ async fn send_attempt_legacy(shared: &Shared, job: &OutJob, conn: Connection) ->
     }
     let mut meter = ProgressMeter::new(0);
     let mut have: u64 = 0;
-    emit_progress(shared, job.local, true, have, job.total, &mut meter);
+    emit_progress(shared, job, have, &mut meter);
     let mut buf = vec![0u8; files::CHUNK];
     for (entry, source) in job.offer.entries.iter().filter(|e| !e.dir).zip(&job.sources) {
         let mut file = match tokio::fs::File::open(source).await {
@@ -3988,7 +4026,7 @@ async fn send_attempt_legacy(shared: &Shared, job: &OutJob, conn: Connection) ->
             }
             left -= chunk as u64;
             have += chunk as u64;
-            emit_progress(shared, job.local, true, have, job.total, &mut meter);
+            emit_progress(shared, job, have, &mut meter);
         }
     }
     if job.cancel.is_cancelled() {
@@ -4017,6 +4055,10 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
         Ok(pair) => pair,
         Err(e) => return SendAttempt::Disconnected(e.into(), 0),
     };
+    // Un traspaso son gigas: el mouse, el teclado y el portapapeles van antes.
+    if job.tag.is_some() {
+        let _ = send.set_priority(-1);
+    }
     tokio::select! {
         _ = job.cancel.wait() => {
             let _ = send.reset(XFER_CANCELLED.into());
@@ -4131,7 +4173,7 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
     }
     let mut meter = ProgressMeter::new(offset);
     let mut have = offset;
-    emit_progress(shared, job.local, true, have, job.total, &mut meter);
+    emit_progress(shared, job, have, &mut meter);
     let mut buf = vec![0u8; files::CHUNK];
     for (idx, from, len) in files::tramos_desde(&job.offer.entries, offset) {
         let entry = &job.offer.entries[idx];
@@ -4199,7 +4241,7 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
             }
             left -= n as u64;
             have += n as u64;
-            emit_progress(shared, job.local, true, have, job.total, &mut meter);
+            emit_progress(shared, job, have, &mut meter);
         }
     }
     if job.cancel.is_cancelled() {
@@ -4224,7 +4266,7 @@ async fn send_attempt_xfer2(shared: &Shared, job: &OutJob, conn: Connection) -> 
             SendAttempt::Disconnected(e.into(), have)
         };
     }
-    emit_progress(shared, job.local, true, have, job.total, &mut meter);
+    emit_progress(shared, job, have, &mut meter);
     // Solo el `Ack` (con todo ya en disco allá) da el envío por terminado.
     loop {
         tokio::select! {
@@ -4582,6 +4624,10 @@ async fn receive_bi_streams(shared: Arc<Shared>, peer: EndpointId, name: String,
                     // Canceló antes de que leyéramos su `Offer`: ni siquiera
                     // alcanzó a aparecer una tarjeta aquí, pero el aviso va igual.
                     if is_cancel_read(&e) {
+                        // De un traspaso cortado no salen avisos `Files*`.
+                        if migrate::involved(&shared, peer) {
+                            return;
+                        }
                         let local = shared.next_xfer.fetch_add(1, Ordering::Relaxed);
                         let _ = shared.events.send(Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
                     } else {
@@ -4617,6 +4663,9 @@ enum RecvOutcome {
 /// `xfer2` solo hay lectura, como siempre.
 async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: String, mut recv: iroh::endpoint::RecvStream, offer: files::Offer, mut send: Option<iroh::endpoint::SendStream>) {
     let xfer2 = send.is_some();
+    // Lo de un traspaso de reuniones que no puede entrar se descarta más abajo.
+    let admitted = if offer.purpose == Purpose::Migration { migrate::admit(&shared, peer, &offer, xfer2) } else { None };
+    let (tag, door) = admitted.map_or((None, None), |(tag, dir)| (Some(tag), Some(dir)));
     let total = offer.total();
     let count = offer.entries.iter().filter(|e| !e.dir).count();
     let key: Option<(EndpointId, u64)> = (xfer2 && offer.id != 0).then_some((peer, offer.id));
@@ -4639,12 +4688,15 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
         }
         return;
     }
+    if offer.purpose == Purpose::Migration && tag.is_none() {
+        return migrate::refuse(peer, &mut send).await;
+    }
     if offer.entries.len() > files::MAX_ENTRIES || total > files::MAX_TOTAL {
         let local = shared.next_xfer.fetch_add(1, Ordering::Relaxed);
         if let Some(s) = send.as_mut() {
             notify_failed_frame(s, "envío demasiado grande").await;
         }
-        return fail(&shared, Some(local), "envío demasiado grande".into());
+        return migrate::xfer_event(&shared, tag.as_ref(), Event::FilesFailed { xfer: Some(local), reason: "envío demasiado grande".into() });
     }
     // Carrera al reconectar: si la tarea anterior con este mismo (equipo,
     // id) todavía no notó el corte, se la interrumpe —guarda su parcial con
@@ -4676,14 +4728,16 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
     // calza igual en largo y es corrupción silenciosa. Si falta o no alcanza,
     // se parte de 0 limpio, borrando lo que escribió ese envío.
     let mut stale_base: Option<PathBuf> = None;
-    if resumed.as_ref().is_some_and(|p| p.entries != offer.entries || p.purpose != offer.purpose || !partial_en_disco(p)) {
+    if resumed.as_ref().is_some_and(|p| p.entries != offer.entries || p.purpose != offer.purpose || p.tag != tag || !partial_en_disco(p)) {
         let stale = resumed.take().unwrap();
-        if stale.purpose == offer.purpose {
+        if stale.purpose == offer.purpose && tag.is_none() {
             stale_base = Some(stale.base.clone());
         }
         lock(&shared.xfers).remove(&stale.local_xfer);
         remove_roots(&stale.roots).await;
-        let _ = shared.events.send(Event::FilesCancelled { xfer: stale.local_xfer, outgoing: false, by_peer: true });
+        if stale.tag.is_none() {
+            let _ = shared.events.send(Event::FilesCancelled { xfer: stale.local_xfer, outgoing: false, by_peer: true });
+        }
     }
     let local = resumed.as_ref().map_or_else(|| shared.next_xfer.fetch_add(1, Ordering::Relaxed), |p| p.local_xfer);
     let (base, mut renames, mut roots, have) = match resumed {
@@ -4703,6 +4757,12 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                         return fail(&shared, Some(local), format!("{e:#}"));
                     }
                 },
+                // Una carpeta nueva y propia de este intento, con un nombre
+                // que no sale de nada de lo que dijo el otro.
+                Purpose::Migration => match &door {
+                    Some(dir) => dir.join(format!("{}-{local}", files::stamp())),
+                    None => return,
+                },
                 },
             };
             if let Err(e) = std::fs::create_dir_all(&base) {
@@ -4710,18 +4770,24 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                 if let Some(s) = send.as_mut() {
                     notify_failed_frame(s, &format!("{e}")).await;
                 }
-                return fail(&shared, Some(local), format!("{e}"));
+                return migrate::xfer_event(&shared, tag.as_ref(), Event::FilesFailed { xfer: Some(local), reason: format!("{e}") });
             }
-            (base, Vec::new(), Vec::new(), 0)
+            // La de un traspaso es entera de este envío: al cortarlo se borra completa.
+            let roots = if tag.is_some() { vec![base.clone()] } else { Vec::new() };
+            (base, Vec::new(), roots, 0)
         }
     };
     let cancel = CancelSignal::new();
-    let before = lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer });
+    let before = lock(&shared.xfers).insert(local, XferHandle { cancel: cancel.clone(), peer, migrate: tag.as_ref().map(|t| (t.session, false)) });
     // Cancelado justo mientras se retomaba: la señal quedó en la de antes.
     if before.is_some_and(|h| h.cancel.is_cancelled()) {
         cancel.cancel();
     }
-    let _ = shared.events.send(Event::FilesIncoming { xfer: local, id: peer, name: name.clone(), count, bytes: total, purpose: offer.purpose });
+    // La puerta se vuelve a mirar ya anotado: si la cerraron entremedio, no la vio.
+    if tag.as_ref().is_some_and(|t| !migrate::door_open(&shared, t)) {
+        cancel.cancel();
+    }
+    migrate::xfer_event(&shared, tag.as_ref(), Event::FilesIncoming { xfer: local, id: peer, name: name.clone(), count, bytes: total, purpose: offer.purpose });
     // Primero el `Resume`: desde qué byte global seguimos (0 si es nuevo).
     let mut outcome = RecvOutcome::Done;
     if cancel.is_cancelled() {
@@ -4736,7 +4802,7 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
     }
     let mut meter = ProgressMeter::new(have);
     let mut global = have;
-    receiver_progress(&shared, local, global, total, &mut meter, &mut send).await;
+    receiver_progress(&shared, local, tag.as_ref(), global, total, &mut meter, &mut send).await;
     // Cada raíz con un nombre libre en el destino («foto (2).png» si ya hay
     // una), reservada de forma exclusiva; en una reanudación los renombres
     // ya vienen elegidos.
@@ -4813,7 +4879,9 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
         } else {
             match tokio::fs::File::create(&path).await {
                 Ok(f) => {
-                    files::mark_downloaded(&path);
+                    if tag.is_none() {
+                        files::mark_downloaded(&path);
+                    }
                     f
                 }
                 Err(e) => {
@@ -4856,7 +4924,7 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
             }
             left -= want as u64;
             global += want as u64;
-            receiver_progress(&shared, local, global, total, &mut meter, &mut send).await;
+            receiver_progress(&shared, local, tag.as_ref(), global, total, &mut meter, &mut send).await;
         }
         // Flush ANTES de dar por escrito lo de este archivo (y en especial
         // antes de guardar el parcial al cortarse): `File` escribe en
@@ -4879,17 +4947,29 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
             break 'entries;
         }
     }
+    // En un traspaso, el corte que provocamos al cancelar puede ganarle a la señal.
+    if tag.is_some() && cancel.is_cancelled() && matches!(outcome, RecvOutcome::Disconnected) {
+        outcome = RecvOutcome::CancelledHere;
+    }
     match outcome {
         RecvOutcome::Done => {
             // Todo escrito y con flush: recién ahora el `Ack`.
-            receiver_progress(&shared, local, global, total, &mut meter, &mut send).await;
+            receiver_progress(&shared, local, tag.as_ref(), global, total, &mut meter, &mut send).await;
             if let Some(s) = send.as_mut() {
                 let _ = write_frame(s, &XferMsg::Ack { have: global }).await;
                 let _ = s.finish();
             }
-            files::quarantine(&roots).await;
+            // Lo de un traspaso son datos de Atic: sin marca ni cuarentena.
+            if tag.is_none() {
+                files::quarantine(&roots).await;
+            }
             if let Some(k) = key {
                 done_remember(&shared, k, DoneIncoming { entries: offer.entries.clone(), purpose: offer.purpose, expires: Instant::now() + XFER_KEEP_DONE });
+            }
+            if let Some(t) = &tag {
+                lock(&shared.xfers).remove(&local);
+                let _ = shared.events.send(Event::MigrateItemReceived { id: peer, session: t.session, item: t.item.clone(), dir: base });
+                return deregister_active(&shared, key.as_ref(), &interrupt);
             }
             if offer.purpose == Purpose::Clipboard && shares_clipboard_with(&shared, &peer) {
                 let clip = shared.clip.clone();
@@ -4914,7 +4994,7 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                     }
                 }
             }
-            end_xfer(&shared, local, Event::FilesReceived { xfer: local, id: peer, name, paths: roots, purpose: offer.purpose });
+            end_xfer(&shared, local, None, Event::FilesReceived { xfer: local, id: peer, name, paths: roots, purpose: offer.purpose });
         }
         RecvOutcome::CancelledHere => {
             if let Some(s) = send.as_mut() {
@@ -4925,14 +5005,14 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                 cancelled_remember(&shared, k);
             }
             remove_roots(&roots).await;
-            end_xfer(&shared, local, Event::FilesCancelled { xfer: local, outgoing: false, by_peer: false });
+            end_xfer(&shared, local, tag.as_ref(), Event::FilesCancelled { xfer: local, outgoing: false, by_peer: false });
         }
         RecvOutcome::CancelledByPeer => {
             if let Some(k) = key {
                 cancelled_remember(&shared, k);
             }
             remove_roots(&roots).await;
-            end_xfer(&shared, local, Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
+            end_xfer(&shared, local, tag.as_ref(), Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
         }
         RecvOutcome::Disconnected => {
             let current = key.is_some_and(|k| lock(&shared.incoming_active).get(&k).is_some_and(|s| Arc::ptr_eq(&s.flag, &interrupt.flag)));
@@ -4940,29 +5020,32 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
                 // Otro intento ya siguió sin esperar a este: lo de aquí sobra, y
                 // guardarlo pisaría lo suyo.
                 remove_roots(&roots).await;
-                end_xfer(&shared, local, Event::FilesCancelled { xfer: local, outgoing: false, by_peer: true });
+                // En un traspaso, la reunión sigue en el otro intento: sin aviso.
+                end_xfer(&shared, local, tag.as_ref(), Event::FilesCancelled { xfer: local, outgoing: false, by_peer: tag.is_none() });
             } else if xfer2 && offer.id != 0 {
                 // Primero se guarda y recién después va la cuarentena: con miles de
                 // archivos tarda, y un reintento partiría de cero sin encontrarlo.
-                let saved = roots.clone();
+                let saved = if tag.is_none() { roots.clone() } else { Vec::new() };
                 // A recordar hasta `XFER_KEEP_INCOMING`: si el emisor reintenta
                 // este mismo envío, sigue desde `global` (ya con flush, arriba).
                 // Se avisa la pausa y el envío sigue cancelable por su id local;
                 // si vence sin reanudar, `sweep_incoming` lo borra solo.
                 lock(&shared.incoming_partial).insert(
                     (peer, offer.id),
-                    PartialIncoming { entries: offer.entries, purpose: offer.purpose, base, renames, roots, have: global, local_xfer: local, expires: Instant::now() + XFER_KEEP_INCOMING },
+                    PartialIncoming { entries: offer.entries, purpose: offer.purpose, base, renames, roots, have: global, local_xfer: local, expires: Instant::now() + XFER_KEEP_INCOMING, tag: tag.clone() },
                 );
-                let _ = shared.events.send(Event::FilesPaused { xfer: local, outgoing: false });
+                migrate::xfer_event(&shared, tag.as_ref(), Event::FilesPaused { xfer: local, outgoing: false });
                 deregister_active(&shared, key.as_ref(), &interrupt);
                 files::quarantine(&saved).await;
             } else {
                 files::quarantine(&roots).await;
-                end_xfer(&shared, local, Event::FilesFailed { xfer: Some(local), reason: "el envío se cortó".into() });
+                end_xfer(&shared, local, tag.as_ref(), Event::FilesFailed { xfer: Some(local), reason: "el envío se cortó".into() });
             }
         }
         RecvOutcome::Failed(reason) => {
-            files::quarantine(&roots).await;
+            if tag.is_none() {
+                files::quarantine(&roots).await;
+            }
             // El emisor se entera al tiro (no como un corte a reintentar) y
             // lo parcial se borra.
             if let Some(s) = send.as_mut() {
@@ -4970,7 +5053,7 @@ async fn receive_files_transfer(shared: Arc<Shared>, peer: EndpointId, name: Str
             }
             let _ = recv.stop(XFER_FAILED.into());
             remove_roots(&roots).await;
-            end_xfer(&shared, local, Event::FilesFailed { xfer: Some(local), reason });
+            end_xfer(&shared, local, tag.as_ref(), Event::FilesFailed { xfer: Some(local), reason });
         }
     }
     deregister_active(&shared, key.as_ref(), &interrupt);
@@ -5040,17 +5123,17 @@ async fn sweep_incoming(shared: &Arc<Shared>) {
         cancelled_remember(shared, key);
         lock(&shared.xfers).remove(&partial.local_xfer);
         remove_roots(&partial.roots).await;
-        let _ = shared.events.send(Event::FilesFailed { xfer: Some(partial.local_xfer), reason: "venció el plazo para reanudar y se borró lo que llegó a medias".into() });
+        migrate::xfer_event(shared, partial.tag.as_ref(), Event::FilesFailed { xfer: Some(partial.local_xfer), reason: "venció el plazo para reanudar y se borró lo que llegó a medias".into() });
     }
 }
 
 /// El avance de lo que llega: el evento (a lo más 4 por segundo) y, en
 /// `xfer2`, el `Progress` por la misma corriente.
-async fn receiver_progress(shared: &Shared, local: u64, have: u64, total: u64, meter: &mut ProgressMeter, send: &mut Option<iroh::endpoint::SendStream>) {
+async fn receiver_progress(shared: &Shared, local: u64, tag: Option<&migrate::Tag>, have: u64, total: u64, meter: &mut ProgressMeter, send: &mut Option<iroh::endpoint::SendStream>) {
     let now = Instant::now();
     if meter.due(now, have, total) {
         let bps = meter.mark(now, have);
-        let _ = shared.events.send(Event::FilesProgress { xfer: local, outgoing: false, have, total, bps });
+        migrate::xfer_event(shared, tag, Event::FilesProgress { xfer: local, outgoing: false, have, total, bps });
         if let Some(s) = send.as_mut() {
             let _ = write_frame(s, &XferMsg::Progress { have }).await;
         }
@@ -5087,7 +5170,7 @@ async fn remove_roots(roots: &[PathBuf]) {
 pub(crate) mod tests {
     use super::*;
 
-    async fn next(rx: &mut mpsc::UnboundedReceiver<Event>, what: impl Fn(&Event) -> bool) -> Event {
+    pub(super) async fn next(rx: &mut mpsc::UnboundedReceiver<Event>, what: impl Fn(&Event) -> bool) -> Event {
         loop {
             let event = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("no llegó a tiempo").unwrap();
             if what(&event) {
@@ -5196,11 +5279,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    type Rx = mpsc::UnboundedReceiver<Event>;
+    pub(super) type Rx = mpsc::UnboundedReceiver<Event>;
 
     /// Dos servicios en el mismo proceso, ya vinculados (el PC encuentra al
     /// Mac sin depender del mDNS de la red).
-    async fn vinculados(base: &Path) -> (Service, Rx, Service, Rx) {
+    pub(super) async fn vinculados(base: &Path) -> (Service, Rx, Service, Rx) {
         let (pc_tx, pc_rx) = mpsc::unbounded_channel();
         let (mac_tx, mut mac_rx) = mpsc::unbounded_channel();
         let pc = Service::start(&base.join("pc"), "PC".into(), pc_tx).await.unwrap();
@@ -5222,7 +5305,7 @@ pub(crate) mod tests {
 
     /// Escribe un archivo de `blocks` bloques de 1 MB con un byte distinto
     /// por bloque (para que importe el contenido, no solo el largo).
-    fn archivo_grande(path: &Path, blocks: usize) {
+    pub(super) fn archivo_grande(path: &Path, blocks: usize) {
         use std::io::Write;
         let mut f = std::fs::File::create(path).unwrap();
         for b in 0..blocks {
@@ -5231,7 +5314,7 @@ pub(crate) mod tests {
     }
 
     /// Compara dos archivos por bloques (sin cargarlos enteros a memoria).
-    fn archivos_iguales(a: &Path, b: &Path) -> bool {
+    pub(super) fn archivos_iguales(a: &Path, b: &Path) -> bool {
         use std::io::Read;
         let (mut fa, mut fb) = (std::fs::File::open(a).unwrap(), std::fs::File::open(b).unwrap());
         let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
@@ -5378,13 +5461,14 @@ pub(crate) mod tests {
                 have: 400,
                 local_xfer: 77,
                 expires: Instant::now() + Duration::from_secs(600),
+                tag: None,
             },
         );
         // El emisor (a mano, por la conexión ya abierta) manda el mismo
         // `Offer` y espera el `Resume`.
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 4242, clip_seq: None }).await.unwrap();
+        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 4242, clip_seq: None, migrate: None }).await.unwrap();
         let msg: XferMsg = read_frame(&mut recv).await.unwrap().unwrap();
         assert_eq!(msg, XferMsg::Resume { offset: 400 });
         send.write_all(&full[400..]).await.unwrap();
@@ -5427,7 +5511,7 @@ pub(crate) mod tests {
                 files::Entry { path: "vacio.txt".into(), dir: false, size: 0 },
             ],
             id: 0,
-            clip_seq: None,
+            clip_seq: None, migrate: None,
         };
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
         let mut stream = conn.open_uni().await.unwrap();
@@ -5603,7 +5687,7 @@ pub(crate) mod tests {
         pc.connect(mac.id()).await.unwrap();
 
         let full: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
-        let offer = files::Offer { purpose: Purpose::Drop, entries: vec![files::Entry { path: "doc.bin".into(), dir: false, size: full.len() as u64 }], id: 5150, clip_seq: None };
+        let offer = files::Offer { purpose: Purpose::Drop, entries: vec![files::Entry { path: "doc.bin".into(), dir: false, size: full.len() as u64 }], id: 5150, clip_seq: None, migrate: None };
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         write_frame(&mut send, &offer).await.unwrap();
@@ -5827,11 +5911,12 @@ pub(crate) mod tests {
                 have: 400,
                 local_xfer: 78,
                 expires: Instant::now() + Duration::from_secs(600),
+                tag: None,
             },
         );
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 4243, clip_seq: None }).await.unwrap();
+        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 4243, clip_seq: None, migrate: None }).await.unwrap();
         let msg: XferMsg = read_frame(&mut recv).await.unwrap().unwrap();
         assert_eq!(msg, XferMsg::Resume { offset: 0 }, "no está en disco: de cero");
         send.write_all(&full).await.unwrap();
@@ -5868,7 +5953,7 @@ pub(crate) mod tests {
         pc.connect(mac.id()).await.unwrap();
 
         let full: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
-        let offer = files::Offer { purpose: Purpose::Drop, entries: vec![files::Entry { path: "doc.bin".into(), dir: false, size: full.len() as u64 }], id: 7777, clip_seq: None };
+        let offer = files::Offer { purpose: Purpose::Drop, entries: vec![files::Entry { path: "doc.bin".into(), dir: false, size: full.len() as u64 }], id: 7777, clip_seq: None, migrate: None };
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
 
         // Primer intento: escribe un tramo y queda esperando más (el corte
@@ -5946,7 +6031,7 @@ pub(crate) mod tests {
 
         let conn = lock(&pc.shared.links).get(&mac.id()).unwrap().conn.clone();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 9999, clip_seq: None }).await.unwrap();
+        write_frame(&mut send, &files::Offer { purpose: Purpose::Drop, entries, id: 9999, clip_seq: None, migrate: None }).await.unwrap();
         assert_eq!(read_frame::<_, XferMsg>(&mut recv).await.unwrap().unwrap(), XferMsg::Resume { offset: 1000 });
         assert_eq!(read_frame::<_, XferMsg>(&mut recv).await.unwrap().unwrap(), XferMsg::Ack { have: 1000 });
         tokio::time::sleep(Duration::from_millis(300)).await;
