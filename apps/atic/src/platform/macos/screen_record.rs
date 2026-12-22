@@ -53,6 +53,7 @@ struct Inner {
 /// Una grabación en curso.
 pub struct Recording {
     clock: Arc<RecordClock>,
+    temp: PathBuf,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -90,13 +91,13 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, show_pill: 
     let inner = Inner {
         region,
         path,
-        temp,
+        temp: temp.clone(),
         audio_unavailable: audio_wanted && audio.is_none(),
         parts: Some((recorder, audio)),
         stopping: false,
         finished: None,
     };
-    Ok(Recording { clock, inner: Arc::new(Mutex::new(inner)) })
+    Ok(Recording { clock, temp, inner: Arc::new(Mutex::new(inner)) })
 }
 
 impl Recording {
@@ -108,6 +109,11 @@ impl Recording {
 
     pub fn elapsed(&self) -> std::time::Duration {
         self.clock.recorded()
+    }
+
+    /// Dónde se escribe mientras graba: ahí queda si no se alcanza a guardar.
+    pub fn temp(&self) -> &Path {
+        &self.temp
     }
 
     pub fn stop(&self) {

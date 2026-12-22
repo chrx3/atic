@@ -104,6 +104,10 @@ pub enum Notice {
     AudioLost { kept: bool },
     /// No se pudo dibujar el cursor suave: el video quedó sin cursor.
     CursorLost,
+    /// No empezó a grabar.
+    NotStarted,
+    /// No quedó ningún video.
+    NotSaved,
 }
 
 impl Notice {
@@ -112,6 +116,8 @@ impl Notice {
         match self {
             Notice::AudioLost { .. } => crate::i18n::t("pill.recording.audioLostShort"),
             Notice::CursorLost => crate::i18n::t("pill.recording.cursorLostShort"),
+            Notice::NotStarted => crate::i18n::t("pill.recording.notStartedShort"),
+            Notice::NotSaved => crate::i18n::t("pill.recording.notSavedShort"),
         }
     }
 
@@ -121,8 +127,24 @@ impl Notice {
             Notice::AudioLost { kept: true } => crate::i18n::t("pill.recording.audioLostKept"),
             Notice::AudioLost { kept: false } => crate::i18n::t("pill.recording.audioLost"),
             Notice::CursorLost => crate::i18n::t("pill.recording.cursorLost"),
+            Notice::NotStarted => crate::i18n::t("pill.recording.notStarted"),
+            Notice::NotSaved => crate::i18n::t("pill.recording.notSaved"),
         }
     }
+}
+
+/// La frase del aviso y, si lo hay, el detalle (el error, dónde quedó).
+fn notice_body(sentence: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        sentence.to_string()
+    } else {
+        format!("{sentence}. {detail}")
+    }
+}
+
+/// El aviso del sistema, además del tab: con la vista en otra parte, el tab no basta.
+fn tell(notice: Notice, detail: &str) {
+    crate::platform::tray_icon::notify(crate::i18n::t("pill.recording.failedTitle"), &notice_body(notice.text(), detail), true, None);
 }
 
 /// Lo más que se espera al salir para que una grabación quede guardada.
@@ -210,6 +232,18 @@ impl ScreenRecording {
         }
     }
 
+    /// No empezó: se dice en el tab y con un aviso del sistema.
+    fn not_started(&mut self, error: &str) {
+        tracing::error!(%error, "grabar: no empezó");
+        // Dibujando el cursor de la anterior, sus avisos todavía no se ven: no se borran.
+        if self.baking.is_none() {
+            self.notices.clear();
+        }
+        self.warn(Notice::NotStarted);
+        self.show_notices();
+        tell(Notice::NotStarted, error);
+    }
+
     /// Los avisos de la última grabación en una frase por línea, para decirlos con más
     /// espacio que el tab (por ejemplo, en la nota del estante). Siguen ahí hasta que
     /// empieza otra grabación.
@@ -262,7 +296,9 @@ impl crate::Pill {
             return;
         }
         let Some(dir) = screen_record::videos_dir() else {
-            eprintln!("grabar: no se encontró la carpeta de Videos");
+            self.screen_rec.not_started("no se encontró la carpeta de Videos");
+            self.rec_clock = self.screen_rec.clock();
+            cx.notify();
             return;
         };
         // El video sale de una pantalla y el mouse se mide sobre la misma zona: una
@@ -306,10 +342,11 @@ impl crate::Pill {
                 self.rec_clock = self.screen_rec.clock();
             }
             Err(error) => {
-                eprintln!("grabar: {error}");
                 if let Some(overlay) = self.overlay.as_ref() {
                     overlay.exclude_from_capture(false);
                 }
+                self.screen_rec.not_started(&error);
+                self.rec_clock = self.screen_rec.clock();
             }
         }
         cx.notify();
@@ -361,6 +398,8 @@ impl crate::Pill {
             }
             if since.elapsed() >= QUIT_SAVE_WAIT {
                 tracing::error!("grabar: no alcanzó a guardarse al salir");
+                let temp = recording.temp().display().to_string();
+                tell(Notice::NotSaved, &crate::i18n::tf("pill.recording.keptTemp", &[("path", &temp)]));
                 return;
             }
             // Se espera a propósito: que el vigía no lo tome por un congelamiento.
@@ -382,7 +421,10 @@ impl crate::Pill {
                 }
             }
             Ok(None) => {}
-            Err(error) => tracing::error!(%error, "grabar: no se pudo guardar al salir"),
+            Err(error) => {
+                tracing::error!(%error, "grabar: no se pudo guardar al salir");
+                tell(Notice::NotSaved, &error);
+            }
         }
     }
 
@@ -473,7 +515,13 @@ impl crate::Pill {
                 }
                 self.screen_rec.show_notices();
             }
-            Err(error) => tracing::error!(%error, "grabar: no se pudo guardar"),
+            Err(error) => {
+                tracing::error!(%error, "grabar: no se pudo guardar");
+                tell(Notice::NotSaved, &error);
+                self.screen_rec.warn(Notice::NotSaved);
+                self.screen_rec.show_notices();
+                self.rec_clock = self.screen_rec.clock();
+            }
         }
         cx.notify();
     }
@@ -743,6 +791,12 @@ mod tests {
         assert_eq!(notice_slot(8, 2), None);
         // Sin avisos no hay nada que mostrar.
         assert_eq!(notice_slot(0, 0), None);
+    }
+
+    #[test]
+    fn el_aviso_del_sistema_lleva_el_detalle() {
+        assert_eq!(notice_body("No se pudo guardar", ""), "No se pudo guardar");
+        assert_eq!(notice_body("No se pudo guardar", "disco lleno"), "No se pudo guardar. disco lleno");
     }
 
     #[test]

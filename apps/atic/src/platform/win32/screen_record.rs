@@ -55,6 +55,7 @@ use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDe
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
 
+use crate::i18n::tf;
 use crate::screen_audio::{read_up_to, Mixed, RecordClock, ScreenAudio, Tracks, FRAME_BYTES, RATE};
 
 const FPS: u32 = 30;
@@ -88,6 +89,7 @@ pub struct Recording {
     stop: Arc<AtomicBool>,
     discard: Arc<AtomicBool>,
     clock: Arc<RecordClock>,
+    temp: PathBuf,
     done: Receiver<Result<Option<Saved>, String>>,
 }
 
@@ -101,6 +103,11 @@ impl Recording {
     /// Lo grabado, sin las pausas.
     pub fn elapsed(&self) -> Duration {
         self.clock.recorded()
+    }
+
+    /// Dónde se escribe mientras graba: ahí queda si no se alcanza a guardar.
+    pub fn temp(&self) -> &Path {
+        &self.temp
     }
 
     pub fn stop(&self) {
@@ -158,12 +165,24 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let temp = std::env::temp_dir().join(format!("atic-grabar-{stamp}"));
+    let kept = temp.clone();
     std::thread::Builder::new()
         .name("grabar pantalla".into())
         .spawn(move || {
             let result = with_media_foundation(|| record(region, &path, &temp, audio, &flags, &ready_tx))
                 .map(|kept| kept.map(|(thumb, audio_lost)| Saved { path, thumb, audio_lost }));
-            let _ = std::fs::remove_dir_all(&temp);
+            // Si falló con la grabación ya andando, adentro quedan el video o el
+            // audio: se conserva y se dice dónde.
+            let started = !flags.clock.recorded().is_zero();
+            let result = match result {
+                Err(error) if keeps_temp(started, flags.discard.load(Ordering::Relaxed)) => {
+                    Err(format!("{error} · {}", tf("pill.recording.keptTemp", &[("path", &temp.display().to_string())])))
+                }
+                other => {
+                    let _ = std::fs::remove_dir_all(&temp);
+                    other
+                }
+            };
             let _ = done_tx.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -172,6 +191,7 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
             stop,
             discard,
             clock,
+            temp: kept,
             done,
         }),
         Ok(Err(error)) => Err(error),
@@ -180,6 +200,12 @@ pub fn start(region: PhysRect, path: PathBuf, audio: Option<Tracks>, _show_pill:
             Err("la captura no arrancó a tiempo".into())
         }
     }
+}
+
+/// Si el temporal de una grabación que falló se conserva: solo si alcanzó a grabar
+/// y no se pidió descartarla.
+fn keeps_temp(started: bool, discarded: bool) -> bool {
+    started && !discarded
 }
 
 /// `Videos\Atic`, donde quedan las grabaciones.
@@ -260,6 +286,7 @@ fn record(
     };
     let started = Instant::now();
     clock.begin(started);
+    let mut duration = Duration::ZERO;
     let tick = Duration::from_secs(1) / FPS;
     let mut next = started;
     let recorded = (|| {
@@ -280,16 +307,19 @@ fn record(
                 next = now;
             }
         }
-        let duration = clock.recorded();
+        duration = clock.recorded();
         if flags.discard.load(Ordering::Relaxed) {
-            return Ok(duration);
+            return Ok(());
         }
-        encoder.finish(duration).map(|()| duration)
+        encoder.finish(duration)
     })();
     let thumb = capture.thumb.take();
     drop(capture);
     // El audio se cierra siempre: si no, el micrófono queda abierto.
-    let duration = recorded.as_ref().copied().unwrap_or_default();
+    // Con un error también va lo que se alcanzó a grabar: con cero, la mezcla borraba las pistas.
+    if recorded.is_err() {
+        duration = clock.recorded();
+    }
     let mixed = audio.map(|audio| audio.finish(duration));
     recorded?;
     if flags.discard.load(Ordering::Relaxed) {
@@ -748,6 +778,14 @@ fn memory_sample(data: &[u8]) -> Result<IMFSample, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_temporal_se_conserva_solo_si_habia_algo_que_perder() {
+        assert!(keeps_temp(true, false));
+        // No alcanzó a empezar, o se descartó: no hay nada que guardar.
+        assert!(!keeps_temp(false, false));
+        assert!(!keeps_temp(true, true));
+    }
 
     /// Graba de verdad la esquina del monitor principal. A mano:
     /// `ATIC_REC_OUT=<archivo.mp4> cargo test graba_la_pantalla -- --ignored`
