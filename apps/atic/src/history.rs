@@ -1,139 +1,207 @@
-//! El historial real de Atic, solo lectura: `history.json` de
-//! `clipboard_history.rs` y los PNG que apunta.
+//! El historial real de Atic, para mostrarlo: lee por páginas la base de
+//! `atic-clipboard` (`history.db3`) y arma las entradas del panel.
 //!
-//! Atic sigue siendo el dueño del archivo. El prototipo nunca lo escribe:
-//! favoritos y borrados quedan en memoria (ver `ClipboardPanel`).
+//! Aquí solo se lee. Escribe el dueño (`clipboard_owner`); sin serlo,
+//! favoritos y borrados quedan en el `local.json` de la pill.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
+use atic_clipboard::{fold, ClipboardItem, ClipboardKind, CssColor, Query, Store};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use gpui::{hsla, rgb, Hsla, SharedString};
-use serde::Deserialize;
 
-use crate::clipboard::{ocr_index, Content, Entry, Picture};
+use crate::clipboard::{matches_query, ocr_index, Content, Entry, Picture};
 use crate::i18n::t;
+use crate::secrets;
 
 /// Cuánto texto se pinta en la fila; el resto solo sirve para buscar.
 const PREVIEW_CHARS: usize = 240;
-/// `COLOR_MAX_LEN` de `colorMath.ts`.
-const COLOR_MAX_LEN: usize = 32;
+/// Cuántas imágenes y colores, y cuántos textos, se piden de entrada; al
+/// acercarse al final se pide otro tanto. El historial no tiene tope.
+pub const STRIP_PAGE: usize = 40;
+pub const LIST_PAGE: usize = 120;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    Text,
-    Image,
+/// Qué se está mirando del historial.
+#[derive(Clone, PartialEq)]
+pub struct View {
+    /// Lo buscado, ya plegado y sin espacios a los lados.
+    pub query: String,
+    /// Con la tira (imágenes y colores).
+    pub strip: bool,
+    /// Con la lista (textos).
+    pub list: bool,
+    pub favorites: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Item {
-    id: String,
-    kind: Kind,
-    preview: String,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    image_path: Option<String>,
-    created_at_ms: u64,
-    #[serde(default)]
-    pinned: bool,
-    /// El `.exe` que copió (`sourceApp` del watcher de Atic).
-    #[serde(default)]
-    source_app: Option<String>,
-    /// La huella del contenido: la llave del texto de una imagen.
-    #[serde(default)]
-    fingerprint: String,
+impl View {
+    /// Todo, sin buscar: lo que se ve al abrir.
+    pub fn home() -> Self {
+        Self { query: String::new(), strip: true, list: true, favorites: false }
+    }
 }
 
-/// Versión del archivo en disco: Atic lo reescribe entero (`write_atomic_str`),
-/// así que fecha y largo bastan para saber si cambió.
+/// Lo que cabe en los límites pedidos: primero la tira, después los textos sin
+/// fijar y al final los fijados, cada grupo del más nuevo al más viejo.
+pub struct Page {
+    pub entries: Vec<Entry>,
+    pub more_strip: bool,
+    pub more_list: bool,
+}
+
+/// Cambia cuando alguien escribe el historial (la base o, una versión anterior
+/// de Atic, `history.json`).
 #[derive(Clone, Copy, PartialEq)]
-pub struct Stamp {
-    modified: SystemTime,
-    len: u64,
-}
+pub struct Stamp([Option<(SystemTime, u64)>; 3]);
 
 /// `%APPDATA%\ciat\atic\data\clipboard`, o `ATIC_CLIPBOARD_DIR` para apuntar a
 /// otra copia.
 pub fn dir() -> Option<PathBuf> {
+    if let Some(dir) = demo_dir() {
+        return Some(dir.to_path_buf());
+    }
     if let Some(dir) = std::env::var_os("ATIC_CLIPBOARD_DIR") {
         return Some(PathBuf::from(dir));
     }
     Some(crate::paths::atic_data_dir()?.join("clipboard"))
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(Stamp {
-        modified: meta.modified().ok()?,
-        len: meta.len(),
-    })
+pub fn stamp(dir: &Path) -> Stamp {
+    let of = |name: &str| {
+        let meta = std::fs::metadata(dir.join(name)).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    };
+    let db = atic_clipboard::DB_FILE;
+    Stamp([of(db), of(&format!("{db}-wal")), of(atic_clipboard::HISTORY_FILE)])
 }
 
-/// Las entradas si el archivo cambió desde `seen`. `None` si sigue igual, no
-/// existe o no se pudo leer; un JSON a medio escribir se reintenta en la
-/// próxima vuelta.
-pub fn load_if_changed(dir: &Path, seen: Option<Stamp>) -> Option<(Stamp, Vec<Entry>)> {
-    let path = dir.join("history.json");
-    let before = stamp(&path)?;
-    if seen == Some(before) {
-        return None;
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let items: Vec<Item> = match serde_json::from_str(&raw) {
-        Ok(items) => items,
-        Err(error) => {
-            eprintln!("history.json ilegible: {error}");
-            return None;
-        }
+fn open(dir: &Path) -> Option<Store> {
+    Store::open(dir)
+        .inspect_err(|error| tracing::warn!(%error, "portapapeles: no se pudo abrir el historial"))
+        .ok()
+}
+
+/// Una página de `view`. Lee el disco y hace miniaturas: fuera del hilo de la
+/// UI (salvo la primera, al crear el panel).
+pub fn load(dir: &Path, view: &View, strip_limit: usize, list_limit: usize) -> Option<Page> {
+    let store = open(dir)?;
+    let words: Vec<String> = view.query.split_whitespace().map(str::to_string).collect();
+    let mut entries = Vec::new();
+    let mut read = |strip: bool, pinned: Option<bool>, limit: usize| {
+        let query = Query { strip: Some(strip), pinned, words: &words, ..Query::default() };
+        collect(&store, &query, &view.query, limit, &mut entries)
     };
-    let mut ocr_keys = HashSet::new();
-    let entries = items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(id, item)| entry(id, item, &mut ocr_keys))
-        .collect();
-    // El texto de las imágenes que salieron del historial ya no sirve.
-    ocr_index::retain(&ocr_keys);
-    Some((before, entries))
+    let favorites = view.favorites.then_some(true);
+    let more_strip = view.strip && read(true, favorites, strip_limit);
+    let mut more_list = false;
+    if view.list {
+        if !view.favorites {
+            more_list = read(false, Some(false), list_limit);
+        }
+        // Los fijados son pocos: van todos.
+        read(false, Some(true), usize::MAX);
+    }
+    Some(Page { entries, more_strip, more_list })
+}
+
+/// Las `count` últimas copiadas.
+pub fn latest(dir: &Path, count: usize) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if let Some(store) = open(dir) {
+        collect(&store, &Query::default(), "", count, &mut entries);
+    }
+    entries
+}
+
+/// Suma a `entries` hasta `limit` de lo que calza; `true` si quedó algo afuera.
+fn collect(store: &Store, query: &Query, search: &str, limit: usize, entries: &mut Vec<Entry>) -> bool {
+    let (mut found, mut more) = (0, false);
+    let read = store.scan(query, |item| {
+        if !search.is_empty() && !found_in(&item, search) {
+            return true;
+        }
+        if found == limit {
+            more = true;
+            return false;
+        }
+        if let Some(entry) = entry(entries.len(), item) {
+            entries.push(entry);
+            found += 1;
+        }
+        true
+    });
+    if let Err(error) = read {
+        tracing::warn!(%error, "portapapeles: no se pudo leer el historial");
+    }
+    more
+}
+
+/// ¿Calza con la búsqueda? En una imagen cuenta lo que dice. Con los secretos
+/// ocultos: una clave no se encuentra por su valor.
+fn found_in(item: &ClipboardItem, query: &str) -> bool {
+    let mut raw = item.text.clone().unwrap_or_else(|| item.preview.clone());
+    if item.kind == ClipboardKind::Image {
+        if let Some(text) = ocr_key(item).and_then(|key| ocr_index::text(&key)) {
+            raw.push('\n');
+            raw.push_str(&text);
+        }
+    }
+    // Ocultar es lo caro: solo en lo que ya calzó tal cual.
+    matches_query(&fold(&raw), query) && matches_query(&fold(&secrets::mask(&raw).0), query)
+}
+
+/// La llave del texto de una imagen en `ocr_index`.
+pub fn ocr_key(item: &ClipboardItem) -> Option<String> {
+    let path = Path::new(item.image_path.as_deref()?);
+    let file_name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let size = if item.fingerprint.trim().is_empty() { std::fs::metadata(path).ok()?.len() } else { 0 };
+    Some(ocr_index::key(&item.fingerprint, &file_name, size))
 }
 
 /// Una entrada del panel. En las imágenes suma el texto ya leído o pide
-/// leerlo en segundo plano, y anota su llave en `ocr_keys`.
-fn entry(id: usize, item: Item, ocr_keys: &mut HashSet<String>) -> Option<Entry> {
+/// leerlo en segundo plano.
+fn entry(id: usize, item: ClipboardItem) -> Option<Entry> {
     // Esto corre en un hilo de fondo: extraer el ícono aquí no traba la UI.
     let source_icon = item
         .source_app
-        .and_then(|path| crate::app_icon::icon_for(Path::new(&path)));
+        .as_deref()
+        .and_then(|path| crate::app_icon::icon_for(Path::new(path)));
+    let ocr_key = match item.kind {
+        ClipboardKind::Image => ocr_key(&item),
+        ClipboardKind::Text => None,
+    };
     let entry = match item.kind {
-        Kind::Image => {
+        ClipboardKind::Image => {
             let path = item.image_path?;
             let path = Path::new(&path);
             // Atic borra sus capturas por antigüedad pero el historial sigue
             // apuntándolas: sin archivo no hay nada que mostrar ni pegar.
-            let meta = std::fs::metadata(path).ok()?;
-            crate::clipboard::ensure_thumbnail(path);
-            let file_name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-            let ocr_key = ocr_index::key(&item.fingerprint, &file_name, meta.len());
+            if !path.is_file() {
+                return None;
+            }
             let mut entry = Entry::new(
                 id,
                 item.id.into(),
                 Content::Image(Picture::File(path.into())),
                 &item.preview,
             );
-            match ocr_index::text(&ocr_key) {
-                Some(text) => entry.add_ocr_text(&text),
-                None => ocr_index::request(&ocr_key, path),
+            // Los datos de prueba no dejan miniaturas ni texto en los reales.
+            let demo = demo_dir().is_some();
+            if !demo {
+                crate::clipboard::ensure_thumbnail(path);
             }
-            ocr_keys.insert(ocr_key.clone());
-            entry.ocr_key = Some(ocr_key.into());
+            if let Some(key) = ocr_key {
+                match ocr_index::text(&key) {
+                    Some(text) => entry.add_ocr_text(&text),
+                    None if !demo => ocr_index::request(&key, path),
+                    None => {}
+                }
+                entry.ocr_key = Some(key.into());
+            }
             entry
         }
-        Kind::Text => {
+        ClipboardKind::Text => {
             let text = item.text.unwrap_or(item.preview);
             let content = match parse_color(&text) {
                 Some(color) => Content::Color(text.trim().to_string().into(), color),
@@ -148,6 +216,64 @@ fn entry(id: usize, item: Item, ocr_keys: &mut HashSet<String>) -> Option<Entry>
         source_icon,
         ..entry
     })
+}
+
+/// `PILL_CLIP_DEMO=muchos` (solo en debug): 50.000 ítems falsos, 5.000 de ellos
+/// imágenes, en una carpeta temporal. No toca el historial real.
+pub fn demo_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if !cfg!(debug_assertions) || std::env::var("PILL_CLIP_DEMO").as_deref() != Ok("muchos") {
+            return None;
+        }
+        let dir = std::env::temp_dir().join("atic-clip-demo");
+        seed_demo(&dir);
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn seed_demo(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    let Some(mut store) = open(dir) else {
+        return;
+    };
+    let now = atic_clipboard::now_ms();
+    let items = (0..50_000u64).map(|n| {
+        let mut body = format!("Copia de prueba número {n}: una línea como las que se copian a diario");
+        if n % 37 == 0 {
+            body = format!("#{:06x}", (n * 2654435761) % 0x1000000);
+        }
+        let mut item = ClipboardItem {
+            id: format!("demo-{n}"),
+            kind: ClipboardKind::Text,
+            preview: body.chars().take(120).collect(),
+            text: Some(body.clone()),
+            image_path: None,
+            created_at_ms: now - n * 11 * 60_000,
+            pinned: n % 997 == 3,
+            fingerprint: atic_clipboard::fingerprint_text(&body),
+            source: "watcher".into(),
+            source_app: None,
+        };
+        if n % 10 == 1 {
+            let (w, h) = (160usize, 100usize);
+            let color = [(n % 251) as u8, (n / 7 % 241) as u8, (n / 3 % 239) as u8, 255];
+            let path = dir.join(format!("img-demo{n}.png"));
+            if let Ok(png) = atic_clipboard::encode_png_rgba(&color.repeat(w * h), w, h) {
+                let _ = std::fs::write(&path, png);
+            }
+            item.kind = ClipboardKind::Image;
+            item.preview = crate::clipboard_owner::image_label(w, h);
+            item.text = None;
+            item.image_path = Some(path.to_string_lossy().into_owned());
+            item.fingerprint = format!("demo-img{n}");
+        }
+        item
+    });
+    if let Err(error) = store.insert_all(items) {
+        tracing::warn!(%error, "portapapeles: no se pudieron crear los datos de prueba");
+    }
 }
 
 /// Espacios y saltos colapsados, como el `white-space: nowrap` de la fila.
@@ -216,69 +342,12 @@ pub fn short_when(created_ms: u64, now: DateTime<Local>) -> SharedString {
     }
 }
 
-/// `parseCssColor` de `colorMath.ts`: hex de 3, 4, 6 u 8 dígitos (sin `#`
-/// solo 6) y `rgb()`/`hsl()` con coma o espacio. El alfa se ignora.
+/// Un color escrito como en CSS (`parse_css_color`), para pintarlo.
 pub fn parse_color(raw: &str) -> Option<Hsla> {
-    let value = raw.trim();
-    if value.is_empty() || value.len() > COLOR_MAX_LEN {
-        return None;
-    }
-    let hex = value.strip_prefix('#').unwrap_or(value);
-    if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        if !value.starts_with('#') && hex.len() != 6 {
-            return None;
-        }
-        let full = match hex.len() {
-            3 | 4 => hex[..3].chars().flat_map(|ch| [ch, ch]).collect::<String>(),
-            6 | 8 => hex[..6].to_string(),
-            _ => return None,
-        };
-        return u32::from_str_radix(&full, 16).ok().map(|n| rgb(n).into());
-    }
-
-    let open = value.find('(')?;
-    let body = value[open + 1..].strip_suffix(')')?;
-    let name = value[..open].trim().to_ascii_lowercase();
-    let cut = body.split('/').next().unwrap_or_default();
-    let parts: Vec<&str> = if cut.contains(',') {
-        cut.split(',').map(str::trim).filter(|p| !p.is_empty()).collect()
-    } else {
-        cut.split_whitespace().collect()
-    };
-    if !(parts.len() == 3 || parts.len() == 4) || body.contains('(') {
-        return None;
-    }
-    match name.as_str() {
-        "rgb" | "rgba" => {
-            let r = channel(parts[0], 255.)?;
-            let g = channel(parts[1], 255.)?;
-            let b = channel(parts[2], 255.)?;
-            let n = ((r.round() as u32) << 16) | ((g.round() as u32) << 8) | b.round() as u32;
-            Some(rgb(n).into())
-        }
-        "hsl" | "hsla" => {
-            let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
-            if !h.is_finite() {
-                return None;
-            }
-            let s = channel(parts[1], 1.)?;
-            let l = channel(parts[2], 1.)?;
-            Some(hsla(h.rem_euclid(360.) / 360., s, l, 1.))
-        }
-        _ => None,
-    }
-}
-
-/// Un canal: número suelto o porcentaje; `max` es lo que vale el 100 %.
-fn channel(raw: &str, max: f32) -> Option<f32> {
-    let text = raw.trim();
-    let (number, percent) = match text.strip_suffix('%') {
-        Some(number) => (number, true),
-        None => (text, false),
-    };
-    let n: f32 = number.parse().ok()?;
-    let value = if percent { n / 100. * max } else { n };
-    (n.is_finite() && (0.0..=max).contains(&value)).then_some(value)
+    Some(match atic_clipboard::parse_css_color(raw)? {
+        CssColor::Rgb(value) => rgb(value).into(),
+        CssColor::Hsl(h, s, l) => hsla(h, s, l, 1.),
+    })
 }
 
 /// Para las entradas de prueba: imagen embebida en el binario.

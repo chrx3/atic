@@ -1,10 +1,9 @@
-//! El historial del portapapeles de Atic, sin UI: el modelo de `history.json`,
-//! cómo se guarda, el watcher que lo llena y el candado para escribir en el
-//! portapapeles del sistema.
+//! El historial del portapapeles de Atic, sin UI: el modelo, la base
+//! (`history.db3`, ver `db`), el watcher que la llena y el candado para
+//! escribir en el portapapeles del sistema.
 //!
-//! Lo usan la app de Tauri y la pill GPUI. Solo uno de los dos procesos corre
-//! el watcher a la vez (con `native_pill`, la pill): dos dueños de
-//! `history.json` se pisarían.
+//! No tiene tope: algo sale solo si la persona lo borra, vacía el historial o
+//! elige un plazo en Ajustes.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -13,12 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 
+mod db;
 mod gate;
 mod queue;
 mod sensitive;
 mod source;
 mod store;
+mod text;
 mod watcher;
+
+pub use db::{Query, Removed, Stats, Store, DAY_MS, DB_FILE};pub use text::{fold, parse_css_color, CssColor};
 
 pub use queue::{PasteQueue, PasteQueueItem, MAX_QUEUED};
 pub use gate::{
@@ -29,13 +32,16 @@ pub use source::clipboard_source_app;
 #[cfg(windows)]
 pub use source::process_exe_path;
 pub use store::{
-    load_dismissed_captures, load_history, save_dismissed_captures, save_history, History,
-    PendingCapture,
+    load_dismissed_captures, retention_cutoff, save_dismissed_captures, History, PendingCapture,
 };
 pub use watcher::{ingest_image, spawn_watcher, Change, Hooks};
 
-pub const MAX_ITEMS: usize = 100;
-pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Lo más que pesa el PNG de un ítem.
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Lo más que pesan sus píxeles antes de comprimir: una captura 6K
+/// (6016×3384) son 78 MB. Arriba de esto no se guarda, para no doblar en
+/// memoria una imagen enorme al codificarla.
+pub const MAX_RAW_IMAGE_BYTES: usize = 96 * 1024 * 1024;
 pub const HISTORY_FILE: &str = "history.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

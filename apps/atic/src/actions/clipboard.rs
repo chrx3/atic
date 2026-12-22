@@ -1,11 +1,11 @@
 //! Acciones de Clipboard: lo reciente, buscar y copiar (fase F2 de `docs/PLAN_ATIC_CONECTADO.md`).
 //!
-//! Leen `history.json` directo con `atic_clipboard::load_history` (también sirve cuando la
-//! pill no es dueña del historial) sin generar miniaturas ni pedir OCR nuevo: el texto de
+//! Leen la base del historial con su propio `atic_clipboard::Store` (también sirve cuando
+//! la pill no es dueña) sin generar miniaturas ni pedir OCR nuevo: el texto de
 //! las imágenes sale del índice ya leído (`ocr_index`). Todo el texto que devuelven pasa
 //! por `secrets::mask`.
 
-use atic_clipboard::{ClipboardItem, ClipboardKind};
+use atic_clipboard::{ClipboardItem, ClipboardKind, Query, Store};
 use serde_json::{json, Value};
 
 use super::{always_available, Action, Requester, Risk};
@@ -79,15 +79,20 @@ fn historial_disponible() -> Result<(), String> {
     historial_dir().map(|_| ())
 }
 
-fn leer_historial() -> Result<Vec<ClipboardItem>, String> {
+fn abrir_historial() -> Result<Store, String> {
     let dir = historial_dir()?;
-    Ok(atic_clipboard::load_history(&dir))
+    Store::open(&dir).map_err(|error| format!("No se pudo leer el historial del portapapeles: {error}"))
 }
 
 fn recent(input: Value, _: &Requester) -> Result<Value, String> {
     let limit = limit_de(&input, 20)?;
     let kind = kind_de(&input)?;
-    let items = leer_historial()?;
+    let image = match kind {
+        KindFilter::All => None,
+        KindFilter::Text => Some(false),
+        KindFilter::Image => Some(true),
+    };
+    let items = abrir_historial()?.list(&Query { image, pinned_first: true, ..Query::default() }, limit);
     Ok(json!({ "items": select_json(items, ocr_de, limit, kind, None) }))
 }
 
@@ -98,8 +103,16 @@ fn search(input: Value, _: &Requester) -> Result<Value, String> {
         return Err("«query» está vacía: escribe lo que quieres buscar en el portapapeles.".to_string());
     }
     let limit = limit_de(&input, 20)?;
-    let items = leer_historial()?;
-    Ok(json!({ "items": select_json(items, ocr_de, limit, KindFilter::All, Some(query)) }))
+    // Sobre todo el historial, de a uno y sin juntarlo en memoria.
+    let words: Vec<String> = crate::clipboard::fold(query).split_whitespace().map(str::to_string).collect();
+    let mut found = Vec::new();
+    abrir_historial()?
+        .scan(&Query { words: &words, pinned_first: true, ..Query::default() }, |item| {
+            found.extend(select_json(vec![item], ocr_de, 1, KindFilter::All, Some(query)));
+            found.len() < limit
+        })
+        .map_err(|error| format!("No se pudo leer el historial del portapapeles: {error}"))?;
+    Ok(json!({ "items": found }))
 }
 
 /// Cuántos ítems traer: «limit» si viene (positivo, hasta 100) o el valor por defecto.
@@ -296,9 +309,8 @@ fn copy(input: Value, _: &Requester) -> Result<Value, String> {
             Ok(json!({ "ok": true, "kind": "text" }))
         }
         CopyTarget::Id(id) => {
-            let item = leer_historial()?
-                .into_iter()
-                .find(|item| item.id == id)
+            let item = abrir_historial()?
+                .get(&id)
                 .ok_or_else(|| format!("No hay ningún ítem con id «{id}» en el historial del portapapeles."))?;
             match &item.kind {
                 ClipboardKind::Text => {

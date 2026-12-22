@@ -1088,10 +1088,9 @@ fn shot_label(path: &PathBuf) -> String {
 fn recent_colors() -> Vec<u32> {
     let mut colors = crate::color::load_recents();
     let copied = crate::history::dir()
-        .and_then(|dir| crate::history::load_if_changed(&dir, None))
-        .map(|(_, entries)| entries)
+        .map(|dir| crate::history::latest(&dir, 60))
         .unwrap_or_default();
-    for entry in copied.iter().take(60) {
+    for entry in &copied {
         if let crate::clipboard::Content::Color(_, color) = &entry.content {
             let c = color.to_rgb();
             let value = ((c.r * 255.0).round() as u32) << 16 | ((c.g * 255.0).round() as u32) << 8 | (c.b * 255.0).round() as u32;

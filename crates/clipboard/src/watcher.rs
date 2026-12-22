@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use arboard::{Clipboard, ImageData};
 use atic_core::MutexExt;
@@ -9,7 +9,7 @@ use atic_core::MutexExt;
 use crate::{
     clipboard_is_sensitive, clipboard_sequence, clipboard_source_app, encode_png_rgba, fingerprint_image,
     fingerprint_text, now_ms, try_clipboard_read, ClipboardItem, ClipboardKind, History,
-    MAX_IMAGE_BYTES,
+    MAX_IMAGE_BYTES, MAX_RAW_IMAGE_BYTES,
 };
 
 const POLL_MS: u64 = 450;
@@ -17,6 +17,8 @@ const POLL_MS: u64 = 450;
 /// leído: unos segundos alcanzan para que Office suelte el portapapeles, y
 /// uno vacío de verdad (o solo con archivos) no se reabre para siempre.
 const EMPTY_RETRIES: u32 = 6;
+/// Cada cuánto se borra lo vencido (además de apenas cambia el plazo).
+const PURGE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Qué entró al historial.
 pub enum Change<'a> {
@@ -29,9 +31,12 @@ pub struct Hooks {
     /// Se consulta en cada vuelta: apagar el historial en Ajustes tiene que
     /// dejar de guardar en el acto, no en el próximo arranque.
     pub enabled: Box<dyn FnMut() -> bool + Send>,
+    /// El plazo para borrar lo copiado, en días (0: nunca). También se
+    /// consulta en cada vuelta.
+    pub retention_days: Box<dyn FnMut() -> u32 + Send>,
     /// La etiqueta de una imagen («Imagen 640×480»), en el idioma de la UI.
     pub image_label: fn(usize, usize) -> String,
-    /// Algo nuevo quedó arriba del historial (y ya está en `history.json`).
+    /// Algo nuevo quedó arriba del historial (y ya está guardado).
     pub on_change: Box<dyn Fn(Change<'_>) + Send>,
 }
 
@@ -59,9 +64,19 @@ pub fn spawn_watcher(shared: Arc<Mutex<History>>, dir: PathBuf, mut hooks: Hooks
         let mut read_at: Option<u64> = None;
         // Las veces que salió vacío el cambio `empty_at`.
         let (mut empty_at, mut empty_tries): (Option<u64>, u32) = (None, 0);
+        let (mut days, mut purged_at) = (0, Instant::now());
         loop {
             thread::sleep(Duration::from_millis(POLL_MS));
+            // Vale aunque no se esté guardando lo nuevo.
+            let wanted = (hooks.retention_days)();
+            if wanted != days || purged_at.elapsed() >= PURGE_EVERY {
+                (days, purged_at) = (wanted, Instant::now());
+                shared.lock_or_recover().apply_retention(&dir, days);
+            }
             if !(hooks.enabled)() {
+                // Lo que se copie apagado se da por leído: al volver a
+                // encender no tiene que aparecer en el historial.
+                read_at = clipboard_sequence();
                 continue;
             }
 
@@ -137,7 +152,7 @@ pub fn spawn_watcher(shared: Arc<Mutex<History>>, dir: PathBuf, mut hooks: Hooks
                     match ingest_image(&shared, &dir, &img, source_app, hooks.image_label) {
                         Ok(true) => (hooks.on_change)(Change::Image),
                         Ok(false) => {}
-                        Err(err) => tracing::debug!(%err, "clipboard image ingest"),
+                        Err(err) => tracing::warn!(%err, "portapapeles: no se guardó la imagen"),
                     }
                 }
                 ClipPoll::Text(text) => {
@@ -157,12 +172,8 @@ pub fn spawn_watcher(shared: Arc<Mutex<History>>, dir: PathBuf, mut hooks: Hooks
                         source: "watcher".into(),
                         source_app,
                     };
-                    let mut hist = shared.lock_or_recover();
-                    let before_fp = hist.items.first().map(|i| i.fingerprint.clone());
-                    hist.push_item(&dir, item);
-                    let after_fp = hist.items.first().map(|i| i.fingerprint.clone());
-                    if before_fp != after_fp {
-                        drop(hist);
+                    let added = shared.lock_or_recover().push_item(&dir, item);
+                    if added {
                         // Lo sensible ya quedó afuera arriba: solo avisa lo que
                         // entra al historial.
                         (hooks.on_change)(Change::Text(trimmed));
@@ -185,7 +196,7 @@ pub fn ingest_image(
     let w = img.width;
     let h = img.height;
     let bytes = img.bytes.as_ref();
-    if bytes.len() > MAX_IMAGE_BYTES * 4 {
+    if bytes.len() > MAX_RAW_IMAGE_BYTES {
         return Err("imagen demasiado grande".into());
     }
     let fp = fingerprint_image(bytes, w, h);
@@ -243,9 +254,6 @@ pub fn ingest_image(
         source: "watcher".into(),
         source_app,
     };
-    let mut hist = shared.lock_or_recover();
-    let before = hist.items.first().map(|i| i.fingerprint.clone());
-    hist.push_item(dir, item);
-    let after = hist.items.first().map(|i| i.fingerprint.clone());
-    Ok(before != after)
+    let added = shared.lock_or_recover().push_item(dir, item);
+    Ok(added)
 }

@@ -369,6 +369,7 @@ dependencies = [
  "image",
  "objc2",
  "objc2-foundation",
+ "rusqlite",
  "serde",
  "serde_json",
  "tracing",
