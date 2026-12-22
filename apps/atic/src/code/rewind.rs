@@ -206,20 +206,25 @@ impl CodeView {
         chat.live = false;
         chat.starting = false;
         chat.applied = None;
-        chat.reset_items();
+        // Lo que se ve se queda hasta tener lo nuevo: si la lectura falla no hay con qué rehacerlo.
         let (dir, workspace) = (chat.cwd.clone(), chat.workspace);
         if was_live {
             self.fire("close", json!({ "key": key }), cx);
         }
         let seen = self.active.as_deref() == Some(key);
         let key = key.to_string();
-        self.request("sessionMessages", json!({ "sessionId": session, "dir": dir }), cx, move |view, reply, cx| {
-            let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) else {
+        self.request("sessionMessages", json!({ "sessionId": session.clone(), "dir": dir, "key": key.clone() }), cx, move |view, reply, cx| {
+            // Mientras se leía pudo cambiar de sesión (un traspaso): eso ya no es de este chat.
+            let Some(chat) = view.chats.iter_mut().find(|c| c.key == key && c.session_id.as_deref() == Some(session.as_str())) else {
                 return;
             };
-            match reply {
-                Ok(messages) => chat.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), None),
-                Err(error) => chat.notice(tf("pill.code.rewind.readFailed", &[("error", &error)]), true),
+            let failed = match reply {
+                Ok(messages) => (!chat.reload_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default()))
+                    .then(|| t("pill.code.rewind.noMessages").to_string()),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = failed {
+                chat.notice(tf("pill.code.rewind.readFailed", &[("error", &error)]), true);
             }
             if seen {
                 view.ensure_live(&key, cx);
