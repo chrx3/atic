@@ -1331,7 +1331,6 @@ struct Translator {
     /// Mientras se carga una sesión anterior: el agente repite su historial, que el
     /// chat ya tiene.
     muted: bool,
-    #[allow(dead_code)]
     key: String,
 }
 
@@ -1351,6 +1350,13 @@ impl Translator {
             muted: false,
             key: key.to_string(),
         }
+    }
+
+    /// El id del permiso en curso. Lleva la conversación porque las respuestas a medias se
+    /// guardan en mapas de toda la ventana; y sale solo de la clave y la cuenta, para que
+    /// `rebuild` rearme los mismos.
+    fn permission_id(&self) -> String {
+        format!("acp-perm-{}-{}", self.key, self.permissions)
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -1565,7 +1571,7 @@ impl Translator {
     /// Un pedido de permiso: la herramienta (si aún no se mostró) y la solicitud.
     fn permission(&mut self, params: &Value) -> (String, Vec<(&'static str, Value)>) {
         self.permissions += 1;
-        let request = format!("acp-perm-{}", self.permissions);
+        let request = self.permission_id();
         let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
         let mut events = if call.get("toolCallId").is_some() { self.tool(&call) } else { self.finish_message() };
         let id = call.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
@@ -1602,7 +1608,7 @@ impl Translator {
         }
         let form = form_fields(params.get("requestedSchema")?)?;
         self.permissions += 1;
-        let request = format!("acp-perm-{}", self.permissions);
+        let request = self.permission_id();
         let mut events = self.finish_message();
         events.push((
             "permission",
@@ -2675,7 +2681,10 @@ mod tests {
             "toolCall": { "toolCallId": "t9", "title": "rm -rf build", "kind": "execute", "rawInput": { "command": "rm -rf build" } },
             "options": [{ "optionId": "a", "kind": "allow_once" }, { "optionId": "r", "kind": "reject_once" }]
         }));
-        assert_eq!(request, "acp-perm-1");
+        assert_eq!(request, "acp-perm-c-1");
+        // El mismo orden en otra conversación no repite el id.
+        let mut otra = Translator::new("c2", "Gemini");
+        assert_eq!(otra.permission(&json!({})).0, "acp-perm-c2-1");
         let permission = events_named(&events, "permission")[0];
         assert_eq!(permission["toolName"], "Bash");
         assert_eq!(permission["input"]["command"], "rm -rf build");
@@ -2984,7 +2993,7 @@ mod tests {
         ];
         let r = rebuild(agent, "c1", &lines);
         assert_eq!(events_named(&r.events, "permission")[0]["toolName"], "AskUserQuestion");
-        let asked = r.asked.get("acp-perm-1").unwrap();
+        let asked = r.asked.get("acp-perm-c1-1").unwrap();
         assert_eq!(asked.rpc_id, json!(0));
         assert!(asked.form.is_some());
         // Contestada antes de cerrarse la pill: ya no espera.
@@ -3022,7 +3031,7 @@ mod tests {
         // El segundo turno sigue abierto y su permiso espera respuesta: se puede contestar.
         assert!(r.translate.started.is_some());
         assert_eq!(events_named(&r.events, "permission")[0]["toolName"], "Bash");
-        let asked = r.asked.get("acp-perm-1").unwrap();
+        let asked = r.asked.get("acp-perm-c1-1").unwrap();
         assert_eq!(asked.rpc_id, json!("p1"));
 
         // Si la pill ya lo había contestado, el permiso no queda pendiente.
@@ -3030,7 +3039,7 @@ mod tests {
         answered.push(line("in", json!({ "jsonrpc": "2.0", "id": "p1", "result": { "outcome": { "outcome": "selected", "optionId": "a" } } })));
         let r = rebuild(agent, "c1", &answered);
         assert!(r.asked.is_empty());
-        assert_eq!(events_named(&r.events, "permission_cancel")[0]["requestId"], "acp-perm-1");
+        assert_eq!(events_named(&r.events, "permission_cancel")[0]["requestId"], "acp-perm-c1-1");
     }
 
     #[test]
