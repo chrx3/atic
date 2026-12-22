@@ -1511,6 +1511,12 @@ impl Pill {
         let home_panel = cx.new(home_panel::HomePanel::new);
         let studio = meetings::studio(cx);
         let meetings_notch = cx.new(|cx| meetings::MeetingsNotch::new(studio.clone(), cx));
+        // Una grabación de pantalla a medias no se pierde al salir (ni al actualizar).
+        cx.on_app_quit(|pill: &mut Self, _| {
+            pill.save_screen_recording_on_quit();
+            async {}
+        })
+        .detach();
         let subscriptions = vec![
             cx.subscribe(&meetings_notch, |pill, _, event: &meetings::MeetingsNotchEvent, cx| match event {
                 meetings::MeetingsNotchEvent::Close => pill.close_panel(true, cx),
@@ -1886,6 +1892,22 @@ impl Pill {
                         break;
                     }
                 }
+            })
+            .detach();
+        }
+        // `PILL_REC_TEST=<s>`: graba un pedazo de pantalla, sin audio, y sale de Atic a los
+        // tantos segundos con la grabación en curso: el video tiene que quedar guardado.
+        if let Some(secs) = std::env::var("PILL_REC_TEST").ok().and_then(|s| s.parse::<u64>().ok()) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = this.update(cx, |pill, cx| {
+                    let options = screen_recording::RecordOptions { mic: false, system: false, show_pill: true, smooth_cursor: false };
+                    let region = atic_capture::Rect { x: 0, y: 0, width: 640, height: 400 };
+                    pill.start_screen_recording(region, options, cx);
+                });
+                cx.background_executor().timer(Duration::from_secs(secs)).await;
+                tracing::warn!("PILL_REC_TEST: saliendo con la grabación en curso");
+                let _ = cx.update(|cx| cx.quit());
             })
             .detach();
         }
@@ -7185,7 +7207,7 @@ fn save_home(home: &Home, work: &Rect, screen: Option<&win::Screen>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, line);
+    let _ = atic_core::write_atomic_str(&path, &line);
 }
 
 /// El monitor donde quedó la pill, si sigue conectado.
@@ -9261,6 +9283,17 @@ fn main() {
                 let _ = cx.update(|_| std::thread::sleep(Duration::from_secs(secs)));
             })
             .detach();
+        }
+        // `PILL_FREEZE_TEST=aviso`: deja un aviso abierto 25 s; el vigía no lo tiene que tomar
+        // por un congelamiento.
+        #[cfg(target_os = "macos")]
+        if std::env::var("PILL_FREEZE_TEST").as_deref() == Ok("aviso") {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(10));
+                tracing::warn!("PILL_FREEZE_TEST: abriendo un aviso");
+                let _ = platform::popup_menu::confirm_blocking("PILL_FREEZE_TEST", "Se cierra solo.", "OK", false, Duration::from_secs(25));
+                tracing::warn!("PILL_FREEZE_TEST: el aviso se cerró");
+            });
         }
         // La primera vez, la bienvenida (que también pide los permisos).
         let welcome = onboarding::open_if_first_run(cx);

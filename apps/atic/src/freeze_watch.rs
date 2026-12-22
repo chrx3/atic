@@ -2,11 +2,12 @@
 //! estaba haciendo y, si no vuelve, Atic se reinicia sola.
 //!
 //! Un hilo aparte le pregunta al principal si está vivo:
-//! - macOS: le encarga una tarea mínima en la cola principal de GCD. La cola
-//!   se atiende también con un menú abierto o arrastrando una ventana (los
-//!   bucles de eventos anidados), así que eso no cuenta como congelado; antes
-//!   el pulso salía del tick de la pill y un menú abierto lo dejaba quieto
-//!   (dos de los cuatro `congelado-*.txt` eran eso).
+//! - macOS: le encarga una tarea mínima a su run loop, en los modos comunes. Los
+//!   menús, avisos y arrastres abren un bucle anidado que también la atiende, así
+//!   que eso no cuenta como congelado. No va por la cola principal de GCD: esa no
+//!   es reentrante y, si el menú se abrió desde un bloque suyo (`win::later`,
+//!   `main_thread::run`, una tarea de GPUI), no corre nada más hasta que se cierra
+//!   (13 de 59 `congelado-*.txt` eran eso).
 //! - Windows: `IsHungAppWindow`, la misma medida del sistema que pone «No
 //!   responde» en el título.
 //!
@@ -19,7 +20,8 @@
 //! No se reinicia dos veces en 10 minutos (si se traba al arrancar, no queda
 //! en un ciclo), ni en la pill de desarrollo, salvo con
 //! `PILL_FREEZE_RESTART=1`. `PILL_FREEZE_TEST=<s>` traba el hilo principal
-//! esos segundos, 10 s después de arrancar, para probarlo.
+//! esos segundos, 10 s después de arrancar, para probarlo;
+//! `PILL_FREEZE_TEST=aviso` abre un aviso, que no debe contar como congelado.
 //!
 //! El reloj monótono de macOS no avanza con el equipo dormido, así que dormir
 //! no cuenta como congelamiento.
@@ -100,15 +102,21 @@ fn watch() {
 #[cfg(target_os = "macos")]
 fn ask() {
     use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
-        static _dispatch_main_q: c_void;
-        fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: &block2::Block<dyn Fn()>);
+        fn CFRunLoopWakeUp(run_loop: *mut c_void);
     }
-    extern "C" fn answer(_: *mut c_void) {
-        beat();
+    let answer = block2::RcBlock::new(beat);
+    // SAFETY: el run loop principal vive todo el proceso y se puede usar desde otro hilo;
+    // CoreFoundation copia el bloque, que no captura nada.
+    unsafe {
+        let main = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, &answer);
+        CFRunLoopWakeUp(main);
     }
-    // SAFETY: la cola principal vive todo el proceso; `answer` no usa el contexto.
-    unsafe { dispatch_async_f(&_dispatch_main_q, std::ptr::null_mut(), answer) };
 }
 
 /// En Windows la respuesta es del sistema: mientras ninguna ventana de Atic

@@ -11,7 +11,7 @@
 //! `Videos\Atic` y vuela al estante con su primer cuadro (`shelf.rs`).
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atic_capture::{Frame, Rect as PhysRect};
 use gpui::Context;
@@ -124,6 +124,9 @@ impl Notice {
         }
     }
 }
+
+/// Lo más que se espera al salir para que una grabación quede guardada.
+const QUIT_SAVE_WAIT: Duration = Duration::from_secs(60);
 
 /// Cuánto se ve cada aviso en el tab.
 const NOTICE_SECS: u64 = 4;
@@ -343,6 +346,46 @@ impl crate::Pill {
         }
     }
 
+    /// Atic se cierra: la grabación en curso se detiene y se espera a que quede guardada (sin
+    /// cerrar, el MP4 no tiene índice y no se puede abrir). También la que ya decía
+    /// «Guardando…». GPUI solo les da 200 ms a las tareas de salida, así que espera aquí.
+    pub(crate) fn save_screen_recording_on_quit(&mut self) {
+        let Some(recording) = self.screen_rec.recording.take() else {
+            return;
+        };
+        recording.stop();
+        let since = Instant::now();
+        let result = loop {
+            if let Some(result) = recording.finished() {
+                break result;
+            }
+            if since.elapsed() >= QUIT_SAVE_WAIT {
+                tracing::error!("grabar: no alcanzó a guardarse al salir");
+                return;
+            }
+            // Se espera a propósito: que el vigía no lo tome por un congelamiento.
+            crate::freeze_watch::beat();
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        match result {
+            Ok(Some(saved)) => {
+                tracing::info!(ms = since.elapsed().as_millis() as u64, video = %saved.path.display(), "grabar: guardada al salir");
+                if let Some(cursor) = self.screen_rec.cursor.take() {
+                    let mut track = cursor.finish();
+                    track.cursor_hidden = self.screen_rec.smooth;
+                    if let Err(error) = crate::screen_cursor::save(&track, &saved.path) {
+                        tracing::warn!(%error, "grabar: no se guardó el registro del mouse");
+                    }
+                }
+                if let Some(frame) = &saved.thumb {
+                    save_thumb(&saved.path, frame);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, "grabar: no se pudo guardar al salir"),
+        }
+    }
+
     /// Grabando, el reloj del tab (y el punto, en la gota o de costado)
     /// detiene la grabación con un clic.
     pub(crate) fn over_rec_clock(&self, p: (f32, f32), now: Instant) -> bool {
@@ -430,7 +473,7 @@ impl crate::Pill {
                 }
                 self.screen_rec.show_notices();
             }
-            Err(error) => eprintln!("grabar: {error}"),
+            Err(error) => tracing::error!(%error, "grabar: no se pudo guardar"),
         }
         cx.notify();
     }
