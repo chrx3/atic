@@ -122,6 +122,8 @@ const STAYS: &[&str] = &[
     "retention_days",
     "retention_auto_cleanup",
     "capture_retention_hours",
+    "clipboard_retention_days",
+    "compress_storage",
     "launcher_favorites",
 ];
 

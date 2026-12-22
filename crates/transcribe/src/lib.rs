@@ -10,6 +10,7 @@ pub mod error;
 pub mod import;
 pub mod live;
 pub mod models;
+pub mod track;
 pub mod whisper;
 
 use std::path::{Path, PathBuf};
