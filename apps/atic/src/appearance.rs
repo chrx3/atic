@@ -520,6 +520,14 @@ fn apply(mut look: Appearance, persist: bool) {
     }
 }
 
+/// Olvida lo que hay en memoria: `appearance.json` cambió por fuera (llegaron
+/// ajustes de otro equipo) y lo próximo que se guarde no debe pisarlo.
+pub fn reload() {
+    if let Ok(mut current) = CURRENT.lock() {
+        *current = None;
+    }
+}
+
 /// Pasa la piel de la pill a la siguiente de la lista y la guarda (la ficha
 /// «Color» del vistazo de la cara). Una piel que no está en la lista vuelve a
 /// la primera.

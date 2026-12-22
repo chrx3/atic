@@ -1,6 +1,6 @@
-//! Pasar las reuniones a otro equipo vinculado («Mis equipos»): solo se copia,
-//! se suma a lo que ya haya y nada entra sin que la persona acepte en el equipo
-//! que recibe.
+//! Pasar los datos (reuniones, capturas, textos, tablero y ajustes) a otro equipo
+//! vinculado («Mis equipos»): solo se copia, se suma a lo que ya haya y nada entra
+//! sin que la persona acepte en el equipo que recibe.
 //!
 //! Arriba, la máquina de estados ([`Machine`]): pura, sin disco ni red; recibe lo
 //! que pasa y devuelve qué hacer ([`Effect`]). Abajo, el pegamento con el
@@ -13,13 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use atic_core::migrate::{Imported, Item, Scope, Want};
+use atic_core::migrate::{Imported, Item, Kind, Scope, Selection, Want};
 use atic_core::{AppDirs, Config, Db, MutexExt};
 use atic_kvm::MigrateMsg;
+use chrono::{DateTime, Utc};
 
 /// Sin nada de nada por tanto, con el otro conectado, lo que falta se da por perdido.
 const STALL: Duration = Duration::from_secs(5 * 60);
@@ -41,7 +42,7 @@ pub enum Role {
 /// Por qué no se pudo pasar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// No se pudieron leer las reuniones de este equipo.
+    /// No se pudieron leer los datos de este equipo.
     Read,
     /// No se pudo revisar lo que ya había aquí.
     Check,
@@ -58,23 +59,151 @@ pub enum State {
     Running { done: usize, total: usize, bytes: u64, total_bytes: u64, bps: u64 },
     /// Se cortó la conexión: sigue sola al volver.
     Paused { done: usize, total: usize, bytes: u64, total_bytes: u64 },
-    Done { passed: usize, already: usize, failed: usize },
+    Done { passed: Tally, already: Tally, failed: Tally },
     Rejected,
     Cancelled,
     Failed(Reason),
 }
 
+/// Cuánto hay de cada clase. Las reuniones y las capturas se cuentan; lo demás va
+/// entero o no va.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub meetings: usize,
+    pub captures: usize,
+    pub texts: bool,
+    pub board: bool,
+    pub settings: bool,
+}
+
+/// Lo que cuenta como una captura: los archivos que acompañan a una foto, no.
+fn is_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov"].iter().any(|end| lower.ends_with(end))
+}
+
+fn pictures<'a>(names: impl IntoIterator<Item = &'a str>) -> usize {
+    names.into_iter().filter(|name| is_picture(name)).count()
+}
+
+impl Tally {
+    /// Suma un elemento con sus archivos (solo se cuentan en las capturas).
+    fn add<'a>(&mut self, kind: Kind, files: impl IntoIterator<Item = &'a str>) {
+        match kind {
+            Kind::Meeting => self.meetings += 1,
+            Kind::Captures => self.captures += pictures(files),
+            Kind::Texts => self.texts = true,
+            Kind::Board => self.board = true,
+            Kind::Settings => self.settings = true,
+        }
+    }
+
+    pub fn merge(&mut self, other: Tally) {
+        self.meetings += other.meetings;
+        self.captures += other.captures;
+        self.texts |= other.texts;
+        self.board |= other.board;
+        self.settings |= other.settings;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Tally::default()
+    }
+
+    /// Todo lo que trae `items`.
+    pub fn of(items: &[Item]) -> Self {
+        let mut tally = Tally::default();
+        for item in items {
+            tally.add(item.kind, item.files.iter().map(|file| file.name.as_str()));
+        }
+        tally
+    }
+
+    /// Lo que se pide de `items`.
+    pub fn wanted(items: &[Item], want: &[Want]) -> Self {
+        let kinds: BTreeMap<&str, Kind> = items.iter().map(|item| (item.recording.id.as_str(), item.kind)).collect();
+        let mut tally = Tally::default();
+        for asked in want {
+            if let Some(&kind) = kinds.get(asked.id.as_str()) {
+                tally.add(kind, asked.files.iter().map(String::as_str));
+            }
+        }
+        tally
+    }
+
+    /// Lo ofrecido que no hace falta pedir: ya estaba.
+    pub fn already(items: &[Item], want: &[Want]) -> Self {
+        let asked: BTreeMap<&str, &Want> = want.iter().map(|w| (w.id.as_str(), w)).collect();
+        let mut tally = Tally::default();
+        for item in items {
+            let names = item.files.iter().map(|file| file.name.as_str());
+            match asked.get(item.recording.id.as_str()) {
+                None => tally.add(item.kind, names),
+                Some(want) if item.kind == Kind::Captures => {
+                    tally.captures += pictures(names).saturating_sub(pictures(want.files.iter().map(String::as_str)));
+                }
+                Some(_) => {}
+            }
+        }
+        tally
+    }
+}
+
+/// La limpieza automática de este equipo; 0 es que no borra.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    pub meeting_days: u32,
+    pub capture_hours: u32,
+}
+
+impl Cleanup {
+    pub fn of(config: &Config) -> Self {
+        Cleanup {
+            meeting_days: if config.retention_auto_cleanup { config.retention_days } else { 0 },
+            capture_hours: config.capture_retention_hours,
+        }
+    }
+
+    pub fn load(dirs: &AppDirs) -> Self {
+        Self::of(&Config::load(&dirs.config_path()))
+    }
+}
+
+/// Cuántas reuniones de las pedidas borraría la limpieza, y si borraría capturas
+/// (se borran por la fecha del archivo, que aquí no se sabe: con que lleguen, basta).
+pub fn expiring(cleanup: Cleanup, items: &[Item], want: &[Want], now: DateTime<Utc>) -> (usize, bool) {
+    let ids: BTreeSet<&str> = want.iter().map(|w| w.id.as_str()).collect();
+    let meetings: Vec<Item> = items
+        .iter()
+        .filter(|item| item.kind == Kind::Meeting && ids.contains(item.recording.id.as_str()))
+        .cloned()
+        .collect();
+    let meetings = atic_core::migrate::retention_would_delete(&meetings, cleanup.meeting_days, now);
+    let captures = cleanup.capture_hours > 0 && Tally::wanted(items, want).captures > 0;
+    (meetings, captures)
+}
+
+/// Lo que se revisa en este equipo antes de recibir.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    /// Cuánto espacio falta; 0 si alcanza.
+    pub missing: u64,
+    /// Cuántas reuniones de las que llegan borraría la limpieza automática.
+    pub expiring: usize,
+    /// Si borraría las capturas que llegan.
+    pub expiring_captures: bool,
+    /// Llega el tablero y Flip está abierto: lo pisaría al guardar.
+    pub board_open: bool,
+}
+
 /// Lo que dice la tarjeta del que recibe antes de aceptar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ask {
-    /// Las reuniones que van a llegar y las que ya estaban.
-    pub arriving: usize,
-    pub already: usize,
+    /// Lo que va a llegar y lo que ya estaba.
+    pub arriving: Tally,
+    pub already: Tally,
     pub bytes: u64,
-    /// Cuánto espacio falta; 0 si alcanza.
-    pub missing: u64,
-    /// Cuántas de las que llegan borraría la limpieza automática.
-    pub expiring: usize,
+    pub checks: Checks,
 }
 
 /// El traspaso a la vista.
@@ -108,13 +237,13 @@ pub enum Effect {
     Gate { peer: String, session: u64, open: bool },
     /// Mandar los archivos de cada reunión pedida, en orden.
     SendFiles { peer: String, session: u64, items: Vec<Item>, want: Vec<Want> },
-    /// Meter una reunión en Reuniones; sin `staged`, no trae archivos.
+    /// Sumar aquí un elemento; sin `staged`, no trae archivos.
     Import { session: u64, item: Item, want: Want, staged: Option<PathBuf> },
     /// Borrar los restos de la carpeta de paso.
     Clean,
     /// Asomar la tarjeta del que recibe.
     Ask,
-    /// Llegaron reuniones: releer la lista.
+    /// Llegaron datos: releerlos.
     Reload,
 }
 
@@ -157,8 +286,8 @@ struct Job {
     steps: BTreeMap<String, Step>,
     sizes: BTreeMap<String, u64>,
     ask: Ask,
-    /// Las que se pidieron y resultaron estar ya.
-    repeated: usize,
+    /// Lo que se pidió y resultó estar ya.
+    repeated: BTreeSet<String>,
     /// La reunión que va pasando y sus bytes ya pasados.
     current: Option<(String, u64)>,
     bps: u64,
@@ -187,7 +316,7 @@ impl Job {
             steps: BTreeMap::new(),
             sizes: BTreeMap::new(),
             ask: Ask::default(),
-            repeated: 0,
+            repeated: BTreeSet::new(),
             current: None,
             bps: 0,
             accepted: false,
@@ -265,6 +394,34 @@ impl Job {
         self.steps.values().filter(|step| **step == what).count()
     }
 
+    /// La tarjeta del que recibe, con lo que se acaba de revisar aquí.
+    fn ask_with(&self, checks: Checks) -> Ask {
+        Ask {
+            arriving: Tally::wanted(&self.offer, &self.want),
+            already: Tally::already(&self.offer, &self.want),
+            bytes: self.total_bytes(),
+            checks,
+        }
+    }
+
+    /// Cómo terminó, por clase: lo pasado, lo que estaba y lo que falló.
+    fn outcome(&self) -> State {
+        let (mut passed, mut failed) = (Tally::default(), Tally::default());
+        let mut already = Tally::already(&self.offer, &self.want);
+        for asked in &self.want {
+            let Some(item) = self.item(&asked.id) else { continue };
+            let files = asked.files.iter().map(String::as_str);
+            match self.steps.get(&asked.id) {
+                // Lo que resultó estar ya cuenta con lo que estaba, no con lo pasado.
+                Some(Step::Done) if self.repeated.contains(&asked.id) => already.add(item.kind, files),
+                Some(Step::Done) => passed.add(item.kind, files),
+                Some(Step::Failed) => failed.add(item.kind, files),
+                _ => {}
+            }
+        }
+        State::Done { passed, already, failed }
+    }
+
     /// El que manda: con todo resuelto, avisa que no va nada más.
     fn finish_sending(&mut self, out: &mut Vec<Effect>) {
         if self.role == Role::Sending && self.phase == Phase::Running && self.all_resolved() {
@@ -289,12 +446,7 @@ impl Job {
             Phase::Waiting if self.online || self.role == Role::Receiving => State::Waiting,
             Phase::Running if self.online => State::Running { done, total, bytes, total_bytes, bps: self.bps },
             Phase::Waiting | Phase::Running => State::Paused { done, total, bytes, total_bytes },
-            // Lo que resultó estar ya cuenta con lo que estaba, no con lo pasado.
-            Phase::Done => State::Done {
-                passed: self.count(Step::Done).saturating_sub(self.repeated),
-                already: self.offer.len().saturating_sub(self.want.len()) + self.repeated,
-                failed: self.count(Step::Failed),
-            },
+            Phase::Done => self.outcome(),
             Phase::Rejected => State::Rejected,
             Phase::Cancelled => State::Cancelled,
             Phase::Failed(reason) => State::Failed(reason),
@@ -514,18 +666,12 @@ impl Machine {
     }
 
     /// El que recibe ya sabe qué le falta: se muestra la tarjeta.
-    pub fn checked(&mut self, session: u64, want: Vec<Want>, missing: u64, expiring: usize, now: Instant) -> Vec<Effect> {
+    pub fn checked(&mut self, session: u64, want: Vec<Want>, checks: Checks, now: Instant) -> Vec<Effect> {
         let Some(job) = self.job(session, Role::Receiving).filter(|job| job.phase == Phase::Preparing) else {
             return Vec::new();
         };
         job.take_want(want);
-        job.ask = Ask {
-            arriving: job.want.len(),
-            already: job.offer.len() - job.want.len(),
-            bytes: job.total_bytes(),
-            missing,
-            expiring,
-        };
+        job.ask = job.ask_with(checks);
         job.phase = Phase::Waiting;
         job.active = now;
         vec![Effect::Ask]
@@ -537,22 +683,40 @@ impl Machine {
         Some((job.session, job.offer.clone(), job.want.clone()))
     }
 
-    /// Cómo quedó la revisión (espacio y limpieza) con la tarjeta puesta.
-    pub fn rechecked(&mut self, session: u64, missing: u64, expiring: usize) {
+    /// Lo ofrecido y lo pedido de este traspaso, en el que recibe.
+    pub fn incoming(&self, session: u64) -> Option<(Vec<Item>, Vec<Want>)> {
+        let job = self.job.as_ref().filter(|job| job.session == session && job.role == Role::Receiving)?;
+        Some((job.offer.clone(), job.want.clone()))
+    }
+
+    /// Cómo quedó la revisión (espacio, limpieza, Flip) con la tarjeta puesta.
+    pub fn rechecked(&mut self, session: u64, checks: Checks) {
         if let Some(job) = self.job(session, Role::Receiving).filter(|job| job.phase == Phase::Waiting) {
-            job.ask.missing = missing;
-            job.ask.expiring = expiring;
+            job.ask.checks = checks;
         }
     }
 
-    /// «Recibir». Sin espacio o sin conexión no pasa nada.
+    /// «Sin ajustes», con la tarjeta puesta: no se piden y los de aquí no cambian.
+    pub fn drop_settings(&mut self) {
+        let Some(job) = self.job.as_mut().filter(|job| job.role == Role::Receiving && job.phase == Phase::Waiting) else {
+            return;
+        };
+        let settings: BTreeSet<String> =
+            job.offer.iter().filter(|item| item.kind == Kind::Settings).map(|item| item.recording.id.clone()).collect();
+        job.offer.retain(|item| item.kind != Kind::Settings);
+        let want: Vec<Want> = std::mem::take(&mut job.want).into_iter().filter(|w| !settings.contains(&w.id)).collect();
+        job.take_want(want);
+        job.ask = job.ask_with(job.ask.checks);
+    }
+
+    /// «Recibir». Sin espacio, sin conexión o con Flip abierto no pasa nada.
     pub fn accept(&mut self, session: u64, missing: u64, now: Instant) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(job) = self.job(session, Role::Receiving).filter(|job| job.phase == Phase::Waiting) else {
             return out;
         };
-        job.ask.missing = missing;
-        if missing > 0 || !job.online {
+        job.ask.checks.missing = missing;
+        if missing > 0 || job.ask.checks.board_open || !job.online {
             return out;
         }
         job.active = now;
@@ -615,7 +779,7 @@ impl Machine {
         job.active = now;
         job.steps.insert(id.to_string(), if ok { Step::Done } else { Step::Failed });
         if landed == Landed::Already {
-            job.repeated += 1;
+            job.repeated.insert(id.to_string());
         }
         out.push(job.send(MigrateMsg::ItemDone { session, item: id.to_string(), ok, reason }));
         job.finish_receiving(&mut out);
@@ -831,8 +995,10 @@ static MACHINE: Mutex<Machine> = Mutex::new(Machine::new());
 static DISK: Mutex<()> = Mutex::new(());
 /// Llegó una oferta: la pill abre Computadores para contestarla.
 static ASK_NEW: AtomicBool = AtomicBool::new(false);
-/// Entraron reuniones: la pill relee la lista.
+/// Entraron datos: la pill los relee.
 static IMPORTED_NEW: AtomicBool = AtomicBool::new(false);
+/// Cuántas veces cambió `config.json` por un traspaso o una copia: General lo relee.
+static SETTINGS_VERSION: AtomicU64 = AtomicU64::new(0);
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 struct ImportJob {
@@ -908,12 +1074,74 @@ fn perform(effect: Effect) {
     }
 }
 
+// --- Lo que comparten el traspaso y la copia (`backup.rs`) -----------------------------
+
+/// Corre `work` (que suma datos de la clase `kind`) con los candados de quien
+/// también escribe eso. `work` no puede volver a tomarlos.
+pub(crate) fn guarded<T>(kind: Kind, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match kind {
+        Kind::Texts => crate::snippets::importing(work),
+        Kind::Board => {
+            // Con el candado puesto, un tablero que se abra ahora espera a que termine.
+            let _board = crate::flip_board::board_lock();
+            // Con la vista abierta, lo que tiene en memoria pisaría lo que entra.
+            if crate::flip_board::board_open() {
+                return Err("Flip está abierto en el equipo que recibe".to_string());
+            }
+            work()
+        }
+        _ => work(),
+    }
+}
+
+/// Apaga la limpieza automática que borraría lo que se pidió; `false` si no quedó
+/// guardado (entonces no se recibe).
+pub(crate) fn protect(dirs: &AppDirs, items: &[Item], want: &[Want]) -> bool {
+    let (meetings, captures) = expiring(Cleanup::load(dirs), items, want, Utc::now());
+    if meetings == 0 && !captures {
+        return true;
+    }
+    let path = dirs.config_path();
+    crate::meetings::settings::save_config(&path, |config| {
+        if meetings > 0 {
+            config.retention_auto_cleanup = false;
+        }
+        if captures {
+            config.capture_retention_hours = 0;
+        }
+    });
+    settings_changed();
+    let done = expiring(Cleanup::load(dirs), items, want, Utc::now()) == (0, false);
+    if !done {
+        tracing::warn!("traspaso: no se pudo apagar la limpieza automática");
+    }
+    done
+}
+
+/// Llegaron ajustes: se relee lo que la pill tiene en memoria.
+pub(crate) fn settings_changed() {
+    crate::appearance::reload();
+    SETTINGS_VERSION.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn settings_version() -> u64 {
+    SETTINGS_VERSION.load(Ordering::SeqCst)
+}
+
+/// Entraron datos: la pill los relee.
+pub(crate) fn mark_imported() {
+    IMPORTED_NEW.store(true, Ordering::SeqCst);
+}
+
 /// Los restos de un traspaso cortado, salvo que haya uno recibiendo.
 fn clean() {
     let _disk = DISK.lock_or_recover();
-    if MACHINE.lock_or_recover().receiving() {
+    // Tampoco a media preparación o envío: ahí está lo armado para mandar.
+    let machine = MACHINE.lock_or_recover();
+    if machine.receiving() || machine.busy() {
         return;
     }
+    drop(machine);
     match AppDirs::new() {
         Ok(dirs) => atic_core::migrate::clean_staging(&dirs),
         Err(error) => tracing::warn!(%error, "traspaso: sin carpeta de datos"),
@@ -923,8 +1151,8 @@ fn clean() {
 /// Al abrir la pill.
 pub fn startup() {
     if demo().is_some() {
-        // La demo asoma la tarjeta como un traspaso de verdad.
-        if demo() != Some(Demo::Send) {
+        // La demo de «pedir» asoma la tarjeta como un traspaso de verdad.
+        if demo() == Some(Demo::Ask) {
             ASK_NEW.store(true, Ordering::SeqCst);
         }
         return;
@@ -932,34 +1160,93 @@ pub fn startup() {
     spawn("traspaso-limpiar", clean);
 }
 
-fn library() -> Result<(AppDirs, Db), String> {
+pub(crate) fn library() -> Result<(AppDirs, Db), String> {
     let dirs = AppDirs::new().map_err(|e| e.to_string())?;
     let db = Db::open(&dirs.db_path()).map_err(|e| e.to_string())?;
     Ok((dirs, db))
 }
 
-/// Cuántas reuniones hay para pasar y cuánto pesan con y sin audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Qué hay para llevar y cuánto pesa cada clase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preview {
-    pub count: usize,
+    pub meetings: usize,
+    /// Las reuniones con audio y sin él.
     pub full: u64,
     pub text: u64,
+    pub captures: usize,
+    pub captures_bytes: u64,
+    /// `None`: no hay nada de eso.
+    pub texts: Option<u64>,
+    pub board: Option<u64>,
+    pub settings: Option<u64>,
+}
+
+/// Todo lo que se puede llevar, con el audio.
+pub(crate) fn everything() -> Selection {
+    Selection { meetings: Some(Scope::Full), captures: true, texts: true, board: true, settings: true }
+}
+
+impl Preview {
+    /// De todo el inventario (`all`) y lo que pesan las reuniones sin audio.
+    pub fn of(all: &[Item], text: u64) -> Self {
+        let mut preview = Preview { text, ..Preview::default() };
+        for item in all {
+            let bytes = atic_core::migrate::total_bytes(std::slice::from_ref(item));
+            let add = |sum: Option<u64>| Some(sum.unwrap_or(0).saturating_add(bytes));
+            match item.kind {
+                Kind::Meeting => {
+                    preview.meetings += 1;
+                    preview.full = preview.full.saturating_add(bytes);
+                }
+                Kind::Captures => {
+                    preview.captures += pictures(item.files.iter().map(|file| file.name.as_str()));
+                    preview.captures_bytes = preview.captures_bytes.saturating_add(bytes);
+                }
+                Kind::Texts => preview.texts = add(preview.texts),
+                Kind::Board => preview.board = add(preview.board),
+                Kind::Settings => preview.settings = add(preview.settings),
+            }
+        }
+        preview
+    }
+
+    /// Lo marcado al abrir: todo menos los ajustes, que cambian algo del que recibe.
+    pub fn defaults(&self) -> Selection {
+        Selection { settings: false, ..everything() }
+    }
+
+    /// Si con `selection` hay algo que llevar.
+    pub fn picks_something(&self, selection: &Selection) -> bool {
+        (selection.meetings.is_some() && self.meetings > 0)
+            || (selection.captures && self.captures > 0)
+            || (selection.texts && self.texts.is_some())
+            || (selection.board && self.board.is_some())
+            || (selection.settings && self.settings.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.picks_something(&everything())
+    }
 }
 
 /// Toca disco: fuera del hilo de la ventana.
 pub fn preview() -> Result<Preview, String> {
-    if demo().is_some() {
-        return Ok(Preview { count: 67, full: 15_400_000_000, text: 38_000_000 });
+    if demo().is_some() || crate::backup::demo().is_some() {
+        return Ok(Preview {
+            meetings: 67,
+            full: 15_400_000_000,
+            text: 38_000_000,
+            captures: 120,
+            captures_bytes: 210_000_000,
+            texts: Some(12_000),
+            board: Some(3_200_000),
+            settings: Some(4_000),
+        });
     }
     let (dirs, db) = library()?;
-    let inventory = |scope| atic_core::migrate::inventory(&db, &dirs, scope).map_err(|e| e.to_string());
-    let full = inventory(Scope::Full)?;
-    let text = inventory(Scope::TextOnly)?;
-    Ok(Preview {
-        count: full.len(),
-        full: atic_core::migrate::total_bytes(&full),
-        text: atic_core::migrate::total_bytes(&text),
-    })
+    let all = atic_core::migrate::inventory_all(&db, &dirs, &everything()).map_err(|e| e.to_string())?;
+    let text = atic_core::migrate::inventory(&db, &dirs, Scope::TextOnly).map_err(|e| e.to_string())?;
+    Ok(Preview::of(&all, atic_core::migrate::total_bytes(&text)))
 }
 
 /// Un número de traspaso que no se repita entre reinicios.
@@ -970,8 +1257,9 @@ fn new_session() -> u64 {
 }
 
 /// «Pasar»: arma el inventario y lo ofrece a `peer`.
-pub fn start(peer: &str, name: &str, scope: Scope) {
-    if demo().is_some() {
+pub fn start(peer: &str, name: &str, selection: Selection) {
+    // Un traspaso o una copia a la vez.
+    if demo().is_some() || crate::backup::working() {
         return;
     }
     let session = new_session();
@@ -984,26 +1272,15 @@ pub fn start(peer: &str, name: &str, scope: Scope) {
         return;
     }
     spawn("traspaso-preparar", move || {
-        let items = library().and_then(|(dirs, db)| atic_core::migrate::inventory(&db, &dirs, scope).map_err(|e| e.to_string()));
+        let items = library().and_then(|(dirs, db)| atic_core::migrate::inventory_all(&db, &dirs, &selection).map_err(|e| e.to_string()));
         match items {
             Ok(items) => run(|machine, now| machine.offered(session, items, now)),
             Err(error) => {
-                tracing::warn!(%error, "traspaso: no se pudieron leer las reuniones");
+                tracing::warn!(%error, "traspaso: no se pudieron leer los datos");
                 run(|machine, _| machine.prepare_failed(session, Reason::Read));
             }
         }
     });
-}
-
-/// Cuántas de las que llegan borraría la limpieza automática, si está puesta.
-fn expiring(dirs: &AppDirs, items: &[Item], want: &[Want]) -> usize {
-    let config = Config::load(&dirs.config_path());
-    if !config.retention_auto_cleanup || config.retention_days == 0 {
-        return 0;
-    }
-    let ids: BTreeSet<&str> = want.iter().map(|w| w.id.as_str()).collect();
-    let incoming: Vec<Item> = items.iter().filter(|item| ids.contains(item.recording.id.as_str())).cloned().collect();
-    atic_core::migrate::retention_would_delete(&incoming, config.retention_days, chrono::Utc::now())
 }
 
 /// Lo que falta de espacio para lo pedido.
@@ -1012,15 +1289,25 @@ fn missing_space(dirs: &AppDirs, items: &[Item], want: &[Want]) -> u64 {
     shortage(crate::system::free_space(&dirs.data_dir()), bytes)
 }
 
+/// Lo que hay que mirar aquí antes de recibir.
+fn checks(dirs: &AppDirs, items: &[Item], want: &[Want]) -> Checks {
+    let (meetings, captures) = expiring(Cleanup::load(dirs), items, want, Utc::now());
+    Checks {
+        missing: missing_space(dirs, items, want),
+        expiring: meetings,
+        expiring_captures: captures,
+        board_open: Tally::wanted(items, want).board && crate::flip_board::board_open(),
+    }
+}
+
 fn check(session: u64, items: Vec<Item>) {
     let found = library().and_then(|(dirs, db)| {
         let want = atic_core::migrate::wanted(&db, &dirs, &items).map_err(|e| e.to_string())?;
-        let missing = missing_space(&dirs, &items, &want);
-        let expiring = expiring(&dirs, &items, &want);
-        Ok((want, missing, expiring))
+        let checks = checks(&dirs, &items, &want);
+        Ok((want, checks))
     });
     match found {
-        Ok((want, missing, expiring)) => run(|machine, now| machine.checked(session, want, missing, expiring, now)),
+        Ok((want, checks)) => run(|machine, now| machine.checked(session, want, checks, now)),
         Err(error) => {
             tracing::warn!(%error, "traspaso: no se pudo revisar lo que llega");
             run(|machine, _| machine.prepare_failed(session, Reason::Check));
@@ -1028,8 +1315,8 @@ fn check(session: u64, items: Vec<Item>) {
     }
 }
 
-/// «Recibir»: vuelve a mirar el espacio y, si la limpieza automática borraría lo
-/// que llega, la apaga antes de que entre nada.
+/// «Recibir»: vuelve a mirar el espacio y Flip y, si la limpieza automática
+/// borraría lo que llega, la apaga antes de que entre nada.
 pub fn accept() {
     if demo().is_some() {
         return;
@@ -1043,35 +1330,44 @@ pub fn accept() {
                 return;
             }
         };
-        let missing = missing_space(&dirs, &items, &want);
-        let expiring = expiring(&dirs, &items, &want);
-        if missing == 0 && expiring > 0 {
-            let path = dirs.config_path();
-            crate::meetings::settings::save_config(&path, |config| config.retention_auto_cleanup = false);
-            // Si no quedó guardado, no se recibe: se borrarían al abrir Atic.
-            if Config::load(&path).retention_auto_cleanup {
-                tracing::warn!("traspaso: no se pudo apagar la limpieza automática");
-                return;
-            }
+        let checks = checks(&dirs, &items, &want);
+        // Si no quedó guardado, no se recibe: se borrarían al abrir Atic.
+        if checks.missing == 0 && !checks.board_open && !protect(&dirs, &items, &want) {
+            return;
         }
         run(|machine, now| {
-            machine.rechecked(session, missing, expiring);
-            machine.accept(session, missing, now)
+            machine.rechecked(session, checks);
+            machine.accept(session, checks.missing, now)
         });
     });
 }
 
-/// «Revisar de nuevo», después de liberar espacio.
+/// «Revisar de nuevo», después de liberar espacio o cerrar Flip.
 pub fn recheck() {
+    if demo().is_some() {
+        return;
+    }
     let Some((session, items, want)) = MACHINE.lock_or_recover().pending_ask() else { return };
     spawn("traspaso-revisar", move || {
         let Ok(dirs) = AppDirs::new() else { return };
-        let (missing, expiring) = (missing_space(&dirs, &items, &want), expiring(&dirs, &items, &want));
+        let checks = checks(&dirs, &items, &want);
         run(|machine, _| {
-            machine.rechecked(session, missing, expiring);
+            machine.rechecked(session, checks);
             Vec::new()
         });
     });
+}
+
+/// «Sin ajustes»: se sacan de lo que se pide y se vuelve a mirar el resto.
+pub fn drop_settings() {
+    if demo().is_some() {
+        return;
+    }
+    run(|machine, _| {
+        machine.drop_settings();
+        Vec::new()
+    });
+    recheck();
 }
 
 /// «Cancelar» y «No, gracias».
@@ -1117,6 +1413,7 @@ fn send_files(peer: &str, session: u64, items: &[Item], want: Vec<Want>) {
 fn import_one(job: ImportJob) {
     let ImportJob { session, item, want, staged } = job;
     let id = item.recording.id.clone();
+    let kind = item.kind;
     let landed = {
         let _disk = DISK.lock_or_recover();
         library().and_then(|(dirs, db)| {
@@ -1129,7 +1426,16 @@ fn import_one(job: ImportJob) {
                     empty
                 }
             };
-            atic_core::migrate::import(&db, &dirs, &item, &want, &staged).map_err(|e| e.to_string())
+            let done = guarded(kind, || atic_core::migrate::import(&db, &dirs, &item, &want, &staged).map_err(|e| e.to_string()))?;
+            if kind == Kind::Settings {
+                // Los ajustes que llegan pueden volver a prender la limpieza que se apagó.
+                let incoming = MACHINE.lock_or_recover().incoming(session);
+                if let Some((items, want)) = incoming {
+                    protect(&dirs, &items, &want);
+                }
+                settings_changed();
+            }
+            Ok(done)
         })
     };
     let landed = match landed {
@@ -1137,7 +1443,7 @@ fn import_one(job: ImportJob) {
         Ok(Imported::Completed) => Landed::Completed,
         Ok(Imported::AlreadyThere) => Landed::Already,
         Err(error) => {
-            tracing::warn!(%error, "traspaso: no se pudo meter una reunión");
+            tracing::warn!(%error, ?kind, "traspaso: no se pudo sumar un elemento");
             Landed::Failed(error)
         }
     };
@@ -1146,6 +1452,14 @@ fn import_one(job: ImportJob) {
 
 /// Lo que llega del servicio (`computers::handle_events`).
 pub(crate) fn message(peer: &str, name: &str, msg: MigrateMsg) {
+    // Uno a la vez: con una copia en curso no se recibe.
+    if let MigrateMsg::Offer { session, .. } = &msg {
+        if crate::backup::working() {
+            let answer = MigrateMsg::Answer { session: *session, accept: false, want: Vec::new() };
+            crate::computers::migrate_send(peer, answer);
+            return;
+        }
+    }
     run(|machine, now| machine.message(peer, name, msg, now));
 }
 
@@ -1203,7 +1517,12 @@ pub fn take_ask() -> bool {
     ASK_NEW.swap(false, Ordering::SeqCst)
 }
 
-/// Si entraron reuniones desde la última vez que se preguntó.
+/// Si hay un traspaso sin terminar (entonces no se hace una copia).
+pub(crate) fn busy() -> bool {
+    demo().is_none() && MACHINE.lock_or_recover().busy()
+}
+
+/// Si entraron datos desde la última vez que se preguntó.
 pub fn take_imported() -> bool {
     IMPORTED_NEW.swap(false, Ordering::SeqCst)
 }
@@ -1287,9 +1606,10 @@ impl Awake {
 
 static AWAKE: Mutex<Option<Awake>> = Mutex::new(None);
 
-fn sync_awake() {
+/// Despierto mientras haya un traspaso andando o una copia escribiéndose.
+pub(crate) fn sync_awake() {
     let mut held = AWAKE.lock_or_recover();
-    let wanted = MACHINE.lock_or_recover().awake(Instant::now());
+    let wanted = crate::backup::working() || MACHINE.lock_or_recover().awake(Instant::now());
     if wanted && held.is_none() {
         *held = Awake::hold();
     } else if !wanted {
@@ -1300,7 +1620,7 @@ fn sync_awake() {
 // --- Revisión sin un segundo equipo -------------------------------------------------
 
 /// `PILL_MIGRATE_DEMO=pedir|mandar|pasando|terminado` (solo en debug): cada estado
-/// con datos falsos, sin tocar reuniones ni red.
+/// con datos falsos, sin tocar datos ni red. Solo «pedir» asoma el panel del notch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Demo {
     Ask,
@@ -1330,14 +1650,27 @@ impl Demo {
             Demo::Ask => (
                 Role::Receiving,
                 State::Waiting,
-                Ask { arriving: 55, already: 12, bytes: 14_200_000_000, missing: 0, expiring: 9 },
+                Ask {
+                    arriving: Tally { meetings: 55, captures: 120, texts: true, board: true, settings: true },
+                    already: Tally { meetings: 12, captures: 40, ..Tally::default() },
+                    bytes: 14_400_000_000,
+                    checks: Checks { expiring: 9, expiring_captures: true, ..Checks::default() },
+                },
             ),
             Demo::Running => (
                 Role::Sending,
-                State::Running { done: 12, total: 67, bytes: 2_900_000_000, total_bytes: 15_400_000_000, bps: 31_000_000 },
+                State::Running { done: 12, total: 58, bytes: 2_900_000_000, total_bytes: 15_600_000_000, bps: 31_000_000 },
                 Ask::default(),
             ),
-            Demo::Done => (Role::Sending, State::Done { passed: 62, already: 5, failed: 0 }, Ask::default()),
+            Demo::Done => (
+                Role::Sending,
+                State::Done {
+                    passed: Tally { meetings: 62, captures: 120, texts: true, board: true, settings: false },
+                    already: Tally { meetings: 5, ..Tally::default() },
+                    failed: Tally::default(),
+                },
+                Ask::default(),
+            ),
         };
         Some(View { role, peer: DEMO_PEER.into(), name: DEMO_NAME.into(), state, ask, online: true })
     }
@@ -1369,6 +1702,19 @@ mod tests {
         Item { kind: Default::default(), phone_id: None, recording, files: files.iter().map(|(name, size)| FileInfo { name: name.to_string(), size: *size }).collect() }
     }
 
+    fn meetings(n: usize) -> Tally {
+        Tally { meetings: n, ..Tally::default() }
+    }
+
+    /// Un traspaso terminado solo de reuniones.
+    fn done(passed: usize, already: usize, failed: usize) -> State {
+        State::Done { passed: meetings(passed), already: meetings(already), failed: meetings(failed) }
+    }
+
+    fn data(id: &str, kind: Kind, files: &[(&str, u64)]) -> Item {
+        Item { kind, ..item(id, files) }
+    }
+
     /// Lo que falta: la reunión entera.
     fn all_of(item: &Item) -> Want {
         Want { id: item.recording.id.clone(), files: item.files.iter().map(|f| f.name.clone()).collect() }
@@ -1393,7 +1739,7 @@ mod tests {
         let checking = b.message(A, "Personal", said_a.remove(0), now);
         assert!(matches!(checking[..], [Effect::Check { session: S, .. }]));
         assert!(b.view().is_none(), "nada a la vista mientras se revisa");
-        let asked = b.checked(S, vec![all_of(&items[0]), all_of(&items[1])], 0, 0, now);
+        let asked = b.checked(S, vec![all_of(&items[0]), all_of(&items[1])], Checks::default(), now);
         assert!(matches!(asked[..], [Effect::Ask]));
         (a, b, items)
     }
@@ -1426,7 +1772,7 @@ mod tests {
         let (mut a, mut b, _) = offered(now);
         let card = b.view().unwrap();
         assert_eq!(card.state, State::Waiting);
-        assert_eq!(card.ask, Ask { arriving: 2, already: 1, bytes: 160, missing: 0, expiring: 0 });
+        assert_eq!(card.ask, Ask { arriving: meetings(2), already: meetings(1), bytes: 160, checks: Checks::default() });
         assert_eq!(a.view().unwrap().state, State::Waiting);
 
         let out = b.accept(S, 0, now);
@@ -1436,11 +1782,11 @@ mod tests {
 
         assert!(said(&pass(&mut a, &mut b, "uno", Landed::Added, now)).is_empty());
         let out = pass(&mut a, &mut b, "dos", Landed::Added, now);
-        assert_eq!(a.view().unwrap().state, State::Done { passed: 2, already: 1, failed: 0 });
+        assert_eq!(a.view().unwrap().state, done(2, 1, 0));
         let out = b.message(A, "Personal", said(&out).remove(0), now);
         assert_eq!(gate(&out), Some(false));
         assert!(out.iter().any(|e| matches!(e, Effect::Clean)));
-        assert_eq!(b.view().unwrap().state, State::Done { passed: 2, already: 1, failed: 0 });
+        assert_eq!(b.view().unwrap().state, done(2, 1, 0));
         assert!(!a.busy() && !b.busy() && !b.receiving());
         a.dismiss();
         assert!(a.view().is_none());
@@ -1452,10 +1798,10 @@ mod tests {
         let (mut a, mut b, _) = running(now);
         assert!(a.item_failed(B, S, "uno", true, "disco", now).is_empty());
         let out = pass(&mut a, &mut b, "dos", Landed::Added, now);
-        assert_eq!(a.view().unwrap().state, State::Done { passed: 1, already: 1, failed: 1 });
+        assert_eq!(a.view().unwrap().state, done(1, 1, 1));
         // La que no llegó queda como fallida al otro lado.
         b.message(A, "Personal", said(&out).remove(0), now);
-        assert_eq!(b.view().unwrap().state, State::Done { passed: 1, already: 1, failed: 1 });
+        assert_eq!(b.view().unwrap().state, done(1, 1, 1));
     }
 
     #[test]
@@ -1465,7 +1811,7 @@ mod tests {
         pass(&mut a, &mut b, "uno", Landed::Already, now);
         let out = pass(&mut a, &mut b, "dos", Landed::Added, now);
         b.message(A, "Personal", said(&out).remove(0), now);
-        assert_eq!(b.view().unwrap().state, State::Done { passed: 1, already: 2, failed: 0 });
+        assert_eq!(b.view().unwrap().state, done(1, 2, 0));
     }
 
     #[test]
@@ -1504,7 +1850,7 @@ mod tests {
         let now = Instant::now();
         let (_, mut b, _) = offered(now);
         assert!(b.accept(S, 1, now).is_empty());
-        assert_eq!(b.view().unwrap().ask.missing, 1);
+        assert_eq!(b.view().unwrap().ask.checks.missing, 1);
         assert_eq!(b.view().unwrap().state, State::Waiting);
         assert_eq!(shortage(Some(SPARE + 100), 100), 0);
         assert_eq!(shortage(Some(SPARE), 100), 100);
@@ -1521,7 +1867,7 @@ mod tests {
         a.start(S, B, "Trabajo", now);
         let offer = said(&a.offered(S, items.clone(), now)).remove(0);
         b.message(A, "Personal", offer, now);
-        b.checked(S, vec![all_of(&items[0])], 0, 0, now);
+        b.checked(S, vec![all_of(&items[0])], Checks::default(), now);
         let out = b.accept(S, 0, now);
         assert!(out.iter().any(|e| matches!(e, Effect::Import { staged: None, .. })));
         let sending = a.message(B, "Trabajo", said(&out).remove(0), now);
@@ -1540,13 +1886,13 @@ mod tests {
         a.start(S, B, "Trabajo", now);
         let offer = said(&a.offered(S, items, now)).remove(0);
         b.message(A, "Personal", offer, now);
-        b.checked(S, Vec::new(), 0, 0, now);
+        b.checked(S, Vec::new(), Checks::default(), now);
         let out = b.accept(S, 0, now);
         assert_eq!(gate(&out), None);
         let out = a.message(B, "Trabajo", said(&out).remove(0), now);
         assert!(matches!(said(&out)[..], [MigrateMsg::Finished { .. }]));
-        assert_eq!(a.view().unwrap().state, State::Done { passed: 0, already: 1, failed: 0 });
-        assert_eq!(b.view().unwrap().state, State::Done { passed: 0, already: 1, failed: 0 });
+        assert_eq!(a.view().unwrap().state, done(0, 1, 0));
+        assert_eq!(b.view().unwrap().state, done(0, 1, 0));
     }
 
     #[test]
@@ -1628,7 +1974,7 @@ mod tests {
         assert!(a.tick(true, now + STALL - Duration::from_secs(1)).is_empty());
         let out = a.tick(true, now + STALL);
         assert!(matches!(said(&out)[..], [MigrateMsg::Finished { .. }]));
-        assert_eq!(a.view().unwrap().state, State::Done { passed: 0, already: 1, failed: 2 });
+        assert_eq!(a.view().unwrap().state, done(0, 1, 2));
 
         // El que recibe: entró todo y el aviso de término nunca llegó.
         for id in ["uno", "dos"] {
@@ -1659,13 +2005,126 @@ mod tests {
         assert!(!a.awake(now + AWAKE_CUT));
     }
 
+    /// De todo un poco, ofrecido y revisado: la tarjeta del que recibe puesta.
+    fn everything_offered(now: Instant) -> (Machine, Machine, Vec<Item>) {
+        let items = vec![
+            item("uno", &[("mic.wav", 100)]),
+            data("capturas", Kind::Captures, &[("a.png", 10), ("b.png", 20), ("c.png", 30)]),
+            data("textos", Kind::Texts, &[("scratchpad.json", 1)]),
+            data("tablero", Kind::Board, &[("note.json", 2)]),
+            data("ajustes", Kind::Settings, &[("config.json", 3)]),
+        ];
+        let (mut a, mut b) = (Machine::new(), Machine::new());
+        a.start(S, B, "Trabajo", now);
+        let offer = said(&a.offered(S, items.clone(), now)).remove(0);
+        b.message(A, "Personal", offer, now);
+        // Una captura ya estaba aquí.
+        let mut want: Vec<Want> = items.iter().map(all_of).collect();
+        want[1].files.retain(|name| name != "c.png");
+        b.checked(S, want, Checks::default(), now);
+        (a, b, items)
+    }
+
+    #[test]
+    fn lo_que_llega_se_cuenta_por_clase() {
+        let now = Instant::now();
+        let (_, b, _) = everything_offered(now);
+        let ask = b.view().unwrap().ask;
+        assert_eq!(ask.arriving, Tally { meetings: 1, captures: 2, texts: true, board: true, settings: true });
+        assert_eq!(ask.already, Tally { captures: 1, ..Tally::default() });
+        assert_eq!(ask.bytes, 100 + 10 + 20 + 1 + 2 + 3);
+    }
+
+    #[test]
+    fn sin_ajustes_no_se_piden_ni_cuentan() {
+        let now = Instant::now();
+        let (mut a, mut b, _) = everything_offered(now);
+        b.drop_settings();
+        let ask = b.view().unwrap().ask;
+        assert!(!ask.arriving.settings && !ask.already.settings, "{ask:?}");
+        assert_eq!(ask.bytes, 133);
+        let out = b.accept(S, 0, now);
+        let sending = a.message(B, "Trabajo", said(&out).remove(0), now);
+        let [Effect::SendFiles { want, .. }] = &sending[..] else { panic!("{sending:?}") };
+        assert!(want.iter().all(|w| w.id != "ajustes"));
+        assert_eq!(want.len(), 4);
+    }
+
+    #[test]
+    fn el_final_dice_que_paso_y_que_fallo_de_cada_clase() {
+        let now = Instant::now();
+        let (mut a, mut b, _) = everything_offered(now);
+        let out = b.accept(S, 0, now);
+        a.message(B, "Trabajo", said(&out).remove(0), now);
+        let mut last = Vec::new();
+        for (id, landed) in [
+            ("uno", Landed::Added),
+            ("capturas", Landed::Completed),
+            ("textos", Landed::Already),
+            ("tablero", Landed::Failed("Flip".into())),
+            ("ajustes", Landed::Completed),
+        ] {
+            last = pass(&mut a, &mut b, id, landed, now);
+        }
+        b.message(A, "Personal", said(&last).remove(0), now);
+        let State::Done { passed, already, failed } = b.view().unwrap().state else { panic!() };
+        assert_eq!(passed, Tally { meetings: 1, captures: 2, settings: true, ..Tally::default() });
+        assert_eq!(already, Tally { captures: 1, texts: true, ..Tally::default() });
+        assert_eq!(failed, Tally { board: true, ..Tally::default() });
+    }
+
+    #[test]
+    fn con_flip_abierto_no_se_acepta() {
+        let now = Instant::now();
+        let (_, mut b, _) = everything_offered(now);
+        b.rechecked(S, Checks { board_open: true, ..Checks::default() });
+        assert!(b.accept(S, 0, now).is_empty());
+        assert_eq!(b.view().unwrap().state, State::Waiting);
+    }
+
+    #[test]
+    fn la_limpieza_automatica_mira_las_reuniones_antiguas_y_las_capturas() {
+        let now = Utc::now();
+        let mut old = item("vieja", &[("mic.wav", 1)]);
+        old.recording.started_at = now - chrono::Duration::days(100);
+        let shots = data("capturas", Kind::Captures, &[("a.png", 1)]);
+        // Las demás clases traen una fila de relleno: su fecha no cuenta.
+        let mut texts = data("textos", Kind::Texts, &[("scratchpad.json", 1)]);
+        texts.recording.started_at = now - chrono::Duration::days(100);
+        let items = vec![old, item("nueva", &[]), shots, texts];
+        let want: Vec<Want> = items.iter().map(all_of).collect();
+        let on = Cleanup { meeting_days: 30, capture_hours: 24 };
+        assert_eq!(expiring(on, &items, &want, now), (1, true));
+        assert_eq!(expiring(Cleanup::default(), &items, &want, now), (0, false));
+        // Sin pedir nada de eso, nada corre riesgo.
+        assert_eq!(expiring(on, &items, &want[3..], now), (0, false));
+    }
+
+    #[test]
+    fn el_resumen_de_lo_que_hay_para_llevar() {
+        let all = vec![
+            item("uno", &[("mic.wav", 100)]),
+            data("capturas", Kind::Captures, &[("a.png", 10), ("a.json", 1)]),
+            data("textos", Kind::Texts, &[("scratchpad.json", 2)]),
+        ];
+        let preview = Preview::of(&all, 7);
+        assert_eq!((preview.meetings, preview.full, preview.text), (1, 100, 7));
+        assert_eq!((preview.captures, preview.captures_bytes), (1, 11));
+        assert_eq!((preview.texts, preview.board, preview.settings), (Some(2), None, None));
+        let defaults = preview.defaults();
+        assert!(!defaults.settings && preview.picks_something(&defaults));
+        let only_board = Selection { meetings: None, captures: false, texts: false, board: true, settings: false };
+        assert!(!preview.picks_something(&only_board));
+        assert!(Preview::default().is_empty() && !preview.is_empty());
+    }
+
     #[test]
     fn sin_reuniones_no_se_ofrece_nada() {
         let now = Instant::now();
         let mut a = Machine::new();
         a.start(S, B, "Trabajo", now);
         assert!(a.offered(S, Vec::new(), now).is_empty());
-        assert_eq!(a.view().unwrap().state, State::Done { passed: 0, already: 0, failed: 0 });
+        assert_eq!(a.view().unwrap().state, done(0, 0, 0));
         assert!(!a.busy());
         a.start(S + 1, B, "Trabajo", now);
         a.prepare_failed(S + 1, Reason::Read);

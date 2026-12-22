@@ -302,6 +302,24 @@ pub(crate) fn pad_version() -> u64 {
     PAD_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Cuántas veces llegaron textos de otro equipo: el panel relee los propios.
+static TEXTS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn texts_version() -> u64 {
+    TEXTS_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Para sumar textos desde fuera del panel (un traspaso o una copia): corre
+/// `work` con el candado del bloc y al terminar el panel relee todo. `work` no
+/// puede llamar a `save_pad` ni a `update_pad`: el candado no es reentrante.
+pub(crate) fn importing<T>(work: impl FnOnce() -> T) -> T {
+    let _guard = pad_lock();
+    let out = work();
+    PAD_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TEXTS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
 pub(crate) fn load_pad() -> String {
     pad_file()
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -523,6 +541,7 @@ pub struct SnippetsPanel {
     /// La versión de `save_pad` al leer el bloc por última vez: si una
     /// acción externa la sube, el panel relee en el próximo dibujo.
     pad_version: u64,
+    texts_version: u64,
     _area_changed: Subscription,
     colors: Colors,
     local: Local,
@@ -588,6 +607,7 @@ impl SnippetsPanel {
             pad_edits: 0,
             pad_saved: false,
             pad_version: pad_version(),
+            texts_version: texts_version(),
             _area_changed: area_changed,
             colors,
             local: Local::load(),
@@ -602,6 +622,8 @@ impl SnippetsPanel {
         self.tab = Tab::Tareas;
         self.search.update(cx, |search, cx| search.clear(cx));
         self.new_task.update(cx, |input, cx| input.clear(cx));
+        self.local = Local::load();
+        self.texts_version = texts_version();
         self.reload(cx);
         // Al abrir solo se relee lo guardado: los resúmenes nuevos llegan
         // solos al generarse, y el resto, con «Traer de Reuniones».
@@ -869,6 +891,8 @@ impl SnippetsPanel {
             .chars()
             .take(NAME_MAX)
             .collect();
+        // Sobre lo que hay en disco: pudieron llegar textos de otro equipo.
+        self.local = Local::load();
         self.local.added.push(Stored {
             id: format!("local-{}", now_ms()),
             name,
@@ -889,6 +913,7 @@ impl SnippetsPanel {
             return;
         };
         let id = self.all[index].stored.id.clone();
+        self.local = Local::load();
         self.local.added.retain(|s| s.id != id);
         if !self.local.hidden.contains(&id) {
             self.local.hidden.push(id);
@@ -1638,6 +1663,12 @@ impl Render for SnippetsPanel {
         // algo escrito sin guardar, para no perder lo que se está tecleando.
         if self.tab == Tab::Bloc && !self.pad_dirty && self.pad_version != pad_version() {
             self.load_pad_into_area(cx);
+        }
+        // Llegaron textos de otro equipo con el panel a la vista.
+        if self.texts_version != texts_version() {
+            self.texts_version = texts_version();
+            self.local = Local::load();
+            self.reload(cx);
         }
         // El estilo de la pill puede cambiar con el panel ya creado.
         self.colors = Colors::current();
