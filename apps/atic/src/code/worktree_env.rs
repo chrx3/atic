@@ -77,6 +77,8 @@ struct WorktreeJson {
     copy: Vec<String>,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    siblings: Vec<super::worktree_siblings::SiblingItem>,
 }
 
 /// Un comando de `setup` ya resuelto: sin shell (se parte en programa y
@@ -300,6 +302,8 @@ pub fn plan_env(repo: &Path, worktree: &Path) -> Result<EnvPlan, String> {
 fn plan_from_file(path: &Path, repo: &Path, worktree: &Path, plan: &mut EnvPlan) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|error| format!("no pude leer «{}»: {error}", path.display()))?;
     let conf: WorktreeJson = serde_json::from_str(&text).map_err(|error| format!("«{CONFIG_FILE}» no vale: {error}"))?;
+    // Los enlaza `worktree_siblings` antes de esto; aquí solo se comprueba que valgan.
+    super::worktree_siblings::declared(&conf.siblings)?;
     for (n, item) in conf.setup.iter().enumerate() {
         let (run, cwd_text, timeout_s) = match item {
             SetupItem::Short(run) => (run.clone(), ".".to_string(), DEFAULT_SETUP_TIMEOUT_S),

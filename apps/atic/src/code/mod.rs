@@ -106,6 +106,7 @@ mod view;
 mod vscode;
 mod worktree_card;
 pub(crate) mod worktree_env;
+mod worktree_siblings;
 pub(crate) mod worktrees;
 
 pub(crate) use view::pasted_preview;

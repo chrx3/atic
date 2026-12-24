@@ -3304,6 +3304,9 @@ impl CodeView {
             work.branch,
             corta
         );
+        if super::worktree_siblings::contained(&work.path) {
+            text.push_str(super::worktree_siblings::AVISO_HIJO);
+        }
         if !work.setup_note.is_empty() {
             text.push_str(&format!("\n\n{}. Sigue sin él y cuenta al terminar qué te faltó.", work.setup_note));
         }
@@ -4181,14 +4184,17 @@ impl CodeView {
                     .collect();
                 integrate::remember_run(&parent, &report.integration_branch, &report.integration_path, &mezcla.repo, &mezcla.base, &fusionadas, conflictos.clone());
                 let resolvedor = if resolve && !conflictos.is_empty() {
-                    self.lanzar_resolvedor(&parent, &caller, &mezcla.rama, &mezcla.ruta, &conflictos, cx)
+                    self.lanzar_resolvedor(&parent, &caller, &mezcla.rama, &report.integration_path, &conflictos, cx)
                 } else {
                     None
                 };
                 if let Some(clave) = resolvedor.as_deref() {
                     integrate::set_resolver(&parent, clave);
                 }
-                let texto = integrate::aviso_fusion(&mezcla.rama, &mezcla.ruta, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
+                let mut texto = integrate::aviso_fusion(&mezcla.rama, &report.integration_path, &fusionadas, &conflictos, &report.skipped, resolvedor.as_deref());
+                for nota in &report.notes {
+                    texto.push_str(&format!("\n{nota}."));
+                }
                 self.show_toast(tf("pill.code.worktree.mergeDone", &[("merged", &fusionadas.len().to_string()), ("conflicts", &conflictos.len().to_string())]), cx);
                 self.wake_parent(&parent, integration_message(&texto), cx);
             }

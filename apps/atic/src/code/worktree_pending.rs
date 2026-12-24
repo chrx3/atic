@@ -114,7 +114,9 @@ pub fn list_pending(conocidos: &[PathBuf]) -> Vec<Pending> {
             if key.starts_with("integration-") {
                 continue;
             }
-            let path = hijo.path();
+            let Some(path) = super::worktree_siblings::worktree_in(&hijo.path()) else {
+                continue;
+            };
             let repo_root = match worktrees::repo_root(&path) {
                 Ok(repo) => repo,
                 Err(error) => {
@@ -215,7 +217,7 @@ fn destino_de(repo: &Path, destinos: &[Destino], branch: &str) -> Option<Destino
 /// El pendiente de un hijo que sigue en su worktree, para decidirlo desde su tarjeta.
 pub fn pending_of(work: &child_worktree::ChildWorktree) -> Option<Pending> {
     let registrados = worktrees::list_worktrees(&work.repo_root).ok()?;
-    let key = work.path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let key = super::worktree_siblings::key_of(&work.path);
     armar_pending(&work.repo_root, &destinos_de(&registrados), key, Some(work.path.clone()), &work.branch, &HashMap::new())
 }
 

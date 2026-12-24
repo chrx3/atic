@@ -2,5 +2,6 @@
   "setup": [],
   "link": [],
   "copy": [],
-  "env": {}
+  "env": {},
+  "siblings": [{ "path": "../gpui-m3", "rev_file": "apps/atic/gpui-m3.rev" }]
 }

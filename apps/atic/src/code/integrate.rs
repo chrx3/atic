@@ -427,7 +427,12 @@ pub fn mezclar(trabajo: &Mezcla) -> worktrees::Result<worktrees::MergeReport> {
     // Que un cierre o un descarte no borre una rama a media fusión.
     let lock = super::child_worktree::repo_lock(&trabajo.repo);
     let _guard = lock.lock().unwrap_or_else(|envenenado| envenenado.into_inner());
-    worktrees::merge_all(&trabajo.repo, &trabajo.base, &trabajo.rama, &trabajo.ruta, &ramas)
+    let ruta = super::worktree_siblings::integration_dir(&trabajo.repo, &trabajo.ruta, &trabajo.rama, &ramas)
+        .map_err(worktrees::GitError::Fallo)?;
+    let mut report = worktrees::merge_all(&trabajo.repo, &trabajo.base, &trabajo.rama, &ruta, &ramas)?;
+    // Tras fusionar: una rama puede haber cambiado el commit que pide de un vecino.
+    report.notes = super::worktree_siblings::link(&trabajo.repo, &report.integration_path).warnings;
+    Ok(report)
 }
 
 /// Lo que el hijo tiene sin fusionar, para decidir un descarte.

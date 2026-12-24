@@ -179,7 +179,8 @@ Un worktree nuevo es una copia limpia: sin `node_modules`, sin `target/`, sin
   "setup": ["pnpm install --frozen-lockfile", {"run": "cp .env.ejemplo .env", "cwd": ".", "timeout_s": 120}],
   "link": ["node_modules", ".env"],
   "copy": [".env.local"],
-  "env": {"SALIDA": "${WORKTREE}/dist", "RAIZ": "${REPO}"}
+  "env": {"SALIDA": "${WORKTREE}/dist", "RAIZ": "${REPO}"},
+  "siblings": ["../libreria", {"path": "../componentes", "rev_file": "componentes.rev"}]
 }
 ```
 
@@ -199,6 +200,8 @@ Un worktree nuevo es una copia limpia: sin `node_modules`, sin `target/`, sin
   deja como está. En Windows, si el symlink falla por permisos, los archivos
   chicos se copian y los directorios nunca (y se avisa).
 - **`copy`**: rutas que se copian (p. ej. `.env.local`).
+- **`siblings`**: repos vecinos que el proyecto usa por ruta relativa
+  (`../libreria`), para que el worktree compile. Ver «Repos vecinos».
 - **`env`**: variables que hereda el agente hijo (`${WORKTREE}` y `${REPO}` se
   cambian por sus carpetas). Los comandos de `setup` también las ven. Por
   seguridad hay nombres reservados que el archivo no puede fijar (`PATH`,
@@ -217,15 +220,47 @@ Un worktree nuevo es una copia limpia: sin `node_modules`, sin `target/`, sin
   (`<datos>/targets/<repo>-<hash>`); es lo único automático. Con
   `package.json` (u otros) no se instala ni se copia nada solo: el mensaje al
   padre sugiere crear el `.atic/worktree.json`.
-- **Este repo (Rust)**: su `.atic/worktree.json` viene vacío a propósito. No
-  hace falta `setup`, no hay nada que enlazar y `CARGO_TARGET_DIR` se
-  autodetecta compartido. Además los hijos no compilan la pill (el hermano
-  `../gpui-m3` por ruta relativa no existe desde un worktree bajo `<datos>`):
-  corren pruebas chicas (`cargo test -p <crate>`) y la compilación pesada se
-  hace una sola vez desde la rama de integración.
+- **Este repo (Rust)**: su `.atic/worktree.json` solo declara el hermano
+  `../gpui-m3` en el commit de `apps/atic/gpui-m3.rev`, así que un hijo sí puede
+  compilar la pill. `CARGO_TARGET_DIR` se autodetecta compartido: las
+  compilaciones de varios hijos hacen fila. Compilar la pill sigue siendo caro
+  (ver `AGENTS.md`): pídeselo a un hijo solo si lo necesita.
 - **Recursos**: con más de 6 worktrees activos de un padre, el resultado de
   `atic_delegate` avisa de RAM/disco. Sobre 20 no se permite (el tope de
   siempre).
+
+## Repos vecinos (`siblings`)
+
+Un proyecto que usa otro repo por ruta relativa (`../otro`: `path =` en Cargo,
+`file:` o `link:` en npm, monorepos partidos) no compila en un worktree bajo los
+datos de Atic. Con `siblings` sí:
+
+- **Disposición.** El worktree queda un nivel más adentro,
+  `<datos>/worktrees/<repo>-…/<hijo>/<carpeta del checkout>/`, y al lado van los
+  enlaces, así que cada hijo puede tener en `../otro` un commit distinto. La
+  integración (`integration-<padre>/…`) igual. Sin `siblings` nada cambia, y los
+  worktrees que ya existían se quedan donde están.
+- **Sin `rev_file`**, `../otro` es un enlace (en Windows, una unión si no hay
+  permiso para symlinks) al `otro` que está junto al checkout desde el que
+  delegas, aunque ese checkout sea un worktree y no el principal. No es una copia:
+  lo que se escriba ahí cae en tu carpeta (el encargo del hijo le dice que no los
+  modifique, y su modo de permisos sigue mandando).
+- **Con `rev_file`** (un archivo del worktree con el hash; admite líneas `#` y
+  vacías), es un worktree suelto de `otro` en ese commit, bajo
+  `<datos>/worktrees-siblings/`, compartido entre los que piden el mismo. Si el
+  commit no está en tu copia no se baja nada: se enlaza tu carpeta y se avisa. Los
+  archivos de Git LFS no se descargan en esa copia.
+- **Limpieza.** Al quitar el último worktree que usa una copia, se quita con
+  `git worktree remove`, sin `--force`: si alguien la modificó, se queda. Los
+  enlaces se quitan sin seguirlos.
+- **Qué vale.** Solo `../nombre`: un hermano directo, no oculto, que sea una
+  carpeta; un enlace que salga de la carpeta compartida no vale. Con `rev_file`
+  tiene que ser un repo git.
+- **No pide aprobación**: no ejecuta nada (los hooks del vecino van apagados) y el
+  enlace no le da al agente permisos que no tenga. Lo único que escribe fuera del
+  proyecto es el registro de worktrees del repo vecino.
+- El archivo se lee del checkout desde el que delegas. Una versión de Atic que no
+  conozca `siblings` rechaza el archivo con «no vale».
 
 ## Cómo se ve
 

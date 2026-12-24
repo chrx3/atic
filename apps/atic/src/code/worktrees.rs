@@ -665,6 +665,8 @@ pub enum MergeOutcome {
 /// su motivo (`already_merged`, `no_existe`, `sin_cambios` o `nombre_vacio`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeReport {
+    /// Lo que no quedó como se pidió en el worktree de integración.
+    pub notes: Vec<String>,
     pub integration_branch: String,
     pub integration_path: PathBuf,
     pub merged: Vec<String>,
@@ -774,7 +776,7 @@ pub fn merge_all(repo: &Path, base_ref: &str, integration_branch: &str, integrat
     ensure_integration(&repo, base_ref, integration_path, integration_branch)?;
     // Antes de la primera rama: con todas saltadas también tiene que avisar.
     refuse_half_merge(integration_path)?;
-    let mut report = MergeReport { integration_branch: integration_branch.to_string(), integration_path: integration_path.to_path_buf(), merged: Vec::new(), conflicts: Vec::new(), skipped: Vec::new() };
+    let mut report = MergeReport { integration_branch: integration_branch.to_string(), integration_path: integration_path.to_path_buf(), merged: Vec::new(), conflicts: Vec::new(), skipped: Vec::new(), notes: Vec::new() };
     // Sin duplicados, en el orden dado.
     let mut pendientes: Vec<String> = Vec::new();
     for rama in branches {
@@ -953,6 +955,7 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
         return Err(fallo_estado(estado.status, &estado.stderr));
     }
     let _ = git(&repo).args(["worktree", "prune"]).output();
+    super::worktree_siblings::released(path);
     Ok(())
 }
 

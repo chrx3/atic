@@ -18,6 +18,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::commit_guard::{self, Motivo};
+use super::worktree_siblings;
 use super::worktrees;
 
 /// Un candado por repo para lo que quita, recrea o fusiona sus worktrees: todo eso corre en
@@ -152,7 +153,7 @@ const NOTA_REPO: &str = ".repo";
 
 /// Anota junto al worktree a qué repo pertenece. Si no se puede, solo queda en el log.
 pub(super) fn anotar_repo(worktree: &Path, repo: &Path) {
-    let Some(nota) = worktree.parent().map(|carpeta| carpeta.join(NOTA_REPO)) else {
+    let Some(nota) = worktree_siblings::repo_folder(worktree).map(|carpeta| carpeta.join(NOTA_REPO)) else {
         return;
     };
     let texto = repo.to_string_lossy();
@@ -378,6 +379,8 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
         Some(base) => base,
         None => worktrees::head_commit(&req.parent_cwd).map_err(|error| format!("no pude leer en qué commit está tu carpeta: {error}"))?,
     };
+    // Antes de crear la rama: un `siblings` que no vale no deja nada a medias.
+    let siblings = worktree_siblings::plan(&req.parent_cwd, &repo)?;
     let mut notes = Vec::new();
     // Lo sin commitear del padre no se hereda: se avisa para que lo sepa.
     if worktrees::is_dirty(&req.parent_cwd).unwrap_or(false) {
@@ -405,11 +408,19 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     // Rutas largas en Windows: se acorta con el hash y se avisa. En Unix el
     // tope no aplica, pero `fit_path_len` sigue siendo pura y probable.
     let tope = if cfg!(windows) { 200 } else { usize::MAX };
-    let dir_corto = fit_path_len(&dir_largo, tope);
+    let dir_corto = fit_path_len(&dir_largo, tope - siblings.as_ref().map_or(0, |plan| plan.extra_len()));
     if dir_corto != dir_largo {
         notes.push(format!("la ruta del worktree era muy larga y la acorté para Windows: trabaja en «{}»", dir_corto.display()));
     }
-    let dir = ensure_managed(&dir_corto)?;
+    // Con vecinos, el worktree va un nivel más adentro.
+    let dir = match &siblings {
+        Some(plan) => plan.place(&dir_corto)?,
+        None => dir_corto,
+    };
+    let dir = ensure_managed(&dir)?;
+    if let Some(plan) = &siblings {
+        plan.mark(&dir, &branch)?;
+    }
     let creado =
         worktrees::create_worktree(&repo, &base_ref, &dir, &branch).map_err(|error| format!("no pude crear su worktree en «{}»: {error}", dir.display()))?;
     anotar_repo(&creado.path, &repo);
@@ -455,8 +466,12 @@ struct PreparedEnv {
 /// preparado falla o se pasa del tiempo, el hijo igual arranca y se le avisa
 /// en el encargo; el fallo queda en el log. Solo es error un plan que no vale.
 fn prepare_env(repo: &Path, path: &Path) -> Result<PreparedEnv, String> {
+    // Los vecinos primero: el `setup` puede necesitarlos.
+    let vecinos = worktree_siblings::link(repo, path);
     let plan = super::worktree_env::plan_env(repo, path)?;
-    let report = super::worktree_env::prepare(path, &plan);
+    let mut report = super::worktree_env::prepare(path, &plan);
+    report.child_note = vecinos.child_note(report.child_note);
+    report.notes.splice(0..0, vecinos.notes);
     for note in &report.notes {
         if report.setup_ok {
             tracing::info!("atic code: entorno del worktree «{}»: {note}", path.display());
@@ -738,6 +753,7 @@ fn limpiar_managed(limpieza: &Limpieza) -> Cleanup {
     // Dos limpiezas seguidas (cerrarlo dos veces, o el cierre y la purga): la segunda llega
     // cuando la carpeta ya no está, y no es que se conserve.
     if !limpieza.path.exists() {
+        worktree_siblings::released(&limpieza.path);
         return match worktrees::branch_merged(&limpieza.repo, rama) {
             Ok(true) => {
                 let rama_fuera = !worktrees::branch_exists(&limpieza.repo, rama).unwrap_or(true);
@@ -983,9 +999,12 @@ pub fn managed_stats() -> ManagedStats {
                 continue;
             }
             let key = child.file_name().to_string_lossy().into_owned();
+            let Some(path) = worktree_siblings::worktree_in(&child.path()) else {
+                continue;
+            };
             stats.count += 1;
-            stats.bytes += dir_bytes(&child.path());
-            if worktree_pending(&key, &child.path()) {
+            stats.bytes += dir_bytes(&path);
+            if worktree_pending(&key, &path) {
                 stats.unmerged += 1;
             }
         }
@@ -1016,7 +1035,9 @@ pub fn prune_orphans(live: &HashSet<String>) -> Vec<(String, PathBuf)> {
             }
             let key = child.file_name().to_string_lossy().into_owned();
             if !live.contains(&key) {
-                orphans.push((key, child.path()));
+                if let Some(path) = worktree_siblings::worktree_in(&child.path()) {
+                    orphans.push((key, path));
+                }
             }
         }
     }
