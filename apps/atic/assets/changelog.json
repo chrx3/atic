@@ -35,6 +35,11 @@
           "en": "On Mac, closing Atic Code no longer leaves its icon stuck in the Dock, and removing it there no longer cuts off conversations"
         },
         {
+          "kind": "fixed",
+          "es": "Una conversación ya no queda pegada como trabajando, y Detener y «Enviar ahora» responden siempre",
+          "en": "Conversations no longer get stuck as working, and Stop and “Send now” always respond"
+        },
+        {
           "kind": "improved",
           "es": "Los subagentes ya no se pierden al reiniciar Atic, y te pregunta antes de lanzar uno que no cabe en tu cuota",
           "en": "Subagents are no longer lost when Atic restarts, and it asks before launching one that doesn’t fit your quota"

@@ -1673,6 +1673,24 @@ impl Chat {
         }
     }
 
+    /// ¿Acaba de terminar un turno? Claude Code puede abrir otro enseguida para contar una tarea en
+    /// segundo plano: todavía no se cierra.
+    pub fn just_finished(&self) -> bool {
+        self.finished_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(20))
+    }
+
+    /// Suelta un turno que quedó marcado sin un proceso que lo termine. `true` si había uno.
+    pub fn release_dead_turn(&mut self) -> bool {
+        let dead = self.busy && !self.live && !self.starting;
+        if dead {
+            self.busy = false;
+            self.interrupted = false;
+            self.streaming.clear();
+            self.arrivals.clear();
+        }
+        dead
+    }
+
     /// Cómo se dirige un mensaje al turno en curso. En Claude, con la sesión abierta; en
     /// Codex, con un turno activo cuyo id se conoce (entra con `turn/steer`). Los demás
     /// agentes ACP no aceptan mensajes a mitad de un turno: se detiene el turno y el
@@ -4003,6 +4021,30 @@ mod tests {
         assert!(chat.in_working_group());
         chat.starting = false;
         assert!(!chat.in_working_group());
+    }
+
+    #[test]
+    fn un_turno_sin_proceso_se_suelta_y_la_cola_puede_salir() {
+        let mut chat = chat();
+        chat.busy = true;
+        chat.enqueue("sigue".into(), Vec::new(), Vec::new());
+        chat.live = true;
+        assert!(!chat.release_dead_turn(), "con proceso, el turno es de verdad");
+        chat.live = false;
+        chat.starting = true;
+        assert!(!chat.release_dead_turn(), "se está abriendo");
+        chat.starting = false;
+        assert!(chat.next_queued(false).is_none(), "marcada trabajando, la cola no sale");
+        assert!(chat.release_dead_turn());
+        assert_eq!(chat.next_queued(false).map(|m| m.text), Some("sigue".to_string()));
+    }
+
+    #[test]
+    fn recien_terminada_no_se_cierra() {
+        let mut chat = chat();
+        assert!(!chat.just_finished());
+        chat.finished_at = Some(std::time::Instant::now());
+        assert!(chat.just_finished());
     }
 
     #[test]

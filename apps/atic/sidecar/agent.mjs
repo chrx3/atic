@@ -501,6 +501,8 @@ function startSession(params, ctx, taken = false) {
     cutting: false,
     // Terminó un turno con mensajes en la cola de Claude Code: viene otro (`endTurn`).
     awaitingTurn: false,
+    // Una tarea en segundo plano terminó durante el turno en curso (`endTurn`).
+    lateNotice: false,
     queuedTimer: null,
     speed: makeSpeed(),
     // De qué cliente es (los eventos van solo a él) y lo que guarda para rearmarlo.
@@ -533,6 +535,8 @@ function startSession(params, ctx, taken = false) {
   session.done = (async () => {
     try {
       for await (const m of q) {
+        // Ya se cerró: lo que alcance a salir de su proceso no revive la conversación en la pill.
+        if (sessions.get(key) !== session) continue;
         // Un fallo al procesar un mensaje no debe cerrar la conversación: se avisa y se sigue.
         try {
           handleMessage(session, m);
@@ -778,7 +782,10 @@ function handleMessage(s, m) {
           fastModeState: m.fast_mode_state,
         });
       } else {
-        if (m.subtype === "task_notification" && !m.skip_transcript && !m.ambient && !s.busy) s.autoTurn = Date.now();
+        if (m.subtype === "task_notification" && !m.skip_transcript && !m.ambient) {
+          if (s.busy) s.lateNotice = true;
+          else s.autoTurn = Date.now();
+        }
         emit("system", key, m);
       }
       return;
@@ -814,6 +821,9 @@ function endTurn(s) {
   s.queuedTimer = null;
   s.awaitingTurn = s.unconsumed > 0;
   s.busy = s.awaitingTurn;
+  // Una tarea en segundo plano terminó con el turno ya cerrando: Claude Code abre otro para contarlo.
+  if (s.lateNotice && !s.awaitingTurn) s.autoTurn = Date.now();
+  s.lateNotice = false;
   if (!s.awaitingTurn) return;
   emit("turn", s.key, { queued: true });
   s.queuedTimer = setTimeout(() => {
@@ -1092,8 +1102,11 @@ const methods = {
     await s.q.interrupt();
     return { ok: true };
   },
-  close: ({ key }) => {
+  // Con `idle` (la pill la cierra solo por no usarse) se niega si trabaja: el turno que abre una
+  // tarea en segundo plano pudo empezar mientras el pedido venía en camino.
+  close: ({ key, idle }) => {
     const s = sessions.get(key);
+    if (idle && s && inUse(s)) return { ok: false, busy: true, turn: s.busy };
     elsewhere.delete(key);
     if (s) {
       drop(s);

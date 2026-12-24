@@ -413,6 +413,7 @@ const GAP_MS = Number(process.env.FAKE_GAP_MS || 1500);
 let running = false;
 let timer = null;
 let last = null;
+let noticed = false;
 const queue = [];
 const write = (message) => {
   const uuid = randomUUID();
@@ -431,7 +432,13 @@ function turn(prompts) {
     log({ type: "assistant", uuid, parentUuid: last, message });
     last = uuid;
     out({ type: "assistant", uuid, session_id: SID, parent_tool_use_id: null, message });
+    // Con FAKE_NOTICE, una tarea en segundo plano termina justo antes del resultado del primer turno
+    // y Claude Code abre otro solo para contarlo.
+    const notice = process.env.FAKE_NOTICE && !noticed;
+    noticed = true;
+    if (notice) out({ type: "system", subtype: "task_notification", session_id: SID, task_id: "t1", status: "completed" });
     out({ type: "result", subtype: "success", is_error: false, session_id: SID, duration_ms: TURN_MS, num_turns: 1, result: "ok" });
+    if (notice) setTimeout(() => turn([]), GAP_MS);
     finish();
   }, TURN_MS);
 }
@@ -533,6 +540,27 @@ test("un mensaje dirigido que queda para el turno siguiente no deja la sesión l
     assert.ok(events.some(isResult), "y terminó");
     events = await collect(pill, "k1", 1500);
     assert.deepEqual(external(events), []);
+    await call(pill, "shutdown", { force: true });
+  } finally {
+    child.kill();
+  }
+});
+
+test("cerrar por inactividad no corta el turno que abre una tarea en segundo plano", async () => {
+  const { child, found, cwd } = await startWithFakeClaude({ FAKE_NOTICE: "1" });
+  try {
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "k9", cwd });
+    await call(pill, "send", { key: "k9", text: "uno" });
+    await collect(pill, "k9", 5000, isResult);
+    // Entre el resultado y el turno siguiente la sesión parece libre.
+    assert.equal((await call(pill, "close", { key: "k9", idle: true })).busy, true);
+    const events = await collect(pill, "k9", 6000, isResult);
+    assert.ok(events.some((m) => m.event === "turn" && m.data.auto === true), "avisa que Claude Code abrió un turno solo");
+    assert.ok(events.some(isResult), "y el turno terminó");
+    assert.equal((await call(pill, "close", { key: "k9", idle: true })).ok, true, "libre de verdad: se cierra");
+    assert.deepEqual(await collect(pill, "k9", 1000), [], "y no llega nada más de ella");
     await call(pill, "shutdown", { force: true });
   } finally {
     child.kill();

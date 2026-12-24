@@ -4322,7 +4322,7 @@ impl CodeView {
     fn limit_live(&mut self, cx: &mut Context<Self>) {
         let live = self.live_chats();
         for key in idle_to_close(&live, self.active.as_deref(), MAX_LIVE) {
-            self.retire(&key, cx);
+            self.retire_idle(&key, cx);
         }
     }
 
@@ -4333,15 +4333,43 @@ impl CodeView {
         self.chats
             .iter()
             .filter(|c| c.live)
-            .map(|c| (c.key.clone(), c.used_at, !c.in_use() && !gate::occupies_slot(c) && c.session_id.is_some()))
+            .map(|c| (c.key.clone(), c.used_at, !c.in_use() && !c.just_finished() && !gate::occupies_slot(c) && c.session_id.is_some()))
             .collect()
+    }
+
+    /// Cierra el proceso de una conversación solo si está libre de verdad. La pill puede creerlo y
+    /// que Claude Code esté abriendo un turno (terminó una tarea en segundo plano): ahí el proceso
+    /// del agente se niega, y la conversación sigue como estaba.
+    fn retire_idle(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.chats.iter().any(|c| c.key == key && c.acp.is_some()) {
+            self.retire(key, cx);
+            return;
+        }
+        let owned = key.to_string();
+        self.request("close", json!({ "key": key, "idle": true }), cx, move |view, reply, cx| {
+            let Ok(reply) = reply else {
+                return;
+            };
+            if reply.get("busy").and_then(Value::as_bool).unwrap_or(false) {
+                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == owned) {
+                    chat.live = true;
+                    chat.busy |= reply.get("turn").and_then(Value::as_bool).unwrap_or(false);
+                }
+                cx.notify();
+            }
+        });
+        self.mark_retired(key);
     }
 
     /// Cierra el proceso de una conversación; queda en la lista para retomarla.
     fn retire(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.fire("close", json!({ "key": key }), cx);
+        self.mark_retired(key);
+    }
+
+    fn mark_retired(&mut self, key: &str) {
         // Su proceso se fue: el pid anotado deja de valer hasta que se reanude.
         hub::forget_agent_pid(key);
-        self.fire("close", json!({ "key": key }), cx);
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
             chat.live = false;
             chat.busy = false;
@@ -4356,7 +4384,7 @@ impl CodeView {
         let shown = self.panes.shown();
         let expired = idle_expired(&live, &shown, std::time::Instant::now(), IDLE_CLOSE);
         for key in &expired {
-            self.retire(key, cx);
+            self.retire_idle(key, cx);
         }
         if !expired.is_empty() {
             tracing::info!(cerradas = expired.len(), "atic code: procesos de conversaciones inactivas cerrados");
@@ -6040,6 +6068,7 @@ impl CodeView {
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
             return;
         };
+        chat.release_dead_turn();
         if chat.busy {
             if chat.live && chat.send_first_after_stop(id) {
                 // El resultado se mostrará como «Detenido.», no como un error.
@@ -6089,6 +6118,12 @@ impl CodeView {
     pub(crate) fn interrupt_chat(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         // Lo que pidió comprobar con `atic_check` también se corta.
         gate::cancel_check(key);
+        // Sin proceso no hay turno que cortar: se suelta, y lo que esperaba en la cola sale.
+        if self.chats.iter_mut().find(|c| c.key == key).is_some_and(Chat::release_dead_turn) {
+            self.flush_queue(key, false, cx);
+            cx.notify();
+            return true;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key && c.live && c.busy) else {
             return false;
         };
