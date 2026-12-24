@@ -1551,7 +1551,8 @@ const backgroundRunning = (s) =>
   (s.bgTasks?.tasks ?? []).some((t) => !t.ambient) || [...s.tasks.values()].some((t) => t.started && t.last?.subtype !== "task_notification");
 // Un agente ACP con un turno en curso también: cerrarlo lo cortaría.
 const working = () =>
-  opening.size > 0 || [...sessions.values()].some((s) => s.busy || s.permissions.size > 0 || backgroundRunning(s)) || [...procs.values()].some(procBusy);
+  opening.size > 0 || [...sessions.values()].some((s) => s.busy || s.permissions.size > 0 || backgroundRunning(s)) || [...procs.values()].some(procBusy) ||
+  [...sessions.values(), ...procs.values()].some((x) => holdsForCheck(tags.get(x.key)?.tag, Date.now() - x.lastIo));
 
 let retiring = false;
 let idleSince = null;
@@ -1592,6 +1593,15 @@ function quit() {
 // ¿Ya cumplió un agente o sesión su plazo de inactividad? Pura, para probarla sin
 // levantar el proceso: `alive` sigue en el daemon, `busy` es turno en curso (para una
 // sesión de Claude, además sin permisos ni tareas en segundo plano ni espera de turno).
+// Mientras Atic comprueba el trabajo de un subagente (`tag.delegation.gate.checking`) su turno
+// ya terminó, pero todavía puede volver: no se cierra ni se olvida. Con tope, por si la pill
+// muere a medias y no vuelve.
+const CHECK_HOLD_MS = 4 * 60 * 60_000;
+
+export function holdsForCheck(tag, idleFor) {
+  return tag?.delegation?.gate?.checking === true && idleFor < CHECK_HOLD_MS;
+}
+
 export function shouldReap({ alive, busy, delegated, now, lastIo, delegatedMs, idleMs }) {
   if (!alive || busy) return false;
   return now - lastIo >= (delegated ? delegatedMs : idleMs);
@@ -1600,6 +1610,7 @@ export function shouldReap({ alive, busy, delegated, now, lastIo, delegatedMs, i
 // Cierra los agentes ACP que llevan rato sin hacer nada (ver `PROC_IDLE_*`).
 function reapIdleProcs(now = Date.now()) {
   for (const p of [...procs.values()]) {
+    if (holdsForCheck(tags.get(p.key)?.tag, now - p.lastIo)) continue;
     if (!shouldReap({ alive: p.alive, busy: procBusy(p), delegated: !!tags.get(p.key)?.tag?.delegation, now, lastIo: p.lastIo, delegatedMs: PROC_IDLE_DELEGATED_MS, idleMs: PROC_IDLE_MS })) continue;
     dlog(`agente ${p.key} sin actividad hace ${Math.round((now - p.lastIo) / 1000)} s: se cierra`);
     procKill(p);
@@ -1607,6 +1618,7 @@ function reapIdleProcs(now = Date.now()) {
   // Las sesiones de Claude de una delegación, igual: ya entregaron su resultado.
   for (const s of [...sessions.values()]) {
     if (!tags.get(s.key)?.tag?.delegation) continue;
+    if (holdsForCheck(tags.get(s.key)?.tag, now - s.lastIo)) continue;
     const busy = s.busy || s.autoTurn || s.awaitingTurn || s.permissions.size > 0 || backgroundRunning(s);
     if (!shouldReap({ alive: true, busy, delegated: true, now, lastIo: s.lastIo, delegatedMs: PROC_IDLE_DELEGATED_MS, idleMs: PROC_IDLE_MS })) continue;
     dlog(`sesión ${s.key} de una delegación sin actividad hace ${Math.round((now - s.lastIo) / 1000)} s: se cierra`);
