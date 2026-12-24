@@ -22,7 +22,7 @@ pub use windows::{
 #[cfg(target_os = "macos")]
 pub use macos::{
     capture_rect, capture_rect_without_layered, capture_window, capture_window_visual,
-    print_window, print_window_tree,
+    print_window, print_window_tree, window_only,
 };
 
 /// Un monitor entero para transmitirlo (la pantalla del PC en el celular): en macOS a su

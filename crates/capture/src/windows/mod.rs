@@ -14,6 +14,8 @@ use crate::monitors::MonitorInfo;
 mod macos;
 #[cfg(windows)]
 mod win32;
+mod owned;
+pub use owned::{capture_owned, windows_of, OwnedWindow};
 
 #[cfg(target_os = "macos")]
 pub use macos::{enumerate_candidates, foreground_window, window_bounds, window_outer_bounds};

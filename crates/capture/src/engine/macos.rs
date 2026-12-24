@@ -311,6 +311,25 @@ pub fn print_window(hwnd: isize) -> Result<Option<Frame>> {
     )))
 }
 
+/// Solo esa ventana y nada más, para `windows::capture_owned`: cualquier capa, sin recurrir a
+/// la pantalla y sin abrir el diálogo del permiso (`Error::Permission` si falta).
+pub fn window_only(window_id: u32) -> Result<Option<Frame>> {
+    if missing_permission() {
+        return Err(Error::Permission);
+    }
+    let image = window::create_image(
+        cg_rect_null(),
+        kCGWindowListOptionIncludingWindow,
+        window_id,
+        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution | kCGWindowImageShouldBeOpaque,
+    );
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    let (width, height, bgra) = cgimage_to_bgra(&image)?;
+    Ok((!is_black(&bgra)).then(|| Frame::new(Rect::new(0, 0, width, height), bgra)))
+}
+
 /// En Mac no hay árbol de HWNDs: es `print_window`.
 pub fn print_window_tree(hwnd: isize) -> Result<Option<Frame>> {
     print_window(hwnd)
