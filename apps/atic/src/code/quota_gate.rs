@@ -505,6 +505,13 @@ impl CodeView {
         }
     }
 
+    /// Lo mismo para una revisión pedida por un agente: la persona puede pedirla desde Atic.
+    pub(super) fn quota_refuses_review(&mut self, target: Option<Target>) -> Result<(), HubFault> {
+        self.quota_refuses_spawn(target).map_err(|_| {
+            HubFault::new("quota_short", "no alcanza la cuota o la tanda llegó a su tope: no revises por ahora y cuéntaselo al usuario, que puede pedir la revisión desde la tarjeta del subagente")
+        })
+    }
+
     fn quota_ask(&mut self, reason: Reason, target: Target, body: Value, caller: Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
         self.quota.next_id += 1;
         let id = format!("{QUOTA_PREFIX}{}", self.quota.next_id);

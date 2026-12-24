@@ -181,7 +181,8 @@ frena nada (el tope por tanda sí vale). Lo que cobra saldo (OpenCode Zen o con 
 el uso extra de Claude) no entra en estas cuentas y sigue con sus reglas
 (`model_spend.rs`). Tampoco pasan por aquí: quien pide desde fuera de Atic Code, `atic_prompt`
 a un hijo que ya existe y el agente que resuelve conflictos. `atic_spawn` no sabe dejar a un
-hijo esperando: devuelve `quota_short`.
+hijo esperando: devuelve `quota_short`. Lo mismo `atic_review`; la revisión que pide la persona
+desde Atic parte igual.
 
 **Si se acaba igual.** Un hijo cortado por cuota agotada le entrega a su padre, junto con lo
 que alcanzó a responder, cuándo se renueva la ventana y que puede retomarlo con

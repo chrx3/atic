@@ -42,6 +42,8 @@ struct Order {
     auto: bool,
     may_send: bool,
     notify: bool,
+    /// La persona ya aceptó el gasto: no se vuelve a mirar la cuota.
+    allowed: bool,
 }
 
 /// Las revisiones que esperan que la persona permita un modelo que gasta.
@@ -162,7 +164,7 @@ impl CodeView {
     pub(super) fn resume_review(&mut self, id: &str, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
         let order = waiting_orders().remove(id);
         match order {
-            Some(order) => self.start_review(order, reply, cx),
+            Some(order) => self.start_review(Order { allowed: true, ..order }, reply, cx),
             None => {
                 let _ = reply.send(Err(bad_request("esa revisión ya no está pendiente: pídela de nuevo")));
             }
@@ -249,6 +251,14 @@ impl CodeView {
         order.model = model.clone();
         order.effort = effort.clone();
         let request = review_request(&backend, model.clone(), effort, &order.title, tf("pill.code.review.askTask", &[("title", &order.title)]));
+        // La que pide un agente gasta como cualquier hijo suyo. La de la persona parte igual.
+        if order.notify && !order.auto && !order.allowed {
+            let target = self.quota_target(&caller, &request);
+            if let Err(fault) = self.quota_refuses_review(target) {
+                let _ = reply.send(Err(fault));
+                return;
+            }
+        }
         match self.model_gate(&caller, &request) {
             Ok(None) => {}
             Ok(Some((backend, model))) => {
