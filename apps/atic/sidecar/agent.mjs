@@ -354,7 +354,7 @@ export function freshFrom(params = {}) {
   return path || claude ? { path, claude } : null;
 }
 
-function startSession(params, ctx) {
+function startSession(params, ctx, taken = false) {
   const { key, cwd } = params;
   // Este proceso sobrevive a la pill y a reiniciar Atic: pudo arrancar antes de que se
   // instalaran Node o Claude Code. Lo que la pill resolvió al abrir el chat vale ahora.
@@ -387,8 +387,9 @@ function startSession(params, ctx) {
   }
 
   // Una sesión retomada puede tenerla el otro proceso del agente; una bifurcación es otra.
+  // Con `taken` ya la pidió `takeOver`.
   const claimed = params.resume && !params.forkSession ? params.resume : null;
-  if (owners && claimed && !owners.claimNow(claimed)) return takeOver(params, ctx);
+  if (owners && claimed && !taken && !owners.claimNow(claimed)) return takeOver(params, ctx);
 
   const input = streamingInput();
   const buffer = makeBuffer(key);
@@ -484,8 +485,8 @@ function startSession(params, ctx) {
     buffer,
     permissions,
     sessionId: params.resume ?? null,
-    // La sesión que tiene a su nombre en el registro de dueños.
-    claimed,
+    // La sesión que tiene a su nombre en el registro de dueños (ninguna si no se pudo marcar).
+    claimed: owners?.holds(claimed) ? claimed : null,
     // El modo de permisos que le puso la pill (al abrirla o con `setPermissionMode`).
     mode: params.permissionMode ?? null,
     known: new Set(),
@@ -569,7 +570,7 @@ function takeOver(params, ctx) {
       throw new SessionElsewhere();
     }
     opening.delete(key);
-    return startSession(params, ctx);
+    return startSession(params, ctx, true);
   })().finally(() => opening.delete(key));
   opening.set(key, open);
   return open;
@@ -642,7 +643,8 @@ function handleMessage(s, m) {
     // Recién se sabe cuál es (nueva, bifurcada o tras `/clear`): queda a su nombre.
     if (owners && s.claimed !== m.session_id) {
       releaseClaim(s);
-      s.claimed = owners.claimNow(m.session_id) ? m.session_id : null;
+      owners.claimNow(m.session_id);
+      s.claimed = owners.holds(m.session_id) ? m.session_id : null;
     }
     emit("session", key, { sessionId: m.session_id });
   }

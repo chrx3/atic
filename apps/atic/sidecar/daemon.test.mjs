@@ -4,13 +4,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { freshFrom, shouldReap, withoutPhotographed } from "./agent.mjs";
+import { createOwners } from "./owners.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
@@ -955,4 +956,74 @@ test("la marca es atómica: entre varios procesos gana uno solo", async () => {
       for (const c of contenders) c.stdin.end();
     }
   }
+});
+
+// El registro es una protección: si falla, se conversa igual.
+
+test("sin poder crear la carpeta de marcas la sesión abre igual y avisa su id", async () => {
+  const { child, found, cwd, dir } = await startWithFakeClaude();
+  try {
+    writeFileSync(join(dir, "session-owners"), "no es una carpeta");
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    await call(pill, "start", { key: "nueva", cwd });
+    await call(pill, "send", { key: "nueva", text: "hola" });
+    assert.equal((await until(pill, event("session", "nueva"))).data.sessionId, SID);
+    await until(pill, event("result", "nueva"));
+    await call(pill, "close", { key: "nueva" });
+
+    await call(pill, "start", { key: "retomada", cwd, resume: SID });
+    await call(pill, "send", { key: "retomada", text: "sigue" });
+    await until(pill, event("result", "retomada"));
+  } finally {
+    child.kill();
+  }
+});
+
+test("un candado que un proceso vivo no suelta no congela más que el plazo", async () => {
+  const { child, found, cwd, dir } = await startWithFakeClaude();
+  try {
+    mkdirSync(join(dir, "session-owners"));
+    writeFileSync(join(dir, "session-owners", `${SID}.lock`), String(process.pid));
+    const pill = await connect(found, { client: "code", since: 0 });
+    await pill.next();
+    const before = Date.now();
+    await call(pill, "start", { key: "k1", cwd, resume: SID });
+    const waited = Date.now() - before;
+    assert.ok(waited >= 1500 && waited < 8000, `esperó ${waited} ms`);
+    assert.equal(existsSync(join(dir, "session-owners", `${SID}.json`)), false, "siguió sin marca");
+    await call(pill, "send", { key: "k1", text: "hola" });
+    await until(pill, event("result", "k1"));
+  } finally {
+    child.kill();
+  }
+});
+
+test("si no se puede escribir la marca no queda nada a medias, y un candado viejo se rompe al tiro", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "atic-owners-"));
+  const address = { port: 1, token: "t" };
+  const full = createOwners({
+    dir,
+    address,
+    writePrivate: () => {
+      throw Object.assign(new Error("disco lleno"), { code: "ENOSPC" });
+    },
+  });
+  assert.equal(full.claimNow("s"), true);
+  assert.equal(await full.claim("s"), true);
+  assert.equal(full.holds("s"), false);
+  assert.equal(existsSync(join(dir, "s.lock")), false);
+  full.release("s");
+
+  // Un pid vivo (reutilizado) con un candado de hace un minuto.
+  const lock = join(dir, "s.lock");
+  writeFileSync(lock, String(process.pid));
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lock, old, old);
+  const owners = createOwners({ dir, address, writePrivate: (path, text) => writeFileSync(path, text) });
+  const before = Date.now();
+  assert.equal(owners.claimNow("s"), true);
+  assert.ok(Date.now() - before < 1000);
+  assert.equal(owners.holds("s"), true);
+  owners.release("s");
 });

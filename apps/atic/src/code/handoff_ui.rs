@@ -23,6 +23,10 @@ impl CodeView {
         let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
             return false;
         };
+        // Con el aviso de «otro Atic» a la vista, primero se resuelve ese.
+        if self.elsewhere.get(key).is_some_and(super::elsewhere::Elsewhere::showing) {
+            return false;
+        }
         let children = |c: &&Chat| c.delegation.as_ref().is_some_and(|d| d.parent == key);
         handoff::can_offer(Probe {
             has_messages: chat.items.iter().any(|i| matches!(i, Item::User { .. })),

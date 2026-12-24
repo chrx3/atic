@@ -2198,6 +2198,28 @@ impl Chat {
         true
     }
 
+    /// `reload_history` para la que viene de un traspaso o un relevo: lo de antes del último
+    /// separador (las sesiones previas y sus marcas) no está en el archivo de esta, así que se
+    /// queda como está.
+    pub fn reload_after_transfers(&mut self, list: &[(String, String)], messages: &[Value]) -> bool {
+        let Some(cut) = self.items.iter().rposition(|i| matches!(i, Item::Transfer(_))) else {
+            return self.reload_history(list, messages);
+        };
+        if messages.is_empty() {
+            return false;
+        }
+        let mut head = Chat::new(self.key.clone(), self.workspace, self.cwd.clone());
+        head.items = self.items.drain(..=cut).collect();
+        // Las filas que esperan su eco se cuentan desde el corte.
+        for rows in [&mut self.pending_echo, &mut self.pending_notes] {
+            rows.retain(|row| *row > cut);
+            rows.iter_mut().for_each(|row| *row -= cut + 1);
+        }
+        self.reload_history(list, messages);
+        self.prepend_history(head);
+        true
+    }
+
     /// Empieza de cero en la misma pestaña tras `/clear`: sin mensajes, con el título de
     /// una conversación nueva y sin la cuenta de la anterior. Conserva lo elegido
     /// (modelo, esfuerzo) y el proceso.
@@ -4538,6 +4560,34 @@ mod tests {
         assert_eq!(chat.take_pending_transfer().as_deref(), Some("ctx"), "sin sesión se vuelve a mandar");
         chat.session_id = Some("s9".into());
         assert_eq!(chat.take_rename(), Some(("s9".to_string(), "Login (2)".to_string())));
+    }
+
+    #[test]
+    fn releer_tras_un_traspaso_deja_lo_de_antes_del_separador() {
+        let mut chat = chat();
+        let user = |text: &str| Item::User { text: text.into(), uuid: None, images: Vec::new() };
+        chat.items.push(user("en la de antes"));
+        chat.items.push(Item::Transfer(marca(1, "ctx")));
+        chat.items.push(user("en esta"));
+        chat.push_user("sin eco", Vec::new());
+        let message = |uuid: &str, text: &str| json!({ "type": "user", "uuid": uuid, "message": { "content": text } });
+        assert!(!chat.reload_after_transfers(&[], &[]));
+        assert!(chat.reload_after_transfers(&[], &[message("u2", "en esta"), message("u3", "desde el otro Atic")]));
+        let users = |chat: &Chat| {
+            chat.items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(users(&chat), ["en la de antes", "en esta", "desde el otro Atic", "sin eco"]);
+        assert!(matches!(chat.items[1], Item::Transfer(_)), "el separador sigue en su lugar");
+        // El eco cae en su burbuja: la fila pendiente quedó bien contada.
+        chat.apply("user", &json!({ "uuid": "u4", "content": "sin eco" }));
+        assert!(!chat.awaiting_echo());
+        assert_eq!(users(&chat).len(), 4);
     }
 
     #[test]

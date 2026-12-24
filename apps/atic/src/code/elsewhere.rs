@@ -23,6 +23,11 @@ pub(super) struct Elsewhere {
 }
 
 impl Elsewhere {
+    /// El aviso está sobre la caja.
+    pub(super) fn showing(&self) -> bool {
+        self.notice == Some(true)
+    }
+
     /// Hay mensajes esperando.
     pub(super) fn holding(&self) -> bool {
         !self.held.is_empty()
@@ -117,7 +122,7 @@ impl CodeView {
             if let (Ok(messages), Some(chat)) = (reply, chat) {
                 // Con un turno corriendo aquí no se rehace: lo que va llegando ya es de ahora.
                 if !chat.live || chat.starting {
-                    chat.reload_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default());
+                    chat.reload_after_transfers(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default());
                 }
             }
             then(view, &key, cx);
@@ -134,11 +139,11 @@ mod tests {
     fn lo_que_no_llego_espera_en_orden_y_sale_una_vez() {
         let mut entry = Elsewhere::default();
         entry.block(None);
-        assert!(entry.notice == Some(true) && !entry.holding(), "solo abrir no deja nada esperando");
+        assert!(entry.showing() && !entry.holding(), "solo abrir no deja nada esperando");
         entry.block(Some(json!({ "text": "uno" })));
         entry.block(Some(json!({ "text": "dos" })));
         entry.retry(false);
-        assert!(entry.notice == Some(false) && entry.holding());
+        assert!(!entry.showing() && entry.holding());
         assert_eq!(entry.release(), vec![json!({ "text": "uno" }), json!({ "text": "dos" })]);
         assert!(entry.release().is_empty());
     }

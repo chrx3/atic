@@ -8,6 +8,9 @@
 // pide que la suelte con un saludo propio, `{ peer: { token, op: "release", sessionId, force } }`,
 // que contesta `{ peer: { state: "released" | "busy" } }`. Con el pid muerto, o si quien contesta en
 // ese puerto no reconoce el token (pid o puerto reutilizados), la marca no vale.
+//
+// Es una protección, no un requisito para conversar: si el disco falla (lleno, sin permisos) o el
+// candado no se libera en `LOCK_WAIT_MS`, va al log y se sigue sin marca, como antes de tenerlas.
 
 import net from "node:net";
 import readline from "node:readline";
@@ -17,6 +20,9 @@ import { join } from "node:path";
 
 // Lo que se hace con el candado puesto dura milisegundos (en Windows, lo que tarde `icacls`).
 const STALE_LOCK_MS = 15_000;
+// Tope de la espera por el candado: es síncrona y frena el proceso entero, con todas sus
+// conversaciones. Uno recién puesto por un proceso vivo que no lo suelta se abandona aquí.
+const LOCK_WAIT_MS = 2_000;
 
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -74,15 +80,24 @@ export function createOwners({ dir, address, writePrivate, timeoutMs = 10_000, l
   function locked(sessionId, fn) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const lock = fileOf(sessionId, "lock");
+    const deadline = Date.now() + LOCK_WAIT_MS;
     for (;;) {
       try {
         const fd = openSync(lock, "wx", 0o600);
-        writeSync(fd, String(process.pid));
-        closeSync(fd);
+        try {
+          writeSync(fd, String(process.pid));
+        } catch (e) {
+          // Sin el pid (disco lleno) nadie sabría si sigue vivo: no se deja puesto.
+          unlinkSync(lock);
+          throw e;
+        } finally {
+          closeSync(fd);
+        }
         break;
       } catch (e) {
         // En Windows, uno que se está borrando responde EPERM.
         if (e.code !== "EEXIST" && e.code !== "EPERM") throw e;
+        if (Date.now() >= deadline) throw new Error(`no se pudo tomar el candado (${e.code})`);
         // Quien murió con el candado puesto no bloquea a nadie.
         try {
           const owner = Number(readFileSync(lock, "utf8"));
@@ -129,31 +144,50 @@ export function createOwners({ dir, address, writePrivate, timeoutMs = 10_000, l
       return null;
     });
 
+  // El registro falló: se sigue sin marca.
+  const unmarked = (sessionId, e) => {
+    log(`sin marca de dueño para ${sessionId}: ${e?.message ?? e}`);
+    return true;
+  };
+
   return {
+    /** ¿Quedó la marca a nombre de este proceso? */
+    holds: (sessionId) => held.has(sessionId),
+
     /** La toma sin preguntarle a nadie; `false` si la tiene otro proceso vivo. */
-    claimNow: (sessionId) => !take(sessionId),
+    claimNow(sessionId) {
+      try {
+        return !take(sessionId);
+      } catch (e) {
+        return unmarked(sessionId, e);
+      }
+    },
 
     /**
      * La toma, pidiéndosela a su dueño si hace falta. `false` si está trabajando (o no contesta) y
      * no se pidió con `force`.
      */
     async claim(sessionId, { force = false } = {}) {
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const holder = take(sessionId);
-        if (!holder) return true;
-        const state = await askPeer(holder, { op: "release", sessionId, force }, timeoutMs);
-        log(`sesión ${sessionId} la tiene el proceso ${holder.pid}: ${state}${force ? " (a la fuerza)" : ""}`);
-        if ((state === "busy" || state === "silent") && !force) return false;
-        const taken = locked(sessionId, () => {
-          const mark = read(sessionId);
-          // Entre medio la tomó un tercero: se le pregunta a él.
-          if (mark && mark.id !== holder.id) return false;
-          write(sessionId);
-          return true;
-        });
-        if (taken) return true;
+      try {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const holder = take(sessionId);
+          if (!holder) return true;
+          const state = await askPeer(holder, { op: "release", sessionId, force }, timeoutMs);
+          log(`sesión ${sessionId} la tiene el proceso ${holder.pid}: ${state}${force ? " (a la fuerza)" : ""}`);
+          if ((state === "busy" || state === "silent") && !force) return false;
+          const taken = locked(sessionId, () => {
+            const mark = read(sessionId);
+            // Entre medio la tomó un tercero: se le pregunta a él.
+            if (mark && mark.id !== holder.id) return false;
+            write(sessionId);
+            return true;
+          });
+          if (taken) return true;
+        }
+        return false;
+      } catch (e) {
+        return unmarked(sessionId, e);
       }
-      return false;
     },
 
     /** Suelta la marca si sigue siendo de este proceso. */

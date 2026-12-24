@@ -75,8 +75,9 @@ update_pill() {
   cargo "${cargo_args[@]}" || { echo "La pill no compiló." >&2; return 1; }
   echo "→ compilada en $((SECONDS - inicio)) s"
 
-  # El agente de Atic Code, empaquetado en un solo archivo.
-  if [[ ! -f "$pill/sidecar/dist/agent.mjs" || "$pill/sidecar/agent.mjs" -nt "$pill/sidecar/dist/agent.mjs" || "$pill/sidecar/codex-history.mjs" -nt "$pill/sidecar/dist/agent.mjs" ]]; then
+  # El agente de Atic Code, empaquetado en un solo archivo: se rehace si cambió cualquiera
+  # de sus módulos (los tests no entran).
+  if [[ ! -f "$pill/sidecar/dist/agent.mjs" || -n "$(find "$pill/sidecar" -maxdepth 1 -name '*.mjs' ! -name '*.test.mjs' -newer "$pill/sidecar/dist/agent.mjs")" ]]; then
     echo "→ empaquetando el agente de Atic Code…"
     (cd "$pill/sidecar" && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
   fi
