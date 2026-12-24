@@ -110,7 +110,17 @@ impl SecretKind {
     }
 }
 
+/// Una copia aislada (`paths::isolated_data_dir`) no toca el llavero de la persona: ni lee sus
+/// llaves ni le saca un aviso de permiso.
+fn not_isolated() -> Result<()> {
+    match crate::paths::isolated_data_dir() {
+        Some(_) => Err(Error::Secret("copia aislada: no usa el llavero".into())),
+        None => Ok(()),
+    }
+}
+
 fn entry(kind: SecretKind) -> Result<Entry> {
+    not_isolated()?;
     Entry::new(SERVICE, kind.as_str()).map_err(|err| Error::Secret(err.to_string()))
 }
 
@@ -263,6 +273,7 @@ pub fn delete_secret(kind: SecretKind) -> Result<()> {
 /// El enum fijo no escala a N hosts; estas claves van como
 /// `ssh_host_{id}_passphrase` / `ssh_host_{id}_password`.
 fn named_entry(name: &str) -> Result<Entry> {
+    not_isolated()?;
     Entry::new(SERVICE, name).map_err(|err| Error::Secret(err.to_string()))
 }
 

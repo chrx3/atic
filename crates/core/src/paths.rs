@@ -1,8 +1,21 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use directories::ProjectDirs;
 
 use crate::error::{Error, Result};
+
+/// La carpeta de datos de una copia aislada: `ATIC_DATA_DIR` con una ruta absoluta. La pone
+/// quien abre una segunda copia para mirarla (`atic_app`), que no puede leer ni pisar los datos
+/// de la persona. Con ella no se migra nada, no se usa el llavero y la app no toma atajos, hub
+/// ni agente.
+pub fn isolated_data_dir() -> Option<PathBuf> {
+    isolated_from(std::env::var_os("ATIC_DATA_DIR"))
+}
+
+fn isolated_from(value: Option<OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|dir| dir.is_absolute())
+}
 
 /// Resuelve y crea las rutas de datos de Atic.
 ///
@@ -16,8 +29,13 @@ pub struct AppDirs {
 impl AppDirs {
     /// Inicializa el árbol de datos, creando los subdirectorios necesarios.
     pub fn new() -> Result<Self> {
-        let dirs = ProjectDirs::from("com", "ciat", "atic").ok_or(Error::NoDataDir)?;
-        let data_dir = migrate_legacy_data_dir(dirs.data_dir().to_path_buf())?;
+        let data_dir = match isolated_data_dir() {
+            Some(dir) => dir,
+            None => {
+                let dirs = ProjectDirs::from("com", "ciat", "atic").ok_or(Error::NoDataDir)?;
+                migrate_legacy_data_dir(dirs.data_dir().to_path_buf())?
+            }
+        };
         let db_path = migrate_legacy_db(&data_dir);
         let this = Self { data_dir, db_path };
         std::fs::create_dir_all(this.recordings_dir())?;
@@ -189,6 +207,20 @@ fn migrate_legacy_db(data_dir: &std::path::Path) -> PathBuf {
                 "no se pudo renombrar la base de datos anterior; se seguirá usando"
             );
             legacy
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_una_ruta_absoluta_aisla_los_datos() {
+        let dir = std::env::temp_dir().join("aislada");
+        assert_eq!(isolated_from(Some(dir.clone().into_os_string())), Some(dir));
+        for value in [None, Some(OsString::new()), Some(OsString::from("datos"))] {
+            assert_eq!(isolated_from(value), None);
         }
     }
 }
