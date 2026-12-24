@@ -2,7 +2,7 @@
   "versions": [
     {
       "version": "0.10.4",
-      "date": "2026-12-23",
+      "date": "2026-12-24",
       "items": [
         {
           "kind": "fixed",
@@ -18,6 +18,21 @@
           "kind": "improved",
           "es": "El guardado automático de los subagentes deja fuera compilaciones, claves (.env) y archivos enormes",
           "en": "Automatic saves from subagents leave out build folders, keys (.env) and huge files"
+        },
+        {
+          "kind": "new",
+          "es": "Cuando una conversación se alarga, puedes seguir en una nueva con un resumen que revisas antes de empezar",
+          "en": "When a conversation gets long, continue in a new one with a summary you review before starting"
+        },
+        {
+          "kind": "new",
+          "es": "Lo que un agente no pudo comprobar queda en «Por probar», y si falla se lo dices desde ahí",
+          "en": "What an agent couldn’t check now lands in “To test”, and you can report a failure right there"
+        },
+        {
+          "kind": "new",
+          "es": "Atic te avisa cuando queda poco disco y te lleva a Liberar espacio",
+          "en": "Atic warns you when disk space runs low and takes you to Free up space"
         }
       ]
     },
