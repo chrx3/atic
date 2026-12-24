@@ -9276,6 +9276,11 @@ fn main() {
             if !isolated() {
                 platform::close_installed_code_app();
             }
+            // La copia aislada va como app accesoria, sin Dock ni selector de apps: con
+            // `CODE_OPEN` la ventana además se abre sin tomar el foco.
+            if isolated() {
+                cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+            }
             if let Err(error) = code::open_window(cx) {
                 quit_on_error("no se pudo abrir Atic Code", error, cx);
                 return;

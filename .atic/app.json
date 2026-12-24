@@ -17,6 +17,8 @@
     "${REPO}/target/atic-app/debug/pill-gpui"
   ],
   "env": {
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
     "ATIC_DATA_DIR": "${TMP}/datos",
     "ATIC_CODE_SIDECAR": "${TMP}/sin-agente.mjs",
     "PILL_DEV": "1",

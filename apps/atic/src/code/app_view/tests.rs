@@ -24,7 +24,7 @@ impl Fixture {
     /// Lo que hace el botón «Aprobar».
     fn approve(&self) {
         let project = config::locate(&self.asker.cwd, None);
-        config::trust(&project.repo, config::load(&project).unwrap().fingerprint()).unwrap();
+        config::trust(&project.repo, &config::load(&project).unwrap()).unwrap();
     }
 
     fn call(&self, body: Value) -> HubReply {
@@ -89,6 +89,34 @@ fn una_copia_en_marcha_se_lee_y_se_cierra() {
     assert_eq!(answer["was_running"], true);
     assert!(tree.exit().is_some() && !session.dir.exists());
     assert_eq!(fixture.call(json!({ "action": "log" })).unwrap_err().code, "not_found");
+}
+
+#[cfg(unix)]
+#[test]
+fn el_turno_de_compilar_dura_hasta_lanzar_run() {
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "no llegó: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _lock = locked(&LOCK);
+    let fixture = Fixture::new(
+        "turno",
+        r#"{"kind": "terminal", "build": ["/bin/sh", "-c", "sleep 1"], "run": ["/bin/sh", "-c", "echo listo; sleep 60"], "ready": {"log": "listo"}}"#,
+    );
+    fixture.approve();
+    let session = open(&fixture.asker, None, true).unwrap();
+    until("compilando", || session.phase() == Phase::Building && session.log.contains_since(0, "$ "));
+    // Con la salida tomada, la copia queda justo antes de lanzar `run`.
+    let held = session.log.hold();
+    until("por lanzar", || session.phase() == Phase::Starting);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(BUILDING.try_lock().is_err(), "el turno se soltó antes de lanzar `run`");
+    drop(held);
+    assert_eq!(session.wait(WAIT), Phase::Ready);
+    until("turno libre", || BUILDING.try_lock().is_ok());
 }
 
 #[cfg(unix)]

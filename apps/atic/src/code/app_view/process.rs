@@ -24,6 +24,12 @@ pub struct Log {
 }
 
 impl Log {
+    /// Para las pruebas: mientras se tenga, nadie puede anotar ni, por lo tanto, lanzar.
+    #[cfg(test)]
+    pub fn hold(&self) -> impl Drop + '_ {
+        locked(&self.lines)
+    }
+
     pub fn push(&self, line: &str) {
         let mut lines = locked(&self.lines);
         lines.0.push_back(line.chars().take(LINE_CHARS).collect());

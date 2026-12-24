@@ -53,9 +53,10 @@ cerrar; úsala para aislar los datos) y `${PORT}` (un puerto libre).
 
 El archivo viene del repo, o sea que puede ser ajeno. **Nada corre** hasta que la persona lo
 aprueba en Atic Code: la tarjeta, sobre la caja de texto de la conversación (o de su padre),
-muestra los comandos y variables. La aprobación queda por repo, con una huella del contenido, en
-`app-trust.json` de los datos de Atic; si el archivo cambia, se pide de nuevo. Ningún agente ni
-herramienta MCP puede aprobar.
+muestra los comandos y variables. La aprobación queda por repo en `app-trust.json` de los datos
+de Atic, con el contenido entero que se aprobó (no una huella); si lo que dice el archivo cambia,
+se pide de nuevo. Si `app-trust.json` no se entiende, no hay nada aprobado y, antes de escribir
+encima, queda una copia al lado (`.invalido`). Ningún agente ni herramienta MCP puede aprobar.
 
 Límites: la huella cubre `app.json`, **no** los scripts, `Makefile` o `package.json` que ese
 comando invoque; y, como con `worktree-trust.json`, un agente con permiso para escribir en todo
@@ -67,6 +68,9 @@ el disco podría tocar el archivo de aprobaciones.
   por su id, sin activarla. Nunca la pantalla ni ventanas de otras apps. `run` tiene que ser el
   binario mismo (no `open` ni un lanzador que se vaya). En macOS, Atic necesita el permiso de
   Grabación de pantalla.
+  **La ventana aparece en la pantalla de la persona y puede quedar al frente**: Atic no la activa,
+  pero cada app decide qué hace al abrirse. Si queda del todo tapada, algunas (GPUI, Electron)
+  dejan de redibujar y la captura muestra lo último que dibujaron.
 - **Web**: Chrome, Edge, Brave o Chromium ya instalado (`ATIC_BROWSER` elige otro), sin
   ventana, con perfil temporal y solo direcciones de este equipo. Cada captura es una carga
   nueva de la página: no hay interacción. Sin navegador, da un error.
@@ -77,6 +81,14 @@ el disco podría tocar el archivo de aprobaciones.
 Una copia por conversación y tres a la vez en total. Se cierra con `stop`, al cerrar la
 conversación (o el subagente), al salir de Atic o tras `idleMin` sin uso, matando su árbol de
 procesos. Solo se señala lo que nació de ella. Un puerto que ya atiende otro proceso no se usa.
+
+Las compilaciones hacen fila y cada una conserva su turno hasta que `run` quedó lanzado. Si
+varias copias compilan a la misma carpeta (por ejemplo, una bajo `${REPO}` compartida entre
+worktrees), **entre dos `start` el binario puede haber cambiado**: cada `start` lo vuelve a
+compilar desde su worktree, pero no lo corras por fuera dando por hecho que es el tuyo. La fila es
+de un solo Atic: no cubre otro abierto ni compilaciones lanzadas a mano. En Windows no se puede
+reemplazar un ejecutable en marcha, así que con la carpeta compartida hay que cerrar la otra copia.
+Si `run` es un script que abre el binario más tarde, el turno no alcanza a protegerlo.
 
 Las capturas (máximo 1600 px por lado) se ven en el hilo, bajo la llamada, y en la tarjeta del
 subagente; al tocarlas se abren. Quedan en `app-view/<conversación>/` de los datos de Atic (las
@@ -93,6 +105,10 @@ en claro u oscuro. La clave es `ATIC_DATA_DIR` (ruta absoluta): con ella la app
 - es solo Atic Code: sin notch, atajos, portapapeles, ícono en la barra ni candado de la pill;
 - no levanta el hub ni el agente, no escucha a otra pill ni cierra la Atic Code instalada.
 
-No aísla `HOME` (la ventana puede leer la configuración de los agentes) ni el ícono del Dock. La
-primera compilación es completa y va a `<repo>/target/atic-app`; no hace fila con las que se
-lancen por fuera.
+No aísla `HOME` (la ventana puede leer la configuración de los agentes).
+
+En macOS la copia se abre sin activarse y sin ícono en el Dock (app accesoria), pero la ventana
+está en la pantalla y se puede ver encima de otras; en Windows no está comprobado. La primera
+compilación es completa y va a `<repo>/target/atic-app`, sin símbolos de depuración ni
+incremental (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`: unos 2 GB en vez de más de 10);
+no hace fila con las que se lancen por fuera.

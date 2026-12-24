@@ -410,10 +410,14 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+/// Lo aprobado: por repo, el contenido entero del archivo ya interpretado. Se compara el
+/// contenido y no una huella: con una de 64 bits se podría armar a propósito otro `app.json`
+/// que calce con el aprobado. Cada entrada se guarda suelta, así una que no se entienda (de
+/// otra versión de Atic) no se lleva a las demás.
 #[derive(Default, Serialize, Deserialize)]
 struct TrustFile {
     #[serde(default)]
-    repos: HashMap<String, u64>,
+    repos: HashMap<String, serde_json::Value>,
 }
 
 fn trust_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -425,29 +429,48 @@ fn repo_key(repo: &Path) -> String {
     crate::code::worktrees::canonical(repo).unwrap_or_else(|_| repo.to_path_buf()).display().to_string()
 }
 
-/// Lo aprobado; vacío si falta o no se entiende (nada aprobado, nunca un error).
-fn load_trust(path: &Path) -> TrustFile {
-    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
-}
-
 fn trust_path() -> Option<PathBuf> {
     crate::paths::atic_data_dir().map(|data| data.join(TRUST_FILE))
 }
 
 /// ¿La persona aprobó justo este contenido para este repo?
-pub fn is_trusted(repo: &Path, fingerprint: u64) -> bool {
+pub fn is_trusted(repo: &Path, file: &AppFile) -> bool {
     let _guard = trust_lock();
-    trust_path().is_some_and(|path| load_trust(&path).repos.get(&repo_key(repo)) == Some(&fingerprint))
+    trust_path().is_some_and(|path| trusted_in(&path, repo, file))
+}
+
+/// Si el archivo de aprobaciones falta o no se entiende, nada está aprobado.
+fn trusted_in(path: &Path, repo: &Path, file: &AppFile) -> bool {
+    let stored = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<TrustFile>(&bytes).ok());
+    let approved = stored.and_then(|mut stored| stored.repos.remove(&repo_key(repo)));
+    approved.and_then(|value| serde_json::from_value::<AppFile>(value).ok()).is_some_and(|approved| approved == *file)
 }
 
 /// Anota la aprobación. Solo la llama el botón de la interfaz, con la persona delante.
-pub fn trust(repo: &Path, fingerprint: u64) -> std::io::Result<()> {
+pub fn trust(repo: &Path, file: &AppFile) -> std::io::Result<()> {
     let _guard = trust_lock();
     let path = trust_path().ok_or_else(|| std::io::Error::other("sin carpeta de datos"))?;
-    let mut file = load_trust(&path);
-    file.repos.insert(repo_key(repo), fingerprint);
-    let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
-    atic_core::write_atomic_str(&path, &text).map_err(std::io::Error::other)
+    trust_in(&path, repo, file)
+}
+
+/// Relee antes de escribir (otro Atic abierto comparte el archivo). Lo que no se puede leer no
+/// se pisa; lo que no se entiende se pisa solo después de dejar una copia al lado.
+fn trust_in(path: &Path, repo: &Path, file: &AppFile) -> std::io::Result<()> {
+    let mut stored = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<TrustFile>(&bytes) {
+            Ok(stored) => stored,
+            Err(error) => {
+                let copy = atic_core::keep_broken(path).ok_or_else(|| std::io::Error::other(format!("«{}» está dañado y no se pudo copiar: {error}", path.display())))?;
+                tracing::warn!(%error, copia = %copy.display(), "atic_app: aprobaciones ilegibles, se parte de cero");
+                TrustFile::default()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TrustFile::default(),
+        Err(error) => return Err(error),
+    };
+    stored.repos.insert(repo_key(repo), serde_json::to_value(file).map_err(std::io::Error::other)?);
+    let text = serde_json::to_string_pretty(&stored).map_err(std::io::Error::other)?;
+    atic_core::write_atomic_str(path, &text).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
@@ -535,13 +558,52 @@ mod tests {
     #[test]
     fn la_aprobacion_vale_solo_para_ese_contenido_y_ese_repo() {
         let (one, two) = (temp("uno"), temp("dos"));
-        assert!(!is_trusted(&one, 7));
-        trust(&one, 7).unwrap();
-        assert!(is_trusted(&one, 7));
-        assert!(!is_trusted(&one, 8), "cambió el archivo");
-        assert!(!is_trusted(&two, 7), "otro repo");
+        let approved = parse(FULL).unwrap();
+        let changed = parse(&FULL.replacen("make app", "make evil", 1)).unwrap();
+        assert!(!is_trusted(&one, &approved));
+        trust(&one, &approved).unwrap();
+        assert!(is_trusted(&one, &approved));
+        assert!(!is_trusted(&one, &changed), "cambió el archivo");
+        assert!(!is_trusted(&two, &approved), "otro repo");
         let _ = std::fs::remove_dir_all(one);
         let _ = std::fs::remove_dir_all(two);
+    }
+
+    #[test]
+    fn un_archivo_de_aprobaciones_danado_no_aprueba_nada_y_deja_copia() {
+        // En un archivo propio: el de verdad lo comparten las demás pruebas.
+        let dir = temp("danado");
+        let (path, repo) = (dir.join(TRUST_FILE), dir.join("repo"));
+        let file = parse(FULL).unwrap();
+        for broken in ["{a medias", r#"{"repos": []}"#] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(!trusted_in(&path, &repo, &file));
+            trust_in(&path, &repo, &file).unwrap();
+            assert!(trusted_in(&path, &repo, &file));
+        }
+        assert_eq!(std::fs::read_to_string(dir.join(format!("{TRUST_FILE}.invalido"))).unwrap(), "{a medias");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn una_entrada_que_no_se_entiende_no_se_lleva_las_demas() {
+        let dir = temp("mezcla");
+        let (path, old, new) = (dir.join(TRUST_FILE), dir.join("viejo"), dir.join("nuevo"));
+        let file = parse(FULL).unwrap();
+        // Una huella suelta u otro campo de una versión futura no aprueban.
+        let mut other = serde_json::to_value(&file).unwrap();
+        other["algoNuevo"] = serde_json::json!(true);
+        for unknown in [serde_json::json!(7), other] {
+            let mut repos = serde_json::Map::new();
+            repos.insert(repo_key(&old), unknown.clone());
+            std::fs::write(&path, serde_json::json!({ "repos": repos }).to_string()).unwrap();
+            assert!(!trusted_in(&path, &old, &file));
+            trust_in(&path, &new, &file).unwrap();
+            assert!(trusted_in(&path, &new, &file));
+            let kept: TrustFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(kept.repos.get(&repo_key(&old)), Some(&unknown));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

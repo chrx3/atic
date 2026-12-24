@@ -29,7 +29,6 @@ struct Pending {
     title: String,
     project: Project,
     file: AppFile,
-    fingerprint: u64,
 }
 
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
@@ -41,10 +40,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Anota que `asker` necesita la aprobación; una por conversación, la última.
-pub(super) fn ask_approval(asker: &Asker, project: Project, file: AppFile, fingerprint: u64) {
+pub(super) fn ask_approval(asker: &Asker, project: Project, file: AppFile) {
     let mut pending = locked(&PENDING);
     pending.retain(|item| item.key != asker.key);
-    pending.push(Pending { key: asker.key.clone(), parent: asker.parent.clone(), title: asker.title.clone(), project, file, fingerprint });
+    pending.push(Pending { key: asker.key.clone(), parent: asker.parent.clone(), title: asker.title.clone(), project, file });
 }
 
 /// Olvida lo que pedía una conversación que se cerró.
@@ -158,24 +157,23 @@ impl CodeView {
         })
     }
 
-    /// El botón «Aprobar»: la única puerta a [`config::trust`]. Vuelve a leer el archivo y, si
-    /// cambió desde que se mostró, no aprueba nada y muestra lo nuevo.
-    fn approve_app(&mut self, key: String, shown: u64, cx: &mut Context<Self>) {
-        let Some(item) = locked(&PENDING).iter().find(|item| item.key == key && item.fingerprint == shown).cloned() else {
+    /// El botón «Aprobar»: la única puerta a [`config::trust`]. Aprueba justo lo que se mostró
+    /// (`shown`): vuelve a leer el archivo y, si cambió, no aprueba nada y muestra lo nuevo.
+    fn approve_app(&mut self, key: String, shown: AppFile, cx: &mut Context<Self>) {
+        let Some(item) = locked(&PENDING).iter().find(|item| item.key == key && item.file == shown).cloned() else {
             return;
         };
         let task = cx.background_executor().spawn(async move {
             let file = config::load(&item.project)?;
-            if file.fingerprint() != shown {
+            if file != shown {
                 if let Some(pending) = locked(&PENDING).iter_mut().find(|pending| pending.key == item.key) {
-                    pending.fingerprint = file.fingerprint();
                     pending.file = file;
                 }
                 return Ok(false);
             }
-            config::trust(&item.project.repo, shown).map_err(|error| error.to_string())?;
+            config::trust(&item.project.repo, &shown).map_err(|error| error.to_string())?;
             // Lo mismo pedido por otras conversaciones del repo queda aprobado.
-            locked(&PENDING).retain(|pending| !(pending.fingerprint == shown && pending.project.repo == item.project.repo));
+            locked(&PENDING).retain(|pending| !(pending.file == shown && pending.project.repo == item.project.repo));
             Ok::<bool, String>(true)
         });
         cx.spawn(async move |this, cx| {
@@ -201,8 +199,8 @@ impl CodeView {
             .into_iter()
             .map(|item| {
                 let id = format!("app-approve-{}", item.key);
-                let (approve_key, shown) = (item.key.clone(), item.fingerprint);
-                let approve = cx.listener(move |view, _: &ClickEvent, _, cx| view.approve_app(approve_key.clone(), shown, cx));
+                let (approve_key, shown) = (item.key.clone(), item.file.clone());
+                let approve = cx.listener(move |view, _: &ClickEvent, _, cx| view.approve_app(approve_key.clone(), shown.clone(), cx));
                 let skip_key = item.key.clone();
                 let skip = cx.listener(move |_, _: &ClickEvent, _, cx| {
                     forget(&skip_key);

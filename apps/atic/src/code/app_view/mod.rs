@@ -330,8 +330,10 @@ fn run(session: Arc<Session>) {
         let tree = Tree::spawn(&mut command, &session.log).map_err(|error| format!("no pude lanzar «{}»: {error}", words[0]))?;
         Ok(session.adopt(tree))
     };
-    if let Some((words, timeout_s)) = &plan.build {
-        let _turn = loop {
+    // El turno de compilación dura hasta que `run` queda lanzado: con una carpeta de
+    // compilación compartida, otra copia podría compilar encima y esta abriría su binario.
+    let turn = if let Some((words, timeout_s)) = &plan.build {
+        let turn = loop {
             match BUILDING.try_lock() {
                 Ok(turn) => break turn,
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
@@ -365,7 +367,10 @@ fn run(session: Arc<Session>) {
         if !status.success() {
             return session.set(Phase::Failed(format!("la compilación falló ({status})")));
         }
-    }
+        Some(turn)
+    } else {
+        None
+    };
     if session.stopped() {
         return;
     }
@@ -376,6 +381,8 @@ fn run(session: Arc<Session>) {
         Ok(None) => return,
         Err(error) => return session.set(Phase::Failed(error)),
     };
+    // Ya lanzada, tiene su binario: la espera a que esté lista no frena a las demás.
+    drop(turn);
     let started = Instant::now();
     let terminal = plan.kind == Kind::Terminal;
     loop {
@@ -458,8 +465,8 @@ fn open(asker: &Asker, variant: Option<&str>, fresh: bool) -> Result<Arc<Session
     let dir = std::env::temp_dir().join(format!("atic-app-{}-{}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
     let vars = Vars { repo: project.repo.clone(), worktree: project.worktree.clone(), tmp: dir.clone(), port };
     let plan = file.plan(variant, &vars).map_err(fault)?;
-    if !config::is_trusted(&project.repo, fingerprint) {
-        ui::ask_approval(asker, project, file, fingerprint);
+    if !config::is_trusted(&project.repo, &file) {
+        ui::ask_approval(asker, project, file);
         return Err(HubFault::new(
             "needs_user",
             format!("la persona todavía no aprueba los comandos de `{}`: se lo estoy mostrando en Atic Code. No corre nada hasta que apruebe y no puedes aprobarlo tú. Sigue con lo demás o termina tu turno diciendo que falta esa aprobación", config::CONFIG_FILE),
