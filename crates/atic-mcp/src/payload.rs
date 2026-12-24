@@ -301,6 +301,16 @@ pub struct WaitRequest {
     pub wait_s: Option<u64>,
 }
 
+/// Correr las comprobaciones del proyecto en la carpeta de quien pide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_s: Option<u64>,
+}
+
 /// Un trozo de la última respuesta de un subagente, sin darle otro turno.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

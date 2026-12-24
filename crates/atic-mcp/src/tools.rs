@@ -698,6 +698,19 @@ pub struct Descartar {
     pub force: Option<bool>,
 }
 
+/// Las comprobaciones del proyecto que corre Atic.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Comprobar {
+    /// Solo estos checks, por su nombre en `.atic/checks.json`; sin valor, los que tocan
+    /// lo que cambiaste.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+    /// Cuánto esperar esta llamada, en segundos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+
 /// Anotar algo que la persona tiene que probar.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -1222,6 +1235,37 @@ impl AticServer {
     }
 
     #[tool(
+        name = "atic_check",
+        description = "Corre las comprobaciones que el proyecto declara en .atic/checks.json (tests, lint, build…) en tu carpeta, por la cola de Atic: una compilación pesada a la vez en todo el equipo. Úsala en vez de compilar o probar todo por tu cuenta. Devuelve status (passed, failed, running, not_approved, no_checks, unchecked, cancelled), un resumen con el final de la salida y la ruta del log completo. Con running vuelve a llamarla (sin tocar archivos) para seguir esperando. not_approved: la persona tiene que aprobar los comandos en Atic Code; no los apruebes ni los corras tú en su lugar. Solo dentro de Atic Code."
+    )]
+    async fn atic_check(
+        &self,
+        ctx: rmcp::service::RequestContext<RoleServer>,
+        params: Parameters<Comprobar>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let tope = presupuesto(self.host.as_deref(), self.wait_flag, Self::cliente(&ctx));
+        let espera_s = params.0.timeout_s.unwrap_or(tope).min(tope);
+        let pedido = payload::CheckRequest {
+            only: params.0.only.unwrap_or_default(),
+            wait_s: Some(espera_s),
+        };
+        let token = ctx.meta.get_progress_token();
+        let etiqueta = "Comprobando…".to_string();
+        let peer = ctx.peer.clone();
+        Self::con_progreso(peer, token, etiqueta, async move {
+            match hub.check(&pedido, espera_s).await {
+                Ok(r) => Self::exito(&hub, &r),
+                Err(e) => Self::error(e),
+            }
+        })
+        .await
+    }
+
+    #[tool(
         name = "atic_request_test",
         description = "Anota en «Por probar» algo que terminaste y no pudiste comprobar tú, pero la persona sí (un arrastre de verdad, cómo se ve una pantalla, un equipo que no tienes). No la uses para lo que puedes probar solo (tests, compilar, correr un comando): pruébalo. El mismo título desde tu conversación actualiza la entrada, y si la persona responde que falló te llega como mensaje. Solo dentro de Atic Code."
     )]
@@ -1429,6 +1473,14 @@ mod tests {
         assert!(todas_o_algunas(None).is_none());
         assert!(todas_o_algunas(Some(vec![])).is_none(), "vacío = todas");
         assert_eq!(todas_o_algunas(Some(vec!["s1".to_string()])), Some(vec!["s1".to_string()]));
+    }
+
+    #[test]
+    fn comprobar_no_exige_argumentos() {
+        let esquema = esquema_de(ModoServidor::Delegate, "atic_check");
+        assert_eq!(esquema["additionalProperties"], serde_json::json!(false));
+        assert!(esquema["required"].as_array().is_none_or(|requeridos| requeridos.is_empty()));
+        sin_restillos("atic_check", &esquema);
     }
 
     #[test]

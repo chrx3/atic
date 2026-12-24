@@ -106,6 +106,7 @@ fn handshake_lista_y_errores_hablan_espanol() {
         "atic_review",
         "atic_read",
         "atic_cancel",
+        "atic_check",
         "atic_close",
         "atic_actions",
         "atic_run",

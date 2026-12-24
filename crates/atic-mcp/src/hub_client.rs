@@ -377,6 +377,14 @@ impl Hub {
         self.post("/v1/wait", cuerpo, espera_s).await
     }
 
+    pub async fn check(
+        &self,
+        cuerpo: &crate::payload::CheckRequest,
+        espera_s: u64,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/check", cuerpo, espera_s).await
+    }
+
     pub async fn read(
         &self,
         cuerpo: &crate::payload::ReadRequest,
