@@ -47,8 +47,8 @@ pub(crate) fn free_space(path: &std::path::Path) -> Option<u64> {
     }
 }
 
-/// Lo libre y el total del disco donde está `path`, si el sistema lo dice.
-pub(crate) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+/// Las medidas del disco donde está `path` para el aviso de poco espacio, si el sistema las dice.
+pub(crate) fn disk_space(path: &std::path::Path) -> Option<low_disk::Room> {
     #[cfg(target_os = "macos")]
     return mac::disk_space(path);
     #[cfg(windows)]

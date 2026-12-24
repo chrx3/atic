@@ -444,8 +444,32 @@ pub(super) fn free_space(path: &std::path::Path) -> Option<u64> {
     volume(path.to_str()?).map(|disk| disk.free)
 }
 
-pub(super) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
-    volume(path.to_str()?).map(|disk| (disk.free, disk.total))
+pub(super) fn disk_space(path: &std::path::Path) -> Option<super::low_disk::Room> {
+    let path = path.to_str()?;
+    let disk = volume(path)?;
+    let available = available_now(path).unwrap_or(disk.free).min(disk.free);
+    Some(super::low_disk::Room { free: disk.free, available, total: disk.total })
+}
+
+/// Lo libre sin contar lo que macOS tendría que purgar primero.
+fn available_now(path: &str) -> Option<u64> {
+    // SAFETY: la URL y el valor copiado se liberan aquí mismo.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), path.len() as isize, 1);
+        if url.is_null() {
+            return None;
+        }
+        let mut value: Ref = std::ptr::null();
+        let found = CFURLCopyResourcePropertyForKey(url, kCFURLVolumeAvailableCapacityKey, &mut value, std::ptr::null_mut()) != 0;
+        CFRelease(url);
+        if !found || value.is_null() {
+            return None;
+        }
+        let mut n = 0i64;
+        let ok = CFNumberGetValue(value, 4, &mut n as *mut i64 as *mut c_void) != 0;
+        CFRelease(value);
+        ok.then_some(n.max(0) as u64)
+    }
 }
 
 /// El disco del sistema y los que están en `/Volumes` (sin el alias del

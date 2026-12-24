@@ -264,12 +264,12 @@ pub(super) fn free_space(path: &std::path::Path) -> Option<u64> {
 }
 
 /// Lo libre y el total para este usuario en el disco donde está `path`.
-pub(super) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+pub(super) fn disk_space(path: &std::path::Path) -> Option<super::low_disk::Room> {
     let root = wide_z(path.to_str()?);
     let (mut free, mut total) = (0u64, 0u64);
     // SAFETY: `root` vive hasta el final y termina en 0; los contadores son locales.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
-    (total > 0).then_some((free, total))
+    (total > 0).then(|| super::low_disk::Room::same(free, total))
 }
 
 /// Las unidades fijas y extraíbles con espacio: la del sistema primero, hasta 4.

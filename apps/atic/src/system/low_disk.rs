@@ -22,6 +22,30 @@ pub(crate) enum Level {
     Critical,
 }
 
+/// Una medición del disco.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Room {
+    /// Lo libre contando lo que el sistema puede purgar, como lo muestra Sistema.
+    pub free: u64,
+    /// Lo que se puede escribir ahora mismo. En Windows es lo mismo que `free`.
+    pub available: u64,
+    pub total: u64,
+}
+
+impl Room {
+    pub(crate) fn same(free: u64, total: u64) -> Self {
+        Self { free, available: free, total }
+    }
+
+    /// Lo que mira cada nivel: el crítico, solo lo que hay de verdad.
+    fn left(&self, level: Level) -> u64 {
+        match level {
+            Level::Low => self.free,
+            Level::Critical => self.available,
+        }
+    }
+}
+
 /// El aviso que espera respuesta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Warning {
@@ -52,19 +76,17 @@ fn limits(level: Level, total: u64) -> (u64, u64) {
 }
 
 /// Con lo último avisado y lo que queda: lo que queda como avisado y, si se cruzó un
-/// nivel, de cuál avisar. Sin medición no cambia nada.
-fn decide(announced: Option<Level>, free: Option<u64>, total: u64) -> (Option<Level>, Option<Level>) {
-    let Some(free) = free else {
-        return (announced, None);
-    };
+/// nivel, de cuál avisar.
+fn decide(announced: Option<Level>, room: Room) -> (Option<Level>, Option<Level>) {
+    let recovered = |level| room.left(level) >= limits(level, room.total).1;
     let mut kept = announced;
-    if kept == Some(Level::Critical) && free >= limits(Level::Critical, total).1 {
+    if kept == Some(Level::Critical) && recovered(Level::Critical) {
         kept = Some(Level::Low);
     }
-    if kept == Some(Level::Low) && free >= limits(Level::Low, total).1 {
+    if kept == Some(Level::Low) && recovered(Level::Low) {
         kept = None;
     }
-    let level = [Level::Critical, Level::Low].into_iter().find(|&level| free < limits(level, total).0);
+    let level = [Level::Critical, Level::Low].into_iter().find(|&level| room.left(level) < limits(level, room.total).0);
     if level > kept {
         (level, level)
     } else {
@@ -72,16 +94,17 @@ fn decide(announced: Option<Level>, free: Option<u64>, total: u64) -> (Option<Le
     }
 }
 
-/// Una vuelta del vigilante: `disk` es (libre, total).
-fn check(announced: Option<Level>, pending: Option<Warning>, disk: Option<(u64, u64)>) -> (Option<Level>, Option<Warning>) {
-    let Some((free, total)) = disk else {
+/// Una vuelta del vigilante. Sin medición no cambia nada.
+fn check(announced: Option<Level>, pending: Option<Warning>, room: Option<Room>) -> (Option<Level>, Option<Warning>) {
+    let Some(room) = room else {
         return (announced, pending);
     };
-    let (next, warn) = decide(announced, Some(free), total);
+    let (next, warn) = decide(announced, room);
+    let warning = |level| Warning { level, free: room.left(level) };
     let pending = match warn {
-        Some(level) => Some(Warning { level, free }),
+        Some(level) => Some(warning(level)),
         // Sin contestar: sigue al día, y se va al recuperarse.
-        None => pending.and_then(|old| next.map(|level| Warning { level: level.min(old.level), free })),
+        None => pending.and_then(|old| next.map(|level| warning(level.min(old.level)))),
     };
     (next, pending)
 }
@@ -124,7 +147,7 @@ pub(crate) fn spawn() {
         let mut announced = path.as_deref().and_then(load);
         loop {
             let disk = match demo {
-                Some(free) => Some((free, 512 * GB)),
+                Some(free) => Some(Room::same(free, 512 * GB)),
                 None => crate::paths::atic_data_dir().and_then(|dir| super::disk_space(&dir)),
             };
             let mut next = announced;
@@ -156,7 +179,7 @@ mod tests {
         free_gb
             .iter()
             .map(|&gb| {
-                let (next, warn) = decide(announced, Some(gb * GB), total);
+                let (next, warn) = decide(announced, Room::same(gb * GB, total));
                 announced = next;
                 warn
             })
@@ -185,23 +208,40 @@ mod tests {
         assert_eq!(run(&[4, 8, 4], 64 * GB), [Some(Low), None, Some(Low)]);
     }
 
+    fn big(free_gb: u64) -> Option<Room> {
+        Some(Room::same(free_gb * GB, BIG))
+    }
+
     #[test]
     fn una_medicion_fallida_no_avisa_ni_olvida() {
-        assert_eq!(decide(None, None, BIG), (None, None));
-        assert_eq!(decide(Some(Level::Low), None, BIG), (Some(Level::Low), None));
+        assert_eq!(check(None, None, None), (None, None));
         let pending = Some(Warning { level: Level::Low, free: 9 * GB });
         assert_eq!(check(Some(Level::Low), pending, None), (Some(Level::Low), pending));
     }
 
     #[test]
     fn el_aviso_pendiente_sigue_lo_que_queda() {
-        let (announced, pending) = check(None, None, Some((2 * GB, BIG)));
+        let (announced, pending) = check(None, None, big(2));
         assert_eq!(pending, Some(Warning { level: Level::Critical, free: 2 * GB }));
-        let (announced, pending) = check(announced, pending, Some((8 * GB, BIG)));
+        let (announced, pending) = check(announced, pending, big(8));
         assert_eq!(pending, Some(Warning { level: Level::Low, free: 8 * GB }));
-        assert_eq!(check(announced, pending, Some((20 * GB, BIG))), (None, None));
+        assert_eq!(check(announced, pending, big(20)), (None, None));
         // Contestado, no vuelve solo.
-        assert_eq!(check(Some(Level::Low), None, Some((8 * GB, BIG))), (Some(Level::Low), None));
+        assert_eq!(check(Some(Level::Low), None, big(8)), (Some(Level::Low), None));
+    }
+
+    #[test]
+    fn lo_purgable_no_tapa_el_nivel_critico() {
+        let room = Room { free: 6 * GB, available: 2 * GB, total: BIG };
+        let (announced, pending) = check(None, None, Some(room));
+        assert_eq!(announced, Some(Level::Critical));
+        assert_eq!(pending, Some(Warning { level: Level::Critical, free: 2 * GB }));
+    }
+
+    #[test]
+    fn con_mucho_purgable_no_hay_falso_aviso() {
+        let room = Room { free: 60 * GB, available: 8 * GB, total: BIG };
+        assert_eq!(check(None, None, Some(room)), (None, None));
     }
 
     #[test]
@@ -211,7 +251,7 @@ mod tests {
         let path = dir.join("low_disk.json");
         assert_eq!(load(&path), None);
         save(&path, Some(Level::Low));
-        assert_eq!(decide(load(&path), Some(8 * GB), BIG), (Some(Level::Low), None));
+        assert_eq!(decide(load(&path), Room::same(8 * GB, BIG)), (Some(Level::Low), None));
         save(&path, None);
         assert_eq!(load(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
