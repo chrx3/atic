@@ -46,6 +46,7 @@ Las tareas comunes no necesitan estas herramientas.
 - Antes del primer `atic_delegate` de la conversación, llama una vez a `atic_list_agents` (y a `atic_list_models` si el usuario nombró un modelo). Si el agente o el modelo no está disponible, dilo. No cambies a otro sin que te lo pidan. Con OpenCode, `atic_list_agents` y `atic_list_models` traen tus `subscriptions` (Go, Zen, claves) con su estado, y cada modelo su `requires` y si está `available`: elige uno con `available: true`, de preferencia `opencode-go/…` (la suscripción); los `opencode/…` de pago cobran saldo de Zen.
 - Si `model`/`backend`/`effort` van vacíos, el hub los rellena según el modo vigente (ver `selection` en `atic_list_models`; sin `selection`, vale orquestador): `orquestador` (vacío = el del agente), `configurado` (tus predeterminados por `role` y `kind`) o `único` (un solo modelo para todo). Un `model` explícito siempre gana: si el usuario escribe un `@id` de modelo, pásalo en `model` con su `backend` (o `auto` si no trae prefijo) en vez de elegir otro; entre varios, elige uno con `available: true`, de preferencia `opencode-go/…` antes que `opencode/…` de pago.
 - No gastes por tu cuenta: si `selection.spend` es `ask` o `deny`, usa un modelo con `free: true`, el predeterminado o uno de `spend_allowed`. Con `ask`, cualquier otro se lo pregunta Atic al usuario (`awaiting_user`): termina tu turno, que el subagente arranca solo si acepta.
+- Antes de lanzar varios, mira `quota` en `atic_list_agents` (lo que queda y cuántos subagentes caben): no lances más de los que caben. Si va a faltar cuota o la tanda pasó su tope, Atic se lo pregunta al usuario (`awaiting_user`): termina tu turno y no lo vuelvas a pedir.
 - Si ya hay muchos subagentes trabajando, el nuevo queda en cola (`queued`) y arranca solo al liberarse un cupo: no lo vuelvas a pedir. Si un resultado llega recortado, léelo entero con `atic_read` (con `offset`) en vez de pedirle de nuevo al subagente.
 - El hijo no ve esta conversación: recibe solo `text`. Escribe un encargo que baste solo: el objetivo, las rutas que importan, lo que ya descartaste, las restricciones y qué debe entregar.
 - Para que el hijo trabaje en otra carpeta, pásala en `cwd`: sirven todas las del proyecto. Si queda fuera, Atic le pregunta al usuario y el hijo arranca solo si acepta.
@@ -725,7 +726,8 @@ fn cap_acp_config(config: &mut AcpConfig, cli: &str, ceiling: &str, open: bool) 
 /// conversación de Atic Code aprueba lo que sea de sus hijos, preguntas incluidas. Quien
 /// pide desde fuera, nunca.
 fn parent_may_allow(parent_mode: Option<&str>, tool: &str, decides: bool) -> bool {
-    if tool == MODEL_TOOL {
+    // Gastar cuota que va a faltar, como un modelo que gasta, lo decide solo la persona.
+    if tool == MODEL_TOOL || tool == super::quota_gate::QUOTA_TOOL {
         return false;
     }
     if decides && parent_mode.is_some() {
@@ -822,7 +824,7 @@ const MODEL_PREFIX: &str = "atic-model-";
 
 /// Las tarjetas que hace Atic y no el agente: las contesta el hub y sobreviven a su turno.
 pub fn asked_by_atic(tool: &str) -> bool {
-    matches!(tool, OUTSIDE_TOOL | MODEL_TOOL)
+    matches!(tool, OUTSIDE_TOOL | MODEL_TOOL | super::quota_gate::QUOTA_TOOL)
 }
 
 /// Una delegación con un modelo que gasta, a la espera de la respuesta del usuario.
@@ -1005,10 +1007,10 @@ fn integration_message(report: &str) -> String {
     atic_message(lead, "integracion", "Fusión de ramas", report)
 }
 
-const MODEL_LEAD: &str = "Atic te avisa de un subagente que pediste (no es un mensaje del usuario). Lo de result es lo que pasó: úsalo para seguir con tu tarea.";
+pub(super) const MODEL_LEAD: &str = "Atic te avisa de un subagente que pediste (no es un mensaje del usuario). Lo de result es lo que pasó: úsalo para seguir con tu tarea.";
 
 /// Un aviso de la propia app para quien delegó.
-fn atic_message(lead: &str, key: &str, title: &str, report: &str) -> String {
+pub(super) fn atic_message(lead: &str, key: &str, title: &str, report: &str) -> String {
     subagent_message(lead, key, title, ATIC_NOTICE, None, "event", Duration::ZERO, report)
 }
 
@@ -1927,6 +1929,7 @@ struct DiscardBody {
 impl CodeView {
     /// Se engancha al hub de la pill y atiende sus pedidos de delegación en el hilo de la ventana.
     pub(super) fn start_hub(&mut self, cx: &mut Context<Self>) {
+        self.quota_start(cx);
         // Worktrees de subagentes que quedaron sin hijo (la pill se cerró sin
         // ellos): se avisan una vez, no se borran solos. Con espera para que
         // las conversaciones retomadas ya estén de vuelta.
@@ -1952,7 +1955,10 @@ impl CodeView {
     fn hub_call(&mut self, call: HubCall, cx: &mut Context<Self>) {
         let HubCall { caller, method, path, query, body, reply } = call;
         let answer = match path.as_str() {
-            "/v1/agents" => Some(Ok(self.hub_agents())),
+            "/v1/agents" => {
+                self.quota_hub_agents(self.hub_agents(), caller, reply, cx);
+                return;
+            }
             "/v1/models" => Some(self.hub_models(query.get("backend").map(String::as_str).unwrap_or("claude"))),
             "/v1/sessions" => Some(Ok(self.hub_sessions(&caller, query.get("backend").map(String::as_str)))),
             "/v1/delegate" => {
@@ -2597,7 +2603,8 @@ impl CodeView {
             let (reply, answer) = mpsc::channel();
             self.hub_delegate(body, &ask.caller, reply, cx);
             // Si no pudo partir, que quien delegó no se quede esperando un resultado.
-            if let Ok(Err(fault)) = answer.try_recv() {
+            // `awaiting_user` es que ahora hay que preguntar por la cuota: ya tiene su tarjeta.
+            if let Some(fault) = answer.try_recv().ok().and_then(Result::err).filter(|f| f.code != "awaiting_user") {
                 let report = format!("El usuario permitió el modelo, pero el subagente no partió: {}", fault.message);
                 self.wake_parent(&ask.parent, atic_message(MODEL_LEAD, "modelo", "Subagente sin partir", &report), cx);
             }
@@ -3057,6 +3064,7 @@ impl CodeView {
         }
         self.recovery.reopen(key);
         self.dispatch_message(key.to_string(), text, Vec::new(), Vec::new(), cx);
+        self.quota_turn_started(key, cx);
         // `push_user` le pone de título el primer mensaje: queda el del subagente.
         if let (Some(chat), Some(title)) = (self.chats.iter_mut().find(|c| c.key == key), title) {
             chat.title = title;
@@ -3152,7 +3160,42 @@ impl CodeView {
         }
     }
 
-    fn hub_delegate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+    /// Quién y con qué partiría el hijo pedido, para la compuerta de cuota (`quota_gate.rs`).
+    /// `None` desde fuera o si el agente no existe (eso lo explica `create_child`).
+    fn quota_target(&self, caller: &Caller, request: &DelegateBody) -> Option<super::quota_gate::Target> {
+        let Caller::Session(key) = caller else {
+            return None;
+        };
+        let parent = self.chats.iter().find(|c| &c.key == key)?;
+        let (_, eff, _) = self.resolve_model(request, parent.acp);
+        let cli = match eff.backend.trim() {
+            "" => parent.acp,
+            backend => backend_cli(backend)?,
+        };
+        let mut model = eff.model.trim().to_string();
+        if let Some(cli) = cli {
+            let (ids, current) = self.acp_models(cli);
+            if model.is_empty() {
+                model = current.unwrap_or_default().to_string();
+            } else if cli == "opencode" {
+                model = opencode_model(&model, &ids, &super::subscriptions::opencode()).unwrap_or(model);
+            }
+        }
+        let provider = super::accounts::AccountProvider::from_cli(cli);
+        let project = self.configs.get(parent.workspace).accounts.get(provider.id()).cloned();
+        let explicit = request.account.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        let account = super::accounts::inherit_account(
+            super::accounts::AccountProvider::from_cli(parent.acp),
+            parent.account.as_deref(),
+            provider,
+            explicit,
+            project.as_deref(),
+            &self.configs.accounts,
+        );
+        Some(super::quota_gate::Target { parent: parent.key.clone(), root: root_of(parent), backend: backend_of(cli), account, model })
+    }
+
+    pub(super) fn hub_delegate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
         let original = body.clone();
         let mut request: DelegateBody = match parse(body) {
             Ok(request) => request,
@@ -3203,6 +3246,11 @@ impl CodeView {
                 return;
             }
         }
+        // Si va a faltar cuota (o la tanda pasó su tope) se pregunta antes de crear nada.
+        let target = self.quota_target(caller, &request);
+        let Some(reply) = self.quota_gate(target, caller, &original, reply, cx) else {
+            return;
+        };
         let opts = match parse_isolate_opts(&request) {
             Ok(opts) => opts,
             Err(fault) => {
@@ -3300,6 +3348,7 @@ impl CodeView {
         } else {
             self.start_child_turn(key, text, cx);
         }
+        let note = self.quota_created(key, note);
         self.answer_started(key, wait, note, reply, cx);
     }
 
@@ -3777,7 +3826,9 @@ impl CodeView {
             None => (!chat.permissions.is_empty()).then_some(0),
         }
         .ok_or_else(|| HubFault::new("not_found", "el subagente no tiene ese permiso esperando"))?;
-        if allow && !parent_may_allow(parent_mode.as_deref(), &chat.permissions[index].tool, decides) {
+        // La pregunta por la cuota no la contesta un agente, ni para rechazarla: se perdería
+        // lo que quedó esperando la respuesta.
+        if chat.permissions[index].tool == super::quota_gate::QUOTA_TOOL || (allow && !parent_may_allow(parent_mode.as_deref(), &chat.permissions[index].tool, decides)) {
             return Err(HubFault::new("needs_user", NEEDS_USER));
         }
         let permission = chat.permissions.remove(index);
@@ -3824,6 +3875,8 @@ impl CodeView {
         if let Some((_, model)) = self.model_gate(caller, &request)? {
             return Err(HubFault::new("model_spends", format!("«{model}» gasta cuota o saldo: pídelo con atic_delegate, que le pregunta al usuario, o usa un modelo con `free: true`")));
         }
+        let target = self.quota_target(caller, &request);
+        self.quota_refuses_spawn(target)?;
         let opts = parse_isolate_opts(&request)?;
         if let IsolatePlan::Shared { .. } = plan_isolation(&opts, request.role.as_deref())? {
             return Ok((request, None));
@@ -4410,6 +4463,8 @@ impl CodeView {
     /// espera o despierta al padre. El de un hijo aislado se entrega después de su
     /// commit de seguridad, que corre en segundo plano.
     pub(super) fn delegate_finished(&mut self, key: &str, ended: Ended, error: Option<String>, cx: &mut Context<Self>) {
+        self.quota_child_ended(key, ended, cx);
+        let cut = self.quota_cut_note(key, ended, error.as_deref());
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key && c.delegation.is_some()) else {
             return;
         };
@@ -4436,6 +4491,9 @@ impl CodeView {
             if let Some(reason) = reason {
                 reply = format!("Error: {reason}");
             }
+        }
+        if let Some(cut) = cut {
+            reply = if reply.trim().is_empty() { cut } else { format!("{reply}\n\n{cut}") };
         }
         // Un turno que ningún Atic vio terminar llega con su aviso (`recover.rs`).
         self.recovery.flag_unseen(key, &mut reply);
@@ -4643,8 +4701,9 @@ impl CodeView {
         if permissions.is_empty() {
             return;
         }
-        // Un modelo que gasta lo autoriza solo el usuario: despertar al padre no sirve.
-        let decides = decides && !chat.permissions.iter().all(|p| p.tool == MODEL_TOOL);
+        // Un modelo que gasta o una cuota corta los autoriza solo el usuario: despertar al
+        // padre no sirve.
+        let decides = decides && !chat.permissions.iter().all(|p| matches!(p.tool.as_str(), MODEL_TOOL | super::quota_gate::QUOTA_TOOL));
         let title = chat.title.clone();
         let Some(delegation) = chat.delegation.as_mut() else {
             return;
@@ -4739,6 +4798,9 @@ mod tests {
 
     #[test]
     fn el_hijo_no_tiene_mas_permisos_que_el_padre() {
+        // La cuota que va a faltar la decide la persona, tenga el modo que tenga quien delega.
+        assert!(!parent_may_allow(Some("bypassPermissions"), crate::code::quota_gate::QUOTA_TOOL, true));
+        assert!(asked_by_atic(crate::code::quota_gate::QUOTA_TOOL));
         assert_eq!(capped_mode(Some("plan"), "acceptEdits"), "plan");
         assert_eq!(capped_mode(Some("acceptEdits"), "acceptEdits"), "acceptEdits");
         assert_eq!(capped_mode(Some("bypassPermissions"), "default"), "default");

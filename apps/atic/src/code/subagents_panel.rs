@@ -211,6 +211,9 @@ impl CodeView {
                 .into_any_element(),
         );
 
+        // --- Cuota y tope por tanda (`quota_gate.rs`) ---
+        menu = self.quota_section(menu, cx);
+
         // --- Modelos que gastan ---
         menu = menu.section(tr("pill.code.modelSpend.title"));
         let current_spend = ModelSpend::ALL.iter().position(|v| *v == self.configs.model_spend).unwrap_or(0);

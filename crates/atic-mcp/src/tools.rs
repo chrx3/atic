@@ -735,7 +735,7 @@ fn todas_o_algunas(sessions: Option<Vec<String>>) -> Option<Vec<String>> {
 impl AticServer {
     #[tool(
         name = "atic_list_agents",
-        description = "Lista los agentes disponibles y si tienen sesión iniciada. Llámala una vez por conversación antes del primer atic_delegate."
+        description = "Lista los agentes disponibles y si tienen sesión iniciada. Llámala una vez por conversación antes del primer atic_delegate. Cada uno puede traer `quota`: lo que queda de su ventana más apretada, cuándo se renueva y cuántos subagentes típicos caben (`children_that_fit`); antes de lanzar varios, no lances más de los que caben."
     )]
     async fn atic_list_agents(&self) -> Result<CallToolResult, McpError> {
         let hub = match hub_client::locate().await {

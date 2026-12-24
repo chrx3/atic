@@ -772,6 +772,10 @@ pub struct Configs {
     /// fábrica (`DEFAULT_SUBAGENT_LIMIT`): una configuración de antes no trae el campo.
     #[serde(default)]
     pub subagent_limit: usize,
+    /// Cuántos subagentes lanza una conversación desde un mensaje de la persona antes de
+    /// preguntarle (`quota_gate.rs`). 0 es sin tope, lo de fábrica.
+    #[serde(default)]
+    pub batch_limit: usize,
     /// Los modelos predeterminados por rol al delegar (`ModelPrefs`): una
     /// configuración de antes no trae el campo y queda en `Orchestrator`.
     #[serde(default)]
@@ -1569,6 +1573,8 @@ mod tests {
         // El filtro de gasto tampoco viene en una configuración de antes: todo sigue igual.
         assert_eq!(viejo.model_spend, ModelSpend::Allow);
         assert!(viejo.model_spend_allowed.is_empty());
+        // Tampoco el tope por tanda: sin tope.
+        assert_eq!((viejo.batch_limit, Configs::default().batch_limit), (0, 0));
         // Los tres valores van y vuelven del JSON con su nombre de siempre.
         for (valor, nombre) in [(OutsideFolders::Ask, "ask"), (OutsideFolders::Allow, "allow"), (OutsideFolders::Deny, "deny")] {
             let saved = serde_json::to_value(valor).unwrap();

@@ -600,6 +600,7 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_subagent_limit(options[index], cx));
             })
         };
+        let batch_limit = self.batch_limit_control("batch-limit-settings", cx);
         let model_modes = [super::config::ModelMode::Orchestrator, super::config::ModelMode::Configured, super::config::ModelMode::Single];
         let current_mode = model_modes.iter().position(|m| *m == self.configs.model_prefs.mode).unwrap_or(0);
         let model_labels =
@@ -655,6 +656,7 @@ impl CodeView {
             .title(tr("pill.code.settingsM3.delegationTitle"))
             .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
             .custom_row(stacked(gpui_m3::SettingRow::new("subagent-limit-row", tr("pill.code.settingsM3.subagentLimit")).description(tr("pill.code.settingsM3.subagentLimitDesc")), subagent_limit))
+            .custom_row(stacked(gpui_m3::SettingRow::new("batch-limit-row", tr("pill.code.quota.batchTitle")).description(tr("pill.code.quota.batchDesc")), batch_limit))
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("model-mode-row", tr("pill.code.settingsM3.modelPrefs.mode")).description(tr("pill.code.settingsM3.modelPrefs.modeDesc")),
                 model_mode,

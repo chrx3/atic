@@ -50,6 +50,9 @@ pub struct Outcome {
     pub text: String,
     pub hint: Option<String>,
     pub elapsed_s: u64,
+    /// Lo que Atic avisa al delegar (un predeterminado ignorado, la cuota justa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Permisos sin contestar. Un hub viejo no lo manda: por eso `default`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<PendingPermission>,
@@ -74,6 +77,9 @@ pub struct AgentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_in: Option<bool>,
     pub blurb: String,
+    /// Cuánto queda de su cuota y cuántos subagentes caben. Ausente si no se puede leer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Value>,
 }
 
 /// Ponerle nombre a una sesión viva.

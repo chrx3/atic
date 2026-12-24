@@ -112,6 +112,71 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   mensaje en vivo y en el historial; `chat::peer_messages`). El mismo texto escrito o pegado
   por el usuario es una burbuja suya.
 
+## Cuota: saber si alcanza antes de lanzar
+
+Atic mide cuánto sube la cuota con cada subagente y, con eso, dice cuántos caben y pregunta
+antes de lanzar uno que no. Las cuentas están en `code/child_spend.rs` (puras, con tests) y
+el resto en `code/quota_gate.rs`.
+
+**Medir.** La cuota de una cuenta se lee al empezar y al terminar el turno de un hijo (a lo
+más una vez cada 20 s por cuenta) o cuando la que hay tiene más de 5 minutos y hay que
+decidir; no hay un sondeo aparte. Si el proveedor tarda más de 8 s, se sigue con lo que
+haya. De cada turno que termina bien se anota proveedor, cuenta, modelo, rol, duración,
+tokens (si el agente los dice) y cuánto subió cada ventana, en `child-spend.json` (datos de
+Atic; a lo más 40 por modelo y 400 en total; sin textos de conversaciones).
+
+La subida de una ventana no dice quién la causó, así que:
+
+- un hijo solo se lleva toda la subida;
+- si trabajaron varios a la vez en la misma cuenta (hijos u otras conversaciones), se
+  reparte según sus tokens ponderados (la caché leída pesa poco, la salida más);
+- si a alguno le faltan los tokens, o una conversación seguía trabajando cuando terminaron
+  los hijos, la medición se bota;
+- un padre detenido esperando el resultado (`mode: "wait"`) no cuenta;
+- una ventana que se renovó entre las dos lecturas no dice nada.
+
+Lo que gastes fuera de Atic (la CLI en una terminal, otro equipo) entra como ruido: no hay
+cómo verlo.
+
+**Estimar.** Con 3 muestras o más del mismo proveedor, cuenta y modelo: la mediana (lo
+típico) y el percentil 80 (lo alto) por ventana. Con menos, «sin datos todavía».
+
+**Mostrar.** El panel Subagentes tiene la sección «Cuota»: por cuenta, cuánto queda de la
+ventana más apretada, cuándo se renueva y cuántos subagentes caben. `atic_list_agents` trae
+lo mismo en `quota` (`window`, `left_percent`, `resets_at`, `resets_in_s`,
+`subagents_working` y, con datos, `typical_child_percent`, `high_child_percent`,
+`children_that_fit` y `samples`; sin ellos, `estimate`). Si al lanzar queda lugar para uno
+más o ninguno, la respuesta de `atic_delegate` lo dice en `note`.
+
+**Preguntar antes.** Si lo típico de los que ya trabajan en la cuenta, más lo alto del
+nuevo, más 2 puntos de margen, no cabe en lo que queda, el hijo no arranca: quien lo pidió
+recibe `awaiting_user` y en su conversación sale una tarjeta con:
+
+- **Lanzar igual**: parte, y no se vuelve a preguntar en el resto de la tanda;
+- **Esperar a que se renueve** (solo si la ventana dice cuándo): arranca solo un minuto
+  después de la renovación. Queda en `quota-waiting.json` con su encargo hasta que parte o
+  lo cancelas en el panel, y sobrevive a reiniciar Atic: arranca cuando Atic Code esté
+  abierto, reabriendo la conversación padre desde su sesión;
+- **No lanzar**: a quien lo pidió le llega el aviso.
+
+Solo la persona la contesta: ni un agente ni `atic_permission` pueden aprobarla ni
+rechazarla. Una tarjeta sin contestar no sobrevive a reiniciar Atic.
+
+**Tope por tanda.** En el panel Subagentes y en Ajustes → Agentes: «Sin tope» (por defecto),
+3, 6 o 10. Una tanda son los subagentes que una conversación lanza desde tu último mensaje;
+al pasar el tope sale la misma tarjeta (sin «Esperar»).
+
+**Cuándo no se pregunta.** Sin datos suficientes o sin una cuota legible, por cuota no se
+frena nada (el tope por tanda sí vale). Lo que cobra saldo (OpenCode Zen o con clave propia,
+el uso extra de Claude) no entra en estas cuentas y sigue con sus reglas
+(`model_spend.rs`). Tampoco pasan por aquí: quien pide desde fuera de Atic Code, `atic_prompt`
+a un hijo que ya existe y el agente que resuelve conflictos. `atic_spawn` no sabe dejar a un
+hijo esperando: devuelve `quota_short`.
+
+**Si se acaba igual.** Un hijo cortado por cuota agotada le entrega a su padre, junto con lo
+que alcanzó a responder, cuándo se renueva la ventana y que puede retomarlo con
+`atic_prompt`.
+
 ## Por probar
 
 - **`atic_request_test`**: anota algo que el agente terminó y no pudo comprobar, pero la

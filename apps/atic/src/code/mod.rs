@@ -94,7 +94,9 @@ mod pending_panel;
 mod to_test;
 mod to_test_panel;
 pub(crate) mod worktree_pending;
+mod child_spend;
 mod model_spend;
+mod quota_gate;
 mod subscriptions;
 mod swap;
 mod term_find;
@@ -1318,6 +1320,8 @@ pub struct CodeView {
     /// Modelos que gastan y el usuario dejó usar en una conversación (la raíz de la cadena y
     /// `model_spend::spend_key`).
     model_grants: Vec<(String, String)>,
+    /// Lo que gastan los subagentes y lo que espera cuota (`quota_gate.rs`).
+    quota: quota_gate::State,
     /// Lo que ocupan los worktrees de subagentes, para el panel «Subagentes»: se
     /// calcula en segundo plano al abrirlo y se cachea aquí.
     sub_stats: Option<child_worktree::ManagedStats>,
@@ -2116,6 +2120,7 @@ impl CodeView {
             outside_grants: Vec::new(),
             model_asks: HashMap::new(),
             model_grants: Vec::new(),
+            quota: Default::default(),
             sub_stats: None,
             sub_stats_loading: false,
             sub_cleaning: false,
@@ -2519,6 +2524,7 @@ impl CodeView {
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
                         chat.auto_turn = false;
                     }
+                    self.quota_turn_result(&key, &data);
                     // Un subagente terminó su turno: su respuesta va a quien lo delegó (antes
                     // de que la cola mande otro mensaje).
                     self.delegate_finished(&key, delegate::Ended::of(interrupted, &data), data.pointer("/errors/0").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string), cx);

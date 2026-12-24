@@ -424,6 +424,7 @@ impl CodeView {
         }
         if pop == Pop::Subagents {
             self.ensure_subagent_stats(cx);
+            self.quota_panel_opened(cx);
             self.ensure_pending(cx);
             self.opened_to_test(cx);
         }

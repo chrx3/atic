@@ -65,7 +65,7 @@ const fn setting(tab: usize, section: &'static str, title: &'static str, desc: &
 }
 
 /// Los ajustes de las pestañas «Agentes», «General», «Apariencia» y «Teléfono».
-pub const SETTINGS: [Setting; 40] = [
+pub const SETTINGS: [Setting; 41] = [
     setting(AGENTS_TAB, "pill.code.settingsSearch.claudeCode", "pill.code.settingsSearch.checkUpdate", "pill.code.settingsSearch.checkUpdateDesc", "actualizar update nueva version check latest", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.installedVersion", "pill.code.settingsSearch.installedVersionDesc", "claude code numero number", false),
     setting(AGENTS_TAB, "pill.code.settingsSearch.install", "pill.code.settingsSearch.latestVersion", "pill.code.settingsSearch.latestVersionDesc", "actualizacion release newest", false),
@@ -101,6 +101,7 @@ pub const SETTINGS: [Setting; 40] = [
     setting(GENERAL_TAB, "pill.code.settingsM3.windowTitle", "pill.code.settingsM3.statusLine", "pill.code.settingsM3.statusLineDesc", "linea estado status line", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.orchestratorDecides", "pill.code.settingsM3.orchestratorDecidesDesc", "orquestador decide pregunta permiso subagente orchestrator decides ask permission subagent", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.settingsM3.subagentLimit", "pill.code.settingsM3.subagentLimitDesc", "limite concurrencia cola subagentes a la vez limit concurrency queue", false),
+    setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.quota.batchTitle", "pill.code.quota.batchDesc", "tope tanda cuota limite subagentes preguntar batch limit quota ask", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.chatTitle", "pill.code.settingsM3.modelPrefs.mode", "pill.code.settingsM3.modelPrefs.modeDesc", "subagente subagentes subagent delegado delegate delegacion orquestador orchestrator modelo model modelos", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.delegationTitle", "pill.code.modelSpend.title", "pill.code.modelSpend.desc", "gasto gastar cuota saldo pago gratis permiso modelo modelos cost quota spend paid free", false),
     setting(AGENTS_TAB, "pill.code.settingsM3.modelPrefs.title", "pill.code.settingsM3.modelPrefs.byRole", "pill.code.settingsM3.modelPrefs.byRoleDesc", "subagente subagentes tarea tareas rol roles implementation research review design test general", false),

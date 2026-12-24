@@ -88,6 +88,7 @@ fn title_for(permission: &Permission, agent: &str) -> String {
             let model = permission.input.get("model").and_then(Value::as_str).unwrap_or_default();
             tf("pill.code.permissions.titleModelSpend", &[("agent", &agent), ("model", &model)])
         }
+        super::quota_gate::QUOTA_TOOL => super::quota_gate::card_title(&permission.input),
         _ => tf("pill.code.permissions.titleUse", &[("agent", &agent), ("tool", &permission.display_name.clone().unwrap_or_else(|| permission.tool.clone()))]),
     }
 }
@@ -479,7 +480,7 @@ fn choice(
 /// El armazón de una tarjeta de solicitud. Expressive: tonal terciaria. Formal:
 /// con borde y la franja de acento a la izquierda, como la referencia. Glass: con el
 /// borde de luz y la sombra de lo que flota.
-fn shell(id: SharedString, icon: &'static str, title: String, body: Vec<AnyElement>, cx: &gpui::App) -> AnyElement {
+pub(super) fn shell(id: SharedString, icon: &'static str, title: String, body: Vec<AnyElement>, cx: &gpui::App) -> AnyElement {
     let tokens = t();
     let inner = super::view::r_card() - 1.;
     if tokens.style == Style::Expressive {
@@ -568,7 +569,7 @@ impl CodeView {
             .iter()
             .filter(|c| c.key == key && c.acp.is_some())
             .flat_map(|c| c.permissions.iter())
-            .filter(|p| !matches!(p.tool.as_str(), "AskUserQuestion" | "ExitPlanMode" | super::delegate::MODEL_TOOL))
+            .filter(|p| !matches!(p.tool.as_str(), "AskUserQuestion" | "ExitPlanMode" | super::delegate::MODEL_TOOL | super::quota_gate::QUOTA_TOOL))
             .map(|p| p.request_id.clone())
             .collect();
         for request in pending {
@@ -608,6 +609,8 @@ impl CodeView {
             self.answer_outside(request_id, &result, cx);
         } else if permission.tool == super::delegate::MODEL_TOOL {
             self.answer_model(request_id, &result, cx);
+        } else if permission.tool == super::quota_gate::QUOTA_TOOL {
+            self.answer_quota(request_id, &result, cx);
         } else {
             self.fire("permission", json!({ "key": key, "requestId": request_id, "result": result }), cx);
         }
@@ -740,6 +743,7 @@ impl CodeView {
             list = list.child(match permission.tool.as_str() {
                 "AskUserQuestion" => self.ask_card(&chat.key, permission, first && autofocus, cx),
                 "ExitPlanMode" => self.plan_card(&chat.key, permission, first, cx),
+                super::quota_gate::QUOTA_TOOL => self.quota_card(&chat.key, permission, first && autofocus, cx),
                 _ => self.general_card(&chat.key, permission, first, first && autofocus, cx),
             });
         }

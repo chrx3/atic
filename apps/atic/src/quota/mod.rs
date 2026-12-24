@@ -183,6 +183,25 @@ pub fn fetch_overview(force: bool) -> QuotaOverview {
     value
 }
 
+/// La cuota de una sola cuenta de un agente, sin consultar a los demás (`None`: no hay sesión o
+/// ese agente no la publica). Bloquea: nunca en el hilo de la interfaz.
+pub fn fetch_one(agent: &str, account: &str) -> Option<AgentQuota> {
+    use crate::code::accounts::{installed_account_dirs, AccountProvider};
+    let dir_of = |provider| installed_account_dirs(provider).into_iter().find(|(id, _)| id == account).map(|(_, dir)| dir);
+    match agent {
+        "claude" if account.is_empty() => claude_usage::detected().then(claude_quota),
+        "claude" => dir_of(AccountProvider::Claude).map(|dir| claude_quota_in(account.to_string(), dir)),
+        "codex" if account.is_empty() => codex_usage::detected().then(codex_quota),
+        "codex" => dir_of(AccountProvider::Codex).map(|dir| codex_quota_in(account.to_string(), dir)),
+        "agy" if account.is_empty() => antigravity_usage::detected().then(|| antigravity_quota_for_account(None)),
+        "agy" => antigravity_usage::detected_for(account).then(|| antigravity_quota_for(account.to_string())),
+        "opencode" => opencode_usage::detected().then(opencode_quota),
+        "cursor-agent" => cursor_usage::detected().then(cursor_quota),
+        "grok" => grok_usage::detected().then(grok_quota),
+        _ => None,
+    }
+}
+
 /// Los agentes con sesión, en paralelo.
 ///
 /// En serie el peor caso es la suma de los timeouts, y un proveedor caído
