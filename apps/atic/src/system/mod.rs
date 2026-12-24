@@ -125,6 +125,9 @@ const FOOT_H: f32 = 28.0;
 /// confirmación de una resolución nueva.
 const TOOLBAR_H: f32 = 30.0;
 const SUB_H: f32 = 26.0;
+/// Lo que falta para cambiar los menús de la barra: dos líneas y su botón.
+#[cfg(target_os = "macos")]
+const MENUS_ACCESS_H: f32 = 36.0;
 const CHIPS_H: f32 = 30.0;
 const KEEP_H: f32 = 30.0;
 const DIVIDER_H: f32 = 13.0;
@@ -2018,6 +2021,8 @@ impl SystemPanel {
         let list = &self.state.displays;
         let blocks: f32 = list.iter().map(|d| self.display_height(d)).sum();
         let menus = if self.state.menus_on_hover.is_some() { DIVIDER_H + ROW_H } else { 0.0 };
+        #[cfg(target_os = "macos")]
+        let menus = menus + if self.state.menus_blocked.is_some() { MENUS_ACCESS_H } else { 0.0 };
         TOOLBAR_H + 8.0 + blocks.max(ROW_H) + DIVIDER_H * list.len().saturating_sub(1) as f32 + menus
     }
 
@@ -2254,8 +2259,8 @@ impl SystemPanel {
             list.push(self.empty(crate::i18n::t("pill.system.noDisplays")).into_any_element());
         }
         if let Some(on) = self.state.menus_on_hover {
-            // Se manda aunque ya esté elegido: pudo cambiarse por fuera, y leerlo haría que
-            // macOS pida permiso (`menu_bar.rs`).
+            // Se manda aunque ya esté elegido: pudo cambiarse por fuera, y no se puede leer sin
+            // permiso (`menu_bar.rs`).
             let choice = self.segmented(
                 "system-menus",
                 vec![
@@ -2279,8 +2284,39 @@ impl SystemPanel {
                 )
                 .into_any_element(),
             );
+            #[cfg(target_os = "macos")]
+            list.extend(self.render_menus_access(cx));
         }
         div().flex().flex_col().child(toolbar).children(list).into_any_element()
+    }
+
+    /// macOS no dejó cambiar los menús: qué permiso falta, qué abarca y el botón para darlo.
+    #[cfg(target_os = "macos")]
+    fn render_menus_access(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use menu_bar::Blocked;
+        let c = &self.colors;
+        let (why, action) = match self.state.menus_blocked? {
+            Blocked::NeedsAccess => ("pill.system.menusNeedsAccess", "pill.system.menusGiveAccess"),
+            Blocked::Waiting => ("pill.system.menusWaiting", "pill.system.menusOpenAgain"),
+        };
+        Some(
+            div()
+                .h(px(MENUS_ACCESS_H))
+                .pl(px(30.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().text_size(px(10.5)).line_height(px(14.)).text_color(c.amber).child(crate::i18n::t(why)))
+                .child(proc_action(
+                    "system-menus-access".into(),
+                    crate::i18n::t(action),
+                    crate::pill_look::ink(0xffffff),
+                    crate::pill_look::ink(0xffffff),
+                    false,
+                    cx.listener(|panel, _: &ClickEvent, _, _| panel.backend.send(Cmd::MenusAccess)),
+                ))
+                .into_any_element(),
+        )
     }
 
     fn render_display(&mut self, display: &Display, count: usize, cx: &mut Context<Self>) -> AnyElement {

@@ -159,6 +159,9 @@ pub struct Snapshot {
     /// macOS 27: los menús de la app, solo al pasar el mouse por la barra. Solo con
     /// Pantallas abierta; `None` si el sistema no lo tiene.
     pub menus_on_hover: Option<bool>,
+    /// macOS no dejó cambiar los menús: falta un permiso.
+    #[cfg(target_os = "macos")]
+    pub menus_blocked: Option<crate::system::menu_bar::Blocked>,
     pub vitals: Option<Vitals>,
     /// Los servidores de desarrollo levantados (`servers.rs`); vacío fuera de Windows.
     pub servers: Vec<crate::system::servers::Server>,
@@ -200,6 +203,8 @@ pub enum Cmd {
     Dark(bool),
     /// macOS 27: mostrar los menús de la app solo al pasar el mouse por la barra.
     MenusOnHover(bool),
+    /// Ir a dar el permiso que hace falta para cambiarlos.
+    MenusAccess,
     /// Abrir donde el SO conecta una pantalla inalámbrica (AirPlay, Miracast).
     ConnectDisplay,
     Read(Want, futures::channel::oneshot::Sender<Snapshot>),
@@ -255,6 +260,7 @@ pub struct Batch {
     pub mirror: Option<bool>,
     pub dark: Option<bool>,
     pub menus_on_hover: Option<bool>,
+    pub menus_access: bool,
     pub connect: bool,
     pub want: Option<Want>,
 }
@@ -284,6 +290,7 @@ pub fn batch(cmds: &[&Cmd]) -> Batch {
             Cmd::Mirror(on) => out.mirror = Some(*on),
             Cmd::Dark(on) => out.dark = Some(*on),
             Cmd::MenusOnHover(on) => out.menus_on_hover = Some(*on),
+            Cmd::MenusAccess => out.menus_access = true,
             Cmd::ConnectDisplay => out.connect = true,
             Cmd::Read(want, _) => {
                 let prev = out.want.unwrap_or_default();
@@ -1511,7 +1518,10 @@ mod imp {
                 report(&outcomes, set_dark(dark));
             }
             if let Some(on) = b.menus_on_hover {
-                crate::system::menu_bar::set_on_hover(on, &outcomes);
+                crate::system::menu_bar::set_on_hover(on);
+            }
+            if b.menus_access {
+                crate::system::menu_bar::ask_access(&outcomes);
             }
             if b.connect {
                 report(&outcomes, mac::connect());
@@ -1561,6 +1571,7 @@ mod imp {
             mirrored: want.displays && crate::system::mac::mirrored(),
             dark: want.displays.then(|| !crate::theme::windows_light()),
             menus_on_hover: if want.displays { crate::system::menu_bar::on_hover() } else { None },
+            menus_blocked: if want.displays { crate::system::menu_bar::blocked() } else { None },
             vitals,
             servers: Vec::new(),
         }
