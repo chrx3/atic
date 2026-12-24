@@ -382,18 +382,24 @@ static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 /// archivo (o 20 s): va en un hilo propio. Si nadie se conecta, el proceso se cierra solo a
 /// los 10 minutos. Uno de otra versión que ya corre se deja: lo reemplaza la ventana, como siempre.
 pub fn warm_up() {
-    let Some(script) = script_path() else {
-        tracing::debug!("atic code: sin agent.mjs, no se adelanta el agente");
-        return;
-    };
-    if node_path().is_none() {
-        tracing::debug!("atic code: sin Node, no se adelanta el agente");
-        return;
+    if let Err(error) = ensure_running(None) {
+        tracing::debug!(%error, "atic code: no se adelantó el agente");
     }
-    let Some(discovery) = discovery_path() else {
-        return;
-    };
+}
+
+/// Lo de `warm_up`, también cuando lo pide Atic Code desde su proceso (`start_in_pill`). Con
+/// `wanted`, solo si el `agent.mjs` de aquí es de esa versión: levantar otro haría que la
+/// ventana lo retirara y lo volviera a pedir sin fin.
+pub(super) fn ensure_running(wanted: Option<&str>) -> Result<(), String> {
+    let script = script_path().ok_or("sin agent.mjs")?;
     let expected = std::fs::read(&script).map(|bytes| version_of(&bytes)).unwrap_or_default();
+    if wanted.is_some_and(|wanted| wanted != expected) {
+        return Err("el agente de la pill es de otra versión".into());
+    }
+    if node_path().is_none() {
+        return Err("sin Node".into());
+    }
+    let discovery = discovery_path().ok_or("sin carpeta de datos")?;
     // Con el candado tomado todo el rato, una ventana que se abre ahora espera aquí y después
     // encuentra este proceso en el archivo, en vez de levantar otro.
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,25 +407,35 @@ pub fn warm_up() {
         // Basta con que el puerto conteste: el proceso cierra en silencio una conexión sin saludo.
         if TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], found.port)), Duration::from_secs(2)).is_ok() {
             tracing::debug!(pid = found.pid, "atic code: el agente ya corre");
-            return;
+            return Ok(());
         }
     }
-    let pid = match spawn_daemon(&script, &expected, &discovery) {
-        Ok(pid) => pid,
-        Err(error) => {
-            tracing::debug!(%error, "atic code: no se pudo adelantar el agente");
-            return;
-        }
-    };
+    let pid = spawn_daemon(&script, &expected, &discovery)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         if read_discovery().is_some_and(|d| d.pid == pid) {
-            tracing::info!(pid, "atic code: agente adelantado al arrancar");
-            return;
+            tracing::info!(pid, pedido = wanted.is_some(), "atic code: agente levantado por la pill");
+            return Ok(());
         }
     }
-    tracing::debug!(pid, "atic code: el agente adelantado no anotó su archivo a tiempo");
+    Err(format!("el agente {pid} no anotó su archivo a tiempo"))
+}
+
+/// En macOS, que el agente lo levante la pill y no `Atic Code.app`. macOS cuenta como parte de
+/// una app todo lo que ella lanzó, aunque vaya en otro grupo de procesos: con el agente a su
+/// nombre, al cerrar Atic Code su ícono seguía en el Dock, y «Forzar salida» ahí mataba al
+/// agente con todas las conversaciones. La pill no tiene ícono. `false` si no se pudo (Atic
+/// Code sola, o una pill de otra versión): entonces lo levanta este proceso, como en Windows.
+fn start_in_pill(version: &str) -> bool {
+    match super::hub::start_agent_in_pill(version) {
+        Some(Ok(_)) => true,
+        Some(Err(fault)) => {
+            tracing::warn!(error = %fault.message, "atic code: la pill no levantó el agente; lo levanta Atic Code");
+            false
+        }
+        None => false,
+    }
 }
 
 /// El agente no anotó su archivo a tiempo: se mira lo que dejó en su stderr.
@@ -479,6 +495,14 @@ impl Link {
             return Err(String::new());
         }
         let discovery = discovery_path().ok_or_else(|| crate::i18n::t("pill.code.sidecar.noScript").to_string())?;
+        if start_in_pill(&expected) {
+            if let Some(found) = read_discovery() {
+                match self.open(&found, &expected) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => tracing::warn!(%error, "atic code: el agente que levantó la pill no responde"),
+                }
+            }
+        }
         let pid = spawn_daemon(&script, &expected, &discovery)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {

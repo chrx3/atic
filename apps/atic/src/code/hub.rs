@@ -825,6 +825,27 @@ pub(crate) fn run_action_in_pill(id: &str, input: &Value) -> Option<HubReply> {
     forward_to_pill(&request, &Caller::External)
 }
 
+/// Le pide a la pill que levante el agente de Atic Code (`sidecar::start_in_pill`). `None` si
+/// este proceso es la pill o la pill no está.
+pub(super) fn start_agent_in_pill(version: &str) -> Option<HubReply> {
+    if !is_code_process() {
+        return None;
+    }
+    let body = serde_json::to_vec(&json!({ "version": version })).ok()?;
+    let request = Request { method: "POST".into(), path: "/v1/agent-start".into(), query: HashMap::new(), headers: HashMap::new(), body };
+    forward_to_pill(&request, &Caller::External)
+}
+
+/// Lo que contesta la pill a `start_agent_in_pill`: espera a que el agente esté listo. No es
+/// para las conversaciones, que ya corren dentro de uno.
+fn start_agent(caller: &Caller, body: &Value) -> HubReply {
+    if !matches!(caller, Caller::External) {
+        return Err(HubFault::new("denied", "Solo Atic Code levanta su agente."));
+    }
+    let version = body["version"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| HubFault::new("bad_request", "falta version"))?;
+    super::sidecar::ensure_running(Some(version)).map(|()| json!({ "ok": true })).map_err(|error| HubFault::new("unavailable", error))
+}
+
 /// La respuesta HTTP de la pill como `HubReply`.
 fn parse_forwarded(raw: &[u8]) -> HubReply {
     let text = String::from_utf8_lossy(raw);
@@ -1009,7 +1030,7 @@ fn session_of_peer(_peer: SocketAddr) -> Option<String> {
 /// la contesta el transporte (`health`) o el registro de acciones (`/v1/actions*`).
 pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     const GETS: [&str; 5] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions", "/v1/actions"];
-    const POSTS: [&str; 19] = ["/v1/check", "/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard", "/v1/request-test", "/v1/review", "/v1/app"];
+    const POSTS: [&str; 20] = ["/v1/agent-start", "/v1/check", "/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard", "/v1/request-test", "/v1/review", "/v1/app"];
     let known = GETS.contains(&path) || POSTS.contains(&path);
     if !known {
         return Err(HubFault::new("not_found", format!("no existe la ruta {path}")));
@@ -1022,7 +1043,7 @@ pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     if !allowed {
         return Err(HubFault::new("method_not_allowed", format!("{method} no vale para {path}")));
     }
-    Ok(!matches!(path, "/v1/health" | "/v1/actions" | "/v1/actions/run"))
+    Ok(!matches!(path, "/v1/health" | "/v1/actions" | "/v1/actions/run" | "/v1/agent-start"))
 }
 
 /// Cuánto puede tardar Atic Code en contestar: lo que se espera al hijo y un margen.
@@ -1138,6 +1159,9 @@ fn dispatch(request: Request, caller: Caller, code: Option<&UnboundedSender<HubC
             return Ok(json!({ "ok": true, "code": code.is_some_and(|calls| !calls.is_closed()) }));
         }
         let body = parse_body(&request)?;
+        if request.path == "/v1/agent-start" {
+            return start_agent(&caller, &body);
+        }
         return actions::serve(registry, &request.path, &request.query, &body, &actions::Requester::from(&caller));
     }
     let body = parse_body(&request)?;
@@ -1241,6 +1265,7 @@ mod tests {
         // El registro de acciones y la salud los contesta el transporte, no Atic Code.
         assert_eq!(route("GET", "/v1/actions"), Ok(false));
         assert_eq!(route("POST", "/v1/actions/run"), Ok(false));
+        assert_eq!(route("POST", "/v1/agent-start"), Ok(false));
         assert_eq!(route("GET", "/v1/actions/run").unwrap_err().code, "method_not_allowed");
         assert_eq!(route("POST", "/v1/actions").unwrap_err().code, "method_not_allowed");
         assert_eq!(route("GET", "/v1/nada").unwrap_err().code, "not_found");
@@ -1559,6 +1584,13 @@ mod tests {
     fn las_acciones_no_pasan_por_atic_code() {
         let registry = registry_con_una_apagada();
         // Sin Atic Code, el catálogo y las acciones responden.
+        // El agente lo pide Atic Code, no una conversación, y de la misma versión que la pill:
+        // con otra, la ventana lo retiraría y lo volvería a pedir sin fin.
+        let start = |caller, body: &str| dispatch(request("POST", "/v1/agent-start", body), caller, None, &registry).unwrap_err().code;
+        assert_eq!(start(Caller::Session("c1".to_string()), r#"{"version":"otra"}"#), "denied");
+        assert_eq!(start(Caller::External, "{}"), "bad_request");
+        assert_eq!(start(Caller::External, r#"{"version":"otra"}"#), "unavailable");
+
         let catalog = dispatch(request("GET", "/v1/actions", ""), Caller::External, None, &registry).unwrap();
         assert_eq!(catalog["actions"][0]["id"], json!("prueba.apagada"));
         assert_eq!(catalog["actions"][0]["available"], json!(false));
