@@ -4208,7 +4208,7 @@
  "pill.system.menusDenied": "macOS sigue sin dejar cambiar los menús de la barra",
  "pill.system.menusNeedsAccess": "Requiere Acceso total al disco: Atic y sus agentes podrían leer casi todos tus archivos",
  "pill.system.menusGiveAccess": "Dar permiso",
- "pill.system.menusWaiting": "Activa Atic en la lista, o agrégalo con «+». Se aplica solo",
+ "pill.system.menusWaiting": "Activa Atic en la lista o agrégalo con «+». Si macOS pide reabrirlo, elige «Más tarde»",
  "pill.system.menusOpenAgain": "Abrir Ajustes",
  "pill.system.keepMode": "¿Mantener {mode}? Vuelve en {n} s",
  "pill.system.keep": "Mantener",
