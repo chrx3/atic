@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 
 use self::config::{AppFile, Kind, Plan, Project, Vars};
 use self::process::{Log, Tree};
+use super::checks::{self, Cancel};
 use super::hub::{HubFault, HubReply};
 
 /// Lo más que una llamada espera a que la copia esté lista antes de contestar cómo va: así cabe
@@ -136,12 +137,13 @@ struct Session {
     log: Arc<Log>,
     state: Mutex<State>,
     changed: Condvar,
-    stopped: AtomicBool,
+    /// Pidieron cerrarla; también saca a quien espera el turno de compilar.
+    cancel: Cancel,
 }
 
 impl Session {
     fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Relaxed)
+        self.cancel.cancelled()
     }
 
     fn set(&self, phase: Phase) {
@@ -195,7 +197,7 @@ impl Session {
 
     /// Cierra todo: procesos y carpeta temporal.
     fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
         let tree = {
             let mut state = locked(&self.state);
             state.phase = Phase::Stopped;
@@ -210,8 +212,6 @@ impl Session {
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Arc<Session>>>> = Mutex::new(None);
-/// Una compilación a la vez entre todas las copias.
-static BUILDING: Mutex<()> = Mutex::new(());
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 /// Las capturas de esta ejecución, por conversación (para su tarjeta).
 static CAPTURES: Mutex<Option<HashMap<String, Vec<PathBuf>>>> = Mutex::new(None);
@@ -333,16 +333,13 @@ fn run(session: Arc<Session>) {
     // El turno de compilación dura hasta que `run` queda lanzado: con una carpeta de
     // compilación compartida, otra copia podría compilar encima y esta abriría su binario.
     let turn = if let Some((words, timeout_s)) = &plan.build {
-        let turn = loop {
-            match BUILDING.try_lock() {
-                Ok(turn) => break turn,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(200)),
-            }
-            if session.stopped() {
-                return;
-            }
+        // La misma fila de las comprobaciones (`checks.rs`), también con otro Atic abierto.
+        let Some(turn) = checks::acquire_heavy(&session.cancel, || {}) else {
+            return;
         };
+        if let Some(free) = checks::short_for_app(&plan.cwd) {
+            return session.set(Phase::Failed(format!("queda poco disco ({free} GB libres) para compilar: hay que liberar espacio")));
+        }
         session.set(Phase::Building);
         let tree = match spawn(words) {
             Ok(Some(tree)) => tree,
@@ -506,7 +503,7 @@ fn launch(asker: &Asker, project: &Project, file: &AppFile, plan: Plan, dir: Pat
         log: Arc::new(Log::default()),
         state: Mutex::new(State { phase: if plan.build.is_some() { Phase::Queued } else { Phase::Starting }, tree: None, used: Instant::now() }),
         changed: Condvar::new(),
-        stopped: AtomicBool::new(false),
+        cancel: Cancel::default(),
         plan,
     });
     // Cerrar (matar un árbol) toma un momento: fuera del candado.

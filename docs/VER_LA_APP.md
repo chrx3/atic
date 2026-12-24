@@ -58,7 +58,7 @@ de Atic, con el contenido entero que se aprobó (no una huella); si lo que dice 
 se pide de nuevo. Si `app-trust.json` no se entiende, no hay nada aprobado y, antes de escribir
 encima, queda una copia al lado (`.invalido`). Ningún agente ni herramienta MCP puede aprobar.
 
-Límites: la huella cubre `app.json`, **no** los scripts, `Makefile` o `package.json` que ese
+Límites: la aprobación cubre `app.json`, **no** los scripts, `Makefile` o `package.json` que ese
 comando invoque; y, como con `worktree-trust.json`, un agente con permiso para escribir en todo
 el disco podría tocar el archivo de aprobaciones.
 
@@ -86,7 +86,8 @@ Las compilaciones hacen fila y cada una conserva su turno hasta que `run` quedó
 varias copias compilan a la misma carpeta (por ejemplo, una bajo `${REPO}` compartida entre
 worktrees), **entre dos `start` el binario puede haber cambiado**: cada `start` lo vuelve a
 compilar desde su worktree, pero no lo corras por fuera dando por hecho que es el tuyo. La fila es
-de un solo Atic: no cubre otro abierto ni compilaciones lanzadas a mano. En Windows no se puede
+la misma de las comprobaciones (`checks.rs`) y vale también con otro Atic abierto, pero no cubre
+compilaciones lanzadas a mano. Con menos de 5 GB libres no se compila. En Windows no se puede
 reemplazar un ejecutable en marcha, así que con la carpeta compartida hay que cerrar la otra copia.
 Si `run` es un script que abre el binario más tarde, el turno no alcanza a protegerlo.
 

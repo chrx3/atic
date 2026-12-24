@@ -35,6 +35,8 @@ const HEAVY_LOCK_FILE: &str = "checks-heavy.lock";
 const CACHE_VAR: &str = "${CACHE}";
 /// Con menos libre que esto no parte un check pesado.
 const MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Lo mismo para compilar una app que mirar (`app_view`), que suele ser más liviano.
+const APP_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_NAME: usize = 80;
 const MAX_TEXT: usize = 500;
 const MAX_LIST: usize = 30;
@@ -974,9 +976,21 @@ fn short_of_disk(folders: &[Option<&Path>], min: u64) -> Option<u64> {
         .iter()
         .flatten()
         .filter_map(|folder| folder.ancestors().find(|folder| folder.is_dir()).and_then(crate::system::disk_space))
-        .map(|room| room.free)
+        // Lo que se puede escribir ya: lo purgable macOS no siempre lo suelta a tiempo.
+        .map(|room| room.available)
         .min()?;
     (free < min).then_some(free)
+}
+
+/// Lo libre (en GB, para mostrarlo) si no alcanza para compilar en `folder` una app que mirar.
+pub(crate) fn short_for_app(folder: &Path) -> Option<String> {
+    short_of_disk(&[Some(folder)], APP_FREE_BYTES).map(gigabytes)
+}
+
+/// ¿Está tomado el turno de compilar de este proceso?
+#[cfg(test)]
+pub(crate) fn heavy_busy() -> bool {
+    HEAVY.state().busy
 }
 
 /// Corre en serie, todos aunque alguno falle (así el agente ve todo de una vez). Los pesados

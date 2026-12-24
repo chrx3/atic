@@ -113,10 +113,10 @@ fn el_turno_de_compilar_dura_hasta_lanzar_run() {
     let held = session.log.hold();
     until("por lanzar", || session.phase() == Phase::Starting);
     std::thread::sleep(Duration::from_millis(200));
-    assert!(BUILDING.try_lock().is_err(), "el turno se soltó antes de lanzar `run`");
+    assert!(checks::heavy_busy(), "el turno se soltó antes de lanzar `run`");
     drop(held);
     assert_eq!(session.wait(WAIT), Phase::Ready);
-    until("turno libre", || BUILDING.try_lock().is_ok());
+    until("turno libre", || !checks::heavy_busy());
 }
 
 #[cfg(unix)]
