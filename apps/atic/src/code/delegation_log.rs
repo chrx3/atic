@@ -129,6 +129,11 @@ pub fn due(entry: &Entry, standing: Standing, parent_free: bool) -> bool {
 /// Anota o pone al día un subagente. No pisa lo que atiende otro Atic abierto, ni lo de un turno
 /// posterior; y de un mismo turno no vuelve a deber un resultado ya entregado.
 pub fn upsert(disk: &mut Disk, mut entry: Entry, world: &World) -> bool {
+    // Un revisor no se anota ni se rearma: su carpeta es una copia temporal y entrega de otra
+    // forma (`review.rs`).
+    if super::review::review_of_cwd(&entry.cwd).is_some() {
+        return false;
+    }
     let Some(old) = disk.entries.iter_mut().find(|old| old.session == entry.session) else {
         disk.entries.push(entry);
         return true;
@@ -428,6 +433,17 @@ mod tests {
             assert!(upsert(&mut disk, Entry { working: false, ..entry("hijo", INSTALLED.pid) }, world));
             assert!(!disk.entries[0].owed);
             assert!(!upsert(&mut disk, Entry { working: false, updated_ms: 9, ..entry("hijo", INSTALLED.pid) }, world), "igual que antes: no se escribe");
+        });
+    }
+
+    #[test]
+    fn un_revisor_no_se_anota_como_hijo() {
+        with_world(&[10], &[], |world| {
+            let mut disk = Disk::default();
+            let copy = super::super::review::copy_dir("r1").expect("carpeta de datos de prueba");
+            assert!(!upsert(&mut disk, Entry { cwd: copy, ..entry("revisor", INSTALLED.pid) }, world));
+            assert!(disk.entries.is_empty());
+            assert!(upsert(&mut disk, Entry { cwd: PathBuf::from("/repo"), ..entry("hijo", INSTALLED.pid) }, world));
         });
     }
 

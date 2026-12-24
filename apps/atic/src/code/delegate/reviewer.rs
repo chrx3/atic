@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::code::delegation_log;
 use crate::code::review::{self, CopyRequest, Prepared, Review, State};
 use crate::i18n::{t as tr, tf};
 
@@ -104,6 +105,7 @@ impl CodeView {
     /// ¿Sigue en marcha la revisión `record`? (armando su copia, en cola o trabajando).
     pub(in crate::code) fn review_alive(&self, record: &Review) -> bool {
         review::is_preparing(&record.id)
+            || review::held_elsewhere(record, std::process::id(), &delegation_log::alive)
             || self.chats.iter().any(|chat| {
                 review::review_of_cwd(&chat.cwd).as_deref() == Some(record.id.as_str())
                     && (chat.busy || self.queued_children.iter().any(|(key, _)| *key == chat.key))
@@ -293,7 +295,10 @@ impl CodeView {
         review::put(record);
         let _ = reply.send(Ok(outcome(&reviewer_key, &backend, "running", "", Some(HINT_REVIEW), Duration::ZERO, Vec::new())));
         let copy = CopyRequest { repo_root: order.repo_root.clone(), branch: order.branch.clone(), base: order.base.clone(), worktree: order.worktree.clone() };
+        let noted = id.clone();
         let scan = cx.background_executor().spawn(async move {
+            // En disco antes que la copia: el otro Atic no la toma por abandonada.
+            review::flush(&noted);
             let canonical = crate::code::worktrees::canonical(&copy.repo_root).ok();
             let task = review::task_of(&copy.repo_root, &copy.branch);
             (review::prepare(&copy, &dir), task, canonical)
@@ -451,7 +456,8 @@ impl CodeView {
             Ended::Failed => Some(format!("El agente revisor falló. {}", error.unwrap_or_default()).trim().to_string()),
         };
         let job = cx.background_executor().spawn(async move {
-            review::load();
+            // Puede que la haya pedido el otro Atic (comparten el agente).
+            review::refresh();
             let record = review::get(&id);
             let record = record.filter(|r| r.state == State::Running).map(|mut record| {
                 let age = review::unix_now().saturating_sub(record.started_at);
@@ -659,35 +665,52 @@ impl CodeView {
     }
 
     /// Al abrir Atic Code: lee el registro y, con las conversaciones ya retomadas, da por
-    /// cortadas las revisiones que se quedaron sin revisor y borra sus copias.
+    /// cortadas las revisiones que se quedaron sin revisor (no las de otro Atic abierto), y
+    /// borra sus copias y los encargos viejos.
     pub(super) fn review_recover(&mut self, cx: &mut Context<Self>) {
-        let load = cx.background_executor().spawn(async move { review::load() });
+        let load = cx.background_executor().spawn(async move {
+            review::load();
+            review::prune_tasks();
+        });
         cx.spawn(async move |this, cx| {
             load.await;
             let _ = this.update(cx, |_, cx| cx.notify());
             cx.background_executor().timer(Duration::from_secs(30)).await;
+            cx.background_executor().spawn(async move { review::refresh() }).await;
             let _ = this.update(cx, |view, cx| {
-                let mut keep = std::collections::HashSet::new();
+                let me = std::process::id();
                 for mut record in review::running() {
-                    let open = view.chats.iter().any(|c| review::review_of_cwd(&c.cwd).as_deref() == Some(record.id.as_str()));
-                    if open || review::is_preparing(&record.id) {
-                        keep.insert(record.id.clone());
-                        continue;
+                    let open = review::is_preparing(&record.id) || view.chats.iter().any(|c| review::review_of_cwd(&c.cwd).as_deref() == Some(record.id.as_str()));
+                    match review::on_recover(&record, me, open, &delegation_log::alive) {
+                        review::Recover::Leave => {}
+                        review::Recover::Adopt => review::put(record),
+                        review::Recover::Fail => {
+                            record.state = State::Failed;
+                            record.note = "Atic se cerró a mitad de la revisión.".into();
+                            record.finished_at = review::unix_now();
+                            review::put(record);
+                        }
                     }
-                    record.state = State::Failed;
-                    record.note = "Atic se cerró a mitad de la revisión.".into();
-                    record.finished_at = review::unix_now();
-                    review::put(record);
                 }
-                // Las que todavía se están armando no se tocan.
                 cx.background_executor()
                     .spawn(async move {
-                        keep.extend(review::running().into_iter().map(|r| r.id));
-                        review::remove_stale_copies(&keep);
+                        review::refresh();
+                        review::remove_stale_copies();
                     })
                     .detach();
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Trae lo que el otro Atic anotó: una revisión que termina allá se ve aquí.
+    pub(in crate::code) fn review_refresh(&mut self, cx: &mut Context<Self>) {
+        let read = cx.background_executor().spawn(async move { review::refresh() });
+        cx.spawn(async move |this, cx| {
+            if read.await {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
         })
         .detach();
     }

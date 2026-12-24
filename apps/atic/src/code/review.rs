@@ -11,12 +11,12 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{commit_guard, worktrees};
+use super::{commit_guard, delegation_log, worktrees};
 
 /// Cuándo se pide una revisión sola, al terminar un subagente con su propia rama. De fábrica,
 /// nunca: revisar gasta cuota.
@@ -111,6 +111,10 @@ pub struct Review {
     pub author_snapshot: String,
     /// La carpeta de trabajo del autor, si la tiene.
     pub author_path: Option<PathBuf>,
+    /// El proceso del Atic que la atiende mientras está en curso.
+    pub app: u32,
+    /// Cuándo se anotó por última vez (ms): al juntar lo de dos Atic, manda la más nueva.
+    pub updated_ms: u64,
 }
 
 impl Review {
@@ -127,7 +131,8 @@ pub fn unix_now() -> u64 {
 pub fn new_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    format!("r{millis:x}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    // Con el proceso: dos Atic abiertos comparten la carpeta de las copias.
+    format!("r{millis:x}-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 // --- El veredicto -------------------------------------------------------------------------
@@ -471,11 +476,27 @@ pub fn remove_copy(dir: &Path) {
     }
 }
 
-/// Borra las copias que ya no usa ninguna revisión en curso.
-pub fn remove_stale_copies(keep: &HashSet<String>) {
+/// Cuánto se respeta una copia que no está en el registro: puede ser de un Atic que recién la
+/// está armando.
+const UNKNOWN_COPY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// ¿Se puede borrar la copia de esta revisión? No mientras la atienda este Atic u otro que
+/// siga vivo.
+pub fn removable(record: Option<&Review>, age: Duration, me: u32, alive: &dyn Fn(u32) -> bool) -> bool {
+    match record {
+        Some(review) if review.state == State::Running => review.app != me && !held_elsewhere(review, me, alive),
+        Some(_) => true,
+        None => age >= UNKNOWN_COPY_KEPT,
+    }
+}
+
+/// Borra las copias que ya no usa ninguna revisión en curso, de este Atic ni de otro.
+pub fn remove_stale_copies() {
     let Some(root) = copies_root() else { return };
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if !keep.contains(&entry.file_name().to_string_lossy().into_owned()) {
+        let record = get(&entry.file_name().to_string_lossy());
+        let age = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok()).unwrap_or_default();
+        if removable(record.as_ref(), age, std::process::id(), &delegation_log::alive) {
             remove_copy(&entry.path());
         }
     }
@@ -652,11 +673,17 @@ pub fn outcome_json(review: &Review) -> Value {
 
 /// Lo más que se guarda del encargo de una rama.
 const TASK_KEPT: usize = 24_000;
+/// Cuánto se guarda un encargo que no se ha escrito ni leído: es texto de conversaciones.
+const TASK_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+fn tasks_dir() -> Option<PathBuf> {
+    reviews_root().map(|root| root.join("tasks"))
+}
 
 fn task_file(repo: &Path, branch: &str) -> Option<PathBuf> {
     let repo = worktrees::canonical(repo).unwrap_or_else(|_| repo.to_path_buf());
     let name = digest(format!("{}\n{branch}", repo.display()).as_bytes());
-    reviews_root().map(|root| root.join("tasks").join(format!("{name}.md")))
+    tasks_dir().map(|dir| dir.join(format!("{name}.md")))
 }
 
 /// Guarda lo que se le pidió a la rama: el primer encargo y los mensajes posteriores.
@@ -671,13 +698,33 @@ pub fn note_task(repo: &Path, branch: &str, text: &str) {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(error) = std::fs::write(&file, clip(&kept, TASK_KEPT)) {
+    if let Err(error) = atic_core::write_atomic_str(&file, &clip(&kept, TASK_KEPT)) {
         tracing::warn!(%error, "atic code: no pude guardar el encargo para revisarlo");
     }
 }
 
 pub fn task_of(repo: &Path, branch: &str) -> Option<String> {
-    std::fs::read_to_string(task_file(repo, branch)?).ok()
+    let file = task_file(repo, branch)?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    // Leerlo cuenta como uso.
+    let _ = std::fs::File::options().append(true).open(&file).and_then(|file| file.set_modified(SystemTime::now()));
+    Some(text)
+}
+
+/// Borra de `dir` los encargos que llevan más de `TASK_MAX_AGE` sin uso.
+fn prune_tasks_in(dir: &Path, now: SystemTime) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let used = entry.metadata().ok().filter(|meta| meta.is_file()).and_then(|meta| meta.modified().ok());
+        if used.is_some_and(|at| now.duration_since(at).is_ok_and(|age| age > TASK_MAX_AGE)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn prune_tasks() {
+    if let Some(dir) = tasks_dir() {
+        prune_tasks_in(&dir, SystemTime::now());
+    }
 }
 
 // --- El registro --------------------------------------------------------------------------
@@ -689,23 +736,69 @@ fn store_file() -> Option<PathBuf> {
     crate::paths::atic_data_dir().map(|data| data.join("code-reviews.json"))
 }
 
-pub fn load_from(file: &Path) -> Vec<Review> {
-    std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+const LOCK_FILE: &str = "code-reviews.lock";
+
+/// Junta en `list` una revisión. Gana la anotada más tarde, pero una terminada no vuelve a
+/// «en curso» y lo ya mandado al autor no se olvida.
+pub fn upsert(list: &mut Vec<Review>, new: Review) {
+    let Some(old) = list.iter_mut().find(|old| old.id == new.id) else {
+        list.push(new);
+        return;
+    };
+    let (sent, auto_sent) = (old.sent || new.sent, old.auto_sent || new.auto_sent);
+    let reopens = old.state != State::Running && new.state == State::Running;
+    let finishes = old.state == State::Running && new.state != State::Running;
+    if !reopens && (finishes || new.updated_ms >= old.updated_ms) {
+        *old = new;
+    }
+    old.sent = sent;
+    old.auto_sent = auto_sent;
 }
 
-pub fn save_to(file: &Path, reviews: &[Review]) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Olvida las terminadas más viejas pasado el tope.
+fn trim(list: &mut Vec<Review>) {
+    while list.len() > KEPT {
+        let oldest = list.iter().enumerate().filter(|(_, r)| r.state != State::Running).min_by_key(|(_, r)| r.started_at).map(|(at, _)| at);
+        let Some(at) = oldest else { break };
+        list.remove(at);
     }
-    let temp = file.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec(reviews)?)?;
-    std::fs::rename(temp, file)
+}
+
+/// Lee, cambia y guarda el registro con un candado entre procesos: la instalada y la de
+/// desarrollo comparten el archivo. Uno dañado se aparta antes de partir de cero; si no se
+/// puede leer o apartar, no se escribe encima. Devuelve también cómo quedó.
+pub fn update_file<R>(file: &Path, change: impl FnOnce(&mut Vec<Review>) -> R) -> std::io::Result<(R, Vec<Review>)> {
+    let dir = file.parent().ok_or_else(|| std::io::Error::other("ruta sin carpeta"))?;
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(LOCK_FILE))?;
+    lock.lock()?;
+    let old: Vec<Review> = match std::fs::read(file) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(error) => {
+                let copy = atic_core::keep_broken(file).ok_or_else(|| std::io::Error::other(format!("está dañado y no se pudo copiar: {error}")))?;
+                tracing::warn!(%error, copia = %copy.display(), "atic code: el registro de revisiones estaba dañado");
+                Vec::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let mut list = old.clone();
+    let result = change(&mut list);
+    if list != old {
+        atic_core::write_atomic_str(file, &serde_json::to_string(&list)?)?;
+    }
+    Ok((result, list))
+    // El candado se suelta al cerrar el archivo.
 }
 
 /// Lo que se tiene en memoria: la interfaz lee de aquí, nunca del disco.
 #[derive(Default)]
 struct Memory {
     loaded: bool,
+    /// Cómo estaba el archivo la última vez que se leyó (fecha y tamaño).
+    seen: Option<(Option<SystemTime>, u64)>,
     reviews: Vec<Review>,
     /// Revisiones cuya copia se está armando: todavía no tienen conversación.
     preparing: HashSet<String>,
@@ -715,6 +808,18 @@ struct Memory {
     heads: HashMap<(PathBuf, String), (Instant, Option<String>)>,
 }
 
+impl Memory {
+    /// Junta lo leído del disco. `true` si cambió algo.
+    fn absorb(&mut self, disk: Vec<Review>) -> bool {
+        let before = self.reviews.clone();
+        for review in disk {
+            upsert(&mut self.reviews, review);
+        }
+        trim(&mut self.reviews);
+        self.reviews != before
+    }
+}
+
 fn memory() -> MutexGuard<'static, Memory> {
     static MEMORY: std::sync::LazyLock<Mutex<Memory>> = std::sync::LazyLock::new(Default::default);
     MEMORY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -722,44 +827,99 @@ fn memory() -> MutexGuard<'static, Memory> {
 
 /// Lee el registro (una vez). Bloqueante.
 pub fn load() {
-    if memory().loaded {
-        return;
-    }
-    let stored = store_file().map(|file| load_from(&file)).unwrap_or_default();
-    let mut memory = memory();
-    if !memory.loaded {
-        // Lo anotado antes de terminar de leer manda.
-        let fresh: HashSet<String> = memory.reviews.iter().map(|r| r.id.clone()).collect();
-        let mut all: Vec<Review> = stored.into_iter().filter(|r| !fresh.contains(&r.id)).collect();
-        all.append(&mut memory.reviews);
-        memory.reviews = all;
-        memory.loaded = true;
+    if !memory().loaded {
+        refresh();
     }
 }
 
-/// Anota o actualiza una revisión y la guarda en disco en segundo plano.
-pub fn put(review: Review) {
+/// Relee el registro si cambió en disco: el otro Atic también lo escribe. Bloqueante. `true`
+/// si trajo algo nuevo.
+pub fn refresh() -> bool {
+    let Some(file) = store_file() else { return false };
+    let seen = std::fs::metadata(&file).ok().map(|meta| (meta.modified().ok(), meta.len()));
+    {
+        let memory = memory();
+        if memory.loaded && memory.seen == seen {
+            return false;
+        }
+    }
+    match update_file(&file, |_| ()) {
+        Ok((_, disk)) => {
+            let mut memory = memory();
+            memory.loaded = true;
+            memory.seen = seen;
+            memory.absorb(disk)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "atic code: no pude leer las revisiones");
+            false
+        }
+    }
+}
+
+/// Guarda una revisión junto a lo que haya en disco. Bloqueante.
+fn save(review: Review) {
+    let Some(file) = store_file() else { return };
+    match update_file(&file, |list| {
+        upsert(list, review);
+        trim(list);
+    }) {
+        Ok((_, disk)) => {
+            memory().absorb(disk);
+        }
+        Err(error) => tracing::warn!(%error, "atic code: no pude guardar las revisiones"),
+    }
+}
+
+/// Anota o actualiza una revisión y la guarda en disco en segundo plano. Una en curso queda a
+/// cargo de este Atic.
+pub fn put(mut review: Review) {
     load();
-    let all = {
+    review.updated_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    if review.state == State::Running {
+        review.app = std::process::id();
+    }
+    {
         let mut memory = memory();
-        match memory.reviews.iter_mut().find(|r| r.id == review.id) {
-            Some(known) => *known = review,
-            None => memory.reviews.push(review),
-        }
-        let extra = memory.reviews.len().saturating_sub(KEPT);
-        memory.reviews.drain(..extra);
-        memory.reviews.clone()
-    };
-    std::thread::spawn(move || {
-        static WRITING: Mutex<()> = Mutex::new(());
-        let _guard = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Lo último que haya en memoria: dos guardados seguidos no dejan el viejo.
-        let latest = { memory().reviews.clone() };
-        let all = if latest.is_empty() { all } else { latest };
-        if let Some(Err(error)) = store_file().map(|file| save_to(&file, &all)) {
-            tracing::warn!(%error, "atic code: no pude guardar las revisiones");
-        }
-    });
+        upsert(&mut memory.reviews, review.clone());
+        trim(&mut memory.reviews);
+    }
+    std::thread::spawn(move || save(review));
+}
+
+/// Deja `id` en disco antes de seguir: el otro Atic tiene que verla antes de que exista su
+/// copia. Bloqueante.
+pub fn flush(id: &str) {
+    if let Some(review) = get(id) {
+        save(review);
+    }
+}
+
+/// ¿La atiende otro Atic que sigue vivo? Entonces aquí no se da por fallida ni se toca.
+pub fn held_elsewhere(review: &Review, me: u32, alive: &dyn Fn(u32) -> bool) -> bool {
+    review.state == State::Running && review.app != me && alive(review.app)
+}
+
+/// Qué hace este Atic, al abrirse, con una revisión en curso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recover {
+    /// Es de otro Atic abierto.
+    Leave,
+    /// Su revisor está aquí: queda a su cargo.
+    Adopt,
+    /// Se quedó sin revisor.
+    Fail,
+}
+
+/// `open_here`: este Atic tiene su conversación o le está armando la copia.
+pub fn on_recover(review: &Review, me: u32, open_here: bool, alive: &dyn Fn(u32) -> bool) -> Recover {
+    if held_elsewhere(review, me, alive) {
+        Recover::Leave
+    } else if open_here {
+        Recover::Adopt
+    } else {
+        Recover::Fail
+    }
 }
 
 pub fn get(id: &str) -> Option<Review> {
@@ -768,7 +928,8 @@ pub fn get(id: &str) -> Option<Review> {
 
 /// La última revisión de una rama.
 pub fn latest(repo: &Path, branch: &str) -> Option<Review> {
-    memory().reviews.iter().rev().find(|r| r.is_for(repo, branch)).cloned()
+    // Por fecha y no por orden: lo del otro Atic llega al final.
+    memory().reviews.iter().filter(|r| r.is_for(repo, branch)).max_by_key(|r| r.started_at).cloned()
 }
 
 pub fn running() -> Vec<Review> {
@@ -803,7 +964,7 @@ pub fn is_deciding(session: &str) -> bool {
 
 /// La punta conocida de la rama, y si toca volver a preguntarla (`set_head`).
 pub fn known_head(repo: &Path, branch: &str) -> (Option<String>, bool) {
-    const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+    const FRESH: Duration = Duration::from_secs(5);
     let key = (repo.to_path_buf(), branch.to_string());
     let mut memory = memory();
     match memory.heads.get_mut(&key) {
@@ -913,15 +1074,91 @@ mod tests {
         assert_eq!(auto_decision(AutoReview::Always, false, Some(&previous), "b"), None);
     }
 
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atic-reviews-{name}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn el_registro_sobrevive_a_reiniciar() {
-        let dir = std::env::temp_dir().join(format!("atic-reviews-store-{}", new_id()));
+    fn el_registro_sobrevive_a_reiniciar_y_lo_danado_se_aparta() {
+        let dir = temp("registro");
         let file = dir.join("code-reviews.json");
         let review = Review { id: "r1".into(), branch: "atic/x".into(), state: State::Changes, findings: 2, sent: true, ..Default::default() };
-        save_to(&file, std::slice::from_ref(&review)).unwrap();
-        assert_eq!(load_from(&file), vec![review]);
-        std::fs::write(&file, "{roto").unwrap();
-        assert!(load_from(&file).is_empty());
+        update_file(&file, |list| upsert(list, review.clone())).unwrap();
+        assert_eq!(update_file(&file, |_| ()).unwrap().1, vec![review.clone()]);
+        std::fs::write(&file, "{a medias").unwrap();
+        assert_eq!(update_file(&file, |list| upsert(list, review.clone())).unwrap().1, vec![review]);
+        assert_eq!(std::fs::read_to_string(dir.join("code-reviews.json.invalido")).unwrap(), "{a medias");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dos_atic_guardando_no_se_pierden_revisiones() {
+        let file = temp("paralelo").join("code-reviews.json");
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for n in 0..10 {
+                        update_file(&file, |list| upsert(list, Review { id: format!("{writer}-{n}"), ..Default::default() })).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(update_file(&file, |_| ()).unwrap().1.len(), 40);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn una_terminada_no_vuelve_a_estar_en_curso() {
+        let review = |state, updated_ms| Review { id: "r".into(), state, updated_ms, ..Default::default() };
+        let mut list = vec![review(State::Running, 1)];
+        upsert(&mut list, review(State::Approved, 5));
+        upsert(&mut list, review(State::Running, 9));
+        assert_eq!(list, vec![review(State::Approved, 5)], "ni con una fecha más nueva");
+        // Una escritura atrasada no pisa a la más nueva; lo mandado al autor se conserva.
+        upsert(&mut list, Review { sent: true, ..review(State::Changes, 2) });
+        assert_eq!((list[0].state, list[0].sent), (State::Approved, true));
+        // La del que la atendía manda aunque el otro la haya anotado en curso con otra hora.
+        let mut list = vec![review(State::Running, 9)];
+        upsert(&mut list, review(State::Changes, 3));
+        assert_eq!(list[0].state, State::Changes);
+    }
+
+    #[test]
+    fn la_revision_de_otro_atic_abierto_no_se_toca() {
+        let alive = |pid: u32| pid == 10 || pid == 20;
+        let review = |app, state| Review { id: "r".into(), app, state, ..Default::default() };
+        let theirs = review(10, State::Running);
+        assert_eq!(on_recover(&theirs, 20, false, &alive), Recover::Leave);
+        assert_eq!(on_recover(&theirs, 20, true, &alive), Recover::Leave, "aunque compartan el agente");
+        assert!(!removable(Some(&theirs), UNKNOWN_COPY_KEPT, 20, &alive));
+        // Su app se cerró.
+        let gone = review(30, State::Running);
+        assert_eq!(on_recover(&gone, 20, false, &alive), Recover::Fail);
+        assert_eq!(on_recover(&gone, 20, true, &alive), Recover::Adopt);
+        assert!(removable(Some(&gone), Duration::ZERO, 20, &alive));
+        assert!(!removable(Some(&review(20, State::Running)), UNKNOWN_COPY_KEPT, 20, &alive), "la propia");
+        assert!(removable(Some(&review(10, State::Approved)), Duration::ZERO, 20, &alive));
+        // Una copia sin registro puede estar recién armándose.
+        assert!(!removable(None, Duration::ZERO, 20, &alive));
+        assert!(removable(None, UNKNOWN_COPY_KEPT, 20, &alive));
+    }
+
+    #[test]
+    fn los_encargos_sin_uso_en_un_mes_se_borran() {
+        let dir = temp("encargos");
+        let (old, recent) = (dir.join("viejo.md"), dir.join("nuevo.md"));
+        std::fs::write(&old, "encargo").unwrap();
+        std::fs::write(&recent, "encargo").unwrap();
+        let now = SystemTime::now();
+        std::fs::File::options().append(true).open(&old).unwrap().set_modified(now - TASK_MAX_AGE - Duration::from_secs(60)).unwrap();
+        prune_tasks_in(&dir, now);
+        assert!(!old.exists() && recent.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

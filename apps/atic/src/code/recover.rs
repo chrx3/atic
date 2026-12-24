@@ -162,7 +162,11 @@ impl CodeView {
         .detach();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(TICK).await;
-            if this.update(cx, |view, cx| view.recover(cx)).is_err() {
+            let looked = this.update(cx, |view, cx| {
+                view.recover(cx);
+                view.review_refresh(cx);
+            });
+            if looked.is_err() {
                 break;
             }
         })

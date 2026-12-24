@@ -287,7 +287,14 @@ propia y no se revisan así.
   en marcha o esperando tu permiso por el modelo del revisor, con cambios sin mandar al autor,
   o una automática sin veredicto. Lo que quede frenado se integra a mano.
 - **Persiste** en `code-reviews.json`, en los datos de Atic. Una revisión que se quedó sin
-  revisor al cerrar Atic queda como fallida.
+  revisor al cerrar Atic queda como fallida. El revisor no se anota en
+  `code-delegations.json` ni se rearma como los demás hijos.
+- **Dos Atic abiertos** (la instalada y la de desarrollo) comparten ese archivo: se guarda con
+  candado, juntando por revisión, y una terminada no vuelve a «en curso». Cada revisión lleva
+  el proceso que la atiende; mientras viva, el otro no la da por fallida ni borra su copia, y
+  ve el veredicto a los pocos segundos.
+- **Encargos.** Lo que se le pidió a cada rama se guarda en `<datos>/reviews/tasks/` y se
+  borra a los 30 días sin uso.
 
 La revisión automática entra por una sola función, `review_after_checks`
 (`code/delegate/reviewer.rs`): hoy corre tras el commit de seguridad del hijo, y con la
