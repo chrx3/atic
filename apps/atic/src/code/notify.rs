@@ -82,6 +82,10 @@ impl CodeView {
         if self.window_active && super::link::turn_seen(chat, self.active.as_deref()) {
             return;
         }
+        // Lo que pide un revisor se rechaza solo: no hay nada que mirar.
+        if event == "permission" && super::review::review_of_cwd(&chat.cwd).is_some() {
+            return;
+        }
         if let Some(delegation) = chat.delegation.as_ref() {
             let parent_alive = self.chats.iter().any(|c| c.key == delegation.parent);
             let failed = event == "result" && data.get("isError").and_then(Value::as_bool).unwrap_or(false);

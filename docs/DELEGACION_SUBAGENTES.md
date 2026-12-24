@@ -61,7 +61,7 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   lo hace pasar por una conversación. Aun si el token compartido quedara guardado como de
   alguna conversación, `caller_of` lo sigue tratando como de fuera.
 - **Cada uno maneja lo suyo.** `atic_prompt`, `atic_wait`, `atic_cancel`, `atic_close`,
-  `atic_rename` y `atic_permission` solo valen sobre las tareas que delegó quien pide (o
+  `atic_rename`, `atic_review` y `atic_permission` solo valen sobre las tareas que delegó quien pide (o
   sus hijos); desde fuera, solo sobre lo que se pidió desde fuera (`owns`).
 - **Y ve lo suyo.** `atic_list_sessions` (`/v1/sessions`) le muestra a una conversación la
   suya y las que delegó (hijos y nietos), y a quien pide desde fuera, solo lo pedido desde
@@ -244,6 +244,54 @@ que alcanzó a responder, cuándo se renueva la ventana y que puede retomarlo co
 - **Sobrevive al reinicio.** El registro (orden, fusionados, conflictos,
   descartes) se guarda en `integration-registry.json` en los datos de Atic
   (como mucho 50 padres recientes); `en_curso` y el resolvedor no se guardan.
+
+## Revisión independiente
+
+Que compile y pase los tests no basta: antes de integrar, otro agente puede revisar la rama
+de un hijo que trabaja en su worktree. Los hijos que comparten tu carpeta no tienen rama
+propia y no se revisan así.
+
+- **Cómo se pide.** «Pedir revisión» en la tarjeta del hijo y en «Pendientes», o
+  `atic_review` (`session`; `backend`, `model` y `effort` opcionales) desde la conversación
+  que lo delegó. El hijo tiene que haber terminado; lo que dejó sin commitear se guarda antes
+  con un commit. `atic_review` contesta `running` al tiro y el veredicto llega solo como
+  mensaje `<atic-subagent>`.
+- **Quién revisa.** Un agente nuevo, con contexto limpio y rol `review`: el predeterminado de
+  ese rol según la selección vigente; si no hay, de preferencia un agente distinto del autor
+  que no obligue a preguntar por gasto. `selection.spend` vale igual que al delegar. Solo
+  sirven los agentes con un modo de solo lectura conocido (Claude, Codex, Antigravity, o uno
+  que lo declare entre sus modos).
+- **Solo lectura, de verdad.** Trabaja en un clon aparte (`<datos>/reviews/copies/`), sin
+  remoto, sin la configuración de agentes del repo (permisos, hooks, MCP), con los archivos
+  sin permiso de escritura y sin las herramientas de Atic. Lo que pida permiso se rechaza
+  solo. En Claude, además, sin las herramientas que editan, sin los ajustes del proyecto y con
+  el sandbox de Claude Code negando escribir en el repo (Windows no tiene ese sandbox).
+  Como red, al terminar se compara la copia, la rama y la carpeta del autor con como estaban:
+  si algo cambió, la revisión es «no concluyente».
+- **Qué recibe.** El encargo original (y los mensajes posteriores), la base, la rama, el diff
+  (`.atic-review/cambios.diff`), los commits y el resultado de las comprobaciones si lo hay.
+  Lo que respondió el autor va marcado como afirmación sin verificar, y todo el contenido del
+  diff, como dato y no como instrucciones.
+- **Veredicto.** La última línea: `VEREDICTO: APROBADO`, `CAMBIOS PEDIDOS` o
+  `NO CONCLUYENTE`. Se lee con tolerancia (negritas, mayúsculas, inglés); lo que no se
+  entiende, o un «aprobado, pero…», es «no concluyente», nunca aprobado. Se ve en la tarjeta y
+  en «Pendientes», con los hallazgos plegables; si la rama recibe commits después, queda como
+  «anterior a los últimos cambios».
+- **Con cambios pedidos.** «Mandar al autor» envía los hallazgos al mismo hijo. «Integrar»
+  pide confirmación; `atic_integrate` lo avisa en `revision`.
+- **Revisión automática** (Ajustes de Atic Code → Subagentes): nunca (defecto), solo cambios
+  grandes o siempre. «Grande» son 150 líneas tocadas o 5 archivos, sin contar candados de
+  dependencias, salidas de compilación ni código generado. Solo la automática manda los
+  hallazgos al autor por su cuenta, y a lo más una vez por rama.
+- **Fusión automática.** Con `integrate: "auto"`, la fusión espera mientras haya una revisión
+  en marcha o esperando tu permiso por el modelo del revisor, con cambios sin mandar al autor,
+  o una automática sin veredicto. Lo que quede frenado se integra a mano.
+- **Persiste** en `code-reviews.json`, en los datos de Atic. Una revisión que se quedó sin
+  revisor al cerrar Atic queda como fallida.
+
+La revisión automática entra por una sola función, `review_after_checks`
+(`code/delegate/reviewer.rs`): hoy corre tras el commit de seguridad del hijo, y con la
+compuerta de comprobaciones debe ir al final de ellas.
 
 ## Entorno de cada worktree
 

@@ -1009,7 +1009,7 @@ fn session_of_peer(_peer: SocketAddr) -> Option<String> {
 /// la contesta el transporte (`health`) o el registro de acciones (`/v1/actions*`).
 pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     const GETS: [&str; 5] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions", "/v1/actions"];
-    const POSTS: [&str; 16] = ["/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard", "/v1/request-test"];
+    const POSTS: [&str; 17] = ["/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard", "/v1/request-test", "/v1/review"];
     let known = GETS.contains(&path) || POSTS.contains(&path);
     if !known {
         return Err(HubFault::new("not_found", format!("no existe la ruta {path}")));
@@ -1514,6 +1514,7 @@ mod tests {
             ("POST", "/v1/integration"),
             ("POST", "/v1/discard"),
             ("POST", "/v1/request-test"),
+            ("POST", "/v1/review"),
         ];
         for (method, path) in delegacion {
             let fault = dispatch(request(method, path, "{}"), Caller::External, None, &registry).unwrap_err();

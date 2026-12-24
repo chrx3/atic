@@ -435,7 +435,9 @@ function startSession(params, ctx, taken = false) {
       }),
   };
   // `mcpServers` y `allowedTools`: el chat del editor de grabaciones registra su servidor MCP y lo deja pasar.
-  for (const k of ["model", "effort", "permissionMode", "resume", "resumeSessionAt", "forkSession", "additionalDirectories", "settings", "mcpServers", "allowedTools"]) {
+  // `disallowedTools` y `settingSources`: el revisor de solo lectura quita las herramientas que escriben y no
+  // lee los ajustes del repo que revisa.
+  for (const k of ["model", "effort", "permissionMode", "resume", "resumeSessionAt", "forkSession", "additionalDirectories", "settings", "mcpServers", "allowedTools", "disallowedTools", "settingSources"]) {
     if (params[k] !== undefined && params[k] !== null) options[k] = params[k];
   }
   // Variables del entorno preparado del worktree (`.atic/worktree.json` o

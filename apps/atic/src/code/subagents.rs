@@ -227,6 +227,7 @@ impl CodeView {
             .child(div().flex_none().type_emphasized(type_scale::LABEL_MEDIUM).child(delegate::agent_label(&backend)))
             .child(div().flex_1().min_w(px(0.)).truncate().text_color(tokens.muted).child(title))
             .child(state_badge(&state, elapsed))
+            .children(delegation.and_then(|d| d.worktree.as_ref()).and_then(|work| self.review_chip(&work.repo_root, &work.branch, cx)))
             .when_some(child, |el, child| el.child(open_icon(SharedString::from(format!("{id}-open")), self.open_chat_listener(child.key.clone(), cx))));
 
         // Lo que se ve aunque esté plegada: el permiso que espera o el error de la llamada.
@@ -362,6 +363,19 @@ impl CodeView {
             second = second.child(chip);
         }
         section = section.child(second);
+        // La revisión independiente de su rama: estado, hallazgos y «Pedir revisión».
+        {
+            let busy = matches!(state, ChildState::Starting | ChildState::Working | ChildState::Permission(_) | ChildState::Queued);
+            let title = self.chats.iter().find(|c| c.key == child_key).map(|c| c.title.clone()).unwrap_or_else(|| work.branch.clone());
+            let target = super::review_ui::Target {
+                repo_root: work.repo_root.clone(),
+                branch: work.branch.clone(),
+                base: work.base_commit.clone(),
+                path: Some(work.path.clone()),
+                title,
+            };
+            section = section.child(self.review_block(prefix, target, busy, Some(super::review_ui::Merge::Child(child_key.to_string())), cx));
+        }
         // El `setup` quedó sin ejecutar por falta de aprobación: aviso corto y
         // botón para aprobarlo y correrlo (solo la persona desde aquí).
         if !work.setup_skipped.is_empty() {
@@ -486,7 +500,13 @@ impl CodeView {
         }
         if !matches!(integrated, Some(wt::IntegrateState::Merged | wt::IntegrateState::Discarded)) {
             let key = child_key.to_string();
-            let merge = cx.listener(move |view, _: &ClickEvent, _, cx| view.integrate_child(&key, false, cx));
+            let (repo, branch) = (work.repo_root.clone(), work.branch.clone());
+            let merge = cx.listener(move |view, _: &ClickEvent, _, cx| {
+                // Con cambios pedidos por el revisor, primero se confirma.
+                if !view.review_arms_merge(&repo, &branch, cx) {
+                    view.integrate_child(&key, false, cx)
+                }
+            });
             buttons = buttons.child(action(
                 SharedString::from(format!("{prefix}-merge")),
                 tr("pill.code.worktree.merge").to_string(),

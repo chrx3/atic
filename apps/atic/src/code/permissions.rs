@@ -1238,6 +1238,10 @@ impl CodeView {
 
     /// Al llegar una pregunta se crean sus campos «Otro…».
     pub(super) fn prepare_permission(&mut self, key: &str, cx: &mut Context<Self>) {
+        // Un revisor es de solo lectura: ni «Permitir todo» ni el orquestador lo cambian.
+        if self.deny_review_permissions(key, cx) {
+            return;
+        }
         self.allow_pending_acp(key, cx);
         self.deny_plan_for_orchestrator(key, cx);
         let pending: Vec<(String, usize)> = self

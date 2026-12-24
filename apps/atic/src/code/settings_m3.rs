@@ -341,6 +341,13 @@ impl CodeView {
         cx.notify();
     }
 
+    /// «Revisión automática»: a `auto_review` y a disco.
+    pub(super) fn set_auto_review(&mut self, valor: super::review::AutoReview, cx: &mut Context<Self>) {
+        self.configs.auto_review = valor;
+        self.configs.save();
+        cx.notify();
+    }
+
     /// Los modelos que gastan y quedaron permitidos siempre, cada uno con su botón de quitar.
     /// `None` si no hay ninguno.
     fn model_spend_allowed_chips(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
@@ -652,6 +659,15 @@ impl CodeView {
                 let _ = view.update(cx, |view, cx| view.set_model_spend(spend_values[index], cx));
             })
         };
+        let review_values = super::review::AutoReview::ALL;
+        let current_review = review_values.iter().position(|v| *v == self.configs.auto_review).unwrap_or(0);
+        let auto_review = {
+            let view = view.clone();
+            let labels = [tr("pill.code.review.autoNever"), tr("pill.code.review.autoLarge"), tr("pill.code.review.autoAlways")];
+            SegmentedButtons::new("auto-review-settings", labels.iter().map(|l| Segment::label(*l)).collect::<Vec<_>>(), current_review).on_change(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.set_auto_review(review_values[index], cx));
+            })
+        };
         let delegation = ListGroup::new()
             .title(tr("pill.code.settingsM3.delegationTitle"))
             .custom_row(gpui_m3::SettingRow::new("orchestrator-decides-row", tr("pill.code.settingsM3.orchestratorDecides")).description(tr("pill.code.settingsM3.orchestratorDecidesDesc")).control(decides))
@@ -668,7 +684,8 @@ impl CodeView {
             .custom_row(stacked(
                 gpui_m3::SettingRow::new("outside-folders-row", tr("pill.code.subagents.outsideTitle")).description(tr("pill.code.subagents.outsideDesc")),
                 outside_folders,
-            ));
+            ))
+            .custom_row(stacked(gpui_m3::SettingRow::new("auto-review-row", tr("pill.code.review.autoTitle")).description(tr("pill.code.review.autoDesc")), auto_review));
         div().flex().flex_col().gap(px(16.)).child(permissions).child(delegation).child(self.model_prefs_section(cx))
     }
 

@@ -788,6 +788,10 @@ pub struct Configs {
     /// eligió (`ModelSpend`). Vale para todos los proyectos y agentes.
     #[serde(default)]
     pub model_spend: ModelSpend,
+    /// Cuándo se pide sola una revisión independiente al terminar un subagente
+    /// (`review::AutoReview`): una configuración de antes no trae el campo y es nunca.
+    #[serde(default)]
+    pub auto_review: super::review::AutoReview,
     /// Los modelos que gastan y el usuario permitió siempre (`model_spend::spend_key`).
     #[serde(default)]
     pub model_spend_allowed: Vec<String>,

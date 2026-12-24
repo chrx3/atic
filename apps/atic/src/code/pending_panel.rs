@@ -141,7 +141,7 @@ impl CodeView {
     }
 
     /// «Integrar»: fusiona la rama en el checkout principal, en segundo plano.
-    fn integrate_pending(&mut self, item: Pending, cx: &mut Context<Self>) {
+    pub(super) fn integrate_pending(&mut self, item: Pending, cx: &mut Context<Self>) {
         let key = clave_de(&item);
         if self.pending.busy.contains(&key) {
             return;
@@ -483,7 +483,12 @@ impl CodeView {
                     .tooltip(destino.path.display().to_string())
                     .size(ButtonSize::Small)
                     .disabled(busy)
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.integrate_pending(para_integrar.clone(), cx))),
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        // Con cambios pedidos por el revisor, primero se confirma.
+                        if !view.review_arms_merge(&para_integrar.repo_root, &para_integrar.branch, cx) {
+                            view.integrate_pending(para_integrar.clone(), cx)
+                        }
+                    })),
             );
         }
         if item.path.is_some() {
@@ -511,6 +516,16 @@ impl CodeView {
             );
         }
         col = col.child(buttons);
+        // La revisión independiente de la rama, igual que en la tarjeta del hijo.
+        let target = super::review_ui::Target {
+            repo_root: item.repo_root.clone(),
+            branch: item.branch.clone(),
+            base: item.base.clone().or_else(|| item.destino.as_ref().map(|d| d.branch.clone())).unwrap_or_else(|| "HEAD".into()),
+            path: item.path.clone(),
+            title: item.title.clone(),
+        };
+        let merge = item.destino.is_some().then(|| super::review_ui::Merge::Pending(Box::new(item.clone())));
+        col = col.child(self.review_block(&format!("pending:{key}"), target, busy, merge, cx));
 
         if confirming {
             let para_descartar = item.clone();

@@ -36,6 +36,8 @@ use super::hub::{self, Caller, HubCall, HubFault, HubReply};
 use super::{acp, child_worktree, integrate, loose_dir, model_spend, worktrees, CodeView, LOOSE};
 use crate::i18n::tf;
 
+mod reviewer;
+
 /// Lo que se le explica a cada agente de Atic Code sobre los subagentes.
 pub const DELEGATION_GUIDE: &str = "## Subagentes en Atic Code
 
@@ -52,6 +54,7 @@ Las tareas comunes no necesitan estas herramientas.
 - Para que el hijo trabaje en otra carpeta, pásala en `cwd`: sirven todas las del proyecto. Si queda fuera, Atic le pregunta al usuario y el hijo arranca solo si acepta.
 - `atic_delegate` no espera por defecto: cuando el hijo termine, su resultado te llega solo como un mensaje `<atic-subagent>` con su `session`, `status` y `result`. Sigue su `hint`: termina tu turno. No llames `atic_wait` ni consultes en bucle. Usa `mode: \"wait\"` solo si este mismo turno necesita el resultado. Si un subagente pasa mucho rato sin dar señales, te llega un aviso de que parece pegado (`stalled`): no terminó ni se detuvo; sigue sin él, o córtalo con `atic_cancel` y delega de nuevo.
 - Cada revisión o re-chequeo nuevo es un `atic_delegate` nuevo, con el encargo, los hallazgos y las objeciones. Los arreglos chicos que salgan de una revisión, hazlos tú. Si te piden seguir sin un delegado, o con menos, corta los que sobran con `atic_cancel`.
+- Antes de integrar, `atic_review` le encarga a un revisor independiente, de solo lectura, la rama de un hijo que ya terminó: úsala si el usuario pide una revisión o el cambio es grande. Su veredicto te llega solo como mensaje; no lo esperes.
 - Si terminaste algo que no pudiste comprobar tú y la persona sí (un arrastre de verdad, cómo se ve una pantalla), anótalo con `atic_request_test` (si no la ves, `select:mcp__atic__atic_request_test`). No la uses para lo que puedes probar solo (tests, compilar, correr un comando). Si eres un subagente no la uses: dilo en tu respuesta final, que quien integra es tu padre.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
 - Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).
@@ -1942,6 +1945,7 @@ impl CodeView {
             return;
         };
         self.delegate_hub = Some(link);
+        self.review_recover(cx);
         cx.spawn(async move |this, cx| {
             while let Some(call) = calls.next().await {
                 if this.update(cx, |view, cx| view.hub_call(call, cx)).is_err() {
@@ -2009,6 +2013,11 @@ impl CodeView {
             }
             "/v1/request-test" => {
                 self.hub_request_test(body, &caller, reply, cx);
+                return;
+            }
+            "/v1/review" => {
+                self.hub_review(body, &caller, reply, cx);
+                cx.notify();
                 return;
             }
             _ => None,
@@ -3196,6 +3205,10 @@ impl CodeView {
     }
 
     pub(super) fn hub_delegate(&mut self, body: Value, caller: &Caller, reply: mpsc::Sender<HubReply>, cx: &mut Context<Self>) {
+        // Una revisión que esperaba el permiso de un modelo que gasta.
+        if let Some(id) = body.get("reviewOrder").and_then(Value::as_str) {
+            return self.resume_review(id, reply, cx);
+        }
         let original = body.clone();
         let mut request: DelegateBody = match parse(body) {
             Ok(request) => request,
@@ -3342,6 +3355,7 @@ impl CodeView {
         // Quién la pidió: de fuera (el token de `hub.json`) no hay madre a la que mostrarla
         // ni despertar, y la respuesta espera al hijo.
         tracing::info!(key = %key, backend = ?request.backend, caller = ?caller, external, queued, "atic code: tarea delegada");
+        self.review_note_task(key, &request.text, cx);
         let text = self.child_start_text(key, request.role.as_deref(), &request.text);
         if queued {
             self.queued_children.push((key.to_string(), text));
@@ -3432,6 +3446,7 @@ impl CodeView {
             }
         };
         let wait = (external || request.mode.as_deref() == Some("wait")).then(|| wait_for(request.wait_s));
+        self.review_note_task(&request.session, &request.text, cx);
         // Cerrado con `atic_close` sin trabajo pendiente: su worktree se quitó y hay que rearmarlo.
         let missing = self.chats.iter().find(|c| c.key == request.session).and_then(|c| c.delegation.as_ref()).and_then(|d| d.worktree.clone()).filter(|work| !work.path.is_dir());
         match missing {
@@ -3531,6 +3546,9 @@ impl CodeView {
             return Err(bad_request(format!("su worktree «{}» ya no existe: delega de nuevo si lo necesitas", chat.cwd.display())));
         }
         let external = chat.delegation.as_ref().is_some_and(|d| d.external);
+        if super::review::review_of_cwd(&chat.cwd).is_some() {
+            return Err(bad_request("un revisor no recibe más mensajes: pide otra revisión con atic_review"));
+        }
         if queued {
             return Err(HubFault::new("busy", "el subagente sigue en cola esperando un cupo: espera su resultado o córtalo con atic_cancel"));
         }
@@ -4214,10 +4232,14 @@ impl CodeView {
             }
         };
         let sesiones: Vec<String> = mezcla.ramas.iter().map(|rama| rama.session.clone()).collect();
+        let revision = self.review_warnings(&sesiones);
         self.correr_integracion(parent, caller.clone(), mezcla, resolve, cx);
         let mut respuesta = json!({ "status": "running", "hint": "La fusión corre en segundo plano; su informe te llega solo como mensaje. Termina tu turno.", "sessions": sesiones });
         if !omitidos.is_empty() {
             respuesta["omitidos"] = json!(omitidos);
+        }
+        if !revision.is_empty() {
+            respuesta["revision"] = json!(revision);
         }
         let _ = reply.send(Ok(respuesta));
     }
@@ -4346,6 +4368,9 @@ impl CodeView {
         if en_cola {
             return;
         }
+        if self.review_holds_integration(parent) {
+            return;
+        }
         // Un hermano que aún guarda su trabajo: se integra cuando termine él.
         let mut guardando = false;
         for chat in &mut self.chats {
@@ -4464,6 +4489,10 @@ impl CodeView {
     /// commit de seguridad, que corre en segundo plano.
     pub(super) fn delegate_finished(&mut self, key: &str, ended: Ended, error: Option<String>, cx: &mut Context<Self>) {
         self.quota_child_ended(key, ended, cx);
+        // Un revisor no entrega como los demás: se lee su veredicto (`reviewer`).
+        if self.review_finished(key, ended, error.as_deref(), cx) {
+            return;
+        }
         let cut = self.quota_cut_note(key, ended, error.as_deref());
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key && c.delegation.is_some()) else {
             return;
@@ -4607,6 +4636,11 @@ impl CodeView {
             Some(Hold::Finishing { again, auto, queue }) => (again, auto, queue),
             _ => (None, false, None),
         };
+        // Terminó bien y su trabajo quedó commiteado: la revisión automática, si está puesta.
+        // Va antes de la fusión automática, que la espera.
+        if isolated && !removed && ended == Ended::Done && again.is_none() && queue.is_none() {
+            self.review_after_checks(&key, cx);
+        }
         // Fase 3: se apunta el orden de término y, si el hijo (o un hermano que esperaba
         // este commit) pedía `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona.
         if isolated {

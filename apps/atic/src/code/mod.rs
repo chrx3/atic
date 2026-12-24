@@ -91,6 +91,8 @@ pub(crate) mod style;
 mod subagents;
 mod subagents_panel;
 mod pending_panel;
+pub(crate) mod review;
+mod review_ui;
 mod to_test;
 mod to_test_panel;
 pub(crate) mod worktree_pending;
@@ -4533,7 +4535,9 @@ impl CodeView {
         let workspace = self.workspaces.get(chat.workspace);
         // Un hijo aislado solo ve su worktree: ni las demás carpetas del
         // proyecto llegan a sus directorios adicionales.
-        let isolated = chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
+        // Un revisor solo ve su copia (`delegate/reviewer.rs`).
+        let reviewer = review::review_of_cwd(&chat.cwd).is_some();
+        let isolated = reviewer || chat.delegation.as_ref().is_some_and(|d| d.worktree.is_some());
         let extras = if isolated { vec![chat.cwd.clone()] } else { workspace.map(|w| w.extras(&chat.cwd)).unwrap_or_default() };
         let names: Vec<String> = workspace.map(|w| w.folders.iter().map(|f| f.display().to_string()).collect()).unwrap_or_default();
         let mut params = json!({ "key": key, "cwd": chat.cwd });
@@ -4557,7 +4561,7 @@ impl CodeView {
         }
         // Las herramientas para delegar en otros agentes (`atic-mcp --delegate`), con quién es
         // esta conversación.
-        let delegate_mcp = delegate::mcp_servers(key, chat.delegation.as_ref());
+        let delegate_mcp = delegate::mcp_servers(key, chat.delegation.as_ref()).filter(|_| !reviewer);
         if let Some(session) = &chat.session_id {
             params["resume"] = json!(session);
         } else if let Some((session, at)) = &chat.fork {
@@ -4678,6 +4682,9 @@ impl CodeView {
             if let Some(claude) = sidecar::claude_path().map(|p| p.to_string_lossy().into_owned()) {
                 params["claude"] = json!(claude);
             }
+        }
+        if reviewer {
+            self.restrict_reviewer(key, &mut params);
         }
         let text = |field: &str| params.get(field).and_then(Value::as_str).unwrap_or_default().to_string();
         let started = Applied { model: text("model"), effort: text("effort") };
