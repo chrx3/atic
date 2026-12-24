@@ -9083,11 +9083,21 @@ fn claim_native_pill() {
 /// entrar en pánico.
 /// Solo Atic Code, sin la pill: `CODE_ALONE=1` o la app `Atic Code.app`.
 fn code_alone() -> bool {
+    // Una copia aislada nunca es la pill: no toma atajos, portapapeles ni barra.
+    if isolated() {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     if platform::is_code_app() {
         return true;
     }
     std::env::var_os("CODE_ALONE").is_some()
+}
+
+/// Una segunda copia para mirarla (`ATIC_DATA_DIR`, ver `docs/VER_LA_APP.md`): con sus datos
+/// aparte y sin tocar nada de la que esté en uso.
+fn isolated() -> bool {
+    atic_core::paths::isolated_data_dir().is_some()
 }
 
 fn quit_on_error(what: &str, error: anyhow::Error, cx: &mut App) {
@@ -9128,7 +9138,7 @@ fn main() {
     // Atic Code sola no convive con otra (`single_instance::acquire_code`): si ya hay
     // una, se trae esa al frente. Las de capturas (`CODE_OPEN`) van con su propio
     // cliente y sin hub, y sí conviven.
-    let _code_instance = if alone && std::env::var_os("CODE_OPEN").is_none() {
+    let _code_instance = if alone && !isolated() && std::env::var_os("CODE_OPEN").is_none() {
         let Some(guard) = single_instance::acquire_code().or_else(restart::acquire_code_after_restart) else {
             tracing::info!("ya hay un Atic Code abierto en esta sesión: se trae ese al frente");
             #[cfg(target_os = "macos")]
@@ -9144,7 +9154,13 @@ fn main() {
         return;
     }
     // Tras `restart::now`, la nueva espera a que la vieja suelte el candado.
-    let Some(_instance) = single_instance::acquire().or_else(restart::acquire_after_restart).or_else(|| alone.then_some(single_instance::Guard::none())) else {
+    // La copia aislada no toma el candado: si lo tuviera, la pill de verdad no podría abrirse.
+    let Some(_instance) = isolated()
+        .then(single_instance::Guard::none)
+        .or_else(single_instance::acquire)
+        .or_else(restart::acquire_after_restart)
+        .or_else(|| alone.then_some(single_instance::Guard::none()))
+    else {
         tracing::info!("ya hay una pill corriendo en esta sesión");
         // Abrirla otra vez (menú Inicio) abre Atic, como en Tauri. No cuando
         // la lanza la propia app de Tauri al arrancar: ya está abriéndose.
@@ -9154,7 +9170,9 @@ fn main() {
         return;
     };
     // Antes de que cualquier herramienta lea sus preferencias.
-    paths::migrate();
+    if !isolated() {
+        paths::migrate();
+    }
     // El OCR del texto arma sus modelos la primera vez (~5 s). Se adelanta acá,
     // antes de que haya ventanas ni GPU trabajando: en un proceso ya cargado el
     // modo preciso de Vision falla (E5RT) y queda el rápido.
@@ -9170,7 +9188,9 @@ fn main() {
         claim_native_pill();
     }
     i18n::init();
-    preload_secrets();
+    if !isolated() {
+        preload_secrets();
+    }
     #[cfg(target_os = "macos")]
     platform::startup();
     // Después del PATH del shell (macOS): las consolas y agentes lo toman sin leer el disco.
@@ -9184,9 +9204,12 @@ fn main() {
         storage_saver::start();
     }
     // El hub (acciones y delegación para `atic-mcp`) vive lo que la pill, con Atic Code abierto o no.
-    code::hub::start();
-    // El agente de Atic Code queda corriendo antes de abrir su ventana (si ya se usó).
-    code::warm_up();
+    // La copia aislada no atiende a nadie ni levanta agentes.
+    if !isolated() {
+        code::hub::start();
+        // El agente de Atic Code queda corriendo antes de abrir su ventana (si ya se usó).
+        code::warm_up();
+    }
     config_watch::spawn();
     tweak::spawn();
     if !alone {
@@ -9199,6 +9222,7 @@ fn main() {
     gpui_platform::application().with_assets(Assets).run(|cx: &mut App| {
         cx.on_app_quit(|_| {
             code::hub::stop();
+            code::app_view::stop_all();
             phone::stop();
             computers::stop();
             code::link::unpublish_links();
@@ -9249,7 +9273,9 @@ fn main() {
         // su ventana se cierra (como app aparte; volver a abrirla la reabre).
         if code_alone() {
             #[cfg(target_os = "macos")]
-            platform::close_installed_code_app();
+            if !isolated() {
+                platform::close_installed_code_app();
+            }
             if let Err(error) = code::open_window(cx) {
                 quit_on_error("no se pudo abrir Atic Code", error, cx);
                 return;
@@ -9263,6 +9289,10 @@ fn main() {
             #[cfg(target_os = "macos")]
             if platform::is_code_app() {
                 platform::ready_code_app();
+            }
+            // La copia aislada no escucha a la pill ni cierra la Atic Code instalada.
+            if isolated() {
+                return;
             }
             // Lo que la pill le pide por archivo (el «Ver» de la bandeja), el clic en
             // uno de sus avisos, que lleva a esa conversación, y (la de desarrollo) la

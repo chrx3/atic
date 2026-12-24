@@ -23,6 +23,7 @@ mod agent_accounts;
 mod agent_details;
 mod agent_menu;
 pub(crate) mod agent_setup;
+pub(crate) mod app_view;
 mod agents_tab;
 mod backdrop;
 mod commit_guard;
@@ -4476,6 +4477,7 @@ impl CodeView {
         // Su token y su pid dejan de valer: ningún proceso huérfano sigue entrando como ella.
         hub::forget_session_token(key);
         hub::forget_agent_pid(key);
+        app_view::close(key);
         self.drop_list(key);
         if self.active.as_deref() == Some(key) {
             self.active = None;

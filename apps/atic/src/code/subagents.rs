@@ -307,6 +307,10 @@ impl CodeView {
             super::worktree_card::ensure_fresh(work, cx);
             body = body.child(self.worktree_section(&format!("{id}-wt"), &state, work, child.map(|c| c.key.as_str()).unwrap_or_default(), &delegation.map(|d| d.parent.clone()).unwrap_or_default(), cx));
         }
+        // Las capturas que sacó de la app (`atic_app`).
+        if let Some(child) = child {
+            body = body.children(self.child_captures(&child.key, &id, cx));
+        }
         self.collapsible(id, label, header, under, body, cx)
     }
 

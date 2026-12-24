@@ -395,6 +395,12 @@ datos de Atic. Con `siblings` sí:
 - El archivo se lee del checkout desde el que delegas. Una versión de Atic que no
   conozca `siblings` rechaza el archivo con «no vale».
 
+## Ver la app
+
+Un hijo (o el padre) puede mirar lo que cambió con `atic_app`: una copia aparte de la app del
+proyecto y capturas, sin clics. La declara `.atic/app.json` y la aprueba la persona, como el
+`setup`. Ver [VER_LA_APP.md](VER_LA_APP.md).
+
 ## Cómo se ve
 
 - **En el padre**, la llamada a `atic_delegate` (o `atic_prompt`) no es la fila genérica

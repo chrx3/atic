@@ -3431,7 +3431,8 @@ impl CodeView {
             // Un mensaje a otra sesión de Claude: como mensaje, no como JSON (`peers.rs`).
             Item::Tool(tool) if tool.name == "SendMessage" => self.send_message_card(chat, tool, cx),
             // Las herramientas: la misma tarjeta en los tres estilos (`tools.rs`).
-            Item::Tool(tool) => self.tool_m3(tool, cx),
+            // Con su captura debajo si es de `atic_app` (`app_view`).
+            Item::Tool(tool) => self.tool_with_capture(tool, cx),
             Item::Thinking(text) => {
                 let live = chat.is_streaming(index);
                 let id = format!("think-{key}-{index}");
@@ -4358,6 +4359,8 @@ impl CodeView {
         };
         let key = chat.key.clone();
         let mut column = div().flex().flex_col().gap(px(8.)).pb(px(8.));
+        // Los comandos de `.atic/app.json` que esperan aprobación (`app_view`).
+        column = column.children(self.app_view_banners(&key, cx));
         if let Some((offer, shown)) = chat.artifact.clone() {
             let close = |key: String| {
                 cx.listener(move |view, _: &ClickEvent, _, cx| {

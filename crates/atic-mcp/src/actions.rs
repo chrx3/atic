@@ -271,7 +271,7 @@ pub async fn ejecutar_accion(id: &str, input: Value) -> Result<CallToolResult, M
 /// Si el `result` de una acción trae `images` (`[{mime, data, caption?}]`, `data` en base64),
 /// las saca para devolverlas como imágenes MCP y deja el resto del resultado como texto, sin
 /// el base64 (que llenaría el contexto del modelo). Sin imágenes válidas, el resultado queda tal cual.
-fn separar_imagenes(resultado: Value) -> (Value, Vec<Imagen>) {
+pub(crate) fn separar_imagenes(resultado: Value) -> (Value, Vec<Imagen>) {
     let imagenes: Vec<Imagen> = resultado
         .get("images")
         .and_then(Value::as_array)

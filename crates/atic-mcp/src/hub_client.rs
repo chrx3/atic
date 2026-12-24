@@ -445,6 +445,15 @@ impl Hub {
         self.post("/v1/review", cuerpo, 30).await
     }
 
+    /// `atic_app`: la copia de la app del proyecto y sus capturas.
+    pub async fn app(
+        &self,
+        cuerpo: &crate::app::PedidoApp,
+        espera_s: u64,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/app", cuerpo, espera_s).await
+    }
+
     /// Anota algo «Por probar» para la persona.
     pub async fn request_test(
         &self,

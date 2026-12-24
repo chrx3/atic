@@ -56,6 +56,7 @@ Las tareas comunes no necesitan estas herramientas.
 - Cada revisión o re-chequeo nuevo es un `atic_delegate` nuevo, con el encargo, los hallazgos y las objeciones. Los arreglos chicos que salgan de una revisión, hazlos tú. Si te piden seguir sin un delegado, o con menos, corta los que sobran con `atic_cancel`.
 - Antes de integrar, `atic_review` le encarga a un revisor independiente, de solo lectura, la rama de un hijo que ya terminó: úsala si el usuario pide una revisión o el cambio es grande. Su veredicto te llega solo como mensaje; no lo esperes.
 - Si terminaste algo que no pudiste comprobar tú y la persona sí (un arrastre de verdad, cómo se ve una pantalla), anótalo con `atic_request_test` (si no la ves, `select:mcp__atic__atic_request_test`). No la uses para lo que puedes probar solo (tests, compilar, correr un comando). Si eres un subagente no la uses: dilo en tu respuesta final, que quien integra es tu padre.
+- Para ver la app que estás cambiando usa `atic_app` (`select:mcp__atic__atic_app`): abre una copia aparte según `.atic/app.json`, le saca capturas y te las devuelve, sin clics ni teclado. Pide la aprobación de la persona, y ciérrala con `stop` al terminar.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
 - Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).
 - Cuando un subagente termine y ya no lo necesites, ciérralo con `atic_close` (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con `atic_prompt` y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar).
@@ -2020,6 +2021,10 @@ impl CodeView {
                 cx.notify();
                 return;
             }
+            "/v1/app" => {
+                self.hub_app(body, &caller, reply, cx);
+                return;
+            }
             _ => None,
         };
         let answer = answer.unwrap_or_else(|| Err(HubFault::new("not_found", format!("no existe la ruta {method} {path}"))));
@@ -3713,6 +3718,8 @@ impl CodeView {
         if live {
             self.retire(&request.session, cx);
         }
+        // Su copia de la app (`atic_app`) se cierra con él.
+        super::app_view::close(&request.session);
         // Cerrar a un hijo que trabajaba libera su cupo.
         self.start_queued(cx);
         let mut closed = json!({ "session": request.session, "status": "closed" });

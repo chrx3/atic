@@ -99,9 +99,10 @@ impl AticServer {
                     + AticServer::actions_router()
                     + AticServer::phone_router()
                     + AticServer::editor_router()
+                    + AticServer::app_router()
             }
             ModoServidor::Editor => AticServer::editor_router(),
-            ModoServidor::Delegate => AticServer::tool_router() + AticServer::actions_router(),
+            ModoServidor::Delegate => AticServer::tool_router() + AticServer::actions_router() + AticServer::app_router(),
         }
     }
 
@@ -130,7 +131,7 @@ impl AticServer {
     /// Si la tarea se cae (un panic adentro del pedido al hub), devuelve un
     /// error de tool en vez de paniquear: el sidecar es el servidor MCP del
     /// host, y matarlo deja al agente sin ninguna tool hasta que lo reinicie.
-    async fn con_progreso<F>(
+    pub(crate) async fn con_progreso<F>(
         peer: Peer<RoleServer>,
         token: Option<ProgressToken>,
         etiqueta: String,

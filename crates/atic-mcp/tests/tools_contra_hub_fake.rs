@@ -121,6 +121,24 @@ fn los_esquemas_sirven_a_todos_los_proveedores() {
 }
 
 #[test]
+fn atic_app_va_en_atic_code_y_no_en_el_editor() {
+    use atic_mcp::tools::{herramientas, ModoServidor};
+    for modo in [ModoServidor::Completo, ModoServidor::Delegate] {
+        let lista = herramientas(modo);
+        let app = lista.iter().find(|t| t.name == "atic_app").unwrap();
+        let esquema = serde_json::to_value(&app.input_schema).unwrap();
+        assert_eq!(esquema["required"], serde_json::json!(["action"]));
+        assert_eq!(esquema["additionalProperties"], false);
+        for valor in ["start", "screenshot", "log", "stop"] {
+            assert!(esquema.to_string().contains(&format!("\"{valor}\"")), "falta {valor}");
+        }
+        // Aprobar es de la persona: no hay acción ni campo para eso.
+        assert!(!esquema.to_string().contains("trust") && !esquema.to_string().contains("approve"));
+    }
+    assert!(herramientas(ModoServidor::Editor).iter().all(|t| t.name != "atic_app"));
+}
+
+#[test]
 fn rechaza_modos_y_roles_fuera_del_contrato() {
     use atic_mcp::tools::{Delegar, MandarMensaje};
     assert!(serde_json::from_value::<Delegar>(serde_json::json!({

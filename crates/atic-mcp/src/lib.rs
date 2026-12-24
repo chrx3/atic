@@ -2,6 +2,7 @@
 //! los tests de integración pueden hablar con `hub_client` sin spawnear stdio.
 
 pub mod actions;
+pub mod app;
 pub mod budget;
 pub mod editor;
 pub mod esquema;

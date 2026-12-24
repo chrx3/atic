@@ -1,0 +1,46 @@
+{
+  "kind": "desktop",
+  "build": {
+    "run": [
+      "cargo",
+      "build",
+      "-j",
+      "4",
+      "--manifest-path",
+      "apps/atic/Cargo.toml",
+      "--target-dir",
+      "${REPO}/target/atic-app"
+    ],
+    "timeoutS": 1800
+  },
+  "run": [
+    "${REPO}/target/atic-app/debug/pill-gpui"
+  ],
+  "env": {
+    "ATIC_DATA_DIR": "${TMP}/datos",
+    "ATIC_CODE_SIDECAR": "${TMP}/sin-agente.mjs",
+    "PILL_DEV": "1",
+    "CODE_ALONE": "1",
+    "CODE_OPEN": "ninguna",
+    "CODE_DEMO": "1"
+  },
+  "ready": {
+    "window": true,
+    "timeoutS": 90,
+    "delayMs": 3000
+  },
+  "variants": [
+    {
+      "name": "claro",
+      "env": {
+        "CODE_MODE": "light"
+      }
+    },
+    {
+      "name": "oscuro",
+      "env": {
+        "CODE_MODE": "dark"
+      }
+    }
+  ]
+}
