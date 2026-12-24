@@ -80,6 +80,12 @@ pub struct AgentInfo {
     /// Cuánto queda de su cuota y cuántos subagentes caben. Ausente si no se puede leer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<Value>,
+    /// Las cuentas del proveedor: su `id` sirve como `account` al delegar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Value>,
+    /// Las suscripciones de OpenCode (Go, Zen, claves) y su estado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriptions: Option<Value>,
 }
 
 /// Ponerle nombre a una sesión viva.
@@ -404,6 +410,19 @@ pub struct Cancelling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn las_cuentas_y_suscripciones_del_hub_llegan_al_agente() {
+        let del_hub = serde_json::json!({ "agents": [
+            { "id": "claude", "name": "Claude", "available": true, "signedIn": true, "blurb": "b",
+              "accounts": [{ "id": "default", "name": "Principal", "email": null, "default": true }] },
+            { "id": "opencode", "name": "OpenCode", "available": true, "blurb": "b",
+              "subscriptions": [{ "id": "opencode-go", "active": true }] },
+            { "id": "grok", "name": "Grok", "available": false, "blurb": "b" },
+        ]});
+        let lista: AgentList = serde_json::from_value(del_hub.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&lista).unwrap(), del_hub);
+    }
 
     #[test]
     fn los_estados_nuevos_viajan_en_snake_case() {
