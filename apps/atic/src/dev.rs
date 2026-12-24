@@ -34,7 +34,7 @@ pub fn is_dev_build() -> bool {
 }
 
 /// El nombre que usa esta compilación para un archivo que no se comparte entre la instalada y
-/// la de desarrollo: `hub.json` o `hub-dev.json`.
+/// la de desarrollo: `hub.json` o `hub-dev.json`, `code-agent.json` o `code-agent-dev.json`.
 pub fn build_file(name: &str) -> String {
     dev_name(name, is_dev_build())
 }
@@ -56,9 +56,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn la_de_desarrollo_no_comparte_el_hub_de_la_instalada() {
+    fn la_de_desarrollo_no_comparte_el_hub_ni_el_agente_de_la_instalada() {
         assert_eq!(dev_name("hub.json", false), "hub.json", "la instalada y los clientes de fuera siguen igual");
         assert_eq!(dev_name("hub.json", true), "hub-dev.json");
         assert_eq!(dev_name("pill-hub.json", true), "pill-hub-dev.json");
+        assert_eq!(dev_name("code-agent.json", false), "code-agent.json", "la instalada sigue con su agente");
+        assert_eq!(dev_name("code-agent.json", true), "code-agent-dev.json");
     }
 }

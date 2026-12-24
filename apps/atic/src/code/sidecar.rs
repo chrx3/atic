@@ -5,7 +5,8 @@
 //! Corre como proceso propio (`--daemon`), desacoplado de la pill: cerrar la ventana, salir de
 //! Atic o actualizarla no corta a los agentes, y al volver a abrir se retoman donde iban
 //! (como t3code). La pill lo encuentra por `code-agent.json` en sus datos
-//! (`{ port, token, pid, version }`) y se conecta por 127.0.0.1.
+//! (`{ port, token, pid, version }`) y se conecta por 127.0.0.1. La de desarrollo usa
+//! `code-agent-dev.json`: nunca se conecta al agente de la instalada ni al revés.
 //!
 //! Protocolo (una línea JSON por mensaje):
 //! - `{ hello: { token, client, since, persist } }` → saludo; responde
@@ -237,7 +238,10 @@ pub(crate) fn bundled_script_path() -> Option<PathBuf> {
 
 /// Dónde el proceso deja cómo encontrarlo.
 fn discovery_path() -> Option<PathBuf> {
-    crate::paths::file("code-agent.json")
+    // La pill de desarrollo tiene el suyo. Comparte los datos con la instalada, y con el mismo
+    // archivo usaba el agente que lanzó la instalada (con su `agent.mjs`, y en macOS a nombre
+    // de la instalada: su ícono seguía en el Dock).
+    crate::paths::file(&crate::dev::build_file("code-agent.json"))
 }
 
 /// La versión de un `agent.mjs`: un hash de su contenido. Si cambia (una actualización de
