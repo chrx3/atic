@@ -348,7 +348,8 @@ impl CodeView {
         let author = order.session.as_deref().and_then(|key| self.chats.iter().find(|c| c.key == key)).and_then(|c| c.delegation.as_ref()).and_then(|d| d.last.as_ref());
         let said = author.and_then(|last| last.get("text")).and_then(Value::as_str).filter(|t| !t.trim().is_empty());
         // La compuerta de comprobaciones deja su resultado en el del turno, si corrió.
-        let checks = author.and_then(|last| last.get("checks")).map(|checks| checks.as_str().map_or_else(|| checks.to_string(), str::to_string));
+        // Va su resumen, sin la cola de la salida: el objeto entero inflaría el encargo.
+        let checks = author.and_then(|last| last.get("checks")).map(|checks| checks["summary"].as_str().or_else(|| checks.as_str()).map_or_else(|| checks.to_string(), str::to_string));
         let claim = match said {
             Some(said) => format!("{said}\n\nCommits:\n{}", prepared.commits),
             None => format!("Commits:\n{}", prepared.commits),

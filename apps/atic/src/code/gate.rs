@@ -30,7 +30,7 @@ use super::chat::Chat;
 use super::child_worktree::{self, ChildWorktree, TurnClose};
 use super::delegate::{self, Delegation, Ended, FinishedTurn, Hold};
 use super::hub::{self, Caller, HubFault, HubReply};
-use super::{worktrees, CodeView};
+use super::{review, worktrees, CodeView};
 
 /// Cuántas veces se le devuelve el error al mismo hijo.
 pub const MAX_ROUNDS: u8 = 2;
@@ -52,9 +52,11 @@ pub enum CancelBy {
 pub struct Gate {
     /// Rondas de arreglo pedidas para el encargo en curso.
     pub rounds: u8,
-    /// Las comprobaciones corren ahora: el proceso del agente no cierra su sesión por
-    /// inactividad, para que la delegación sobreviva a un reinicio de la pill.
+    /// Las comprobaciones corren ahora.
     pub checking: bool,
+    /// Atic se cerró comprobando: lo que commiteó está completo y se comprueba de nuevo.
+    #[serde(skip)]
+    pub interrupted: bool,
     /// Un hermano esperaba su commit para integrar solo, antes de una ronda de arreglo.
     pub sibling_waits: bool,
     /// Lo último que se comprobó, para la tarjeta.
@@ -75,7 +77,7 @@ impl PartialEq for Gate {
 impl Gate {
     /// Al retomar la delegación no hay nada corriendo: si hacía falta, se lanza de nuevo.
     pub fn restored(mut self) -> Self {
-        self.checking = false;
+        self.interrupted = std::mem::take(&mut self.checking);
         self
     }
 
@@ -101,9 +103,9 @@ enum Entry {
 }
 
 /// Aplica a quien implementa en su worktree y cambió algo, si alguien espera el resultado
-/// (o ya está arreglando). Un turno detenido o con error no se comprueba.
-fn entry(changed: bool, role: Option<&str>, waited: bool, ended: Ended, gate_on: bool) -> Entry {
-    if !changed || !waited || !child_worktree::edits_by_default(role) {
+/// (o ya está arreglando). Un turno detenido o con error no se comprueba, y un revisor nunca.
+fn entry(changed: bool, role: Option<&str>, reviewer: bool, waited: bool, ended: Ended, gate_on: bool) -> Entry {
+    if reviewer || !changed || !waited || !child_worktree::edits_by_default(role) {
         return Entry::Skip;
     }
     match ended {
@@ -161,16 +163,28 @@ fn failures(report: &Report) -> String {
         .join(", ")
 }
 
+/// Lo que se le pasa a un agente de una lista sin aprobar: el resto está en la tarjeta.
+const MAX_COMMANDS_CHARS: usize = 600;
+
+fn clipped(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
 fn why_text(why: &Why, report: &Report) -> String {
     match why {
         Why::NotApproved => {
-            let commands = report.approval.as_ref().map(|a| a.commands.join("; ")).unwrap_or_default();
+            let commands = report.approval.as_ref().map(|a| a.commands().join("; ")).unwrap_or_default();
+            let commands = clipped(&commands, MAX_COMMANDS_CHARS);
             format!("la persona todavía no aprueba estos comandos en Atic Code (en la tarjeta del subagente o en Ajustes): {commands}. No los apruebes ni los corras en su lugar")
         }
         Why::NoChecks if report.suggestion.is_empty() => format!("el proyecto no declara `{}`", checks::CHECKS_FILE),
         Why::NoChecks => format!("el proyecto no declara `{}` (Atic sugiere: {})", checks::CHECKS_FILE, report.suggestion.join(", ")),
         Why::NoneApplies => "ningún check aplica a los archivos que cambiaron".to_string(),
         Why::Error(error) => error.clone(),
+        Why::LowDisk(free) => format!("queda poco disco ({free} GB libres) para compilar: libera espacio y reintenta"),
         Why::GateOff => "la comprobación al terminar está apagada en Ajustes".to_string(),
         Why::TurnFailed => "el turno terminó con error".to_string(),
         Why::TurnStopped => "el turno se detuvo".to_string(),
@@ -227,17 +241,37 @@ fn fix_text(report: &Report, round: u8) -> String {
 
 const FIX_LEAD: &str = "Atic corrió las comprobaciones del proyecto sobre tu trabajo (no es un mensaje del usuario). El informe va abajo, en result.";
 
-/// El veredicto como dato, para quien lee el resultado sin el texto.
+/// El veredicto como dato, para quien lee el resultado sin el texto. `summary` es el mismo
+/// texto sin la cola de la salida: es lo que ve un revisor.
 fn report_json(report: &Report, rounds: u8) -> Value {
     let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        // La lista completa es para la tarjeta, no para los agentes.
+        object.remove("approval");
+    }
+    let mut short = report.clone();
+    short.tail.clear();
+    value["summary"] = json!(verdict_text(&short, rounds));
     value["rounds"] = json!(rounds);
     value
 }
 
+/// ¿El resultado de un hijo dice que sus comprobaciones fallaron? Ahí no se gasta en un revisor.
+pub(super) fn checks_failed(result: &Value) -> bool {
+    result["checks"]["verdict"] == "failed"
+}
+
+/// Si no había nada que comprobar, decirlo en cada entrega sería ruido: va solo como dato.
+fn worth_telling(verdict: &Verdict) -> bool {
+    !matches!(verdict, Verdict::Unchecked(Why::NoChecks | Why::NoneApplies | Why::GateOff))
+}
+
 /// Deja el veredicto delante de la respuesta del hijo y como dato en su resultado.
 fn annotate(turn: &mut FinishedTurn, report: &Report, rounds: u8) {
-    let verdict = verdict_text(report, rounds);
-    turn.reply = if turn.reply.trim().is_empty() { verdict } else { format!("{verdict}\n\n{}", turn.reply) };
+    if worth_telling(&report.verdict) {
+        let verdict = verdict_text(report, rounds);
+        turn.reply = if turn.reply.trim().is_empty() { verdict } else { format!("{verdict}\n\n{}", turn.reply) };
+    }
     turn.checks = Some(report_json(report, rounds));
 }
 
@@ -365,13 +399,14 @@ impl CodeView {
         cancel_check(&turn.key);
         let changed = closed.as_ref().is_some_and(|(_, close)| !close.removed && (close.done.ahead > 0 || close.done.files_total > 0));
         let gate_on = !self.configs.checks_gate_off;
+        let reviewer = self.chats.iter().any(|c| c.key == turn.key && review::review_of_cwd(&c.cwd).is_some());
         let delegation = self.delegation_mut(&turn.key);
         // Si ya se entregó (un turno que se abrió solo), nadie espera un veredicto. Cerrada
         // la conversación, quien delegó igual espera el resultado.
         let waited = turn.pending || delegation.as_ref().is_some_and(|d| d.external || d.gate.rounds > 0);
         let open = delegation.is_some();
         let fixing = delegation.and_then(|d| d.gate.report.clone().filter(|_| d.gate.rounds > 0));
-        let next = entry(changed, turn.role.as_deref(), waited, turn.ended, gate_on);
+        let next = entry(changed, turn.role.as_deref(), reviewer, waited, turn.ended, gate_on);
         if next == Entry::Skip {
             self.checks_done(turn, closed, None, cx);
             return;
@@ -417,6 +452,7 @@ impl CodeView {
         let cancel = Cancel::default();
         if let Some(delegation) = self.delegation_mut(key) {
             delegation.gate.checking = true;
+            delegation.gate.interrupted = false;
             delegation.gate.current = None;
             delegation.gate.running = Some((cancel.clone(), None));
         }
@@ -457,7 +493,7 @@ impl CodeView {
         let (send, mut receive) = futures::channel::mpsc::unbounded::<Event>();
         std::thread::spawn(move || {
             if let Some(approval) = trust {
-                checks::trust(&approval.repo, approval.fingerprint);
+                checks::trust(&approval);
             }
             // Devolver archivos a como estaban solo en un worktree de Atic, jamás en el tuyo.
             request.restore = request.restore && child_worktree::ensure_managed(&request.dir).is_ok();
@@ -544,7 +580,7 @@ impl CodeView {
             None => {}
         }
         turn.elapsed = delegation.started.elapsed();
-        report.note = left_out_note(closed.as_ref().map_or(0, |(_, close)| close.done.left_out.len()));
+        report.add_note(&left_out_note(closed.as_ref().map_or(0, |(_, close)| close.done.left_out.len())));
         if turn.ended != Ended::Cancelled && delegation.pending() {
             delegation.gate.report = Some(report.clone());
             if self.superseded(&key, cx) {
@@ -598,6 +634,7 @@ impl CodeView {
         if let Some(delegation) = self.delegation_mut(&turn.key) {
             rounds = std::mem::take(&mut delegation.gate.rounds);
             delegation.gate.checking = false;
+            delegation.gate.interrupted = false;
             delegation.gate.current = None;
             delegation.gate.running = None;
             if std::mem::take(&mut delegation.gate.sibling_waits) {
@@ -643,7 +680,7 @@ impl CodeView {
         let Some((delegation, work)) = free.and_then(|d| d.worktree.clone().map(|work| (d, work))) else {
             // Aunque no se pueda correr ahora, la aprobación vale.
             if let Some(approval) = trust {
-                cx.background_executor().spawn(async move { checks::trust(&approval.repo, approval.fingerprint) }).detach();
+                cx.background_executor().spawn(async move { checks::trust(&approval) }).detach();
             }
             self.show_toast(crate::i18n::t("pill.code.checks.busy").to_string(), cx);
             return;
@@ -717,7 +754,7 @@ impl CodeView {
 
     /// Aprueba desde Ajustes una lista que alguien pidió correr.
     pub(super) fn approve_checks(&mut self, approval: Approval, cx: &mut Context<Self>) {
-        let save = cx.background_executor().spawn(async move { checks::trust(&approval.repo, approval.fingerprint) });
+        let save = cx.background_executor().spawn(async move { checks::trust(&approval) });
         cx.spawn(async move |this, cx| {
             save.await;
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -750,6 +787,9 @@ impl CodeView {
         let Some(chat) = self.chats.iter().find(|c| c.key == *key) else {
             return fail("not_found", "la conversación que pide ya no está abierta en Atic Code");
         };
+        if review::review_of_cwd(&chat.cwd).is_some() {
+            return fail("bad_request", "un revisor no corre comprobaciones: su resultado viene en el encargo");
+        }
         if self.mode_of(chat) == "plan" {
             return fail("bad_request", "en modo plan no se corren comandos: pídelo al salir del plan");
         }

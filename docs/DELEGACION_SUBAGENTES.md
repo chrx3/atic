@@ -298,8 +298,9 @@ propia y no se revisan así.
   borra a los 30 días sin uso.
 
 La revisión automática entra por una sola función, `review_after_checks`
-(`code/delegate/reviewer.rs`): hoy corre tras el commit de seguridad del hijo, y con la
-compuerta de comprobaciones debe ir al final de ellas.
+(`code/delegate/reviewer.rs`): corre tras el commit de seguridad del hijo y después de la
+compuerta de comprobaciones, y no se pide si fallaron. El revisor recibe el veredicto sin la
+salida.
 
 ## Entorno de cada worktree
 
@@ -427,6 +428,18 @@ En `.atic/checks.json`, en la raíz del repo:
 | `timeout_s` | Tiempo máximo; 900 si no dice, hasta 7200. Al pasarse muere el árbol de procesos entero |
 | `heavy` | Compila o gasta mucha máquina: **una sola a la vez en todo Atic**, por orden de llegada |
 | `paths` | Globs (`*`, `**`, `?`, una carpeta con `/`): solo corre si el cambio toca alguno |
+| `env` | Variables propias del check. `${CACHE}` es una carpeta de Atic para ese repo, la misma en todos sus worktrees. Las que `worktree.json` rechaza (`PATH`, `HOME`, `ATIC_*`, `DYLD_*`…) se rechazan igual |
+
+Cada worktree compila en su propia carpeta: en un proyecto pesado conviene apuntar la caché de
+compilación a `${CACHE}`, por ejemplo `"env": { "CARGO_TARGET_DIR": "${CACHE}/target" }`. La
+carpeta queda en `checks/cache/`, en los datos de Atic, y no se borra sola.
+
+Antes de un check `heavy`, si quedan menos de 10 GB libres no corre: el resultado es «no se
+comprobó», con lo que queda. No es un fallo del hijo ni gasta una ronda.
+
+La cola de lo pesado vale también entre dos Atic abiertos (la instalada y la de desarrollo), con
+un candado en los datos de Atic que el sistema suelta si el proceso muere. Otro módulo que
+compile usa la misma con `checks::acquire_heavy`.
 
 Si el proyecto no declara nada, Atic reconoce lo común (scripts de `package.json`, Cargo,
 `go.mod`, pytest, Gradle, Swift, .NET, `Makefile`) y la tarjeta ofrece crear el archivo con esa
@@ -435,10 +448,10 @@ sugerencia. La sugerencia nunca se corre sola ni pisa un archivo que ya está.
 ### Aprobación
 
 Los comandos vienen del repo, que puede ser ajeno: **ninguno corre sin que la persona lo
-apruebe** en la tarjeta del subagente o en Ajustes → Agentes → Comprobaciones. Se aprueba la
-huella de la lista (guardada en `checks-trust.json`, en los datos de Atic, por repo): si cambia
-un comando, una carpeta, un tiempo o un glob, se vuelve a pedir. Ningún agente ni herramienta
-MCP puede aprobar. Aprobar `npm test` es dejar que corra el código que escriban los agentes,
+apruebe** en la tarjeta del subagente o en Ajustes → Agentes → Comprobaciones. Lo que se
+muestra es lo que se aprueba: la lista completa queda guardada en `checks-trust.json` (datos de
+Atic, por repo) y se compara por igualdad. Si cambia un comando, una carpeta, una variable, un
+tiempo o un glob, se vuelve a pedir. Ningún agente ni herramienta MCP puede aprobar. Aprobar `npm test` es dejar que corra el código que escriban los agentes,
 igual que en cualquier CI.
 
 ### La compuerta
@@ -452,14 +465,21 @@ propio y cambios, cuando alguien espera su resultado.
 3. Si fallan, el error vuelve **al mismo hijo**, a lo más 2 veces.
 4. El padre recibe el resultado una sola vez, con el veredicto delante de la respuesta y en
    `result.checks`: pasó, falló (con el final de la salida y el log) o no se comprobó y por qué.
+   Si no había nada que comprobar (sin archivo, ningún check aplica o la compuerta apagada), la
+   respuesta del hijo llega tal cual y el motivo va solo en `result.checks`.
+
+Los checks no heredan las variables de la conversación (`ATIC_*`, incluido el acceso al hub).
 
 | Caso | Qué pasa |
 | --- | --- |
 | El cambio toca `.atic/checks.json` | Corre la lista **del commit base** y el veredicto lo avisa |
-| Sin aprobar, sin archivo o ningún check aplica | Se entrega «no se comprobó» con el motivo |
+| Sin aprobar o poco disco | Se entrega «no se comprobó» con el motivo |
+| Es un revisor | Nunca pasa por la compuerta, ni puede usar `atic_check` |
+| Fallaron | No se pide la revisión automática |
+| La cuota corta el turno de arreglo | Llegan el veredicto anterior y el aviso de la cuota |
 | El turno de arreglo falla o lo detienen | Vale el fallo anterior |
 | `atic_cancel`, cerrar la conversación o «Detener» | Se cortan los procesos; se entrega sin comprobar |
-| Atic se cierra a medias | Mueren los procesos; al volver se comprueba de nuevo, con las rondas que iban (el daemon no retira la sesión mientras `gate.checking`, con tope de 4 h) |
+| Atic se cierra a medias | Mueren los procesos; la delegación queda en el registro en disco y, al volver (este Atic o el otro), se comprueba de nuevo con las rondas que iban. Se entrega una sola vez |
 | Los checks ensucian el worktree | Se deja como estaba (el diff queda en el log y lo nuevo, junto a él), salvo si el hijo tiene algo en segundo plano |
 | Quedaron archivos sin commitear | Los checks los ven: el veredicto lo avisa |
 | No pasó y hay integración | No entra sola ni con `atic_integrate` sin nombrarlo en `sessions` |
@@ -476,7 +496,7 @@ Se apaga en Ajustes (`checks_gate_off`). Los logs quedan en `checks/`, en los da
 Cualquier conversación pide los checks de su carpeta (`only` opcional) y pasan por la misma
 cola: es lo que un hijo usa en vez de compilar por su cuenta. Devuelve `passed`, `failed`,
 `running` (volver a llamar para seguir esperando), `not_approved`, `no_checks`, `unchecked` o
-`cancelled`. En modo plan no corre.
+`cancelled`. En modo plan no corre, y un revisor no puede usarlo.
 
 
 ## Cómo se ve

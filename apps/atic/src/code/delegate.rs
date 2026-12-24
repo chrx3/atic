@@ -473,9 +473,9 @@ pub(super) struct FinishedTurn {
     pub(super) key: String,
     pub(super) ended: Ended,
     pub(super) reply: String,
-    title: String,
-    parent: String,
-    backend: String,
+    pub(super) title: String,
+    pub(super) parent: String,
+    pub(super) backend: String,
     pub(super) role: Option<String>,
     pub(super) elapsed: Duration,
     /// Alguien esperaba este turno.
@@ -4672,9 +4672,9 @@ impl CodeView {
             Some(Hold::Finishing { again, auto, queue }) => (again, auto, queue),
             _ => (None, false, None),
         };
-        // Terminó bien y su trabajo quedó commiteado: la revisión automática, si está puesta.
-        // Va antes de la fusión automática, que la espera.
-        if isolated && !removed && ended == Ended::Done && again.is_none() && queue.is_none() {
+        // Terminó bien, su trabajo quedó commiteado y las comprobaciones no fallaron: la revisión
+        // automática, si está puesta. Va antes de la fusión automática, que la espera.
+        if isolated && !removed && ended == Ended::Done && again.is_none() && queue.is_none() && !super::gate::checks_failed(&result) {
             self.review_after_checks(&key, cx);
         }
         // Fase 3: se apunta el orden de término y, si el hijo (o un hermano que esperaba

@@ -44,7 +44,17 @@ fn check(name: &str, program: &str, args: &[&str]) -> Check {
         timeout_s: 60,
         heavy: false,
         paths: Vec::new(),
+        env: BTreeMap::new(),
     }
+}
+
+/// Corre en `dir`, sin piso de disco.
+fn run_in(checks: &[&Check], dir: &Path, env: &[(String, String)], cache: Option<&Path>, cancel: &Cancel, progress: &dyn Fn(Progress)) -> Run {
+    run(checks, &Place { root: dir, env, cache, log: &dir.join("run.log"), min_free: 0 }, cancel, progress)
+}
+
+fn approval(repo: &str, checks: &[Check]) -> Approval {
+    Approval { repo: repo.to_string(), checks: checks.to_vec() }
 }
 
 fn evaluate_in(dir: &Path, base: Option<&str>, restore: bool) -> Report {
@@ -73,11 +83,12 @@ fn el_archivo_se_valida_y_no_sale_del_repo() {
 }
 
 #[test]
-fn cualquier_cambio_en_lo_que_corre_cambia_la_huella() {
+fn cualquier_cambio_en_lo_que_corre_vuelve_a_pedir_aprobacion() {
+    let dir = folder("aprobacion");
     let base = check("test", "npm", &["test"]);
-    let hash = |check: Check| fingerprint(&[check]);
-    let original = hash(base.clone());
-    assert_eq!(original, hash(base.clone()));
+    trust_in(&dir, &approval("/repo", std::slice::from_ref(&base))).unwrap();
+    assert!(trusted_in(&dir, "/repo", std::slice::from_ref(&base)));
+    assert!(!trusted_in(&dir, "/otro", std::slice::from_ref(&base)));
     for changed in [
         check("test", "npm", &["test", "--watch"]),
         check("otro", "npm", &["test"]),
@@ -85,9 +96,59 @@ fn cualquier_cambio_en_lo_que_corre_cambia_la_huella() {
         Check { heavy: true, ..base.clone() },
         Check { timeout_s: 61, ..base.clone() },
         Check { paths: vec!["src/".to_string()], ..base.clone() },
+        Check { env: BTreeMap::from([("A".to_string(), "1".to_string())]), ..base.clone() },
     ] {
-        assert_ne!(original, hash(changed.clone()), "{changed:?}");
+        assert!(!trusted_in(&dir, "/repo", std::slice::from_ref(&changed)), "{changed:?}");
+        // Lo que se muestra para aprobar dice la diferencia.
+        assert_ne!(base.label(), changed.label(), "{changed:?}");
     }
+    assert!(!trusted_in(&dir, "/repo", &[base.clone(), base.clone()]));
+}
+
+#[test]
+fn aprobar_no_borra_lo_aprobado_antes_ni_con_el_archivo_danado() {
+    let dir = folder("confianza");
+    let first = [check("a", "true", &[])];
+    let second = [check("b", "true", &[])];
+    let writers: Vec<_> = (0..4)
+        .map(|n| {
+            let (dir, checks) = (dir.clone(), first.to_vec());
+            std::thread::spawn(move || trust_in(&dir, &approval(&format!("/r{n}"), &checks)).unwrap())
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert!((0..4).all(|n| trusted_in(&dir, &format!("/r{n}"), &first)));
+
+    let path = dir.join(TRUST_FILE);
+    std::fs::write(&path, "{ a medias").unwrap();
+    assert!(!trusted_in(&dir, "/r0", &first), "dañado no aprueba nada");
+    trust_in(&dir, &approval("/nuevo", &second)).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(format!("{TRUST_FILE}.invalido"))).unwrap(), "{ a medias");
+    assert!(trusted_in(&dir, "/nuevo", &second));
+
+    // Sin poder leerlo no se escribe encima.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(trust_in(&dir, &approval("/r0", &first)).is_err());
+    assert!(path.is_dir());
+}
+
+#[test]
+fn el_env_del_archivo_se_valida_y_lo_que_se_lee_no_se_esconde() {
+    let checks = parse(r#"{"checks":[{"name":"t","run":"x","env":{"CARGO_TARGET_DIR":"${CACHE}/target"}}]}"#).unwrap();
+    assert_eq!(checks[0].label(), format!("t: x · env CARGO_TARGET_DIR=${{CACHE}}/target"));
+    for bad in [
+        r#"{"checks":[{"name":"a","run":"x","env":{"PATH":"/tmp"}}]}"#,
+        r#"{"checks":[{"name":"a","run":"x","env":{"ATIC_HUB_JSON":"y"}}]}"#,
+        r#"{"checks":[{"name":"a","run":"x","env":{"DYLD_INSERT_LIBRARIES":"y"}}]}"#,
+        r#"{"checks":[{"name":"a","run":"x","env":{"A":"uno\ndos"}}]}"#,
+        "{\"checks\":[{\"name\":\"a\",\"run\":\"x \u{202e}y\"}]}",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse(&format!(r#"{{"checks":[{{"name":"a","run":"{}"}}]}}"#, "x".repeat(MAX_TEXT + 1))).is_err());
 }
 
 #[test]
@@ -123,10 +184,10 @@ fn sin_aprobacion_no_corre_nada_y_cambiar_la_lista_la_invalida() {
     assert_eq!(report.verdict, Verdict::Unchecked(Why::NotApproved));
     assert!(report.results.is_empty() && report.log.is_none());
     let approval = report.approval.expect("qué aprobar");
-    assert_eq!(approval.commands, ["estado: git status"]);
+    assert_eq!(approval.commands(), ["estado: git status"]);
     assert!(pending().iter().any(|asked| asked.repo == approval.repo));
 
-    trust(&approval.repo, approval.fingerprint);
+    trust(&approval);
     assert!(!pending().iter().any(|asked| asked.repo == approval.repo));
     let report = evaluate_in(&dir, None, false);
     assert_eq!(report.verdict, Verdict::Passed, "{report:?}");
@@ -143,9 +204,9 @@ fn el_subagente_no_cambia_lo_que_lo_comprueba() {
     git(&dir, &["commit", "-qam", "aflojar"]);
     let asked = evaluate_in(&dir, Some(&base), false);
     let approval = asked.approval.expect("qué aprobar");
-    assert_eq!(approval.commands, ["estricto: git cat-file -e HEAD:no-existe"]);
+    assert_eq!(approval.commands(), ["estricto: git cat-file -e HEAD:no-existe"]);
     assert!(asked.definition_changed);
-    trust(&approval.repo, approval.fingerprint);
+    trust(&approval);
     let report = evaluate_in(&dir, Some(&base), false);
     assert_eq!(report.verdict, Verdict::Failed);
     assert!(report.definition_changed && report.log.is_some());
@@ -209,9 +270,8 @@ fn pasarse_del_tiempo_mata_el_arbol_entero() {
     let dir = folder("arbol");
     let mut slow = check("lento", "sh", &["-c", "sleep 30 & echo $! > nieto; wait"]);
     slow.timeout_s = 1;
-    let log = dir.join("run.log");
     let started = Instant::now();
-    let (results, tail) = run(&[&slow], &dir, &[], &log, &Cancel::default(), &|_| {});
+    let Run { results, tail, .. } = run_in(&[&slow], &dir, &[], None, &Cancel::default(), &|_| {});
     assert_eq!(results[0].status, Status::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(15));
     assert!(tail.contains("se pasó del tiempo"), "{tail}");
@@ -232,7 +292,7 @@ fn cancelar_corta_lo_que_corre_y_lo_que_falta() {
     let next = check("siguiente", "true", &[]);
     let cancel = Cancel::default();
     let started = Instant::now();
-    let (results, _) = run(&[&slow, &next], &dir, &[], &dir.join("run.log"), &cancel, &|_| cancel.cancel());
+    let Run { results, .. } = run_in(&[&slow, &next], &dir, &[], None, &cancel, &|_| cancel.cancel());
     assert_eq!(results.iter().map(|r| r.status).collect::<Vec<_>>(), [Status::Cancelled]);
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -244,9 +304,66 @@ fn corre_todos_con_el_entorno_del_worktree_y_resume_lo_que_fallo() {
     let bad = check("malo", "sh", &["-c", "echo roto $MI_TARGET; exit 3"]);
     let good = check("bueno", "true", &[]);
     let env = [("MI_TARGET".to_string(), "aparte".to_string())];
-    let (results, tail) = run(&[&bad, &good], &dir, &env, &dir.join("run.log"), &Cancel::default(), &|_| {});
+    let Run { results, tail, .. } = run_in(&[&bad, &good], &dir, &env, None, &Cancel::default(), &|_| {});
     assert_eq!(results.iter().map(|r| (r.status, r.code)).collect::<Vec<_>>(), [(Status::Failed, Some(3)), (Status::Passed, Some(0))]);
     assert!(tail.contains("--- malo ---") && tail.contains("roto aparte") && !tail.contains("bueno"), "{tail}");
+}
+
+#[cfg(unix)]
+#[test]
+fn el_check_usa_la_cache_del_repo_y_no_ve_la_sesion_de_atic() {
+    let dir = folder("cache");
+    let cache = folder("cache-compartida").join("repo");
+    let mut echo = check("eco", "sh", &["-c", "test -d \"${DESTINO%/target}\" && echo destino=$DESTINO sesion=[$ATIC_HUB_JSON$ATIC_SESSION$ATIC_OTRA]; exit 1"]);
+    echo.env = BTreeMap::from([("DESTINO".to_string(), "${CACHE}/target".to_string())]);
+    let env = [("ATIC_HUB_JSON".to_string(), "hub".to_string()), ("ATIC_SESSION".to_string(), "c1".to_string()), ("ATIC_OTRA".to_string(), "x".to_string())];
+    let Run { tail, .. } = run_in(&[&echo], &dir, &env, Some(&cache), &Cancel::default(), &|_| {});
+    assert!(tail.contains(&format!("destino={}/target sesion=[]", cache.display())), "{tail}");
+}
+
+#[test]
+fn la_cache_es_una_por_repo() {
+    let here = cache_dir("/a/proyecto/.git").expect("carpeta de datos de prueba");
+    assert!(here.file_name().unwrap().to_string_lossy().starts_with("proyecto-"), "{here:?}");
+    assert_eq!(here, cache_dir("/a/proyecto/.git").unwrap());
+    assert_ne!(here, cache_dir("/b/proyecto/.git").unwrap());
+}
+
+#[test]
+fn sin_disco_lo_pesado_no_corre() {
+    let dir = folder("disco");
+    let light = check("liviano", "git", &["--version"]);
+    let mut heavy = check("pesado", "git", &["--version"]);
+    heavy.heavy = true;
+    let all = [&light, &heavy, &light];
+    let run = run(&all, &Place { root: &dir, env: &[], cache: None, log: &dir.join("run.log"), min_free: u64::MAX }, &Cancel::default(), &|_| {});
+    assert_eq!(run.results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["liviano"]);
+    // En un sistema que no dice cuánto queda, no se frena nada.
+    if crate::system::disk_space(&dir).is_some() {
+        assert!(run.low_disk.is_some());
+    }
+}
+
+#[test]
+fn el_turno_de_compilar_tambien_vale_entre_dos_atic() {
+    let path = folder("candado").join(HEAVY_LOCK_FILE);
+    let other = lock_file(Some(&path), &Cancel::default(), || {}).expect("libre").expect("con candado");
+    let cancel = Cancel::default();
+    let waited = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| lock_file(Some(&path), &cancel, || waited.store(true, Ordering::SeqCst)).is_some());
+        while !waited.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        assert!(!second.join().unwrap());
+    });
+    // Al soltarlo (o morir el proceso) pasa al siguiente. Puede tardar un instante: otra prueba
+    // que justo lanza un proceso hereda el candado hasta que ese proceso parte.
+    drop(other);
+    let started = Instant::now();
+    let next = lock_file(Some(&path), &Cancel::default(), || assert!(started.elapsed() < Duration::from_secs(5), "no se soltó"));
+    assert!(next.is_some_and(|file| file.is_some()));
 }
 
 #[test]

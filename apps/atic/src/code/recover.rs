@@ -447,8 +447,10 @@ impl CodeView {
             }
             delegation.wake = entry.owed && delegation.waiters.is_empty();
             // Cortado no es fallado: un worktree sin cambios no se quita, para poder seguirlo.
-            let done = !reply.trim().is_empty();
-            if done {
+            // Si Atic se cerró comprobando lo suyo, su turno sí terminó: se comprueba de nuevo.
+            let interrupted = delegation.gate.interrupted;
+            let done = interrupted || !reply.trim().is_empty();
+            if done && !interrupted {
                 self.recovery.close_unseen(key);
             }
             self.delegate_finished(key, if done { Ended::Done } else { Ended::Cancelled }, (!done).then(|| CUT.to_string()), cx);

@@ -3073,8 +3073,6 @@ impl CodeView {
         }
         let pending = delegation.wake && !chat.busy;
         let working = delegation.wake && chat.busy;
-        // Se cortó comprobando: el aviso al agente de que no retire su proceso ya no vale.
-        let checking = tag.pointer("/delegation/gate/checking").and_then(Value::as_bool) == Some(true);
         chat.delegation = Some(delegation);
         // La cuenta también viajó en el tag.
         if chat.account.is_none() {
@@ -3099,8 +3097,6 @@ impl CodeView {
             let ended = last.map_or(delegate::Ended::Done, |result| delegate::Ended::of(false, result));
             let error = last.and_then(|result| result.pointer("/errors/0")).and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string);
             self.delegate_finished(key, ended, error, cx);
-            self.sync_tag(key);
-        } else if checking {
             self.sync_tag(key);
         }
     }

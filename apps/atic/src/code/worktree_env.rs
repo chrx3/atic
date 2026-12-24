@@ -406,7 +406,7 @@ fn check_inside(entry: &str, base: &Path, que: &str) -> Result<PathBuf, String> 
 /// cambiarlos equivale a ejecutar código (cargan librerías o cambian dónde
 /// buscan los programas). `CARGO_TARGET_DIR` no está en la lista: la
 /// autodetección la suma después y lo explícito manda.
-fn check_env_name(name: &str) -> Result<(), String> {
+pub(super) fn check_env_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("trae una variable sin nombre: quítala o nómbrala".to_string());
     }
@@ -433,7 +433,7 @@ fn check_env_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_env_value(value: &str) -> Result<(), String> {
+pub(super) fn check_env_value(value: &str) -> Result<(), String> {
     if value.contains('\0') {
         return Err("un valor trae un NUL: quítalo".to_string());
     }

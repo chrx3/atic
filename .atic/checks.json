@@ -2,24 +2,34 @@
   "checks": [
     {
       "name": "pill",
-      "run": "cargo test --manifest-path apps/atic/Cargo.toml",
+      "run": "cargo test --manifest-path apps/atic/Cargo.toml -j 4",
       "timeout_s": 3600,
       "heavy": true,
       "paths": [
         "apps/atic/",
         "crates/"
-      ]
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "${CACHE}/target",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_INCREMENTAL": "0"
+      }
     },
     {
       "name": "crates",
-      "run": "cargo test --locked",
+      "run": "cargo test --locked -j 4",
       "timeout_s": 3600,
       "heavy": true,
       "paths": [
         "crates/",
         "Cargo.toml",
         "Cargo.lock"
-      ]
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "${CACHE}/target",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_INCREMENTAL": "0"
+      }
     }
   ]
 }

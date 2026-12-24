@@ -1030,6 +1030,7 @@
  "pill.code.checks.definitionChanged": "The change touches .atic/checks.json: I ran the base version",
  "pill.code.checks.error": "Not checked: {error}",
  "pill.code.checks.failed": "Checks failed: {checks}",
+ "pill.code.checks.lowDisk": "Not checked: {gb} GB free. Free up space and retry",
  "pill.code.checks.fixing": "Fixing what failed",
  "pill.code.checks.gateDesc": "When an implementing subagent finishes, Atic runs the .atic/checks.json commands you approved. If they fail, it sends them back up to 2 times (uses extra turns)",
  "pill.code.checks.gateOff": "Not checked: checking is turned off in Settings",

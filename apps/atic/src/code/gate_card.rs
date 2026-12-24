@@ -23,6 +23,7 @@ fn why_label(why: &Why) -> String {
         Why::NoChecks => tr("pill.code.checks.noChecks").to_string(),
         Why::NoneApplies => tr("pill.code.checks.noneApplies").to_string(),
         Why::Error(error) => tf("pill.code.checks.error", &[("error", error)]),
+        Why::LowDisk(free) => tf("pill.code.checks.lowDisk", &[("gb", free)]),
         Why::GateOff => tr("pill.code.checks.gateOff").to_string(),
         Why::TurnFailed => tr("pill.code.checks.turnFailed").to_string(),
         Why::TurnStopped => tr("pill.code.checks.turnStopped").to_string(),
@@ -69,7 +70,7 @@ impl CodeView {
         let tokens = t();
         let waiting = super::checks::pending().clone();
         for (index, approval) in waiting.into_iter().enumerate() {
-            let commands = approval.commands.clone();
+            let commands = approval.commands();
             // La carpeta del repo, sin el `.git` del final.
             let repo = std::path::Path::new(&approval.repo);
             let name = repo.parent().unwrap_or(repo).display().to_string();
@@ -138,7 +139,7 @@ impl CodeView {
         };
         let note = |text: String| div().pl(px(26.)).text_size(px(12.)).line_height(px(17.)).text_color(tokens.muted).child(text);
         let commands = match &report.verdict {
-            Verdict::Unchecked(Why::NotApproved) => report.approval.as_ref().map(|approval| approval.commands.clone()).unwrap_or_default(),
+            Verdict::Unchecked(Why::NotApproved) => report.approval.as_ref().map(super::checks::Approval::commands).unwrap_or_default(),
             Verdict::Unchecked(Why::NoChecks) => report.suggestion.clone(),
             _ => Vec::new(),
         };

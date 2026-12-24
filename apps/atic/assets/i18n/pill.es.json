@@ -1030,6 +1030,7 @@
  "pill.code.checks.definitionChanged": "El cambio toca .atic/checks.json: corrí la versión de la base",
  "pill.code.checks.error": "No se comprobó: {error}",
  "pill.code.checks.failed": "Fallaron las comprobaciones: {checks}",
+ "pill.code.checks.lowDisk": "No se comprobó: quedan {gb} GB libres. Libera espacio y reintenta",
  "pill.code.checks.fixing": "Arreglando lo que falló",
  "pill.code.checks.gateDesc": "Cuando un subagente que implementa termina, Atic corre los comandos de .atic/checks.json que hayas aprobado. Si fallan, se los devuelve hasta 2 veces (gasta turnos extra)",
  "pill.code.checks.gateOff": "No se comprobó: la comprobación está apagada en Ajustes",

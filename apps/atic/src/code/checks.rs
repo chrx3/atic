@@ -6,12 +6,12 @@
 //! sugerencia para crear el archivo.
 //!
 //! Los comandos vienen del repo, que puede ser ajeno: **ninguno corre sin que la persona lo
-//! haya aprobado** en la interfaz (`trust`), y la aprobación es de la huella exacta de la
-//! lista: si cambia, se vuelve a pedir. Ni un agente ni una herramienta MCP la llaman.
+//! haya aprobado** en la interfaz (`trust`), y lo aprobado se guarda entero y se compara por
+//! igualdad: si cambia algo, se vuelve a pedir. Ni un agente ni una herramienta MCP la llaman.
 //! Aprobar es dejar que esos comandos corran sobre el código que escriban los agentes, como
 //! haría cualquier CI.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,8 +25,19 @@ use super::{worktree_env, worktrees};
 
 /// El archivo de cada proyecto, en la raíz del repo.
 pub const CHECKS_FILE: &str = ".atic/checks.json";
-/// Lo que aprobó la persona, por repo, en los datos de Atic (nunca en el repo).
+/// Lo que aprobó la persona, por repo, en los datos de Atic (nunca en el repo). Lo comparten
+/// la instalada y la de desarrollo.
 const TRUST_FILE: &str = "checks-trust.json";
+const TRUST_LOCK_FILE: &str = "checks-trust.lock";
+/// El turno de compilar entre los dos Atic.
+const HEAVY_LOCK_FILE: &str = "checks-heavy.lock";
+/// En el `env` de un check, la carpeta de caché del repo, compartida por sus worktrees.
+const CACHE_VAR: &str = "${CACHE}";
+/// Con menos libre que esto no parte un check pesado.
+const MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const MAX_NAME: usize = 80;
+const MAX_TEXT: usize = 500;
+const MAX_LIST: usize = 30;
 /// Tiempo máximo de un check que no dice otro (15 min) y el tope que puede pedir (2 h).
 pub const DEFAULT_TIMEOUT_S: u64 = 900;
 pub const MAX_TIMEOUT_S: u64 = 7200;
@@ -62,10 +73,13 @@ struct CheckJson {
     heavy: bool,
     #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
-/// Un check ya validado. El comando va sin shell: programa y argumentos.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Un check ya validado. El comando va sin shell: programa y argumentos. Es también lo que se
+/// guarda al aprobarlo: se compara entero.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
     /// El texto tal cual, para mostrarlo y aprobarlo.
@@ -79,17 +93,45 @@ pub struct Check {
     pub heavy: bool,
     /// Globs: solo corre si el cambio toca alguno (vacío: siempre).
     pub paths: Vec<String>,
+    /// Variables propias del check; `${CACHE}` es la caché del repo.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Check {
-    /// Como se muestra para aprobarlo.
+    /// Como se muestra para aprobarlo: todo lo que se compara, menos lo que vale por
+    /// defecto. Los nombres son los del archivo.
     pub fn label(&self) -> String {
         let mut label = format!("{}: {}", self.name, self.run);
         if !self.dir.is_empty() {
-            label.push_str(&format!(" (en {})", self.dir));
+            label.push_str(&format!(" · cwd {}", self.dir));
+        }
+        for (name, value) in &self.env {
+            label.push_str(&format!(" · env {name}={value}"));
+        }
+        if !self.paths.is_empty() {
+            label.push_str(&format!(" · paths {}", self.paths.join(", ")));
+        }
+        if self.timeout_s != DEFAULT_TIMEOUT_S {
+            label.push_str(&format!(" · timeout_s {}", self.timeout_s));
+        }
+        if self.heavy {
+            label.push_str(" · heavy");
         }
         label
     }
+}
+
+/// Un texto del repo que se va a mostrar para aprobar: corto y sin caracteres que escondan o
+/// den vuelta lo que se lee.
+fn plain(text: &str, max: usize) -> Result<(), String> {
+    if text.chars().count() > max {
+        return Err(format!("es demasiado largo (máximo {max} caracteres)"));
+    }
+    if text.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
+        return Err("trae caracteres invisibles o de control".to_string());
+    }
+    Ok(())
 }
 
 /// Valida el texto de un `.atic/checks.json`.
@@ -108,10 +150,21 @@ pub fn parse(text: &str) -> Result<Vec<Check>, String> {
         if checks.iter().any(|check| check.name == name) {
             return Err(at(format!("el nombre «{name}» está repetido")));
         }
+        plain(&name, MAX_NAME).map_err(|error| at(format!("`name` {error}")))?;
+        plain(entry.run.trim(), MAX_TEXT).map_err(|error| at(format!("`run` {error}")))?;
+        plain(entry.cwd.trim(), MAX_TEXT).map_err(|error| at(format!("`cwd` {error}")))?;
+        if entry.paths.len() > MAX_LIST || entry.env.len() > MAX_LIST {
+            return Err(at(format!("`paths` y `env` admiten hasta {MAX_LIST} entradas")));
+        }
+        for (variable, value) in &entry.env {
+            plain(variable, MAX_NAME).and_then(|()| plain(value, MAX_TEXT)).map_err(|error| at(format!("`env` {error}")))?;
+            worktree_env::check_env_name(variable).and_then(|()| worktree_env::check_env_value(value)).map_err(|error| at(format!("`env`: {error}")))?;
+        }
         let (program, args) = worktree_env::split_argv(&entry.run).map_err(|error| at(format!("`run` {error}")))?;
         let dir = relative(&entry.cwd).map_err(|error| at(format!("`cwd` {error}")))?;
         let mut paths = Vec::new();
         for pattern in &entry.paths {
+            plain(pattern, MAX_TEXT).map_err(|error| at(format!("`paths` {error}")))?;
             let clean = relative(pattern).map_err(|error| at(format!("`paths` {error}")))?;
             if clean.is_empty() {
                 return Err(at("`paths` trae una ruta vacía".to_string()));
@@ -128,6 +181,7 @@ pub fn parse(text: &str) -> Result<Vec<Check>, String> {
             timeout_s: entry.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S).clamp(1, MAX_TIMEOUT_S),
             heavy: entry.heavy,
             paths,
+            env: entry.env,
         });
     }
     Ok(checks)
@@ -144,19 +198,6 @@ fn relative(text: &str) -> Result<String, String> {
         return Err(format!("trae «..» («{text}»): no puede salir del repo"));
     }
     Ok(parts.join("/"))
-}
-
-/// La huella de la lista entera: cualquier cambio en lo que corre pide aprobar de nuevo.
-pub fn fingerprint(checks: &[Check]) -> u64 {
-    let mut text = String::new();
-    for check in checks {
-        for part in [&check.name, &check.run, &check.dir] {
-            text.push_str(part);
-            text.push('\0');
-        }
-        text.push_str(&format!("{}\0{}\0{}\n", check.timeout_s, check.heavy, check.paths.join("\0")));
-    }
-    worktree_env::fnv1a64(text.as_bytes())
 }
 
 // --- De dónde sale la lista --------------------------------------------------------------
@@ -307,54 +348,74 @@ pub fn select<'a>(checks: &'a [Check], only: &[String], changed: Option<&[String
 
 // --- Aprobación --------------------------------------------------------------------------
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 struct TrustFile {
     #[serde(default)]
-    repos: HashMap<String, u64>,
+    repos: BTreeMap<String, Vec<Check>>,
 }
-
-static TRUST_LOCK: Mutex<()> = Mutex::new(());
 
 fn data_dir() -> Option<PathBuf> {
     crate::paths::atic_data_dir()
 }
 
-/// Lo aprobado, o nada si el archivo falta o no se entiende.
-fn load_trust() -> HashMap<String, u64> {
-    data_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join(TRUST_FILE)).ok())
-        .and_then(|text| serde_json::from_str::<TrustFile>(&text).ok())
-        .map(|file| file.repos)
-        .unwrap_or_default()
+/// Lo aprobado en `dir`, o nada si el archivo falta o no se entiende (ahí no se escribe).
+fn trusted_in(dir: &Path, repo: &str, checks: &[Check]) -> bool {
+    std::fs::read(dir.join(TRUST_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TrustFile>(&bytes).ok())
+        .is_some_and(|file| file.repos.get(repo).is_some_and(|known| known == checks))
 }
 
-pub fn is_trusted(repo: &str, fingerprint: u64) -> bool {
-    let _lock = TRUST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    load_trust().get(repo).is_some_and(|hash| *hash == fingerprint)
-}
-
-/// Guarda que la persona aprobó esta lista para este repo. Solo lo llama la interfaz.
-pub fn trust(repo: &str, fingerprint: u64) {
-    {
-        let _lock = TRUST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut repos = load_trust();
-        repos.insert(repo.to_string(), fingerprint);
-        if let (Some(dir), Ok(text)) = (data_dir(), serde_json::to_string_pretty(&TrustFile { repos })) {
-            let (path, tmp) = (dir.join(TRUST_FILE), dir.join(format!("{TRUST_FILE}.tmp")));
-            if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(tmp, path);
+/// Suma una aprobación con un candado entre procesos y de una vez. Un archivo dañado se aparta
+/// antes de partir de cero; si no se puede leer o apartar, no se escribe encima.
+fn trust_in(dir: &Path, approval: &Approval) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(TRUST_LOCK_FILE))?;
+    lock.lock()?;
+    let path = dir.join(TRUST_FILE);
+    let mut file = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<TrustFile>(&bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                let copy = atic_core::keep_broken(&path).ok_or_else(|| std::io::Error::other(format!("está dañado y no se pudo copiar: {error}")))?;
+                tracing::warn!(%error, copia = %copy.display(), "atic code: las aprobaciones de checks estaban dañadas");
+                TrustFile::default()
             }
-        }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TrustFile::default(),
+        Err(error) => return Err(error),
+    };
+    file.repos.insert(approval.repo.clone(), approval.checks.clone());
+    // El candado se suelta al cerrar su archivo, después de escribir.
+    atic_core::write_atomic_str(&path, &serde_json::to_string_pretty(&file)?)
+}
+
+pub fn is_trusted(repo: &str, checks: &[Check]) -> bool {
+    data_dir().is_some_and(|dir| trusted_in(&dir, repo, checks))
+}
+
+/// Guarda que la persona aprobó esta lista para este repo. Solo lo llama la interfaz. Es
+/// disco: fuera del hilo de la interfaz.
+pub fn trust(approval: &Approval) {
+    let saved = data_dir().ok_or_else(|| std::io::Error::other("sin carpeta de datos")).and_then(|dir| trust_in(&dir, approval));
+    match saved {
+        Ok(()) => pending().retain(|asked| asked != approval),
+        Err(error) => tracing::warn!(%error, "atic code: no se pudo guardar la aprobación de los checks"),
     }
-    pending().retain(|asked| asked.repo != repo || asked.fingerprint != fingerprint);
 }
 
 /// Una lista que espera la aprobación de la persona: lo que se le muestra y se aprueba.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub repo: String,
-    pub fingerprint: u64,
-    pub commands: Vec<String>,
+    pub checks: Vec<Check>,
+}
+
+impl Approval {
+    /// Lo que se muestra, sacado de lo mismo que se aprueba.
+    pub fn commands(&self) -> Vec<String> {
+        self.checks.iter().map(Check::label).collect()
+    }
 }
 
 /// Las que alguien pidió correr y no se pudo, para aprobarlas desde Ajustes.
@@ -368,6 +429,14 @@ fn ask(approval: &Approval) {
     let mut asked = pending();
     asked.retain(|known| known.repo != approval.repo);
     asked.push(approval.clone());
+}
+
+/// La caché de un repo (`${CACHE}`): la misma para su checkout y todos sus worktrees.
+pub fn cache_dir(repo: &str) -> Option<PathBuf> {
+    let path = Path::new(repo);
+    let folder = if path.file_name().is_some_and(|name| name == ".git") { path.parent().unwrap_or(path) } else { path };
+    let name: String = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+    Some(data_dir()?.join("checks").join("cache").join(format!("{name}-{:016x}", worktree_env::fnv1a64(repo.as_bytes()))))
 }
 
 // --- El resultado ------------------------------------------------------------------------
@@ -384,6 +453,8 @@ pub enum Why {
     NoneApplies,
     /// El archivo no vale, o git o el disco fallaron.
     Error(String),
+    /// Queda muy poco disco para compilar (lo libre, en GB).
+    LowDisk(String),
     /// La compuerta está apagada en Ajustes.
     GateOff,
     TurnFailed,
@@ -453,6 +524,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// Suma algo más que contar.
+    pub fn add_note(&mut self, text: &str) {
+        if !text.is_empty() {
+            if !self.note.is_empty() {
+                self.note.push_str(". ");
+            }
+            self.note.push_str(text);
+        }
+    }
+
     pub fn unchecked(why: Why) -> Self {
         Self {
             verdict: Verdict::Unchecked(why),
@@ -471,7 +552,7 @@ impl Report {
 // --- La cola de lo pesado ----------------------------------------------------------------
 
 /// Una sola compilación pesada a la vez en todo Atic, por orden de llegada.
-pub struct Queue {
+pub(crate) struct Queue {
     state: Mutex<QueueState>,
     turn: Condvar,
 }
@@ -483,12 +564,67 @@ struct QueueState {
 }
 
 /// El turno: se suelta al soltarlo.
-pub struct Permit<'a>(&'a Queue);
+pub(crate) struct Permit<'a>(&'a Queue);
 
 static HEAVY: Queue = Queue::new();
 
+/// El turno de compilar en todo Atic: el de este proceso y, con un candado de archivo que el
+/// sistema suelta si el proceso muere, el de la otra copia de Atic. Se suelta al soltarlo.
+pub(crate) struct HeavyPermit {
+    _file: Option<std::fs::File>,
+    _turn: Permit<'static>,
+}
+
+/// Espera el turno de compilar; `None` si se canceló esperando. `waiting` avisa una vez que
+/// hay que esperar. Lo usa quien compile algo pesado (bloquea: fuera del hilo de la interfaz).
+pub(crate) fn acquire_heavy(cancel: &Cancel, waiting: impl FnOnce()) -> Option<HeavyPermit> {
+    let mut waiting = Some(waiting);
+    let turn = HEAVY.acquire(cancel, || {
+        if let Some(waiting) = waiting.take() {
+            waiting();
+        }
+    })?;
+    let file = lock_file(data_dir().map(|dir| dir.join(HEAVY_LOCK_FILE)).as_deref(), cancel, || {
+        if let Some(waiting) = waiting.take() {
+            waiting();
+        }
+    })?;
+    Some(HeavyPermit { _file: file, _turn: turn })
+}
+
+/// El candado de archivo. `None` si se canceló esperando; `Some(None)` si no hay cómo tomarlo
+/// (entonces vale solo la cola de este proceso).
+fn lock_file(path: Option<&Path>, cancel: &Cancel, mut waiting: impl FnMut()) -> Option<Option<std::fs::File>> {
+    let Some(path) = path else {
+        return Some(None);
+    };
+    let opened = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path));
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, "atic code: sin candado para la cola de compilaciones");
+            return Some(None);
+        }
+    };
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                tracing::warn!(%error, "atic code: sin candado para la cola de compilaciones");
+                return Some(None);
+            }
+        }
+        if cancel.cancelled() {
+            return None;
+        }
+        waiting();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 impl Queue {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { state: Mutex::new(QueueState { next: 0, waiting: VecDeque::new(), busy: false }), turn: Condvar::new() }
     }
 
@@ -497,7 +633,7 @@ impl Queue {
     }
 
     /// Espera su turno; `None` si se canceló esperando. `waiting` avisa que hay que esperar.
-    pub fn acquire(&self, cancel: &Cancel, waiting: impl FnOnce()) -> Option<Permit<'_>> {
+    pub(crate) fn acquire(&self, cancel: &Cancel, waiting: impl FnOnce()) -> Option<Permit<'_>> {
         let mut state = self.state();
         let ticket = state.next;
         state.next += 1;
@@ -531,7 +667,7 @@ impl Drop for Permit<'_> {
 
 /// Para cortar una comprobación desde otro hilo.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub(crate) struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
     pub fn cancel(&self) {
@@ -737,7 +873,7 @@ pub enum Progress {
 }
 
 /// Corre un check y deja su salida al final del log.
-fn run_one(check: &Check, root: &Path, env: &[(String, String)], log: &Path, cancel: &Cancel) -> (Status, Option<i32>) {
+fn run_one(check: &Check, root: &Path, env: &[(String, String)], cache: Option<&Path>, log: &Path, cancel: &Cancel) -> (Status, Option<i32>) {
     note(log, &format!("\n== {}: {} ==", check.name, check.run));
     let cwd = match check.dir.as_str() {
         "" => root.to_path_buf(),
@@ -752,10 +888,20 @@ fn run_one(check: &Check, root: &Path, env: &[(String, String)], log: &Path, can
     command.args(&check.args).current_dir(&cwd).stdin(Stdio::null()).stdout(output()).stderr(output());
     // Sin modo de vigilancia ni preguntas, y sin colores; lo del proyecto manda.
     command.env("CI", "1").env("NO_COLOR", "1").env("CARGO_TERM_COLOR", "never");
-    for name in ["ATIC_HUB_TOKEN", "ATIC_SESSION", "ATIC_DELEGATE_DEPTH", "ATIC_ROOT"] {
+    command.envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+    for (name, value) in &check.env {
+        let value = match cache {
+            Some(cache) if value.contains(CACHE_VAR) => value.replace(CACHE_VAR, &cache.display().to_string()),
+            _ => value.clone(),
+        };
+        command.env(name, value);
+    }
+    // Lo de la conversación (`ATIC_SESSION`, el token y `ATIC_HUB_JSON` del hub…) no llega a
+    // los checks, venga de donde venga.
+    let session = std::env::vars_os().map(|(name, _)| name).chain(env.iter().map(|(name, _)| name.into()));
+    for name in session.filter(|name| name.to_string_lossy().starts_with("ATIC_")) {
         command.env_remove(name);
     }
-    command.envs(env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
     tree::prepare(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -800,33 +946,83 @@ fn run_one(check: &Check, root: &Path, env: &[(String, String)], log: &Path, can
     }
 }
 
-/// Corre en serie, todos aunque alguno falle (así el agente ve todo de una vez). Los
-/// pesados esperan su turno. Devuelve los resultados y el final de la salida de lo que falló.
-pub fn run(checks: &[&Check], root: &Path, env: &[(String, String)], log: &Path, cancel: &Cancel, progress: &dyn Fn(Progress)) -> (Vec<CheckResult>, String) {
-    let mut results = Vec::new();
-    let mut tail = String::new();
+/// Dónde y con qué corren los checks.
+pub struct Place<'a> {
+    pub root: &'a Path,
+    /// El entorno de su worktree.
+    pub env: &'a [(String, String)],
+    /// La caché del repo (`${CACHE}`).
+    pub cache: Option<&'a Path>,
+    pub log: &'a Path,
+    /// Lo libre que pide un check pesado.
+    pub min_free: u64,
+}
+
+/// Cómo salió la tanda.
+#[derive(Default)]
+pub struct Run {
+    pub results: Vec<CheckResult>,
+    /// El final de la salida de lo que falló.
+    pub tail: String,
+    /// Lo libre que había cuando no alcanzó para un check pesado (los que faltan no corren).
+    pub low_disk: Option<u64>,
+}
+
+/// Lo libre en el disco más justo de los que se van a escribir, si es menos que `min`.
+fn short_of_disk(folders: &[Option<&Path>], min: u64) -> Option<u64> {
+    let free = folders
+        .iter()
+        .flatten()
+        .filter_map(|folder| folder.ancestors().find(|folder| folder.is_dir()).and_then(crate::system::disk_space))
+        .map(|room| room.free)
+        .min()?;
+    (free < min).then_some(free)
+}
+
+/// Corre en serie, todos aunque alguno falle (así el agente ve todo de una vez). Los pesados
+/// esperan su turno y no parten sin disco; ahí se corta la tanda, porque lo que sigue puede
+/// depender de lo que no se compiló.
+pub fn run(checks: &[&Check], place: &Place, cancel: &Cancel, progress: &dyn Fn(Progress)) -> Run {
+    let mut run = Run::default();
+    let log = place.log;
     for check in checks {
         if cancel.cancelled() {
             break;
         }
         let _permit = match check.heavy {
-            true => match HEAVY.acquire(cancel, || progress(Progress::Queued(check.name.clone()))) {
+            true => match acquire_heavy(cancel, || progress(Progress::Queued(check.name.clone()))) {
                 Some(permit) => Some(permit),
                 None => break,
             },
             false => None,
         };
+        if check.heavy {
+            if let Some(free) = short_of_disk(&[Some(place.root), place.cache], place.min_free) {
+                note(log, &format!("\n== {}: no corre, queda poco disco ==", check.name));
+                run.low_disk = Some(free);
+                break;
+            }
+        }
+        if check.env.values().any(|value| value.contains(CACHE_VAR)) {
+            if let Some(cache) = place.cache {
+                let _ = std::fs::create_dir_all(cache);
+            }
+        }
         progress(Progress::Running(check.name.clone()));
         let from = log_length(log);
         let started = Instant::now();
-        let (status, code) = run_one(check, root, env, log, cancel);
-        results.push(CheckResult { name: check.name.clone(), status, secs: started.elapsed().as_secs(), code });
-        let room = TAIL_TOTAL_CHARS.saturating_sub(tail.chars().count()).min(TAIL_CHARS);
+        let (status, code) = run_one(check, place.root, place.env, place.cache, log, cancel);
+        run.results.push(CheckResult { name: check.name.clone(), status, secs: started.elapsed().as_secs(), code });
+        let room = TAIL_TOTAL_CHARS.saturating_sub(run.tail.chars().count()).min(TAIL_CHARS);
         if matches!(status, Status::Failed | Status::TimedOut) && room > 0 {
-            tail.push_str(&format!("--- {} ---\n{}\n", check.name, tail_of(log, from, room)));
+            run.tail.push_str(&format!("--- {} ---\n{}\n", check.name, tail_of(log, from, room)));
         }
     }
-    (results, tail)
+    run
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 /// Un log nuevo para `key`; de paso borra los más viejos.
@@ -939,9 +1135,8 @@ pub fn evaluate(request: &Request, cancel: &Cancel, progress: &dyn Fn(Progress))
         }
     };
     let repo = repo_key(&root);
-    let hash = fingerprint(&checks);
-    if !is_trusted(&repo, hash) {
-        let approval = Approval { repo, fingerprint: hash, commands: checks.iter().map(Check::label).collect() };
+    if !is_trusted(&repo, &checks) {
+        let approval = Approval { repo, checks };
         ask(&approval);
         let mut report = Report::unchecked(Why::NotApproved);
         report.approval = Some(approval);
@@ -964,16 +1159,24 @@ pub fn evaluate(request: &Request, cancel: &Cancel, progress: &dyn Fn(Progress))
         Some(Ok(entries)) => Some(entries.into_iter().map(|(_, path)| path).collect::<HashSet<_>>()),
         _ => None,
     };
-    let (results, tail) = run(&selected, &root, &request.env, &log, cancel, progress);
+    let cache = cache_dir(&repo);
+    let place = Place { root: &root, env: &request.env, cache: cache.as_deref(), log: &log, min_free: MIN_FREE_BYTES };
+    let Run { results, tail, low_disk } = run(&selected, &place, cancel, progress);
     let restored = before.map_or(0, |before| restore(&root, &before, &log));
     let verdict = if cancel.cancelled() {
         Verdict::Unchecked(Why::Stopped)
-    } else if results.iter().all(|result| result.status == Status::Passed) {
-        Verdict::Passed
-    } else {
+    } else if results.iter().any(|result| result.status != Status::Passed) {
         Verdict::Failed
+    } else if let Some(free) = low_disk {
+        Verdict::Unchecked(Why::LowDisk(gigabytes(free)))
+    } else {
+        Verdict::Passed
     };
-    Report { verdict, results, log: Some(log), definition_changed, restored, tail, ..Report::unchecked(Why::Stopped) }
+    let mut report = Report { verdict, results, log: Some(log), definition_changed, restored, tail, ..Report::unchecked(Why::Stopped) };
+    if let (Verdict::Failed, Some(free)) = (&report.verdict, low_disk) {
+        report.add_note(&format!("Lo que faltaba no corrió: quedan {} GB libres", gigabytes(free)));
+    }
+    report
 }
 
 // --- La sugerencia -----------------------------------------------------------------------
