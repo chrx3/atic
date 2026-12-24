@@ -38,6 +38,11 @@
           "kind": "improved",
           "es": "Atic te avisa cuando queda poco disco, y el guardado automático de los subagentes deja fuera compilaciones y claves (.env)",
           "en": "Atic warns you when disk space runs low, and automatic saves from subagents leave out build folders and keys (.env)"
+        },
+        {
+          "kind": "new",
+          "es": "En macOS 27, desde Control → Pantallas puedes hacer que los menús de la barra aparezcan solo al pasar el mouse",
+          "en": "On macOS 27, Controls → Displays can show the menu bar menus only when you hover over them"
         }
       ]
     },

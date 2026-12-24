@@ -23,6 +23,8 @@
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 pub(crate) mod low_disk;
 pub(crate) mod os;
 pub(crate) mod servers;
@@ -2015,7 +2017,8 @@ impl SystemPanel {
     fn displays_height(&self) -> f32 {
         let list = &self.state.displays;
         let blocks: f32 = list.iter().map(|d| self.display_height(d)).sum();
-        TOOLBAR_H + 8.0 + blocks.max(ROW_H) + DIVIDER_H * list.len().saturating_sub(1) as f32
+        let menus = if self.state.menus_on_hover.is_some() { DIVIDER_H + ROW_H } else { 0.0 };
+        TOOLBAR_H + 8.0 + blocks.max(ROW_H) + DIVIDER_H * list.len().saturating_sub(1) as f32 + menus
     }
 
     /// Se relee un poco después: el SO tarda en reacomodar las pantallas.
@@ -2240,14 +2243,42 @@ impl SystemPanel {
         }));
         let displays = self.state.displays.clone();
         let mut list: Vec<AnyElement> = Vec::new();
+        let divider = || div().h(px(DIVIDER_H)).flex().items_center().child(div().h(px(1.)).w_full().bg(crate::pill_look::ink(0xffffff).opacity(0.06))).into_any_element();
         for (i, display) in displays.iter().enumerate() {
             if i > 0 {
-                list.push(div().h(px(DIVIDER_H)).flex().items_center().child(div().h(px(1.)).w_full().bg(crate::pill_look::ink(0xffffff).opacity(0.06))).into_any_element());
+                list.push(divider());
             }
             list.push(self.render_display(display, displays.len(), cx));
         }
         if displays.is_empty() {
             list.push(self.empty(crate::i18n::t("pill.system.noDisplays")).into_any_element());
+        }
+        if let Some(on) = self.state.menus_on_hover {
+            // Se manda aunque ya esté elegido: pudo cambiarse por fuera, y leerlo haría que
+            // macOS pida permiso (`menu_bar.rs`).
+            let choice = self.segmented(
+                "system-menus",
+                vec![
+                    (0, "icons/panel-top.svg", Some(crate::i18n::t("pill.system.menusAlways"))),
+                    (1, "icons/mouse-pointer-2.svg", Some(crate::i18n::t("pill.system.menusOnHover"))),
+                ],
+                on as u64,
+                |panel, key, cx| {
+                    panel.state.menus_on_hover = Some(key == 1);
+                    panel.backend.send(Cmd::MenusOnHover(key == 1));
+                    cx.notify();
+                },
+                cx,
+            );
+            list.push(divider());
+            list.push(
+                self.row(
+                    self.glyph("icons/panel-top.svg"),
+                    crate::i18n::t("pill.system.menus").into(),
+                    div().flex_1().flex().justify_end().child(choice).into_any_element(),
+                )
+                .into_any_element(),
+            );
         }
         div().flex().flex_col().child(toolbar).children(list).into_any_element()
     }
