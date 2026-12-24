@@ -1,0 +1,25 @@
+{
+  "checks": [
+    {
+      "name": "pill",
+      "run": "cargo test --manifest-path apps/atic/Cargo.toml",
+      "timeout_s": 3600,
+      "heavy": true,
+      "paths": [
+        "apps/atic/",
+        "crates/"
+      ]
+    },
+    {
+      "name": "crates",
+      "run": "cargo test --locked",
+      "timeout_s": 3600,
+      "heavy": true,
+      "paths": [
+        "crates/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
+    }
+  ]
+}

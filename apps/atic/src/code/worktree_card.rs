@@ -178,7 +178,7 @@ fn pick_chip(state: &ChildState, summary: Option<&WorktreeSummary>, integrate: O
         None => {}
     }
     match state {
-        ChildState::Starting | ChildState::Working | ChildState::Permission(_) | ChildState::Queued => Some(Chip::Working),
+        ChildState::Starting | ChildState::Working | ChildState::Checking | ChildState::Permission(_) | ChildState::Queued => Some(Chip::Working),
         ChildState::Done | ChildState::Failed | ChildState::Stopped | ChildState::Idle | ChildState::Gone => {
             summary.filter(|summary| summary.error.is_none() && (summary.dirty || summary.ahead > 0)).map(|_| Chip::Unmerged)
         }

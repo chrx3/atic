@@ -9223,6 +9223,8 @@ fn main() {
         cx.on_app_quit(|_| {
             code::hub::stop();
             code::app_view::stop_all();
+            // Lo que se esté comprobando muere con la app, con sus procesos hijos.
+            code::checks::kill_all();
             phone::stop();
             computers::stop();
             code::link::unpublish_links();

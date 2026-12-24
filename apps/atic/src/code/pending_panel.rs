@@ -117,7 +117,7 @@ impl CodeView {
     /// ¿Un hijo ocupado trabaja ahora en la carpeta (o la rama) de este pendiente?
     fn ocupado_por_hijo(&self, item: &Pending) -> bool {
         self.chats.iter().any(|chat| {
-            if !matches!(self.child_state_of(Some(chat)), ChildState::Working | ChildState::Permission(_) | ChildState::Queued | ChildState::Starting) {
+            if !matches!(self.child_state_of(Some(chat)), ChildState::Working | ChildState::Checking | ChildState::Permission(_) | ChildState::Queued | ChildState::Starting) {
                 return false;
             }
             let Some(work) = chat.delegation.as_ref().and_then(|d| d.worktree.as_ref()) else {

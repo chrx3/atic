@@ -161,7 +161,7 @@ struct TrustFile {
 
 /// FNV-1a de 64 bits, a mano y sin dependencias nuevas: basta para distinguir
 /// un `setup` de otro en este archivo local.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(super) fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let mut hash = OFFSET;
@@ -442,7 +442,7 @@ fn check_env_value(value: &str) -> Result<(), String> {
 
 /// Parte `run` en programa y argumentos, sin shell (sin pipes ni
 /// redirecciones): espacios separan, comillas simples o dobles agrupan.
-fn split_argv(run: &str) -> Result<(String, Vec<String>), String> {
+pub(super) fn split_argv(run: &str) -> Result<(String, Vec<String>), String> {
     let mut parts = Vec::new();
     let mut actual = String::new();
     let mut comilla: Option<char> = None;

@@ -59,6 +59,7 @@ Las tareas comunes no necesitan estas herramientas.
 - Para ver la app que estás cambiando usa `atic_app` (`select:mcp__atic__atic_app`): abre una copia aparte según `.atic/app.json`, le saca capturas y te las devuelve, sin clics ni teclado. Pide la aprobación de la persona, y ciérrala con `stop` al terminar.
 - Si un subagente pide un permiso, sigue el `hint` que llega con él. Lo normal es que lo conteste el usuario en Atic Code: no lo apruebes por él, con `atic_permission` puedes rechazarlo (`deny`) y aprobarlo solo si tu propio modo de permisos ya no pregunta; termina tu turno. Si el hint dice que el usuario dejó que decidas tú, contéstalo tú con `atic_permission` y sigue.
 - Si eres un subagente (te delegaron esta tarea), hazla tú mismo: no delegues salvo que el encargo lo pida. Tu última respuesta es lo único que recibe quien te delegó: que sea completa y se entienda sola (qué hiciste, qué encontraste, qué archivos tocaste, qué quedó pendiente o sin verificar).
+- Si el proyecto tiene `.atic/checks.json`, Atic comprueba solo el trabajo de los hijos que implementan antes de entregártelo (el veredicto llega con su resultado), y cualquiera corre esas comprobaciones con `atic_check` en vez de compilar o probar todo por su cuenta: hacen fila para no tumbar el equipo.
 - Cuando un subagente termine y ya no lo necesites, ciérralo con `atic_close` (libera su memoria); si lo necesitas de nuevo, mándale otro mensaje con `atic_prompt` y se vuelve a levantar solo con su conversación. Atic además cierra solo a los subagentes quietos (a los ~60 s de terminar).
 - Si tu encargo dice que trabajas aislado en tu worktree y rama: quédate en tu carpeta, no cambies de rama ni toques `main`/`dev` ni ramas `atic/…` ajenas, y no hagas push jamás. Al terminar deja tu trabajo commiteado en tu rama con un mensaje claro, y tu última respuesta dice qué archivos tocaste y en qué rama quedaron. Tu padre puede declarar `owns` (las rutas de cada hijo): si otro hijo declara las tuyas, coordinen. Si trabajas compartido en su carpeta (solo lectura), no escribas nada: mira y responde.";
 
@@ -302,6 +303,8 @@ pub struct Delegation {
     /// Qué turno es (cuándo se mandó, en milisegundos Unix): con él su resultado se entrega
     /// una sola vez aunque haya dos Atic abiertos (`delegation_log`).
     pub turn: u64,
+    /// Las comprobaciones de su trabajo (`gate.rs`).
+    pub gate: super::gate::Gate,
 }
 
 /// Lo que corre en segundo plano para un hijo aislado.
@@ -361,7 +364,7 @@ impl Delegation {
     }
 
     /// Hay alguien esperando el turno en curso.
-    fn pending(&self) -> bool {
+    pub(super) fn pending(&self) -> bool {
         self.wake || !self.waiters.is_empty()
     }
 
@@ -390,6 +393,7 @@ impl Delegation {
             owns: self.owns.clone(),
             worktree: self.worktree.clone(),
             turn: self.turn,
+            gate: self.gate.clone(),
         };
         serde_json::to_value(tag).unwrap_or(Value::Null)
     }
@@ -416,6 +420,7 @@ impl Delegation {
             worktree: tag.worktree,
             hold: None,
             turn: tag.turn,
+            gate: tag.gate.restored(),
         })
     }
 }
@@ -454,6 +459,8 @@ struct DelegationTag {
     /// Los tags viejos no lo traen.
     #[serde(default)]
     turn: u64,
+    #[serde(default)]
+    gate: super::gate::Gate,
 }
 
 fn unix_millis() -> u64 {
@@ -462,17 +469,19 @@ fn unix_millis() -> u64 {
 
 /// Lo que se sabe de un turno al terminar, para entregarlo aunque la conversación
 /// se cierre mientras se guarda su trabajo.
-struct FinishedTurn {
-    key: String,
-    ended: Ended,
-    reply: String,
+pub(super) struct FinishedTurn {
+    pub(super) key: String,
+    pub(super) ended: Ended,
+    pub(super) reply: String,
     title: String,
     parent: String,
     backend: String,
-    role: Option<String>,
-    elapsed: Duration,
+    pub(super) role: Option<String>,
+    pub(super) elapsed: Duration,
     /// Alguien esperaba este turno.
-    pending: bool,
+    pub(super) pending: bool,
+    /// El veredicto de las comprobaciones (`gate.rs`), si hubo.
+    pub(super) checks: Option<Value>,
 }
 
 /// Cómo terminó el turno de un hijo.
@@ -1121,6 +1130,8 @@ pub enum ChildState {
     /// La llamada todavía no vuelve: el hijo se está abriendo.
     Starting,
     Working,
+    /// Terminó su turno y Atic corre las comprobaciones de su trabajo (`gate.rs`).
+    Checking,
     /// Espera un permiso (la herramienta que lo pide).
     Permission(String),
     Done,
@@ -2012,6 +2023,10 @@ impl CodeView {
                 cx.notify();
                 return;
             }
+            "/v1/check" => {
+                self.hub_check(body, &caller, reply, cx);
+                return;
+            }
             "/v1/request-test" => {
                 self.hub_request_test(body, &caller, reply, cx);
                 return;
@@ -2262,7 +2277,7 @@ impl CodeView {
         parent_may_allow(Some(&self.mode_of(parent)), &permission.tool, false)
     }
 
-    fn mode_of(&self, chat: &Chat) -> String {
+    pub(super) fn mode_of(&self, chat: &Chat) -> String {
         match chat.acp {
             Some(cli) => acp_mode_as_claude(cli, chat.acp_cfg.mode.as_deref()).to_string(),
             None if super::permissions::allows_all(&chat.key) => "bypassPermissions".to_string(),
@@ -2666,7 +2681,7 @@ impl CodeView {
             return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
         }
         let parent_id = chat.key.clone();
-        let working = self.chats.iter().filter(|c| c.busy && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id)).count();
+        let working = self.chats.iter().filter(|c| super::gate::occupies_slot(c) && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id)).count();
         let waiting = self.queued_children.iter().filter(|(queued, _)| self.chats.iter().any(|c| c.key == *queued && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id))).count();
         if working >= self.configs.subagent_limit() || waiting > 0 {
             if !queue {
@@ -2749,7 +2764,7 @@ impl CodeView {
         if depth >= MAX_DEPTH {
             return Err(HubFault::new("depth_exceeded", "un subagente de un subagente no puede delegar más: haz la tarea tú mismo"));
         }
-        let working = self.chats.iter().filter(|c| c.busy && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id)).count();
+        let working = self.chats.iter().filter(|c| super::gate::occupies_slot(c) && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id)).count();
         let waiting = self.queued_children.iter().filter(|(queued, _)| self.chats.iter().any(|c| c.key == *queued && c.delegation.as_ref().is_some_and(|d| d.parent == parent_id))).count();
         // Con alguien esperando en la cola, el nuevo va detrás aunque justo haya un cupo.
         let full = working >= self.configs.subagent_limit() || waiting > 0;
@@ -3009,6 +3024,7 @@ impl CodeView {
             worktree,
             hold: None,
             turn: 0,
+            gate: Default::default(),
         });
         self.chats.push(chat);
         let note = (!notes.is_empty()).then(|| notes.join("; "));
@@ -3033,7 +3049,7 @@ impl CodeView {
                 at += 1;
                 continue;
             }
-            let working = self.chats.iter().filter(|c| c.busy && c.delegation.as_ref().is_some_and(|d| d.parent == parent)).count();
+            let working = self.chats.iter().filter(|c| super::gate::occupies_slot(c) && c.delegation.as_ref().is_some_and(|d| d.parent == parent)).count();
             let now = started.entry(parent).or_default();
             if working + *now >= limit {
                 at += 1;
@@ -3074,6 +3090,7 @@ impl CodeView {
                 delegation.wake = !delegation.external;
                 delegation.last = None;
                 delegation.turn = unix_millis().max(delegation.turn + 1);
+                delegation.gate = Default::default();
             }
         }
         self.recovery.reopen(key);
@@ -3651,6 +3668,7 @@ impl CodeView {
             }
         }
         // Los que esperan reciben `cancelled` al llegar el resultado.
+        self.gate_cancel(&request.session, super::gate::CancelBy::Parent);
         self.interrupt_chat(&request.session, cx);
         self.sync_tag(&request.session);
         Ok(json!({ "session": request.session, "status": "cancel_requested" }))
@@ -3703,6 +3721,7 @@ impl CodeView {
         // Con git corriendo en su carpeta no se la puede quitar ahora.
         let note = match delegation.hold {
             Some(Hold::Cleaning { .. }) => Some("ya estaba revisando su worktree"),
+            Some(_) if delegation.gate.checking => Some("estaba comprobando su trabajo: corté las comprobaciones y conservo su worktree"),
             Some(_) => Some("todavía estaba guardando o recreando su worktree: lo conservo"),
             None => None,
         };
@@ -3712,6 +3731,7 @@ impl CodeView {
         for (_, waiter) in waiters {
             let _ = waiter.send(Ok(outcome(&request.session, &backend, "cancelled", "", None, elapsed, Vec::new())));
         }
+        self.gate_cancel(&request.session, super::gate::CancelBy::Closed);
         // El worktree se quita solo si no tiene trabajo sin fusionar; si lo
         // hay, se conserva y se avisa. Jamás `--force` automático.
         let work = worktree.filter(|_| note.is_none() && self.begin_cleaning(&request.session));
@@ -4143,6 +4163,11 @@ impl CodeView {
                 omitidos.push(format!("{}: sigue trabajando", chat.key));
                 continue;
             }
+            // Sin pedirla por su nombre, una rama que no pasó las comprobaciones no entra.
+            if delegacion.gate.failed() && !pedida {
+                omitidos.push(format!("{}: no pasó las comprobaciones (pídela en `sessions` si la quieres igual)", chat.key));
+                continue;
+            }
             if delegacion.last.is_none() {
                 omitidos.push(format!("{}: todavía no terminó su primer turno", chat.key));
                 continue;
@@ -4362,7 +4387,7 @@ impl CodeView {
 
     /// Si el hijo que terminó pedía `integrate: "auto"` y ya no queda ninguno
     /// trabajando ni en cola, se fusiona solo y se avisa al padre.
-    fn maybe_auto_integrate(&mut self, parent: &str, cx: &mut Context<Self>) {
+    pub(super) fn maybe_auto_integrate(&mut self, parent: &str, cx: &mut Context<Self>) {
         if self.chats.iter().find(|chat| chat.key == parent).is_none() {
             return;
         }
@@ -4543,12 +4568,13 @@ impl CodeView {
             role: delegation.role.clone(),
             elapsed: delegation.started.elapsed(),
             pending: delegation.pending(),
+            checks: None,
         };
         let worktree = delegation.worktree.clone();
         // El agente que resolvía conflictos: hay que mirar en git qué quedó fusionado.
         let resolutor = integrate::es_resolutor(&turn.parent, key);
         if worktree.is_none() && !resolutor {
-            self.deliver_turn(turn, None, cx);
+            self.checks_done(turn, None, None, cx);
             return;
         }
         delegation.hold = Some(Hold::Finishing { again: None, auto: false, queue: None });
@@ -4569,7 +4595,7 @@ impl CodeView {
                 if let Some(resueltas) = resueltas {
                     integrate::cerrar_resolutor(&turn.parent, &turn.key, &resueltas);
                 }
-                view.deliver_turn(turn, closed, cx);
+                view.gate_turn(turn, closed, cx);
             });
         })
         .detach();
@@ -4578,9 +4604,12 @@ impl CodeView {
     /// Entrega el resultado de un turno: a quien lo espera o al padre, libera su cupo
     /// y, si va aislado, lo apunta para la integración. La conversación del hijo pudo
     /// cerrarse mientras se guardaba: el padre igual recibe su resultado.
-    fn deliver_turn(&mut self, turn: FinishedTurn, closed: Option<(ChildWorktree, child_worktree::TurnClose)>, cx: &mut Context<Self>) {
-        let FinishedTurn { key, ended, mut reply, title, parent, backend, role, elapsed, pending } = turn;
+    pub(super) fn deliver_turn(&mut self, turn: FinishedTurn, closed: Option<(ChildWorktree, child_worktree::TurnClose)>, cx: &mut Context<Self>) {
+        let FinishedTurn { key, ended, mut reply, title, parent, backend, role, elapsed, pending, checks } = turn;
         let mut result = outcome(&key, &backend, ended.as_str(), &reply, None, elapsed, Vec::new());
+        if let Some(checks) = checks {
+            result["checks"] = checks;
+        }
         // Fase 3: si el hijo pedía integrarse solo al terminar.
         let integra_auto = closed.as_ref().is_some_and(|(work, _)| work.integrate == Integrate::Auto);
         let isolated = closed.is_some();
@@ -4790,6 +4819,7 @@ impl CodeView {
                 (chat.busy && chat.live).then(|| chat.key.clone())
             })
             .collect();
+        self.gate_cancel_children(parent, super::gate::CancelBy::Parent);
         for child in working {
             self.interrupt_chat(&child, cx);
         }
@@ -4817,6 +4847,9 @@ impl CodeView {
         }
         let permission = chat.permissions.first().map(permission_tool);
         let last = chat.delegation.as_ref().and_then(|d| d.last.as_ref()).and_then(|v| v.get("status")).and_then(Value::as_str);
+        if permission.is_none() && chat.delegation.as_ref().is_some_and(|d| d.gate.checking) {
+            return ChildState::Checking;
+        }
         child_state(chat.busy || chat.delegation.as_ref().is_some_and(Delegation::turn_in_flight), permission.as_deref(), last)
     }
 }
@@ -4978,6 +5011,7 @@ mod tests {
             owns: Vec::new(),
             worktree: None,
             turn: 7,
+            gate: Default::default(),
         };
         let value = serde_json::to_value(&tag).unwrap();
         assert_eq!(value["account"], "trabajo");
@@ -5058,6 +5092,7 @@ mod tests {
             }),
             hold: None,
             turn: 0,
+            gate: Default::default(),
         };
         let env = mcp_env("c2", Some(&delegation), None);
         assert_eq!(env[0], ("ATIC_SESSION".to_string(), "c2".to_string()));
@@ -5731,6 +5766,7 @@ mod tests {
             worktree: None,
             hold: None,
             turn: 0,
+            gate: Default::default(),
         };
         let tag = delegation.to_tag();
         // Viaja como JSON (el daemon lo guarda tal cual).
@@ -5837,6 +5873,7 @@ mod tests {
             worktree: Some(worktree.clone()),
             hold: None,
             turn: 0,
+            gate: Default::default(),
         };
         let tag = delegation.to_tag();
         let back = Delegation::from_tag(&tag).expect("el tag con worktree vuelve");

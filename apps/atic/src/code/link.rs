@@ -1588,6 +1588,7 @@ mod tests {
             worktree: None,
             hold: None,
             turn: 0,
+            gate: Default::default(),
         });
         chat
     }

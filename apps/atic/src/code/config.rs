@@ -667,6 +667,10 @@ pub struct Configs {
     /// La opacidad de los fondos en Liquid Glass (0–100); sin valor, la de fábrica.
     #[serde(default)]
     pub glass_opacity: Option<u8>,
+    /// No comprobar el trabajo de los subagentes al terminar (`gate.rs`). Aunque esté
+    /// encendida, no corre nada que la persona no haya aprobado por proyecto.
+    #[serde(default)]
+    pub checks_gate_off: bool,
     /// La línea de estado bajo la caja de texto (modelo y último turno).
     #[serde(default)]
     pub status_line: bool,

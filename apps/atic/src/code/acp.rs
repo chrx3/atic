@@ -463,11 +463,11 @@ fn id_base() -> u64 {
 /// Un Job Object con `KILL_ON_JOB_CLOSE` mata el árbol entero al cerrarse su
 /// handle, también cuando Windows cierra los handles de una pill que murió.
 #[cfg(windows)]
-struct Tree(isize);
+pub(super) struct Tree(isize);
 
 #[cfg(windows)]
 impl Tree {
-    fn new(child: &Child) -> Option<Self> {
+    pub(super) fn new(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
@@ -495,7 +495,7 @@ impl Tree {
         }
     }
 
-    fn kill(&self) {
+    pub(super) fn kill(&self) {
         unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1) };
     }
 }

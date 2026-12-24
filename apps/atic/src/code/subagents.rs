@@ -111,6 +111,14 @@ fn state_badge(state: &ChildState, elapsed: Option<u64>) -> Div {
             };
             (marker, label, tokens.muted)
         }
+        ChildState::Checking => {
+            let marker = if m3 {
+                super::spinners::slot(14.).into_any_element()
+            } else {
+                svg().path("icons/circle-dot.svg").size(px(13.)).text_color(tokens.warn).into_any_element()
+            };
+            (marker, tr("pill.code.checks.state").to_string(), tokens.muted)
+        }
         ChildState::Permission(_) => (Icon::new("shield").size(px(13.)).color(tokens.accent).into_any_element(), tr("pill.code.delegate.statePermission").to_string(), tokens.accent),
         ChildState::Done => (Icon::new("check").size(px(13.)).color(tokens.ok).into_any_element(), tr("pill.code.delegate.stateDone").to_string(), tokens.muted),
         ChildState::Failed => (Icon::new("x").size(px(13.)).color(tokens.bad).into_any_element(), tr("pill.code.delegate.stateFailed").to_string(), tokens.bad),
@@ -281,6 +289,14 @@ impl CodeView {
                     .children(error_view)
                     .children(raise),
             );
+        }
+
+        // Las comprobaciones de su trabajo, con lo que puedes hacer (`gate_card.rs`).
+        if let Some(row) = child.and_then(|child| self.gate_row(&id, child, cx)) {
+            under = Some(match under {
+                Some(el) => el.child(row),
+                None => div().px(px(14.)).pb(px(10.)).child(row),
+            });
         }
 
         let meta = [
@@ -675,15 +691,16 @@ impl CodeView {
         for child in children.into_iter().rev() {
             let Some(delegation) = child.delegation.as_ref() else { continue };
             let state = self.child_state_of(Some(child));
-            let live = matches!(state, ChildState::Working | ChildState::Permission(_) | ChildState::Starting);
+            let live = matches!(state, ChildState::Working | ChildState::Checking | ChildState::Permission(_) | ChildState::Starting);
             let elapsed = match &state {
-                ChildState::Working | ChildState::Permission(_) | ChildState::Starting => Some(delegation.started.elapsed().as_millis() as u64),
+                ChildState::Working | ChildState::Checking | ChildState::Permission(_) | ChildState::Starting => Some(delegation.started.elapsed().as_millis() as u64),
                 _ => delegation.last.as_ref().and_then(|v| v.get("elapsed_s")).and_then(Value::as_u64).map(|s| s * 1000),
             };
             let state_text = match &state {
                 ChildState::Working if self.recovery.is_away(&child.key) => tr("pill.code.delegate.stateAway").to_string(),
                 ChildState::Starting => tr("pill.code.delegate.stateStarting").to_string(),
                 ChildState::Working => tr("pill.code.delegate.stateWorking").to_string(),
+                ChildState::Checking => tr("pill.code.checks.state").to_string(),
                 ChildState::Permission(tool) => tf("pill.code.delegate.permissionAsk", &[("tool", tool)]),
                 ChildState::Done => tr("pill.code.delegate.stateDone").to_string(),
                 ChildState::Failed => tr("pill.code.delegate.stateFailed").to_string(),
@@ -695,7 +712,7 @@ impl CodeView {
             let time = super::usage::duration(elapsed);
             let third = if time.is_empty() { state_text } else { format!("{state_text} · {time}") };
             let color = match &state {
-                ChildState::Working | ChildState::Permission(_) | ChildState::Starting => scheme.primary,
+                ChildState::Working | ChildState::Checking | ChildState::Permission(_) | ChildState::Starting => scheme.primary,
                 ChildState::Done => scheme.success,
                 ChildState::Failed => scheme.error,
                 _ => scheme.outline,

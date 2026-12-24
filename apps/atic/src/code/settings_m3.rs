@@ -686,7 +686,7 @@ impl CodeView {
                 outside_folders,
             ))
             .custom_row(stacked(gpui_m3::SettingRow::new("auto-review-row", tr("pill.code.review.autoTitle")).description(tr("pill.code.review.autoDesc")), auto_review));
-        div().flex().flex_col().gap(px(16.)).child(permissions).child(delegation).child(self.model_prefs_section(cx))
+        div().flex().flex_col().gap(px(16.)).child(permissions).child(delegation).child(self.checks_section(cx)).child(self.model_prefs_section(cx))
     }
 
     /// «Modelos de los subagentes»: lo que el modo elegido muestra. Con el orquestador, una

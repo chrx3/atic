@@ -92,6 +92,9 @@ pub(crate) mod style;
 mod subagents;
 mod subagents_panel;
 mod pending_panel;
+pub(crate) mod checks;
+mod gate;
+mod gate_card;
 pub(crate) mod review;
 mod review_ui;
 mod to_test;
@@ -3070,6 +3073,8 @@ impl CodeView {
         }
         let pending = delegation.wake && !chat.busy;
         let working = delegation.wake && chat.busy;
+        // Se cortó comprobando: el aviso al agente de que no retire su proceso ya no vale.
+        let checking = tag.pointer("/delegation/gate/checking").and_then(Value::as_bool) == Some(true);
         chat.delegation = Some(delegation);
         // La cuenta también viajó en el tag.
         if chat.account.is_none() {
@@ -3094,6 +3099,8 @@ impl CodeView {
             let ended = last.map_or(delegate::Ended::Done, |result| delegate::Ended::of(false, result));
             let error = last.and_then(|result| result.pointer("/errors/0")).and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string);
             self.delegate_finished(key, ended, error, cx);
+            self.sync_tag(key);
+        } else if checking {
             self.sync_tag(key);
         }
     }
@@ -4330,7 +4337,7 @@ impl CodeView {
         self.chats
             .iter()
             .filter(|c| c.live)
-            .map(|c| (c.key.clone(), c.used_at, !c.in_use() && c.session_id.is_some()))
+            .map(|c| (c.key.clone(), c.used_at, !c.in_use() && !gate::occupies_slot(c) && c.session_id.is_some()))
             .collect()
     }
 
@@ -4476,6 +4483,7 @@ impl CodeView {
             }
             None => {}
         }
+        self.gate_cancel(key, gate::CancelBy::Closed);
         self.forget_delegation(key);
         self.chats.retain(|c| c.key != key);
         self.handoff_drafts.remove(key);
@@ -6083,6 +6091,8 @@ impl CodeView {
     /// Detiene el turno en curso de esa conversación, y el de sus subagentes que trabajan
     /// (`interrupt_children`). `false` si no había uno.
     pub(crate) fn interrupt_chat(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        // Lo que pidió comprobar con `atic_check` también se corta.
+        gate::cancel_check(key);
         let Some(chat) = self.chats.iter_mut().find(|c| c.key == key && c.live && c.busy) else {
             return false;
         };
