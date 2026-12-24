@@ -38,6 +38,8 @@ mod drafts;
 mod edits;
 mod editor;
 mod elsewhere;
+mod delegation_log;
+mod recover;
 mod emulator;
 pub(crate) mod enter;
 mod error_text;
@@ -1301,6 +1303,8 @@ pub struct CodeView {
     /// Subagentes pedidos con el tope lleno: su clave y su encargo, en el orden en que se
     /// pidieron. Arrancan solos al liberarse un cupo (`start_queued`).
     queued_children: Vec<(String, String)>,
+    /// Los subagentes anotados en disco (`recover.rs`).
+    recovery: recover::Recovery,
     /// Las cajas donde se revisa el resumen de un relevo, por conversación (`handoff_ui.rs`).
     handoff_drafts: HashMap<String, Entity<TextArea>>,
     /// Delegaciones en una carpeta fuera del proyecto que esperan la respuesta del usuario
@@ -2106,6 +2110,7 @@ impl CodeView {
             perm_split: None,
             subagent_hint_closed: false,
             queued_children: Vec::new(),
+            recovery: Default::default(),
             handoff_drafts: HashMap::new(),
             outside_asks: HashMap::new(),
             outside_grants: Vec::new(),
@@ -2166,6 +2171,7 @@ impl CodeView {
         view.watch_changes(cx);
         view.watch_files(cx);
         view.watch_idle(cx);
+        view.watch_recovery(cx);
         view.start_hub(cx);
         view.load_to_test(cx);
         if std::env::var_os("CODE_DEMO").is_some() {
@@ -2796,6 +2802,7 @@ impl CodeView {
         // Las delegaciones se devuelven al final, con todos los chats ya rearmados: un hijo
         // que terminó sin la pill despierta a un padre que puede venir después en la lista.
         let mut delegations: Vec<(String, Value, Option<Value>)> = Vec::new();
+        self.recovery_attached(hello);
         let alive: Vec<&str> = hello.get("alive").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         if hello.get("fresh").and_then(Value::as_bool) == Some(false) {
             // Los procesos que ya no están: su pid deja de valer (si el proceso vuelve,
@@ -2955,6 +2962,8 @@ impl CodeView {
         // siguen en la lista, así que su token queda.
         let known: Vec<String> = self.chats.iter().map(|c| c.key.clone()).collect();
         hub::prune_session_tokens(&known);
+        // Y lo que no vino de este proceso del agente: los hijos anotados en disco.
+        self.recover(cx);
     }
 
     /// Los agentes ACP que el proceso del agente siguió corriendo: una sesión que les habla
@@ -3054,6 +3063,7 @@ impl CodeView {
         }
         // Antes de entregar nada: que la hija sepa con qué clave volvió su madre.
         self.relink_delegations(cx);
+        self.note_delegation(key);
         // Sigue en su turno: se vuelve a vigilar que no se quede pegado.
         if working {
             self.watch_stall(key, cx);
@@ -3163,6 +3173,8 @@ impl CodeView {
     /// delegación; y de todas, su token del hub (su `atic-mcp` sigue pidiendo con ese). Solo si
     /// la conversación vive en ese proceso, que guarda esto en memoria y se lo da solo a la pill.
     pub(super) fn sync_tag(&self, key: &str) {
+        // El registro en disco, esté o no abierta: así otro Atic también sabe de ella.
+        self.note_delegation(key);
         let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
             return;
         };
@@ -4167,6 +4179,7 @@ impl CodeView {
                     Err(error) => chat.notice(tf("pill.code.mod.readFailed", &[("error", &error)]), true),
                 }
                 view.note_saved_subagents(&key);
+                view.recover(cx);
                 if view.panes.pane_of(key.clone()).is_some() {
                     view.scroll_to_end(&key);
                 }
@@ -4447,6 +4460,7 @@ impl CodeView {
             }
             None => {}
         }
+        self.forget_delegation(key);
         self.chats.retain(|c| c.key != key);
         self.handoff_drafts.remove(key);
         self.elsewhere.remove(key);
@@ -4698,6 +4712,7 @@ impl CodeView {
                     // bajo ella (además del tag) para rehidratarla al reabrir.
                     let _ = view.note_transfer_session(&key);
                     // Un subagente ACP recién tiene sesión: queda anotado bajo su madre.
+                    view.note_delegation(&key);
                     view.note_subagents();
                     view.note_subagents();
                     // Ya es de este Atic.

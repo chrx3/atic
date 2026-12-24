@@ -1,6 +1,8 @@
 //! El hub de Atic: un servidor HTTP mínimo en localhost por el que `atic-mcp` le pide cosas
 //! a la pill. Lo enciende la pill al arrancar (`start`) y vive lo que vive el proceso. Escribe
 //! `hub.json` (puerto, token y pid) en los datos de Atic; `atic-mcp` lo lee en cada llamada.
+//! La de desarrollo escribe `hub-dev.json` (y sus `hub-sessions-dev.json` y `pill-hub-dev.json`)
+//! y se lo dice por el entorno al `atic-mcp` de sus conversaciones: cada compilación, su hub.
 //!
 //! Dos familias de rutas:
 //! - **Acciones** (`/v1/actions`, `/v1/actions/run`): las atiende el registro de
@@ -257,6 +259,11 @@ pub fn register_agent_pid(key: &str, pid: u32) {
     pids.push((pid, key.to_string()));
 }
 
+/// El proceso anotado del agente de la conversación `key`.
+pub fn agent_pid(key: &str) -> Option<u32> {
+    AGENT_PIDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(_, owner)| owner == key).map(|(pid, _)| *pid)
+}
+
 /// Quita el pid anotado de la conversación `key` (al cerrarla): un pid reutilizado no debe
 /// atribuirle pedidos a una conversación que ya no está.
 pub fn forget_agent_pid(key: &str) {
@@ -312,14 +319,29 @@ pub fn adopt_session_token(key: &str, token: &str) -> bool {
     adopted
 }
 
+/// El archivo `name` de esta compilación, junto a `hub.json`. La pill de desarrollo comparte los
+/// datos con la instalada: con los mismos archivos solo una levantaba el hub, y las
+/// conversaciones de la otra le pedían con un token que no conocía.
+fn hub_file(name: &str) -> Option<PathBuf> {
+    atic_core::AppDirs::new().ok().map(|dirs| dirs.hub_path().with_file_name(crate::dev::build_file(name)))
+}
+
+/// `hub.json`, o `hub-dev.json` en la de desarrollo.
 fn hub_path() -> Option<PathBuf> {
-    atic_core::AppDirs::new().ok().map(|dirs| dirs.hub_path())
+    hub_file("hub.json")
+}
+
+/// Lo que se le suma al entorno del `atic-mcp` de cada conversación para que hable con el hub de
+/// esta compilación. La publicada no suma nada: el suyo es el de siempre.
+pub fn build_env() -> Option<(String, String)> {
+    let path = crate::dev::is_dev_build().then(hub_path).flatten()?;
+    Some(("ATIC_HUB_JSON".to_string(), path.to_string_lossy().into_owned()))
 }
 
 /// `hub-sessions.json`, junto a `hub.json`: el mapa token→conversación que sobrevive a la
 /// pill, con el mismo cuidado de permisos que `hub.json`.
 fn sessions_path() -> Option<PathBuf> {
-    hub_path().map(|path| path.with_file_name("hub-sessions.json"))
+    hub_file("hub-sessions.json")
 }
 
 /// El mapa de tokens como texto.
@@ -593,8 +615,8 @@ pub fn start() -> bool {
         return false;
     }
     if alive && !code_process && !hub_is_pills() && !hub_owner_is_code_app() {
-        // Otra pill (la instalada o la de desarrollo al lado) ya tiene un hub que contesta:
-        // es el suyo. Esta no lo pisa.
+        // Otra pill de esta misma compilación ya tiene un hub que contesta: es el suyo. Esta
+        // no lo pisa (la instalada y la de desarrollo usan cada una sus archivos).
         tracing::info!("hub: otra pill ya tiene el hub; este no se enciende");
         return false;
     }
@@ -683,7 +705,7 @@ fn is_code_process() -> bool {
 
 /// `pill-hub.json`, junto a `hub.json`: el hub de la pill, donde viven las acciones.
 fn pill_hub_path() -> Option<PathBuf> {
-    hub_path().map(|path| path.with_file_name("pill-hub.json"))
+    hub_file("pill-hub.json")
 }
 
 fn read_hub_json(path: &std::path::Path) -> Option<Value> {

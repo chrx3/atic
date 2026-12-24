@@ -1375,6 +1375,7 @@
  "pill.code.delegate.roleResearch": "investigación",
  "pill.code.delegate.roleReview": "revisión",
  "pill.code.delegate.roleTest": "pruebas",
+ "pill.code.delegate.stateAway": "Trabajando en otro Atic",
  "pill.code.delegate.stateDone": "Terminó",
  "pill.code.delegate.stateFailed": "Falló",
  "pill.code.delegate.stateGone": "Ya no está abierto",

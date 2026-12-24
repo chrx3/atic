@@ -23,7 +23,42 @@ pub fn notch_share() -> f32 {
     }
 }
 
+/// Esta pill es de desarrollo: compilada en debug, con `PILL_DEV` o, en macOS, la `.app` de
+/// `scripts/pill-dev-mac.sh` (también con `--release`), que es la pill o su `Atic Code.app`.
+pub fn is_dev_build() -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(crate::platform::bundle_id().as_deref(), Some("com.ciat.atic.pill" | "com.ciat.atic.pill.code")) {
+        return true;
+    }
+    cfg!(debug_assertions) || on()
+}
+
+/// El nombre que usa esta compilación para un archivo que no se comparte entre la instalada y
+/// la de desarrollo: `hub.json` o `hub-dev.json`.
+pub fn build_file(name: &str) -> String {
+    dev_name(name, is_dev_build())
+}
+
+fn dev_name(name: &str, dev: bool) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if dev => format!("{stem}-dev.{extension}"),
+        _ => name.to_string(),
+    }
+}
+
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("PILL_DEV").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_de_desarrollo_no_comparte_el_hub_de_la_instalada() {
+        assert_eq!(dev_name("hub.json", false), "hub.json", "la instalada y los clientes de fuera siguen igual");
+        assert_eq!(dev_name("hub.json", true), "hub-dev.json");
+        assert_eq!(dev_name("pill-hub.json", true), "pill-hub-dev.json");
+    }
 }

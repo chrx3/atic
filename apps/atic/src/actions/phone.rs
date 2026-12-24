@@ -390,13 +390,14 @@ fn send_file(input: Value, _: &Requester) -> Result<Value, String> {
     Ok(json!({ "sending": true, "file": file, "devices": recipients }))
 }
 
-/// ¿Es uno de los archivos con los tokens del hub (`hub.json`, `hub-sessions.json`)? Con
-/// ellos cualquiera podría hablarle a Atic como un agente suyo.
+/// ¿Es uno de los archivos con los tokens del hub (`hub.json`, `hub-sessions.json` y los de la
+/// de desarrollo)? Con ellos cualquiera podría hablarle a Atic como un agente suyo.
 fn is_atic_secret(path: &std::path::Path) -> bool {
     let Some(hub) = atic_core::AppDirs::new().ok().map(|dirs| dirs.hub_path()) else {
         return false;
     };
-    [hub.clone(), hub.with_file_name("hub-sessions.json")]
+    ["hub.json", "hub-sessions.json", "hub-dev.json", "hub-sessions-dev.json"]
+        .map(|name| hub.with_file_name(name))
         .iter()
         .filter_map(|secret| std::fs::canonicalize(secret).ok())
         .any(|secret| secret == path)

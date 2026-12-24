@@ -1375,6 +1375,7 @@
  "pill.code.delegate.roleResearch": "research",
  "pill.code.delegate.roleReview": "review",
  "pill.code.delegate.roleTest": "testing",
+ "pill.code.delegate.stateAway": "Working in another Atic",
  "pill.code.delegate.stateDone": "Finished",
  "pill.code.delegate.stateFailed": "Failed",
  "pill.code.delegate.stateGone": "No longer open",

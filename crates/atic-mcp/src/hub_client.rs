@@ -103,7 +103,14 @@ impl HubFallo {
     }
 }
 
-/// Ruta de `hub.json`. En tests, `ATIC_HUB_JSON` apunta a uno de mentira.
+/// La pill de desarrollo nombra su `hub-dev.json`. Si ya no está y la conversación siguió viva
+/// en la otra (compartían el proceso del agente), queda el `hub.json` de al lado.
+fn de_respaldo(ruta: &std::path::Path) -> Option<std::path::PathBuf> {
+    (ruta.file_name()? == "hub-dev.json").then(|| ruta.with_file_name("hub.json"))
+}
+
+/// Ruta de `hub.json`: la que diga `ATIC_HUB_JSON` (Atic Code de desarrollo, o los tests con
+/// uno de mentira) o la de siempre.
 fn hub_json_path() -> Option<std::path::PathBuf> {
     if let Some(var) = std::env::var_os("ATIC_HUB_JSON") {
         let p = std::path::PathBuf::from(var);
@@ -132,7 +139,15 @@ fn cliente() -> &'static reqwest::Client {
 /// Localiza al hub y comprueba que respira (`GET /v1/health`, 1 s).
 pub async fn locate() -> Result<Hub, HubFallo> {
     let ruta = hub_json_path().ok_or(HubFallo::Ausente)?;
-    let texto = std::fs::read_to_string(&ruta).map_err(|_| HubFallo::Ausente)?;
+    let hub = localizar(&ruta).await;
+    match de_respaldo(&ruta) {
+        Some(otra) if hub.is_err() => localizar(&otra).await,
+        _ => hub,
+    }
+}
+
+async fn localizar(ruta: &std::path::Path) -> Result<Hub, HubFallo> {
+    let texto = std::fs::read_to_string(ruta).map_err(|_| HubFallo::Ausente)?;
     let json: serde_json::Value = serde_json::from_str(&texto).map_err(|_| HubFallo::Ausente)?;
     let port = json
         .get("port")
@@ -470,6 +485,14 @@ mod tests {
         assert_eq!(elegir_tokens(None, "compartido".into()), ("compartido".to_string(), None));
         assert_eq!(elegir_tokens(Some("  ".into()), "compartido".into()), ("compartido".to_string(), None));
         assert_eq!(elegir_tokens(Some("compartido".into()), "compartido".into()), ("compartido".to_string(), None));
+    }
+
+    #[test]
+    fn solo_el_hub_de_desarrollo_tiene_respaldo() {
+        let dir = std::path::Path::new("datos");
+        assert_eq!(de_respaldo(&dir.join("hub-dev.json")), Some(dir.join("hub.json")));
+        assert_eq!(de_respaldo(&dir.join("hub.json")), None);
+        assert_eq!(de_respaldo(&dir.join("falso.json")), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
 - **El hub** (`apps/atic/src/code/hub.rs`): al abrir Atic Code se levanta un servidor
   HTTP en `127.0.0.1` (puerto libre) y se escribe `hub.json` en los datos de Atic
   (`%APPDATA%\ciat\atic\data\hub.json` en Windows) con el puerto, un token y el pid.
+  La compilación de desarrollo escribe `hub-dev.json` (ver «Al cambiar de Atic»).
   Al cerrar Atic Code se borra si es de ese proceso. El archivo es solo del usuario: `0600`
   en Unix y, en Windows, una lista de permisos propia con él como única entrada
   (`restrict_to_user`). Lo mismo el `code-agent.json` del daemon (`writePrivate` en
@@ -91,7 +92,8 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   no pregunta (`parent_may_allow`); si no, recibe `needs_user`. Las preguntas al usuario y
   la salida del modo plan son siempre del usuario, y «permitir siempre» también.
 - **Si la pill se reinicia** y la conversación siguió viva en el daemon, conserva su
-  token: el hub lo recarga desde `hub-sessions.json` al encenderse. Como respaldo, la pill
+  token: el hub lo recarga desde `hub-sessions.json` (`hub-sessions-dev.json` en la de
+  desarrollo) al encenderse. Como respaldo, la pill
   también lo deja en el `tag` de la conversación (`sync_tag`, campo `hubToken`), que el
   daemon guarda en memoria y solo le devuelve a quien trae su token, y al retomarla lo
   vuelve a registrar (`hub::adopt_session_token`). Sin ninguno de los dos (un daemon de
@@ -336,6 +338,41 @@ hub lo trata como alguien de fuera y los hijos no quedan bajo su padre ni lo des
   detiene también a los hijos.
 - Probarlo sin PC: `cargo run -p atic-sync --example fake_desktop` publica a Codex como
   subagente de Claude.
+
+## Al cambiar de Atic
+
+La Atic instalada y la de desarrollo comparten los datos, y pueden estar abiertas a la vez.
+Pasar de una a la otra, o reiniciar, no deja sin subagentes a la conversación principal.
+
+- **Un hub por compilación.** La publicada usa `hub.json`, `hub-sessions.json` y
+  `pill-hub.json`; la de desarrollo (`dev::is_dev_build`: compilada en debug, con
+  `PILL_DEV` o, en macOS, con su identificador de `.app`), los mismos con `-dev`. Sus
+  conversaciones reciben `ATIC_HUB_JSON` en el entorno de `atic-mcp`. Sin esa variable,
+  `atic-mcp` usa `hub.json`: los clientes de fuera siguen hablando con la publicada, y con
+  solo la de desarrollo abierta no la encuentran. Si `hub-dev.json` ya no contesta,
+  `atic-mcp` prueba con `hub.json`.
+- **Las delegaciones quedan en disco** (`code-delegations.json`, `code/delegation_log.rs`),
+  una entrada por sesión de cada hijo con lo mismo que su `tag`, sin tokens ni secretos. El
+  archivo lo comparten las dos apps: se cambia con un candado (`code-delegations.lock`), se
+  escribe entero de una vez y uno dañado se aparta (`.invalido`).
+- **Al abrir la conversación principal** en cualquiera de las dos, sus hijos vuelven a colgar
+  de ella (`code/recover.rs`), con su clave de antes para `atic_prompt` y compañía. Los
+  terminados traen su historial; si el resultado no había llegado, llega entonces. El turno
+  que terminó o se cortó sin ninguna Atic mirando se cierra al leer su historial, con lo que
+  alcanzó a responder (o como cortado, si no dejó nada): tras un corte del equipo, ese
+  resultado puede venir a medias. Sin entrada en disco (algo anterior a esto), manda el
+  `tag` del proceso del agente, como antes.
+- **Una sola vez.** Antes de escribirle a la conversación principal se reclama el turno en el
+  registro. Si la tiene el proceso del agente de la otra Atic abierta, la entrega queda para
+  esa.
+- **«Trabajando en otro Atic».** Un hijo que sigue andando allá se muestra así y aquí no se
+  le escribe, ni se corta, se cierra o se descarta; cerrarlo en la barra solo lo oculta. Si
+  está vivo se sabe por las marcas de `session-owners` (Claude) o el pid de su agente
+  (ACP). Cuando termina o lo sueltan, se lee su historial y se entrega lo que deba. El
+  registro se mira cada 4 s.
+- **Limpieza.** La entrada se borra al cerrar, descartar o integrar al hijo, y al borrar la
+  conversación. Además se olvidan las de sesiones de Claude y Codex que ya no existen
+  (después de un día), las que no se tocan hace 30 días y las que pasan de 200.
 
 ## Si tu conversación pierde la conexión
 

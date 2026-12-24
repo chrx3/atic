@@ -247,6 +247,10 @@ impl CodeView {
                 .child(action(SharedString::from(format!("{id}-answer")), tr("pill.code.delegate.answerPermission").to_string(), "shield", self.open_chat_listener(child.key.clone(), cx)));
             under = Some(div().px(px(14.)).pb(px(10.)).child(row));
         }
+        // Trabaja en el otro Atic: aquí solo se mira.
+        if child.is_some_and(|child| self.recovery.is_away(&child.key)) {
+            under = Some(div().px(px(14.)).pb(px(10.)).text_size(px(12.)).text_color(tokens.muted).child(tr("pill.code.delegate.stateAway").to_string()));
+        }
         // El tope de subagentes lo frenó (error) o espera un cupo (en cola): ofrece subirlo.
         let error = error.filter(|e| !e.trim().is_empty());
         let at_limit = error.as_ref().is_some_and(|e| e.contains("too_many_children")) || state == ChildState::Queued;
@@ -546,7 +550,8 @@ impl CodeView {
             Some(parent) => tf("pill.code.delegate.childOf", &[("parent", &parent.title)]),
             None => tr("pill.code.delegate.childExternal").to_string(),
         };
-        let text = [Some(lead), Some(delegate::agent_label(&delegation.backend).to_string()), delegate::role_label(delegation.role.as_deref()).map(str::to_string)]
+        let away = self.recovery.is_away(&chat.key).then(|| tr("pill.code.delegate.stateAway").to_string());
+        let text = [Some(lead), Some(delegate::agent_label(&delegation.backend).to_string()), delegate::role_label(delegation.role.as_deref()).map(str::to_string), away]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -652,6 +657,7 @@ impl CodeView {
                 _ => delegation.last.as_ref().and_then(|v| v.get("elapsed_s")).and_then(Value::as_u64).map(|s| s * 1000),
             };
             let state_text = match &state {
+                ChildState::Working if self.recovery.is_away(&child.key) => tr("pill.code.delegate.stateAway").to_string(),
                 ChildState::Starting => tr("pill.code.delegate.stateStarting").to_string(),
                 ChildState::Working => tr("pill.code.delegate.stateWorking").to_string(),
                 ChildState::Permission(tool) => tf("pill.code.delegate.permissionAsk", &[("tool", tool)]),

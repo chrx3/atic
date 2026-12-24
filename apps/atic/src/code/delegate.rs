@@ -294,6 +294,9 @@ pub struct Delegation {
     pub worktree: Option<ChildWorktree>,
     /// Hay algo suyo corriendo en segundo plano: todavía no está libre.
     pub hold: Option<Hold>,
+    /// Qué turno es (cuándo se mandó, en milisegundos Unix): con él su resultado se entrega
+    /// una sola vez aunque haya dos Atic abiertos (`delegation_log`).
+    pub turn: u64,
 }
 
 /// Lo que corre en segundo plano para un hijo aislado.
@@ -323,7 +326,7 @@ pub enum Hold {
 
 impl Delegation {
     /// Hay git suyo corriendo en segundo plano: no está libre.
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         self.hold.is_some()
     }
 
@@ -381,6 +384,7 @@ impl Delegation {
             last: self.last.clone(),
             owns: self.owns.clone(),
             worktree: self.worktree.clone(),
+            turn: self.turn,
         };
         serde_json::to_value(tag).unwrap_or(Value::Null)
     }
@@ -406,6 +410,7 @@ impl Delegation {
             owns: tag.owns,
             worktree: tag.worktree,
             hold: None,
+            turn: tag.turn,
         })
     }
 }
@@ -441,6 +446,9 @@ struct DelegationTag {
     owns: Vec<String>,
     #[serde(default)]
     worktree: Option<ChildWorktree>,
+    /// Los tags viejos no lo traen.
+    #[serde(default)]
+    turn: u64,
 }
 
 fn unix_millis() -> u64 {
@@ -1188,9 +1196,10 @@ pub fn without_guide(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Las cuatro variables con que `atic-mcp` dice quién lo llama: ninguna config del proyecto las pisa.
+/// Las variables con que `atic-mcp` sabe quién lo llama y a qué hub hablar: ninguna config del
+/// proyecto las pisa.
 fn is_reserved_env(name: &str) -> bool {
-    matches!(name, "ATIC_SESSION" | "ATIC_DELEGATE_DEPTH" | "ATIC_ROOT" | "ATIC_HUB_TOKEN")
+    matches!(name, "ATIC_SESSION" | "ATIC_DELEGATE_DEPTH" | "ATIC_ROOT" | "ATIC_HUB_TOKEN" | "ATIC_HUB_JSON")
 }
 
 /// Las variables con que `atic-mcp` dice quién lo llama. El hub solo se fía del token
@@ -1219,7 +1228,7 @@ fn mcp_env(key: &str, delegation: Option<&Delegation>, token: Option<String>) ->
 /// Las variables con que un `atic-mcp` cualquiera que lance el agente se identifica como
 /// esta conversación (el de su configuración global, por ejemplo).
 pub fn caller_env(key: &str, delegation: Option<&Delegation>) -> Vec<(String, String)> {
-    mcp_env(key, delegation, hub::session_token(key)).into_iter().filter(|(name, _)| is_reserved_env(name)).collect()
+    mcp_env(key, delegation, hub::session_token(key)).into_iter().filter(|(name, _)| is_reserved_env(name)).chain(hub::build_env()).collect()
 }
 
 /// `atic-mcp --delegate` en los dos formatos: Claude (un mapa por nombre, `env` como
@@ -1235,7 +1244,9 @@ fn server_specs(exe: &Path, env: &[(String, String)]) -> (Value, Value) {
 /// El servidor para delegar de una conversación, si `atic-mcp` está instalado.
 pub fn mcp_servers(key: &str, delegation: Option<&Delegation>) -> Option<(Value, Value)> {
     let exe = crate::agents_settings::mcp_binary()?;
-    Some(server_specs(&exe, &mcp_env(key, delegation, hub::session_token(key))))
+    let mut env = mcp_env(key, delegation, hub::session_token(key));
+    env.extend(hub::build_env());
+    Some(server_specs(&exe, &env))
 }
 
 /// Las variables del entorno preparado como objeto, para mandarlas en
@@ -2006,7 +2017,8 @@ impl CodeView {
     /// solo si queda trabajo sin fusionar. Es git y borrar GBs: nunca en el
     /// hilo de la interfaz.
     fn note_orphan_worktrees(&mut self, cx: &mut Context<Self>) {
-        let live: HashSet<String> = self.chats.iter().map(|c| c.key.clone()).collect();
+        // También los anotados bajo conversaciones que aún no se abren, o de otro Atic.
+        let live: HashSet<String> = self.chats.iter().map(|c| c.key.clone()).chain(self.recovery.known_keys()).collect();
         let orphans = child_worktree::prune_orphans(&live);
         if orphans.is_empty() {
             return;
@@ -2975,6 +2987,7 @@ impl CodeView {
             owns: opts.owns.clone(),
             worktree,
             hold: None,
+            turn: 0,
         });
         self.chats.push(chat);
         let note = (!notes.is_empty()).then(|| notes.join("; "));
@@ -3039,8 +3052,10 @@ impl CodeView {
                 delegation.started = Instant::now();
                 delegation.wake = !delegation.external;
                 delegation.last = None;
+                delegation.turn = unix_millis().max(delegation.turn + 1);
             }
         }
+        self.recovery.reopen(key);
         self.dispatch_message(key.to_string(), text, Vec::new(), Vec::new(), cx);
         // `push_user` le pone de título el primer mensaje: queda el del subagente.
         if let (Some(chat), Some(title)) = (self.chats.iter_mut().find(|c| c.key == key), title) {
@@ -3459,6 +3474,8 @@ impl CodeView {
             return Err(bad_request("falta `text`"));
         }
         let queued = self.queued_children.iter().any(|(key, _)| *key == request.session);
+        self.owned_mut(caller, &request.session)?;
+        self.refuse_away(&request.session)?;
         let chat = self.owned_mut(caller, &request.session)?;
         // Falló sin dejar nada y se quitó su worktree (`deliver_turn`): no hay dónde trabajar.
         if chat.delegation.as_ref().is_some_and(|d| d.worktree.is_none()) && !chat.cwd.is_dir() && child_worktree::ensure_managed(&chat.cwd).is_ok() {
@@ -3543,6 +3560,7 @@ impl CodeView {
     fn hub_cancel(&mut self, body: Value, caller: &Caller, cx: &mut Context<Self>) -> HubReply {
         let request: SessionBody = parse(body)?;
         self.owned_mut(caller, &request.session)?;
+        self.refuse_away(&request.session)?;
         // En cola no hay turno que cortar: basta con sacarlo.
         if self.drop_queued(&request.session) {
             return Ok(json!({ "session": request.session, "status": "cancelled" }));
@@ -3600,7 +3618,9 @@ impl CodeView {
     fn close_child(&mut self, body: Value, caller: &Caller, cx: &mut Context<Self>) -> Result<(String, Value, Option<ChildWorktree>), HubFault> {
         let request: SessionBody = parse(body)?;
         self.owned_mut(caller, &request.session)?;
+        self.refuse_away(&request.session)?;
         self.drop_queued(&request.session);
+        self.forget_delegation(&request.session);
         let chat = self.owned_mut(caller, &request.session)?;
         let live = chat.live;
         let worktree = chat.delegation.as_ref().and_then(|d| d.worktree.clone());
@@ -4183,6 +4203,9 @@ impl CodeView {
                     })
                     .collect();
                 integrate::remember_run(&parent, &report.integration_branch, &report.integration_path, &mezcla.repo, &mezcla.base, &fusionadas, conflictos.clone());
+                for sesion in &fusionadas {
+                    self.forget_delegation(sesion);
+                }
                 let resolvedor = if resolve && !conflictos.is_empty() {
                     self.lanzar_resolvedor(&parent, &caller, &mezcla.rama, &report.integration_path, &conflictos, cx)
                 } else {
@@ -4336,6 +4359,7 @@ impl CodeView {
                 if result.is_ok() {
                     for (padre, sesion) in &marcas {
                         integrate::mark_discarded(padre, std::slice::from_ref(sesion));
+                        view.forget_delegation(sesion);
                     }
                 }
                 for sesion in &ocupados {
@@ -4358,6 +4382,7 @@ impl CodeView {
             if !self.caller_owns(caller, sesion) {
                 return Err(HubFault::new("not_your_child", format!("«{sesion}» no lo delegaste tú")));
             }
+            self.refuse_away(sesion)?;
         }
         let opciones = OpcionesDescarte {
             borrar_rama: request.delete_branch.unwrap_or(false),
@@ -4508,10 +4533,10 @@ impl CodeView {
                 pending
             }
         };
-        if wake {
-            let message = wake_message(&key, &title, &backend, role.as_deref(), ended.as_str(), elapsed, &reply);
-            self.wake_parent(&parent, message, cx);
-        }
+        // Una sola vez, aunque haya dos Atic abiertos.
+        let turn_id = self.chats.iter().find(|c| c.key == key).and_then(|c| c.delegation.as_ref()).map_or(0, |d| d.turn);
+        let message = wake.then(|| wake_message(&key, &title, &backend, role.as_deref(), ended.as_str(), elapsed, &reply));
+        self.deliver_once(&key, turn_id, &parent, message, cx);
         // El hijo terminó: su cupo es del siguiente en la cola.
         self.start_queued(cx);
         // La cerraron mientras se guardaba: recién ahora se puede revisar su worktree.
@@ -4572,7 +4597,7 @@ impl CodeView {
     /// El resultado de un hijo entra a la conversación padre como mensaje del usuario:
     /// dentro del turno en curso si se puede, a la cola si no, o como turno nuevo
     /// (que retoma la sesión si estaba cerrada).
-    fn wake_parent(&mut self, parent: &str, message: String, cx: &mut Context<Self>) {
+    pub(super) fn wake_parent(&mut self, parent: &str, message: String, cx: &mut Context<Self>) {
         let turn_known = self.acp.codex_turn(parent).is_some();
         let action = self.chats.iter().find(|c| c.key == parent).map(|chat| {
             // El aviso de un hijo nunca corta el turno del padre: con `CancelResend` va a la cola.
@@ -4647,6 +4672,8 @@ impl CodeView {
     /// la cola ya no arrancan, y ninguno lo despierta después (el usuario cortó ese turno).
     /// Sigue con los nietos.
     pub(super) fn interrupt_children(&mut self, parent: &str, cx: &mut Context<Self>) {
+        // Los que trabajan en otro Atic no se cortan desde aquí.
+        self.interrupt_away(parent);
         // Antes de interrumpir: el cupo que deja un hijo haría arrancar al siguiente.
         for key in queued_of(&self.chats, &self.queued_children, parent) {
             self.drop_queued(&key);
@@ -4845,6 +4872,7 @@ mod tests {
             last: None,
             owns: Vec::new(),
             worktree: None,
+            turn: 7,
         };
         let value = serde_json::to_value(&tag).unwrap();
         assert_eq!(value["account"], "trabajo");
@@ -4924,6 +4952,7 @@ mod tests {
                 setup_skipped: Vec::new(),
             }),
             hold: None,
+            turn: 0,
         };
         let env = mcp_env("c2", Some(&delegation), None);
         assert_eq!(env[0], ("ATIC_SESSION".to_string(), "c2".to_string()));
@@ -5596,6 +5625,7 @@ mod tests {
             owns: Vec::new(),
             worktree: None,
             hold: None,
+            turn: 0,
         };
         let tag = delegation.to_tag();
         // Viaja como JSON (el daemon lo guarda tal cual).
@@ -5701,6 +5731,7 @@ mod tests {
             owns: vec!["apps/x.rs".into()],
             worktree: Some(worktree.clone()),
             hold: None,
+            turn: 0,
         };
         let tag = delegation.to_tag();
         let back = Delegation::from_tag(&tag).expect("el tag con worktree vuelve");

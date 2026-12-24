@@ -3353,6 +3353,7 @@ impl CodeView {
             self.close_chat(&key, cx);
         }
         self.marks.forget(&target.session_id);
+        self.forget_delegations_of(&target.session_id);
         let workspace = target.workspace;
         // Una de OpenCode, Cursor o Grok solo está en la lista de Atic: se borra de ahí.
         if self.session_agent(&target.session_id).is_some_and(|cli| cli != "codex") {
@@ -3619,6 +3620,7 @@ mod subagent_tests {
             owns: Vec::new(),
             worktree: None,
             hold: None,
+            turn: 0,
         });
         chat
     }
