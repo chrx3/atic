@@ -65,7 +65,7 @@ fn status(record: &Review, alive: bool, stale: bool, scheme: &gpui_m3::Scheme) -
 
 impl CodeView {
     /// La última revisión de la rama, si la hay, y si quedó anterior a sus commits.
-    fn review_of(&self, repo: &Path, branch: &str, cx: &mut Context<Self>) -> Option<(Review, bool)> {
+    pub(super) fn review_of(&self, repo: &Path, branch: &str, cx: &mut Context<Self>) -> Option<(Review, bool)> {
         let record = review::latest(repo, branch)?;
         let head = self.review_head(repo, branch, cx);
         let stale = review::is_stale(&record, head.as_deref());

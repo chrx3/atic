@@ -315,6 +315,10 @@ pub struct WorktreeRequest {
     pub child_key: String,
     /// Las primeras palabras del encargo (para la rama).
     pub label: String,
+    /// El nombre que le puso quien delega, para reconocer el trabajo después; vacío si no trajo.
+    pub title: String,
+    /// El título de la conversación que lo delegó; vacío si no se sabe.
+    pub from: String,
     /// Rama o commit de partida; sin valor, el HEAD actual del padre.
     pub base: Option<String>,
     pub owns: Vec<String>,
@@ -424,6 +428,11 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     let creado =
         worktrees::create_worktree(&repo, &base_ref, &dir, &branch).map_err(|error| format!("no pude crear su worktree en «{}»: {error}", dir.display()))?;
     anotar_repo(&creado.path, &repo);
+    if let Some(text) = super::worktree_pending::describir(&req.title, &req.from) {
+        if let Err(error) = worktrees::describe_branch(&repo, &branch, &text) {
+            tracing::debug!(branch = %branch, %error, "atic code: no pude anotar el nombre del trabajo en su rama");
+        }
+    }
     if repo.join(".gitmodules").is_file() {
         notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
     }
@@ -1121,6 +1130,8 @@ mod tests {
             parent_key: "c1-runa".into(),
             child_key: format!("{hijo}-{}", SIGUIENTE.fetch_add(1, Ordering::Relaxed)),
             label: "revisar pagos".into(),
+            title: String::new(),
+            from: String::new(),
             base: None,
             owns: Vec::new(),
             keep: false,

@@ -21,7 +21,9 @@ use super::CodeView;
 use crate::i18n::{t as tr, tf};
 
 /// Cuántas filas se ven sin desplegarlas todas.
-const ROWS_SHOWN: usize = 6;
+const ROWS_SHOWN: usize = 4;
+/// La clave de `busy` mientras se deshace el último descarte.
+const UNDO: &str = "deshacer";
 
 /// La lista de pendientes y su estado, cacheado en la vista para no tocar el
 /// disco al dibujar (como `sub_stats` en `mod.rs`).
@@ -37,8 +39,12 @@ pub(super) struct PendingState {
     pub(super) busy: HashSet<String>,
     /// Se muestran todas las filas y no solo las primeras.
     pub(super) show_all: bool,
+    /// Se muestran los de los otros proyectos.
+    others: bool,
+    /// Los repos de cada proyecto, para mostrar primero los del que está abierto.
+    repos: Vec<(u64, PathBuf)>,
     /// Lo último descartado, para deshacerlo hasta la próxima acción.
-    pub(super) undo: Option<Discarded>,
+    undo: Vec<Discarded>,
 }
 
 /// La clave de una fila para su estado `busy` y los ids de sus elementos:
@@ -51,40 +57,38 @@ fn clave(repo_root: &Path, branch: &str) -> String {
     format!("{}|{}", repo_root.display(), branch)
 }
 
-/// La rama corta para leerla: `atic/<padre>/<hijo>-<tema>` se ve como
-/// `<hijo>-<tema>`; sin ese prefijo, tal cual.
-fn rama_corta(branch: &str) -> &str {
-    let rest = branch.splitn(3, '/').nth(2).filter(|s| !s.is_empty());
-    rest.unwrap_or(branch)
-}
-
 /// ¿La conversación de ese worktree es la dueña de este pendiente? Es la
 /// misma carpeta o la misma rama (guardado ya no tiene carpeta que comparar).
 fn misma_carpeta(item_path: Option<&Path>, item_branch: &str, work_path: &Path, work_branch: &str) -> bool {
     item_branch == work_branch || item_path.is_some_and(|path| path == work_path)
 }
 
-/// La segunda línea de una fila: repo · hace cuánto · archivos +a −b ·
-/// tamaño (o «solo la rama» si está guardado). `ago` llega ya armado por el
-/// helper de la barra (`sidebar::ago`), vacío si no se sabe cuándo cambió.
-fn segunda_linea(item: &Pending, ago: &str) -> String {
-    let files = if item.files == 1 {
-        tr("pill.code.worktree.oneFile").to_string()
-    } else {
-        tf("pill.code.worktree.manyFiles", &[("n", &item.files)])
-    };
-    let size = if item.path.is_some() {
-        super::subagents_panel::format_bytes(item.bytes)
-    } else {
-        tr("pill.code.pending.branchOnly").to_string()
-    };
-    let mut partes = vec![item.repo_name.clone()];
+/// La segunda línea de una fila: repo (si no es del proyecto abierto) · hace cuánto · archivos ·
+/// lo que ocupa · de qué conversación salió. `ago` llega ya armado por el helper de la barra
+/// (`sidebar::ago`), vacío si no se sabe cuándo cambió.
+fn segunda_linea(item: &Pending, ago: &str, con_repo: bool) -> String {
+    let mut partes = Vec::new();
+    if con_repo {
+        partes.push(item.repo_name.clone());
+    }
     if !ago.is_empty() {
         partes.push(ago.to_string());
     }
-    partes.push(format!("{files} +{} −{}", item.added, item.removed));
-    partes.push(size);
+    partes.push(if item.files == 1 { tr("pill.code.worktree.oneFile").to_string() } else { tf("pill.code.worktree.manyFiles", &[("n", &item.files)]) });
+    partes.push(if item.path.is_some() { super::subagents_panel::format_bytes(item.bytes) } else { tr("pill.code.pending.branchOnly").to_string() });
+    if let Some(from) = &item.from {
+        partes.push(tf("pill.code.pending.from", &[("title", from)]));
+    }
     partes.join(" · ")
+}
+
+/// Lo que espera una decisión, repartido como se muestra: las copias que ya están en su proyecto,
+/// lo del proyecto abierto y lo de los demás. Sin un proyecto abierto con repo, todo va junto.
+fn repartir<'a>(items: &'a [Pending], repos: &[(u64, PathBuf)], active: Option<u64>) -> (Vec<&'a Pending>, Vec<&'a Pending>, Vec<&'a Pending>) {
+    let aqui: Vec<&PathBuf> = repos.iter().filter(|(id, _)| Some(*id) == active).map(|(_, repo)| repo).collect();
+    let (listos, faltan): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.incorporated);
+    let (propios, otros) = faltan.into_iter().partition(|item| aqui.is_empty() || aqui.contains(&&item.repo_root));
+    (listos, propios, otros)
 }
 
 impl CodeView {
@@ -97,13 +101,18 @@ impl CodeView {
             return;
         }
         self.pending.loading = true;
-        let folders: Vec<PathBuf> = self.workspaces.list().iter().flat_map(|w| w.folders.iter().cloned()).collect();
-        let scan = cx.background_executor().spawn(async move { super::worktree_pending::list_pending(&folders) });
+        let folders: Vec<(u64, PathBuf)> = self.workspaces.list().iter().flat_map(|w| w.folders.iter().map(|dir| (w.id, dir.clone()))).collect();
+        let scan = cx.background_executor().spawn(async move {
+            let repos = folders.iter().filter_map(|(id, dir)| Some((*id, super::worktrees::repo_root(dir).ok()?))).collect::<Vec<_>>();
+            let dirs = folders.into_iter().map(|(_, dir)| dir).collect::<Vec<_>>();
+            (super::worktree_pending::list_pending(&dirs), repos)
+        });
         cx.spawn(async move |this, cx| {
-            let leidos = scan.await;
+            let (leidos, repos) = scan.await;
             let _ = this.update(cx, |view, cx| {
                 let items = leidos.into_iter().filter(|item| !view.ocupado_por_hijo(item)).collect::<Vec<_>>();
                 view.pending.items = Some(items);
+                view.pending.repos = repos;
                 view.pending.loading = false;
                 if std::mem::take(&mut view.pending.stale) {
                     view.ensure_pending(cx);
@@ -153,7 +162,7 @@ impl CodeView {
                 return;
             }
         };
-        self.pending.undo = None;
+        self.pending.undo.clear();
         self.pending.busy.insert(key.clone());
         let title = item.title.clone();
         let scan = cx.background_executor().spawn(async move { super::worktree_pending::integrate(&item) });
@@ -203,7 +212,7 @@ impl CodeView {
                 return;
             }
         };
-        self.pending.undo = None;
+        self.pending.undo.clear();
         self.pending.busy.insert(key.clone());
         let title = item.title.clone();
         let scan = cx.background_executor().spawn(async move { super::worktree_pending::save_for_later(&item) });
@@ -244,7 +253,7 @@ impl CodeView {
                 return;
             }
         };
-        self.pending.undo = None;
+        self.pending.undo.clear();
         self.pending.busy.insert(key.clone());
         let title = item.title.clone();
         let scan = cx.background_executor().spawn(async move { super::worktree_pending::discard(&item) });
@@ -257,7 +266,7 @@ impl CodeView {
                 view.pending.busy.remove(&key);
                 let texto = match resultado {
                     Ok(gone) => {
-                        view.pending.undo = Some(gone);
+                        view.pending.undo = vec![gone];
                         tf("pill.code.pending.discarded", &[("title", &title)])
                     }
                     Err(error) => error,
@@ -274,35 +283,83 @@ impl CodeView {
         cx.notify();
     }
 
-    /// «Deshacer» el último descarte: recrea su rama en el commit que tenía.
-    /// Si falla, el respaldo vuelve a su fila para intentarlo de nuevo.
-    fn undo_pending_discard(&mut self, cx: &mut Context<Self>) {
-        let key = match self.pending.undo.as_ref() {
-            Some(gone) => clave(&gone.repo_root, &gone.branch),
-            None => return,
-        };
-        if self.pending.busy.contains(&key) {
+    /// «Limpiar»: descarta de una vez las copias que ya están en su proyecto. Es el mismo descarte
+    /// con respaldo, así que se puede deshacer; la que tenga algo que se perdería se queda.
+    fn clean_incorporated(&mut self, cx: &mut Context<Self>) {
+        let listos: Vec<Pending> = self.pending.items.iter().flatten().filter(|item| item.incorporated && !self.pending.busy.contains(&clave_de(item))).cloned().collect();
+        let mut retenidos = Vec::new();
+        for item in listos {
+            if let Ok(child) = self.retener_carpeta(&item) {
+                self.pending.busy.insert(clave_de(&item));
+                retenidos.push((item, child));
+            }
+        }
+        if retenidos.is_empty() {
+            self.show_toast(tr("pill.code.pending.folderBusy"), cx);
             return;
         }
-        let Some(gone) = self.pending.undo.take() else {
-            return;
-        };
-        self.pending.busy.insert(key.clone());
-        let branch = rama_corta(&gone.branch).to_string();
+        self.pending.undo.clear();
         let scan = cx.background_executor().spawn(async move {
-            let resultado = super::worktree_pending::undo_discard(&gone);
-            (gone, resultado)
+            retenidos.into_iter().map(|(item, child)| (clave_de(&item), child, super::worktree_pending::discard(&item))).collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
-            let (gone, resultado) = scan.await;
+            let resultados = scan.await;
             let _ = this.update(cx, |view, cx| {
-                view.pending.busy.remove(&key);
-                let texto = match resultado {
-                    Ok(()) => tf("pill.code.pending.undone", &[("branch", &branch)]),
-                    Err(error) => {
-                        view.pending.undo = Some(gone);
-                        error
+                let mut quedan = Vec::new();
+                for (key, child, resultado) in resultados {
+                    if let Some(child) = child {
+                        view.end_cleaning(&child, cx);
                     }
+                    view.pending.busy.remove(&key);
+                    match resultado {
+                        Ok(gone) => view.pending.undo.push(gone),
+                        Err(error) => quedan.push(error),
+                    }
+                }
+                let texto = match quedan.first() {
+                    None => tf("pill.code.pending.cleaned", &[("n", &view.pending.undo.len())]),
+                    Some(error) => tf("pill.code.pending.cleanedSome", &[("n", &view.pending.undo.len()), ("left", &quedan.len()), ("reason", error)]),
+                };
+                super::worktree_card::forget_summaries();
+                view.show_toast_for(texto, 7000, cx);
+                view.ensure_pending(cx);
+                view.sub_stats = None;
+                view.ensure_subagent_stats(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// «Deshacer» el último descarte: recrea sus ramas en el commit que tenían.
+    /// Lo que falle vuelve a su fila para intentarlo de nuevo.
+    fn undo_pending_discard(&mut self, cx: &mut Context<Self>) {
+        if self.pending.undo.is_empty() || !self.pending.busy.insert(UNDO.to_string()) {
+            return;
+        }
+        let descartados = std::mem::take(&mut self.pending.undo);
+        let scan = cx.background_executor().spawn(async move {
+            descartados.into_iter().map(|gone| (super::worktree_pending::undo_discard(&gone), gone)).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let resultados = scan.await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending.busy.remove(UNDO);
+                let (mut vueltos, mut fallo) = (Vec::new(), None);
+                for (resultado, gone) in resultados {
+                    match resultado {
+                        Ok(()) => vueltos.push(gone.title),
+                        Err(error) => {
+                            fallo = Some(error);
+                            view.pending.undo.push(gone);
+                        }
+                    }
+                }
+                let texto = match (fallo, vueltos.as_slice()) {
+                    (Some(error), _) => error,
+                    (None, [title]) => tf("pill.code.pending.undone", &[("title", title)]),
+                    (None, _) => tf("pill.code.pending.undoneMany", &[("n", &vueltos.len())]),
                 };
                 super::worktree_card::forget_summaries();
                 view.show_toast_for(texto, 7000, cx);
@@ -332,97 +389,104 @@ impl CodeView {
         .detach();
     }
 
-    /// La sección «Pendientes» para el panel de subagentes: el aviso de lo
-    /// descartado arriba, una fila por pendiente (6, o todas) y el botón
-    /// para desplegar el resto. Solo dibuja: lo que se leyó va cacheado en
-    /// `self.pending` y las acciones corren en segundo plano.
+    /// La sección «Pendientes» para el panel de subagentes: qué es, lo recién descartado, las
+    /// copias que ya están integradas (una fila para limpiarlas), lo del proyecto abierto y, plegado,
+    /// lo de los demás. Solo dibuja: lo que se leyó va cacheado en `self.pending` y las acciones
+    /// corren en segundo plano.
     pub(super) fn pending_section(&self, menu: gpui_m3::Menu, cx: &mut Context<Self>) -> gpui_m3::Menu {
         let scheme = *gpui_m3::Theme::of(cx);
         let mut menu = menu.section(tr("pill.code.pending.title"));
-        if let Some(gone) = self.pending.undo.as_ref() {
-            let busy = self.pending.busy.contains(&clave(&gone.repo_root, &gone.branch));
-            menu = menu.item(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(12.5)).text_color(scheme.on_surface_variant).child(tf("pill.code.pending.discardedRow", &[("branch", &rama_corta(&gone.branch))])))
-                    .child(
-                        Button::new("pending-undo-discard", tr("pill.code.pending.undo"))
-                            .text()
-                            .size(ButtonSize::Small)
-                            .disabled(busy)
-                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.undo_pending_discard(cx))),
-                    )
-                    .into_any_element(),
-            );
+        let nota = |text: String| div().px(px(12.)).py(px(6.)).text_size(px(12.5)).line_height(px(17.)).text_color(scheme.on_surface_variant).child(text).into_any_element();
+        // Un texto con su botón a la derecha.
+        let aviso = |text: String, button: Button| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(6.))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(17.)).text_color(scheme.on_surface_variant).child(text))
+                .child(button.text().size(ButtonSize::Small))
+                .into_any_element()
+        };
+        let deshaciendo = self.pending.busy.contains(UNDO);
+        let descartado = match self.pending.undo.as_slice() {
+            [] => None,
+            [gone] => Some(tf("pill.code.pending.discardedRow", &[("title", &gone.title)])),
+            varios => Some(tf("pill.code.pending.cleaned", &[("n", &varios.len())])),
+        };
+        if let Some(text) = descartado {
+            let undo = Button::new("pending-undo-discard", tr("pill.code.pending.undo"))
+                .disabled(deshaciendo)
+                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.undo_pending_discard(cx)));
+            menu = menu.item(aviso(text, undo));
         }
-        match &self.pending.items {
-            None => {
-                menu = menu.item(
-                    div()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(scheme.on_surface_variant)
-                        .child(tr("pill.code.pending.loading"))
-                        .into_any_element(),
-                );
-            }
-            Some(items) if items.is_empty() => {
-                menu = menu.item(
-                    div()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(scheme.on_surface_variant)
-                        .child(tr("pill.code.pending.empty"))
-                        .into_any_element(),
-                );
-            }
-            Some(items) => {
-                let total = items.len();
-                let visibles = if self.pending.show_all { total } else { total.min(ROWS_SHOWN) };
-                for item in items.iter().take(visibles) {
-                    menu = menu.item(self.pending_row(item, scheme, cx));
-                }
-                if total > ROWS_SHOWN {
-                    let label = if self.pending.show_all {
-                        tr("pill.code.pending.showLess").to_string()
-                    } else {
-                        tf("pill.code.pending.showAll", &[("n", &total)])
-                    };
-                    menu = menu.item(
-                        div()
-                            .px(px(12.))
-                            .py(px(4.))
-                            .child(
-                                Button::new("pending-toggle-all", label)
-                                    .text()
-                                    .size(ButtonSize::Small)
-                                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                        view.pending.show_all = !view.pending.show_all;
-                                        cx.notify();
-                                    })),
-                            )
-                            .into_any_element(),
-                    );
+        let Some(items) = &self.pending.items else {
+            return menu.item(nota(tr("pill.code.pending.loading").to_string()));
+        };
+        let (listos, propios, otros) = repartir(items, &self.pending.repos, self.workspaces.active().map(|w| w.id));
+        if !listos.is_empty() {
+            let text = if listos.len() == 1 { tr("pill.code.pending.doneOne").to_string() } else { tf("pill.code.pending.doneMany", &[("n", &listos.len())]) };
+            let clean = Button::new("pending-clean", tr("pill.code.pending.clean"))
+                .disabled(listos.iter().any(|item| self.pending.busy.contains(&clave_de(item))))
+                .tooltip(listos.iter().take(8).map(|item| item.title.clone()).collect::<Vec<_>>().join("\n"))
+                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.clean_incorporated(cx)));
+            menu = menu.item(aviso(text, clean));
+        }
+        if propios.is_empty() {
+            menu = menu.item(nota(tr("pill.code.pending.empty").to_string()));
+        } else {
+            menu = menu.item(nota(tr("pill.code.pending.intro").to_string()));
+        }
+        let total = propios.len();
+        let visibles = if self.pending.show_all { total } else { total.min(ROWS_SHOWN) };
+        for item in propios.iter().take(visibles) {
+            menu = menu.item(self.pending_row(item, false, scheme, cx));
+        }
+        let plegable = |button: Button| div().px(px(12.)).py(px(4.)).flex().child(button.text().size(ButtonSize::Small)).into_any_element();
+        if total > ROWS_SHOWN {
+            let label = if self.pending.show_all { tr("pill.code.pending.showLess").to_string() } else { tf("pill.code.pending.showAll", &[("n", &total)]) };
+            menu = menu.item(plegable(Button::new("pending-toggle-all", label).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.pending.show_all = !view.pending.show_all;
+                cx.notify();
+            }))));
+        }
+        if !otros.is_empty() {
+            let label = if self.pending.others { tr("pill.code.pending.othersHide").to_string() } else { tf("pill.code.pending.others", &[("n", &otros.len())]) };
+            menu = menu.item(plegable(Button::new("pending-toggle-others", label).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.pending.others = !view.pending.others;
+                cx.notify();
+            }))));
+            if self.pending.others {
+                for item in otros {
+                    menu = menu.item(self.pending_row(item, true, scheme, cx));
                 }
             }
         }
         menu
     }
 
+    /// ¿Atic comprobó este trabajo y falló? Solo se sabe si su conversación sigue abierta aquí.
+    fn fallo_su_comprobacion(&self, item: &Pending) -> bool {
+        self.chats.iter().filter_map(|chat| chat.delegation.as_ref()).any(|delegation| {
+            delegation.worktree.as_ref().is_some_and(|work| work.repo_root == item.repo_root && work.branch == item.branch)
+                && delegation.last.as_ref().is_some_and(super::gate::checks_failed)
+        })
+    }
+
     /// Una fila de pendiente: título (con la rama completa al pasar el mouse),
-    /// su línea de datos, el aviso de ignorados que se perderían y sus tres
-    /// acciones; descartar se confirma en la misma fila (`self.expanded`).
-    fn pending_row(&self, item: &Pending, scheme: gpui_m3::Scheme, cx: &mut Context<Self>) -> AnyElement {
+    /// su línea de datos, los avisos y sus acciones: integrar y descartar a la vista, guardar y
+    /// pedir revisión tras «Más». Lo delicado se confirma en la misma fila (`self.expanded`).
+    fn pending_row(&self, item: &Pending, con_repo: bool, scheme: gpui_m3::Scheme, cx: &mut Context<Self>) -> AnyElement {
         let key = clave_de(item);
         let busy = self.pending.busy.contains(&key);
         let confirm_id = format!("pending-confirm:{key}");
         let confirming = self.expanded.contains(&confirm_id);
+        let force_id = format!("pending-force:{key}");
+        let forcing = self.expanded.contains(&force_id);
+        let more_id = format!("pending-more:{key}");
+        let more = self.expanded.contains(&more_id);
+        let failed = self.fallo_su_comprobacion(item);
         let ago = if item.changed_at > 0 { super::sidebar::ago(item.changed_at as f64) } else { String::new() };
 
         let mut col = div().px(px(12.)).py(px(8.)).flex().flex_col().gap(px(4.));
@@ -445,8 +509,11 @@ impl CodeView {
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(scheme.on_surface_variant)
-                .child(segunda_linea(item, &ago)),
+                .child(segunda_linea(item, &ago, con_repo)),
         );
+        if failed {
+            col = col.child(div().text_size(px(12.)).line_height(px(16.)).text_color(scheme.error).child(tr("pill.code.pending.checksFailed")));
+        }
         if !item.unique_ignored.is_empty() {
             let mut nombres = item.unique_ignored.iter().take(2).map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
             if item.unique_ignored.len() > 2 {
@@ -477,6 +544,7 @@ impl CodeView {
         if let Some(destino) = &item.destino {
             let para_integrar = item.clone();
             let rama = super::worktree_card::elide_middle(&destino.branch, 24);
+            let arm_id = force_id.clone();
             buttons = buttons.child(
                 Button::new(gpui::SharedString::from(format!("pending-integrate:{key}")), tf("pill.code.pending.integrate", &[("branch", &rama)]))
                     .tonal()
@@ -484,22 +552,14 @@ impl CodeView {
                     .size(ButtonSize::Small)
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        // Con cambios pedidos por el revisor, primero se confirma.
-                        if !view.review_arms_merge(&para_integrar.repo_root, &para_integrar.branch, cx) {
+                        // Con cambios pedidos por el revisor o la comprobación fallida, primero se confirma.
+                        if view.fallo_su_comprobacion(&para_integrar) {
+                            view.expanded.insert(arm_id.clone());
+                            cx.notify();
+                        } else if !view.review_arms_merge(&para_integrar.repo_root, &para_integrar.branch, cx) {
                             view.integrate_pending(para_integrar.clone(), cx)
                         }
                     })),
-            );
-        }
-        if item.path.is_some() {
-            let para_guardar = item.clone();
-            buttons = buttons.child(
-                Button::new(gpui::SharedString::from(format!("pending-save:{key}")), tr("pill.code.pending.save"))
-                    .text()
-                    .size(ButtonSize::Small)
-                    .disabled(busy)
-                    .tooltip(tr("pill.code.pending.saveTip"))
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.save_pending(para_guardar.clone(), cx))),
             );
         }
         if !confirming {
@@ -515,6 +575,29 @@ impl CodeView {
                     })),
             );
         }
+        let toggle_id = more_id;
+        buttons = buttons.child(
+            Button::new(gpui::SharedString::from(format!("pending-more:{key}")), if more { tr("pill.code.pending.less") } else { tr("pill.code.pending.more") })
+                .text()
+                .size(ButtonSize::Small)
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    if !view.expanded.remove(&toggle_id) {
+                        view.expanded.insert(toggle_id.clone());
+                    }
+                    cx.notify();
+                })),
+        );
+        if more && item.path.is_some() {
+            let para_guardar = item.clone();
+            buttons = buttons.child(
+                Button::new(gpui::SharedString::from(format!("pending-save:{key}")), tr("pill.code.pending.save"))
+                    .text()
+                    .size(ButtonSize::Small)
+                    .disabled(busy)
+                    .tooltip(tr("pill.code.pending.saveTip"))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.save_pending(para_guardar.clone(), cx))),
+            );
+        }
         col = col.child(buttons);
         // La revisión independiente de la rama, igual que en la tarjeta del hijo.
         let target = super::review_ui::Target {
@@ -525,52 +608,50 @@ impl CodeView {
             title: item.title.clone(),
         };
         let merge = item.destino.is_some().then(|| super::review_ui::Merge::Pending(Box::new(item.clone())));
-        col = col.child(self.review_block(&format!("pending:{key}"), target, busy, merge, cx));
+        if more || self.review_of(&item.repo_root, &item.branch, cx).is_some() {
+            col = col.child(self.review_block(&format!("pending:{key}"), target, busy, merge, cx));
+        }
 
+        // Una pregunta con su sí y su no, en la misma fila.
+        let pregunta = |text: &'static str, yes: Button, no: Button| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .rounded(px(12.))
+                .bg(scheme.surface_container_high)
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(px(12.5))
+                .text_color(scheme.on_surface)
+                .child(text)
+                .child(div().flex().flex_wrap().items_center().gap(px(4.)).child(yes.text().size(ButtonSize::Small)).child(no.text().size(ButtonSize::Small)))
+        };
+        let cancelar = |name: &str, id: String| {
+            Button::new(gpui::SharedString::from(format!("{name}:{key}")), tr("pill.code.pending.discardCancel")).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.expanded.remove(&id);
+                cx.notify();
+            }))
+        };
+        if forcing {
+            let (para_integrar, yes_id) = (item.clone(), force_id.clone());
+            let yes = Button::new(gpui::SharedString::from(format!("pending-force-yes:{key}")), tr("pill.code.pending.mergeYes")).disabled(busy).on_click(cx.listener(
+                move |view, _: &ClickEvent, _, cx| {
+                    view.expanded.remove(&yes_id);
+                    view.integrate_pending(para_integrar.clone(), cx);
+                },
+            ));
+            col = col.child(pregunta(tr("pill.code.pending.mergeAnyway"), yes, cancelar("pending-force-no", force_id)));
+        }
         if confirming {
-            let para_descartar = item.clone();
-            let yes_id = confirm_id.clone();
-            let no_id = confirm_id.clone();
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .rounded(px(12.))
-                    .bg(scheme.surface_container_high)
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(scheme.on_surface)
-                    .child(tr("pill.code.pending.discardConfirm"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                Button::new(gpui::SharedString::from(format!("pending-discard-yes:{key}")), tr("pill.code.pending.discardYes"))
-                                    .text()
-                                    .size(ButtonSize::Small)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                                        view.expanded.remove(&yes_id);
-                                        view.discard_pending(para_descartar.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(gpui::SharedString::from(format!("pending-discard-no:{key}")), tr("pill.code.pending.discardCancel"))
-                                    .text()
-                                    .size(ButtonSize::Small)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                                        view.expanded.remove(&no_id);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+            let (para_descartar, yes_id) = (item.clone(), confirm_id.clone());
+            let yes = Button::new(gpui::SharedString::from(format!("pending-discard-yes:{key}")), tr("pill.code.pending.discardYes")).disabled(busy).on_click(cx.listener(
+                move |view, _: &ClickEvent, _, cx| {
+                    view.expanded.remove(&yes_id);
+                    view.discard_pending(para_descartar.clone(), cx);
+                },
+            ));
+            col = col.child(pregunta(tr("pill.code.pending.discardConfirm"), yes, cancelar("pending-discard-no", confirm_id)));
         }
         col.into_any_element()
     }
@@ -590,6 +671,8 @@ mod tests {
             destino: None,
             base: None,
             title: "Arreglar la barra".to_string(),
+            from: None,
+            incorporated: false,
             ahead: 1,
             files,
             added,
@@ -602,17 +685,25 @@ mod tests {
     }
 
     #[test]
-    fn la_segunda_linea_lleva_repo_hora_archivos_y_tamanio() {
-        let tres = item("atic", "atic/c1/c2-tema", Some(PathBuf::from("/wt/c2")), 3, 10, 2, 2048);
-        assert_eq!(segunda_linea(&tres, "hace 2 h"), "atic · hace 2 h · 3 archivos +10 −2 · 2 KB");
-        let uno = item("atic", "atic/c1/c2-tema", Some(PathBuf::from("/wt/c2")), 1, 0, 5, 512);
-        assert_eq!(segunda_linea(&uno, "hace 2 h"), "atic · hace 2 h · 1 archivo +0 −5 · 512 B");
+    fn la_segunda_linea_dice_el_repo_solo_si_es_de_otro_proyecto() {
+        let mut tres = item("atic", "atic/c1/c2-tema", Some(PathBuf::from("/wt/c2")), 3, 10, 2, 2048);
+        assert_eq!(segunda_linea(&tres, "2 h", true), "atic · 2 h · 3 archivos · 2 KB");
+        tres.from = Some("Mejorar Atic".into());
+        assert_eq!(segunda_linea(&tres, "2 h", false), "2 h · 3 archivos · 2 KB · de «Mejorar Atic»");
+        let guardado = item("atic", "atic/c1/c2-tema", None, 1, 7, 1, 0);
+        assert_eq!(segunda_linea(&guardado, "", false), "1 archivo · guardado para después");
     }
 
     #[test]
-    fn la_segunda_linea_guardada_dice_solo_la_rama_y_omite_la_hora() {
-        let tres = item("atic", "atic/c1/c2-tema", None, 2, 7, 1, 0);
-        assert_eq!(segunda_linea(&tres, ""), "atic · 2 archivos +7 −1 · solo la rama");
+    fn primero_lo_del_proyecto_abierto_y_aparte_lo_que_ya_esta() {
+        let aqui = item("atic", "atic/c1/c2-a", None, 1, 0, 0, 0);
+        let otro = item("tienda", "atic/c1/c3-b", None, 1, 0, 0, 0);
+        let mut lista = item("tienda", "atic/c1/c4-c", None, 1, 0, 0, 0);
+        lista.incorporated = true;
+        let items = [aqui.clone(), otro.clone(), lista.clone()];
+        let repos = [(7, PathBuf::from("/repos/atic")), (8, PathBuf::from("/repos/tienda"))];
+        assert_eq!(repartir(&items, &repos, Some(7)), (vec![&lista], vec![&aqui], vec![&otro]));
+        assert_eq!(repartir(&items, &repos, None), (vec![&lista], vec![&aqui, &otro], vec![]), "sin proyecto abierto no hay «otros»");
     }
 
     #[test]
@@ -623,13 +714,6 @@ mod tests {
         assert_eq!(clave_de(&a), "/repos/atic|atic/c1/c2-tema");
         assert_ne!(clave_de(&a), clave_de(&mismo_repo_otra_rama));
         assert_ne!(clave_de(&a), clave_de(&otro_repo));
-    }
-
-    #[test]
-    fn la_rama_corta_quita_el_prefijo_del_padre() {
-        assert_eq!(rama_corta("atic/c1/c2-tema"), "c2-tema");
-        assert_eq!(rama_corta("dev"), "dev");
-        assert_eq!(rama_corta("a/b"), "a/b");
     }
 
     #[test]

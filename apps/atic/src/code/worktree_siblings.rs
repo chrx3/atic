@@ -663,6 +663,8 @@ mod tests {
             parent_key: "c1".to_string(),
             child_key: key.to_string(),
             label: "probar".to_string(),
+            title: String::new(),
+            from: String::new(),
             base: None,
             owns: Vec::new(),
             keep: false,

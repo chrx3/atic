@@ -2654,6 +2654,14 @@ impl CodeView {
         self.workspaces.active().and_then(|w| w.main().cloned().map(|cwd| (w.id, cwd))).or_else(|| loose_dir().map(|dir| (LOOSE, dir)))
     }
 
+    /// El título de la conversación que pide (vacío si es de fuera).
+    fn title_of(&self, caller: &Caller) -> String {
+        match caller {
+            Caller::Session(key) => self.chats.iter().find(|c| &c.key == key).map(|c| c.title.clone()).unwrap_or_default(),
+            Caller::External => String::new(),
+        }
+    }
+
     /// Dónde trabaja el padre y quién es, sin crear nada: para reservar el
     /// worktree del hijo antes de abrirlo (falla antes de tocar el disco).
     /// Es lo mismo que mira `create_child`; él lo vuelve a mirar al crear.
@@ -3320,6 +3328,8 @@ impl CodeView {
             parent_key: parent_id,
             child_key: child_key.clone(),
             label: first_words(&request.text),
+            title: request.label.clone().unwrap_or_default(),
+            from: self.title_of(&caller),
             base: opts.base.clone(),
             owns: opts.owns.clone(),
             keep: opts.keep,
@@ -3932,6 +3942,8 @@ impl CodeView {
             parent_key: parent_id,
             child_key: self.new_key(),
             label: first_words(&request.text),
+            title: request.label.clone().unwrap_or_default(),
+            from: self.title_of(caller),
             base: opts.base.clone(),
             owns: opts.owns.clone(),
             keep: opts.keep,

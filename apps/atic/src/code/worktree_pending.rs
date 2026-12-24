@@ -40,8 +40,13 @@ pub struct Pending {
     pub destino: Option<Destino>,
     /// Merge-base con el destino (o con el HEAD del checkout principal si no hay).
     pub base: Option<String>,
-    /// Asunto del último commit propio; si no hay, la rama legible.
+    /// El nombre que le puso quien lo delegó; si no se sabe, el asunto del último commit propio, y
+    /// si tampoco hay, la rama legible.
     pub title: String,
+    /// La conversación que lo delegó, si se anotó.
+    pub from: Option<String>,
+    /// Sus commits ya están en el destino con otro hash (cherry-pick o rebase): no falta nada.
+    pub incorporated: bool,
     pub ahead: usize,
     pub files: usize,
     pub added: usize,
@@ -288,7 +293,11 @@ fn armar_pending(
         Some(info) => (info.subject.clone(), info.changed_at),
         None => ultimo_commit(repo_root, branch),
     };
-    let title = if ahead > 0 && !subject.trim().is_empty() {
+    let nota = worktrees::branch_description(repo_root, branch).unwrap_or_default();
+    let (nombre, from) = leer_descripcion(&nota);
+    let title = if let Some(nombre) = nombre {
+        nombre
+    } else if ahead > 0 && !subject.trim().is_empty() {
         subject.trim().to_string()
     } else {
         rama_legible(branch)
@@ -299,6 +308,11 @@ fn armar_pending(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| repo_root.display().to_string());
     let bytes = path.as_deref().map(child_worktree::dir_bytes).unwrap_or(0);
+    let incorporated = uncommitted == 0
+        && match (&destino, &base) {
+            (Some(destino), Some(base)) => ya_incorporada(repo_root, base, &destino.branch, branch),
+            _ => false,
+        };
     let unique_ignored = match &path {
         Some(ruta) => ignorados_unicos(ruta, repo_root),
         None => Vec::new(),
@@ -312,6 +326,8 @@ fn armar_pending(
         destino,
         base,
         title,
+        from,
+        incorporated,
         ahead,
         files,
         added,
@@ -321,6 +337,48 @@ fn armar_pending(
         bytes,
         unique_ignored,
     })
+}
+
+/// Lo que va delante de la conversación de origen en la descripción de la rama.
+const DESDE: &str = "Conversación: ";
+
+/// La descripción de la rama de un hijo: su nombre y de qué conversación salió.
+pub fn describir(title: &str, from: &str) -> Option<String> {
+    let linea = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (title, from) = (linea(title), linea(from));
+    match (title.is_empty(), from.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(title),
+        (true, false) => Some(format!("{DESDE}{from}")),
+        (false, false) => Some(format!("{title}\n\n{DESDE}{from}")),
+    }
+}
+
+/// El nombre y la conversación que anotó `describir` (o el nombre que alguien puso a mano).
+fn leer_descripcion(text: &str) -> (Option<String>, Option<String>) {
+    let no_vacio = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    let nombre = text.lines().next().filter(|linea| !linea.starts_with(DESDE)).and_then(no_vacio);
+    (nombre, text.lines().find_map(|linea| linea.strip_prefix(DESDE)).and_then(no_vacio))
+}
+
+/// ¿Todos los commits propios de la rama ya están en el destino, copiados con otro hash? Un
+/// cherry-pick o un rebase conservan autor, fecha de autoría y asunto, aunque se haya resuelto un
+/// choque. Uno enmendado después de copiarse no cuenta: es más nuevo que su copia.
+fn ya_incorporada(repo: &Path, base: &str, destino: &str, branch: &str) -> bool {
+    let commits = |rango: String| -> Vec<(i64, String)> {
+        let crudo = salida_git(repo, &["log", "--no-merges", "--format=%ct%x09%at %ae %s", rango.as_str()]).unwrap_or_default();
+        texto(&crudo).lines().filter_map(|linea| linea.split_once('\t')).filter_map(|(cuando, firma)| Some((cuando.parse().ok()?, firma.to_string()))).collect()
+    };
+    let propios = commits(format!("refs/heads/{destino}..refs/heads/{branch}"));
+    if propios.is_empty() {
+        return false;
+    }
+    let mut copias: HashMap<String, i64> = HashMap::new();
+    for (cuando, firma) in commits(format!("{base}..refs/heads/{destino}")) {
+        let ultima = copias.entry(firma).or_insert(cuando);
+        *ultima = (*ultima).max(cuando);
+    }
+    propios.iter().all(|(cuando, firma)| copias.get(firma).is_some_and(|copia| cuando <= copia))
 }
 
 /// Todas las ramas locales de `repo` en un solo `for-each-ref`: nombre corto, punta, fecha
@@ -521,6 +579,9 @@ pub struct Discarded {
     pub repo_root: PathBuf,
     pub branch: String,
     pub tip: String,
+    pub title: String,
+    /// La descripción que tenía la rama: git la borra con ella.
+    pub description: Option<String>,
 }
 
 /// Descarta el trabajo: quita su carpeta y su rama, pero antes respalda la punta en
@@ -539,6 +600,7 @@ pub fn discard(item: &Pending) -> Result<Discarded, String> {
             listo_para_borrar(path, item)?;
         }
     }
+    let description = worktrees::branch_description(&item.repo_root, &item.branch);
     let tip = punta(&item.repo_root, &item.branch).map_err(|error| format!("no pude leer la punta de «{}»: {error}", item.branch))?;
     let respaldo = format!("refs/atic/descartadas/{}", item.branch);
     correr_git(&item.repo_root, &["update-ref", respaldo.as_str(), tip.as_str()])
@@ -560,7 +622,7 @@ pub fn discard(item: &Pending) -> Result<Discarded, String> {
             item.branch, respaldo, tip
         )
     })?;
-    Ok(Discarded { repo_root: item.repo_root.clone(), branch: item.branch.clone(), tip })
+    Ok(Discarded { repo_root: item.repo_root.clone(), branch: item.branch.clone(), tip, title: item.title.clone(), description })
 }
 
 /// Deshace un descarte: recrea la rama en la punta respaldada y borra el respaldo.
@@ -582,6 +644,9 @@ pub fn undo_discard(gone: &Discarded) -> Result<(), String> {
     } else {
         correr_git(&gone.repo_root, &["branch", gone.branch.as_str(), gone.tip.as_str()])
             .map_err(|error| format!("no pude recrear la rama «{}» en {}: {error}", gone.branch, gone.tip))?;
+        if let Some(text) = &gone.description {
+            let _ = worktrees::describe_branch(&gone.repo_root, &gone.branch, text);
+        }
     }
     let respaldo = format!("refs/atic/descartadas/{}", gone.branch);
     let presente = worktrees::git(&gone.repo_root)
@@ -831,6 +896,8 @@ mod tests {
             parent_key: "c1-runa".into(),
             child_key: format!("{nombre}-{}-{n}", std::process::id()),
             label: "revisar pagos".into(),
+            title: String::new(),
+            from: String::new(),
             base: None,
             owns: Vec::new(),
             keep: false,
@@ -866,6 +933,8 @@ mod tests {
             destino: Some(Destino { path: child.repo_root.clone(), branch: worktrees::current_branch(&child.repo_root).unwrap().unwrap() }),
             base: worktrees::merge_base_with_head(&child.repo_root, &child.branch),
             title: "trabajo del hijo".into(),
+            from: None,
+            incorporated: false,
             ahead: 1,
             files: 1,
             added: 1,
@@ -1099,6 +1168,46 @@ mod tests {
         assert!(texto_repo.contains("del principal"), "{texto_repo}");
         assert!(!texto_repo.contains("<<<<<<<"), "{texto_repo}");
         let _ = worktrees::remove_worktree(&repo, &child.path, true);
+        let _ = worktrees::delete_branch(&repo, &child.branch, true);
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn la_descripcion_guarda_el_nombre_y_la_conversacion() {
+        let par = |a: Option<&str>, b: Option<&str>| (a.map(str::to_string), b.map(str::to_string));
+        assert_eq!(describir(" ", ""), None);
+        assert_eq!(leer_descripcion(&describir("Lista\n de pruebas", "Mejorar Atic").unwrap()), par(Some("Lista de pruebas"), Some("Mejorar Atic")));
+        assert_eq!(leer_descripcion(&describir("", "Mejorar Atic").unwrap()), par(None, Some("Mejorar Atic")));
+        assert_eq!(leer_descripcion(&describir("Solo nombre", "").unwrap()), par(Some("Solo nombre"), None));
+        assert_eq!(leer_descripcion(""), par(None, None));
+    }
+
+    #[test]
+    fn lo_copiado_con_cherry_pick_cuenta_como_incorporado_y_deshacer_recupera_el_nombre() {
+        let Some(repo) = repo_o_salta() else {
+            return;
+        };
+        let child = hijo(&repo, "copiada");
+        commitear(&child, "uno.txt", "uno\n", "primer trabajo");
+        commitear(&child, "dos.txt", "dos\n", "segundo trabajo");
+        worktrees::describe_branch(&repo, &child.branch, &describir("Arreglar pagos", "Tienda").unwrap()).unwrap();
+        // El destino avanza por su lado, así que las copias quedan con otro hash.
+        std::fs::write(repo.join("otro.txt"), "otro\n").unwrap();
+        gg(&repo, &["add", "-A"]);
+        gg(&repo, &["commit", "-m", "avance"]);
+        let ver = || pending_of(&child).expect("no está fusionada: sigue en la lista");
+        let antes = ver();
+        assert_eq!((antes.title.as_str(), antes.from.as_deref(), antes.incorporated), ("Arreglar pagos", Some("Tienda"), false));
+        gg(&repo, &["cherry-pick", format!("{}~1", child.branch).as_str()]);
+        assert!(!ver().incorporated, "falta uno de los dos");
+        gg(&repo, &["cherry-pick", child.branch.as_str()]);
+        assert!(ver().incorporated);
+        std::fs::write(child.path.join("suelto.txt"), "suelto\n").unwrap();
+        assert!(!ver().incorporated, "lo suelto todavía no está en ninguna parte");
+        std::fs::remove_file(child.path.join("suelto.txt")).unwrap();
+        let gone = discard(&ver()).expect("descartar");
+        undo_discard(&gone).expect("deshacer");
+        assert_eq!(leer_descripcion(&worktrees::branch_description(&repo, &child.branch).unwrap()).0.as_deref(), Some("Arreglar pagos"));
         let _ = worktrees::delete_branch(&repo, &child.branch, true);
         limpiar_repo(&repo);
     }

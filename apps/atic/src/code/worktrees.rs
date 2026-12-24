@@ -981,6 +981,17 @@ pub fn restore_worktree(repo: &Path, base_ref: &str, path: &Path, branch: &str) 
     Ok(false)
 }
 
+/// La descripción de una rama (`git config branch.<rama>.description`): git la borra con ella.
+pub fn branch_description(repo: &Path, branch: &str) -> Option<String> {
+    let raw = salida(repo, &["config", "--local", "--get", format!("branch.{branch}.description").as_str()]).ok()?;
+    Some(texto(&raw)).filter(|text| !text.is_empty())
+}
+
+pub fn describe_branch(repo: &Path, branch: &str, text: &str) -> Result<()> {
+    salida(repo, &["config", "--local", format!("branch.{branch}.description").as_str(), text])?;
+    Ok(())
+}
+
 /// Borra la rama (`-d`, o `-D` si `force`). No borra la que tiene en uso algún
 /// worktree (incluido el principal).
 pub fn delete_branch(repo: &Path, branch: &str, force: bool) -> Result<()> {
