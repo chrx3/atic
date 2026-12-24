@@ -33,6 +33,18 @@ fn solo_un_fallo_vuelve_al_hijo_y_a_lo_mas_dos_veces() {
 }
 
 #[test]
+fn solo_espera_tu_visto_bueno_lo_que_no_se_pudo_comprobar_por_eso() {
+    let approval = Approval { repo: "/repo/.git".into(), checks: Vec::new() };
+    let asked = Report { approval: Some(approval.clone()), ..report(Verdict::Unchecked(Why::NotApproved)) };
+    let gate = Gate { report: Some(asked.clone()), ..Gate::default() };
+    assert_eq!(gate.awaiting(), Some(&approval));
+    // Ya se está comprobando, o el motivo fue otro: no hay nada que aprobar.
+    assert_eq!(Gate { checking: true, report: Some(asked.clone()), ..Gate::default() }.awaiting(), None);
+    assert_eq!(Gate { report: Some(Report { verdict: Verdict::Failed, ..asked }), ..Gate::default() }.awaiting(), None);
+    assert_eq!(Gate::default().awaiting(), None);
+}
+
+#[test]
 fn solo_se_comprueba_a_quien_implemento_algo_que_alguien_espera() {
     let implement = Some("implementation");
     assert_eq!(entry(true, implement, false, true, Ended::Done, true), Entry::Check);

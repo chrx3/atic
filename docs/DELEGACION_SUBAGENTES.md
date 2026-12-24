@@ -448,7 +448,9 @@ sugerencia. La sugerencia nunca se corre sola ni pisa un archivo que ya está.
 ### Aprobación
 
 Los comandos vienen del repo, que puede ser ajeno: **ninguno corre sin que la persona lo
-apruebe** en la tarjeta del subagente o en Ajustes → Agentes → Comprobaciones. Lo que se
+apruebe** en el aviso sobre la caja de texto de quien delegó, en la tarjeta del subagente o en
+Ajustes → Agentes → Comprobaciones. Al aprobar se comprueba a los subagentes que esperaban esa
+lista; si falla, el error vuelve al hijo y el padre se entera al terminar el arreglo. Lo que se
 muestra es lo que se aprueba: la lista completa queda guardada en `checks-trust.json` (datos de
 Atic, por repo) y se compara por igualdad. Si cambia un comando, una carpeta, una variable, un
 tiempo o un glob, se vuelve a pedir. Ningún agente ni herramienta MCP puede aprobar. Aprobar `npm test` es dejar que corra el código que escriban los agentes,
@@ -473,7 +475,7 @@ Los checks no heredan las variables de la conversación (`ATIC_*`, incluido el a
 | Caso | Qué pasa |
 | --- | --- |
 | El cambio toca `.atic/checks.json` | Corre la lista **del commit base** y el veredicto lo avisa |
-| Sin aprobar o poco disco | Se entrega «no se comprobó» con el motivo |
+| Sin aprobar o poco disco | Se entrega «no se comprobó» con el motivo. Al aprobar se comprueba, y un fallo vuelve al hijo en un turno nuevo |
 | Es un revisor | Nunca pasa por la compuerta, ni puede usar `atic_check` |
 | Fallaron | No se pide la revisión automática |
 | La cuota corta el turno de arreglo | Llegan el veredicto anterior y el aviso de la cuota |

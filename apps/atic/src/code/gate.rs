@@ -66,6 +66,9 @@ pub struct Gate {
     pub current: Option<Progress>,
     #[serde(skip)]
     running: Option<(Cancel, Option<CancelBy>)>,
+    /// «Ahora no» en el aviso sobre la caja: la tarjeta del subagente lo sigue ofreciendo.
+    #[serde(skip)]
+    pub hushed: bool,
 }
 
 impl PartialEq for Gate {
@@ -79,6 +82,12 @@ impl Gate {
     pub fn restored(mut self) -> Self {
         self.interrupted = std::mem::take(&mut self.checking);
         self
+    }
+
+    /// Los comandos que la persona tiene que aprobar para poder comprobar.
+    pub fn awaiting(&self) -> Option<&Approval> {
+        let report = self.report.as_ref().filter(|report| !self.checking && report.verdict == Verdict::Unchecked(Why::NotApproved))?;
+        report.approval.as_ref()
     }
 
     /// Terminó mal: no entra sola en la integración.
@@ -673,7 +682,8 @@ impl CodeView {
     // --- Desde la tarjeta y Ajustes ------------------------------------------------------
 
     /// Vuelve a comprobar el worktree de un hijo, sin devolverle nada ni avisar al padre
-    /// (no gasta cuota). Con `trust`, la persona acaba de aprobar esa lista.
+    /// (no gasta cuota). Con `trust`, la persona acaba de aprobar esa lista: si era lo que
+    /// faltaba para comprobar su encargo y falla, vuelve al hijo como en la primera entrega.
     pub(super) fn gate_retry(&mut self, key: &str, trust: Option<Approval>, cx: &mut Context<Self>) {
         let busy = self.chats.iter().any(|c| c.key == key && c.busy) || self.queued_children.iter().any(|(queued, _)| queued == key);
         let free = self.delegation_mut(key).filter(|d| !busy && d.hold.is_none());
@@ -686,11 +696,13 @@ impl CodeView {
             return;
         };
         delegation.hold = Some(Hold::Finishing { again: None, auto: false, queue: None });
+        // Se entregó sin comprobar: esta es la primera vez de verdad.
+        let first = trust.is_some() && delegation.gate.awaiting().is_some();
         let (child, kept) = (key.to_string(), work.clone());
-        self.start_checks(key, &work, trust, move |view, report, cx| view.gate_retry_done(&child, kept, report, cx), cx);
+        self.start_checks(key, &work, trust, move |view, report, cx| view.gate_retry_done(&child, kept, report, first, cx), cx);
     }
 
-    fn gate_retry_done(&mut self, key: &str, work: ChildWorktree, mut report: Report, cx: &mut Context<Self>) {
+    fn gate_retry_done(&mut self, key: &str, work: ChildWorktree, mut report: Report, first: bool, cx: &mut Context<Self>) {
         let Some(delegation) = self.delegation_mut(key) else {
             // La cerraron mientras comprobaba: recién ahora se puede revisar su worktree.
             self.clean_closed_worktree(work, cx);
@@ -709,6 +721,9 @@ impl CodeView {
                 let _ = waiter.send(Ok(last.clone()));
             }
         }
+        // Aprobó y sigue sin aprobar: el archivo cambió entre medio o no se pudo guardar.
+        let unsaved = first && report.verdict == Verdict::Unchecked(Why::NotApproved);
+        let fix = (first && !delegation.external).then(|| report.clone());
         delegation.gate.report = Some(report);
         let parent = delegation.parent.clone();
         let (again, auto, queue) = match delegation.hold.take() {
@@ -718,6 +733,16 @@ impl CodeView {
                 (None, false, None)
             }
         };
+        // El padre ya siguió con el trabajo sin comprobar: se entera cuando quede arreglado (o
+        // al agotar las rondas), con el resultado del turno nuevo.
+        let free = again.is_none() && queue.is_none() && self.chats.iter().any(|c| c.key == parent);
+        if let Some(report) = fix.filter(|report| free && next(&report.verdict, 0, true) == Next::Fix) {
+            self.gate_late_fix(key, report, auto, cx);
+            return;
+        }
+        if unsaved {
+            self.show_toast(crate::i18n::t("pill.code.checks.notSaved").to_string(), cx);
+        }
         self.sync_tag(key);
         self.start_queued(cx);
         if auto {
@@ -729,6 +754,21 @@ impl CodeView {
         if let Some(interrupted) = queue {
             self.flush_queue(key, interrupted, cx);
         }
+    }
+
+    /// La primera comprobación llegó tarde (recién la aprobaron) y falló: es la primera ronda de
+    /// arreglo, en un turno nuevo porque el anterior ya se entregó.
+    fn gate_late_fix(&mut self, key: &str, report: Report, sibling_waits: bool, cx: &mut Context<Self>) {
+        tracing::info!(key = %key, "atic code: aprobadas las comprobaciones, fallaron y vuelven al subagente");
+        let message = delegate::atic_message(FIX_LEAD, "comprobacion", "Comprobaciones que fallaron", &fix_text(&report, 1));
+        self.start_child_turn(key, message, cx);
+        if let Some(delegation) = self.delegation_mut(key) {
+            delegation.gate.rounds = 1;
+            delegation.gate.sibling_waits = sibling_waits;
+            delegation.gate.report = Some(report);
+        }
+        self.sync_tag(key);
+        cx.notify();
     }
 
     /// «Crear .atic/checks.json» con lo que Atic reconoce del proyecto, y mostrar qué
@@ -752,8 +792,24 @@ impl CodeView {
         .detach();
     }
 
-    /// Aprueba desde Ajustes una lista que alguien pidió correr.
+    /// La persona aprueba una lista (Ajustes, la tarjeta o el aviso sobre la caja): se guarda y
+    /// se comprueba a los subagentes que la esperaban.
     pub(super) fn approve_checks(&mut self, approval: Approval, cx: &mut Context<Self>) {
+        tracing::info!(repo = %approval.repo, "atic code: comprobaciones aprobadas");
+        let waiting: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|c| !c.busy && c.delegation.as_ref().is_some_and(|d| d.hold.is_none() && d.worktree.is_some() && d.gate.awaiting() == Some(&approval)))
+            .map(|c| c.key.clone())
+            .collect();
+        if !waiting.is_empty() {
+            for key in waiting {
+                self.gate_retry(&key, Some(approval.clone()), cx);
+            }
+            self.show_toast(crate::i18n::t("pill.code.checks.approvedToast").to_string(), cx);
+            cx.notify();
+            return;
+        }
         let save = cx.background_executor().spawn(async move { checks::trust(&approval) });
         cx.spawn(async move |this, cx| {
             save.await;

@@ -15,6 +15,8 @@ mod shot;
 mod ui;
 mod web;
 
+pub(super) use ui::approval_banner;
+
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

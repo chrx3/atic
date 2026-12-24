@@ -3081,7 +3081,7 @@ impl CodeView {
     }
 
     /// Le manda un turno al hijo: desde ahora su resultado despierta al padre.
-    fn start_child_turn(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+    pub(super) fn start_child_turn(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
         let mut title = None;
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
             title = Some(chat.title.clone());

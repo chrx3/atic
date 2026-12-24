@@ -92,6 +92,42 @@ impl CodeView {
         group
     }
 
+    /// Los comandos que faltan aprobar para comprobar a un subagente de `key` (o a ella misma),
+    /// sobre la caja de texto: en la tarjeta sola, más arriba en la conversación, no se veían.
+    /// Una lista pedida por varios sale una vez.
+    pub(super) fn checks_banners(&self, key: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut shown: Vec<(&super::checks::Approval, &Chat)> = Vec::new();
+        for chat in self.chats.iter().filter(|c| !c.busy) {
+            let Some(delegation) = chat.delegation.as_ref().filter(|d| (d.parent == key || chat.key == key) && d.hold.is_none() && d.worktree.is_some() && !d.gate.hushed) else {
+                continue;
+            };
+            if let Some(approval) = delegation.gate.awaiting().filter(|approval| shown.iter().all(|(known, _)| known != approval)) {
+                shown.push((approval, chat));
+            }
+        }
+        shown
+            .into_iter()
+            .map(|(approval, chat)| {
+                let id = format!("checks-ask-{}", chat.key);
+                let (approve, skip) = (approval.clone(), approval.clone());
+                let approve = cx.listener(move |view, _: &ClickEvent, _, cx| view.approve_checks(approve.clone(), cx));
+                let skip = cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    for delegation in view.chats.iter_mut().filter_map(|c| c.delegation.as_mut()) {
+                        if delegation.gate.awaiting() == Some(&skip) {
+                            delegation.gate.hushed = true;
+                        }
+                    }
+                    cx.notify();
+                });
+                let buttons = div()
+                    .child(Button::new(SharedString::from(format!("{id}-yes")), tr("pill.code.checks.approve")).filled().on_click(approve))
+                    .child(Button::new(SharedString::from(format!("{id}-no")), tr("pill.code.appView.notNow")).text().on_click(skip));
+                let title = tf("pill.code.checks.askTitle", &[("chat", &chat.title)]);
+                super::app_view::approval_banner(&id, title, tr("pill.code.checks.approveHint").to_string(), approval.commands(), buttons)
+            })
+            .collect()
+    }
+
     /// La fila de comprobación de un hijo, o `None` si no hay nada que decir.
     pub(super) fn gate_row(&self, id: &str, child: &Chat, cx: &mut Context<Self>) -> Option<Div> {
         let tokens = t();
@@ -161,8 +197,7 @@ impl CodeView {
         match (&report.verdict, report.approval.clone()) {
             (Verdict::Unchecked(Why::NotApproved), Some(approval)) => {
                 shown = shown.child(note(tr("pill.code.checks.approveHint").to_string()));
-                let key = key.clone();
-                let approve = cx.listener(move |view, _: &ClickEvent, _, cx| view.gate_retry(&key, Some(approval.clone()), cx));
+                let approve = cx.listener(move |view, _: &ClickEvent, _, cx| view.approve_checks(approval.clone(), cx));
                 buttons = buttons.child(button(format!("{id}-gate-approve"), tr("pill.code.checks.approve"), "check", approve));
             }
             (Verdict::Unchecked(Why::NoChecks), _) => {

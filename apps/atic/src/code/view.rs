@@ -4361,6 +4361,8 @@ impl CodeView {
         let mut column = div().flex().flex_col().gap(px(8.)).pb(px(8.));
         // Los comandos de `.atic/app.json` que esperan aprobación (`app_view`).
         column = column.children(self.app_view_banners(&key, cx));
+        // Y los de `.atic/checks.json`, para comprobar lo que hizo un subagente (`gate_card`).
+        column = column.children(self.checks_banners(&key, cx));
         if let Some((offer, shown)) = chat.artifact.clone() {
             let close = |key: String| {
                 cx.listener(move |view, _: &ClickEvent, _, cx| {

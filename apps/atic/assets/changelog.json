@@ -30,6 +30,11 @@
           "en": "When a conversation gets long, continue in a new one with a summary you review before starting"
         },
         {
+          "kind": "fixed",
+          "es": "En Mac, al cerrar Atic Code su ícono ya no queda pegado en el Dock ni se cortan las conversaciones al quitarlo de ahí",
+          "en": "On Mac, closing Atic Code no longer leaves its icon stuck in the Dock, and removing it there no longer cuts off conversations"
+        },
+        {
           "kind": "improved",
           "es": "Los subagentes ya no se pierden al reiniciar Atic, y te pregunta antes de lanzar uno que no cabe en tu cuota",
           "en": "Subagents are no longer lost when Atic restarts, and it asks before launching one that doesn’t fit your quota"

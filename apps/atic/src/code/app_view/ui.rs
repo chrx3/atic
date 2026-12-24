@@ -105,6 +105,37 @@ fn is_app_tool(name: &str) -> bool {
     ["__", " · ", "/", ".", ":"].iter().fold(name.trim(), |acc, sep| acc.rsplit(sep).next().unwrap_or(acc)).trim() == "atic_app"
 }
 
+/// Unos comandos que esperan tu visto bueno, sobre la caja de texto: qué son, la lista completa
+/// y los botones (`buttons` es la fila, sin estilo).
+pub(in crate::code) fn approval_banner(id: &str, title: String, text: String, commands: Vec<String>, buttons: gpui::Div) -> AnyElement {
+    let tokens = t();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .rounded(px(tokens.r_btn.min(16.)))
+        .bg(tokens.warn.opacity(0.12))
+        .px(px(12.))
+        .py(px(10.))
+        .text_size(px(12.5))
+        .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
+        .child(div().text_color(tokens.muted).child(text))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-commands")))
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .font_family(tokens.mono)
+                .text_size(px(11.5))
+                .children(commands.into_iter().map(|line| div().child(line))),
+        )
+        .child(buttons.flex().flex_wrap().items_center().gap(px(4.)))
+        .into_any_element()
+}
+
 impl CodeView {
     /// `/v1/app`: lo que pide `atic_app`. Quién pide sale del token; la carpeta, de su
     /// conversación. El trabajo (git, compilar, capturar) va en un hilo propio.
@@ -194,7 +225,6 @@ impl CodeView {
     /// Lo que espera aprobación en la conversación `key` (o en sus subagentes), sobre la caja
     /// de texto: los comandos completos y los botones.
     pub(in crate::code) fn app_view_banners(&self, key: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let tokens = t();
         pending_for(key)
             .into_iter()
             .map(|item| {
@@ -216,44 +246,12 @@ impl CodeView {
                 } else {
                     tr("pill.code.appView.ask").to_string()
                 };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .rounded(px(tokens.r_btn.min(16.)))
-                    .bg(tokens.warn.opacity(0.12))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .text_size(px(12.5))
-                    .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
-                    .child(
-                        div()
-                            .text_color(tokens.muted)
-                            .child(tf("pill.code.appView.askText", &[("path", &config_path.map(|p| p.display().to_string()).unwrap_or_default())])),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id}-commands")))
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .font_family(tokens.mono)
-                            .text_size(px(11.5))
-                            .children(summary(&item.file).into_iter().map(|line| div().child(line))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(Button::new(SharedString::from(format!("{id}-yes")), tr("pill.code.appView.approve")).filled().on_click(approve))
-                            .children(view_file)
-                            .child(Button::new(SharedString::from(format!("{id}-no")), tr("pill.code.appView.notNow")).text().on_click(skip)),
-                    )
-                    .into_any_element()
+                let text = tf("pill.code.appView.askText", &[("path", &config_path.map(|p| p.display().to_string()).unwrap_or_default())]);
+                let buttons = div()
+                    .child(Button::new(SharedString::from(format!("{id}-yes")), tr("pill.code.appView.approve")).filled().on_click(approve))
+                    .children(view_file)
+                    .child(Button::new(SharedString::from(format!("{id}-no")), tr("pill.code.appView.notNow")).text().on_click(skip));
+                approval_banner(&id, title, text, summary(&item.file), buttons)
             })
             .collect()
     }
