@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 
+use futures::channel::oneshot;
 use gpui::{canvas, div, point, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Window};
 use gpui_m3::{Button, ButtonSize, Icon};
 use serde_json::{json, Value};
@@ -40,6 +41,8 @@ pub(super) struct ToTestState {
     failing: HashMap<String, Failing>,
     /// Lo último marcado como «Funciona», para deshacerlo.
     undo: Option<Item>,
+    /// Avisa cuando termina el último cambio pedido: el siguiente lo espera.
+    written: Option<oneshot::Receiver<()>>,
     show_all: bool,
     /// El scroll del panel, para llevarlo a la sección al entrar por su chip.
     scroll: ScrollHandle,
@@ -103,14 +106,27 @@ impl CodeView {
         self.load_to_test(cx);
     }
 
-    /// Cambia la lista guardada en segundo plano y pone a la vista cómo quedó.
-    fn change_to_test(&mut self, change: impl FnOnce(&mut Vec<Item>) + Send + 'static, cx: &mut Context<Self>) {
-        let write = cx.background_executor().spawn(async move { to_test::store().update(change) });
+    /// Cambia la lista guardada en segundo plano, en el orden en que se pidió (un «Deshacer»
+    /// que se adelantara a su «Funciona» perdería la prueba), y pone a la vista cómo quedó. Si
+    /// no se pudo guardar, avisa y `failed` deshace lo que se había mostrado.
+    fn change_to_test(&mut self, change: impl FnOnce(&mut Vec<Item>) + Send + 'static, failed: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        let previous = self.to_test.written.take();
+        let (done, written) = oneshot::channel::<()>();
+        self.to_test.written = Some(written);
         cx.spawn(async move |this, cx| {
-            let written = write.await;
-            let _ = this.update(cx, |view, cx| match written {
+            // Llega al soltarse el `done` del cambio anterior.
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let result = cx.background_executor().spawn(async move { to_test::store().update(change) }).await;
+            drop(done);
+            let _ = this.update(cx, |view, cx| match result {
                 Ok((snapshot, ())) => view.apply_to_test(snapshot, cx),
-                Err(error) => view.show_toast_for(tf("pill.code.toTest.saveFailed", &[("error", &error)]), 7000, cx),
+                Err(error) => {
+                    view.show_toast_for(tf("pill.code.toTest.saveFailed", &[("error", &error)]), 7000, cx);
+                    failed(view, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -380,7 +396,8 @@ impl CodeView {
         self.to_test.failing.remove(&id);
         self.to_test.open.remove(&id);
         self.show_toast(tr(if queued { "pill.code.toTest.queued" } else { "pill.code.toTest.sent" }), cx);
-        self.change_to_test(move |items| drop(to_test::take(items, &id)), cx);
+        // Si no se guarda, la fila sigue a la vista.
+        self.change_to_test(move |items| drop(to_test::take(items, &id)), |_, _| {}, cx);
         cx.notify();
     }
 
@@ -390,14 +407,25 @@ impl CodeView {
         self.to_test.failing.remove(&id);
         self.to_test.open.remove(&id);
         self.to_test.items.retain(|other| other.id != id);
-        self.to_test.undo = Some(item);
-        self.change_to_test(move |items| drop(to_test::take(items, &id)), cx);
+        self.to_test.undo = Some(item.clone());
+        let failed = move |view: &mut Self, cx: &mut Context<Self>| {
+            if view.to_test.undo.as_ref().is_some_and(|undo| undo.id == item.id) {
+                view.to_test.undo = None;
+            }
+            // Sigue guardada: vuelve a la vista, aunque tampoco se pueda releer.
+            to_test::restore(&mut view.to_test.items, item);
+            view.load_to_test(cx);
+        };
+        self.change_to_test(move |items| drop(to_test::take(items, &id)), failed, cx);
         cx.notify();
     }
 
     fn undo_works(&mut self, cx: &mut Context<Self>) {
         if let Some(item) = self.to_test.undo.take() {
-            self.change_to_test(move |items| to_test::restore(items, item), cx);
+            let kept = item.clone();
+            // Sin guardar, el «Deshacer» vuelve para reintentarlo.
+            let failed = move |view: &mut Self, _: &mut Context<Self>| view.to_test.undo = Some(kept);
+            self.change_to_test(move |items| to_test::restore(items, item), failed, cx);
             cx.notify();
         }
     }

@@ -192,8 +192,8 @@ pub fn restore(items: &mut Vec<Item>, item: Item) {
     items.truncate(MAX_ITEMS);
 }
 
-/// La lista a la vista tras una operación. `rev` crece con cada cambio: una respuesta que
-/// llega tarde no pisa a una más nueva.
+/// La lista a la vista tras una operación. `rev` crece con cada lectura o cambio: una
+/// respuesta que llega tarde no pisa a una más nueva.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub rev: u64,
@@ -204,28 +204,32 @@ pub struct Snapshot {
 
 #[derive(Default)]
 struct State {
-    /// `None` mientras no se haya podido leer.
-    items: Option<Vec<Item>>,
+    /// Solo cuando no se escribe (ventana de capturas): lo cambiado en esta ejecución.
+    unsaved: Option<Vec<Item>>,
+    /// El orden de las lecturas y cambios: la respuesta más nueva lleva el mayor.
     rev: u64,
     broken: Option<PathBuf>,
 }
 
-/// El archivo y lo leído de él. Todo pasa por aquí, en orden; es disco: nunca en el hilo
-/// de la interfaz.
+/// El archivo. Todo pasa por aquí, en orden; es disco: nunca en el hilo de la interfaz.
 pub struct Store {
     path: Option<PathBuf>,
+    /// En falso no escribe nada.
+    writes: bool,
     state: Mutex<State>,
 }
 
 impl Store {
     pub fn new(path: Option<PathBuf>) -> Self {
-        Self { path, state: Mutex::default() }
+        // Una ventana abierta para capturas no guarda nada (como `acp_sessions`).
+        Self { path, writes: std::env::var_os("CODE_OPEN").is_none(), state: Mutex::default() }
     }
 
-    /// Lee el archivo la primera vez. Uno dañado se copia al lado antes de partir de cero; si
-    /// no se puede leer o copiar, falla (y no se escribe encima).
+    /// Lee el archivo cada vez: otra Atic abierta (la instalada y la de desarrollo) escribe en
+    /// el mismo. Uno dañado se copia al lado antes de partir de cero; si no se puede leer o
+    /// copiar, falla (y no se escribe encima).
     fn load(&self, state: &mut State) -> Result<Vec<Item>, String> {
-        if let Some(items) = &state.items {
+        if let Some(items) = &state.unsaved {
             return Ok(items.clone());
         }
         let path = self.path.as_deref().ok_or("no hay carpeta de datos donde guardar")?;
@@ -236,13 +240,14 @@ impl Store {
                 Ok(items) => items,
                 Err(error) => {
                     let copy = atic_core::keep_broken(path).ok_or_else(|| format!("{} está dañado y no se pudo copiar: {error}", path.display()))?;
-                    tracing::warn!(%error, copia = %copy.display(), "atic code: la lista «Por probar» estaba dañada");
-                    state.broken = Some(copy);
+                    if state.broken.as_ref() != Some(&copy) {
+                        tracing::warn!(%error, copia = %copy.display(), "atic code: la lista «Por probar» estaba dañada");
+                        state.broken = Some(copy);
+                    }
                     Vec::new()
                 }
             },
         };
-        state.items = Some(items.clone());
         Ok(items)
     }
 
@@ -253,6 +258,7 @@ impl Store {
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let items = self.load(&mut state)?;
+        state.rev += 1;
         Ok(Self::view(&state, items))
     }
 
@@ -261,17 +267,16 @@ impl Store {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut items = self.load(&mut state)?;
         let result = change(&mut items);
-        self.save(&items)?;
-        state.items = Some(items.clone());
+        if self.writes {
+            self.save(&items)?;
+        } else {
+            state.unsaved = Some(items.clone());
+        }
         state.rev += 1;
         Ok((Self::view(&state, items), result))
     }
 
     fn save(&self, items: &[Item]) -> Result<(), String> {
-        // Una ventana abierta para capturas no guarda nada (como `acp_sessions`).
-        if std::env::var_os("CODE_OPEN").is_some() {
-            return Ok(());
-        }
         let path: &Path = self.path.as_deref().ok_or("no hay carpeta de datos donde guardar")?;
         let text = serde_json::to_string(items).map_err(|error| error.to_string())?;
         atic_core::write_atomic_str(path, &text).map_err(|error| format!("no se pudo guardar {}: {error}", path.display()))
@@ -385,11 +390,34 @@ mod tests {
     fn sobrevive_a_cerrar_la_app() {
         let path = folder().join(FILE);
         let store = Store::new(Some(path.clone()));
-        assert!(store.snapshot().unwrap().items.is_empty());
+        let before = store.snapshot().unwrap();
+        assert!(before.items.is_empty());
         let (after, _) = store.update(|items| register(items, request("Arrastre"), origin("c1", Some("s1")), 10)).unwrap();
-        assert_eq!(after.rev, 1);
+        assert!(after.rev > before.rev);
         let again = Store::new(Some(path)).snapshot().unwrap();
         assert_eq!(again.items, after.items);
+    }
+
+    #[test]
+    fn dos_atic_abiertas_no_se_pisan() {
+        let path = folder().join(FILE);
+        let (a, b) = (Store::new(Some(path.clone())), Store::new(Some(path.clone())));
+        assert!(a.snapshot().unwrap().items.is_empty());
+        b.update(|items| register(items, request("De B"), origin("c1", None), 10)).unwrap();
+        assert_eq!(a.snapshot().unwrap().items.len(), 1);
+        b.update(|items| register(items, request("Otra de B"), origin("c1", None), 20)).unwrap();
+        a.update(|items| register(items, request("De A"), origin("c2", None), 30)).unwrap();
+        let saved = Store::new(Some(path)).snapshot().unwrap().items;
+        assert_eq!(saved.iter().map(|item| item.title.as_str()).collect::<Vec<_>>(), ["De A", "Otra de B", "De B"]);
+    }
+
+    #[test]
+    fn sin_escribir_lo_cambiado_se_sigue_viendo() {
+        let path = folder().join(FILE);
+        let store = Store { writes: false, ..Store::new(Some(path.clone())) };
+        store.update(|items| register(items, request("Arrastre"), origin("c1", None), 10)).unwrap();
+        assert_eq!(store.snapshot().unwrap().items.len(), 1);
+        assert!(!path.exists());
     }
 
     #[test]

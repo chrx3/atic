@@ -110,6 +110,16 @@ resultado al padre. La experiencia copia la de los subagentes de t3code.
   mensaje en vivo y en el historial; `chat::peer_messages`). El mismo texto escrito o pegado
   por el usuario es una burbuja suya.
 
+## Por probar
+
+- **`atic_request_test`**: anota algo que el agente terminó y no pudo comprobar, pero la
+  persona sí: `title`, `steps` (1 a 8), `expected` y `command` (opcionales; el comando solo
+  se copia, Atic no lo ejecuta). El mismo título desde la misma conversación actualiza la
+  entrada. No es para lo que el agente puede probar solo, y un subagente no la usa: lo dice
+  en su respuesta final, porque integra su padre. Solo vale dentro de Atic Code.
+- La lista sale en el panel Subagentes (`code-to-test.json` en los datos de Atic); «Falló»
+  le manda el mensaje a la conversación que la anotó.
+
 ## Worktrees (un worktree y una rama por subagente)
 
 - **Al delegar**, `atic_delegate` y `atic_spawn` aceptan `isolation` (`worktree` o
