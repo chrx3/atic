@@ -695,7 +695,7 @@ impl CodeView {
                 _ => Pop::Usage,
             }, cx);
         });
-        let mut tabs = vec![IconTab::new("gauge", tr("pill.code.usage.title")), IconTab::new("layers", agents_label), IconTab::new("sliders", tr("pill.code.subagents.chip"))];
+        let mut tabs = vec![IconTab::new("gauge", tr("pill.code.usage.title")), IconTab::new("layers", agents_label), IconTab::new("icons/sliders.svg", tr("pill.code.subagents.chip"))];
         if remote {
             tabs.push(IconTab::new("plug", tr("pill.code.usage.tabRemote")));
         }

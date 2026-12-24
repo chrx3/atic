@@ -2193,7 +2193,7 @@ impl CodeView {
     }
 
     /// `CODE_OPEN`: deja a la vista lo que se quiere revisar con una captura. Varias
-    /// acciones separadas por coma: `settings[:pestaña]`, `history`, `usage`, `agents`,
+    /// acciones separadas por coma: `settings[:pestaña]`, `history`, `usage`, `agents`, `subagents`, `to-test`,
     /// `agent:<cli>` (el agente ACP de la conversación nueva),
     /// `terminal`, `files`, `changes`, `menu:actions|model|mode|project`, `open:<ruta>`
     /// (el editor) y `split` (una segunda conversación de ejemplo al lado; con `CODE_DEMO`).
@@ -2212,6 +2212,12 @@ impl CodeView {
                 "history" => self.history_page = true,
                 "usage" => self.toggle_pop(usage::Pop::Usage, cx),
                 "agents" => self.pop = Some(usage::Pop::Agents),
+                "subagents" => self.toggle_pop(usage::Pop::Subagents, cx),
+                // El mismo panel, bajado hasta «Por probar» (como su chip).
+                "to-test" => {
+                    self.to_test.reveal.set(true);
+                    self.toggle_pop(usage::Pop::Subagents, cx);
+                }
                 "terminal" => self.toggle_terminal(window, cx),
                 "files" => self.set_side(Some(Side::Files), cx),
                 "changes" => self.set_side(Some(Side::Changes), cx),
