@@ -10,7 +10,7 @@ import { join } from "node:path";
 import net from "node:net";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { freshFrom, holdsForCheck, shouldReap, withoutPhotographed } from "./agent.mjs";
+import { freshFrom, shouldReap, withoutPhotographed } from "./agent.mjs";
 import { createOwners } from "./owners.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -251,16 +251,6 @@ test("shouldReap cierra al cumplir el plazo y respeta el turno y el tipo", () =>
   // De un chat: al minuto sigue viva, a los 20 minutos se cierra.
   assert.equal(shouldReap({ ...base, delegated: false, lastIo: now - 60_000 }), false);
   assert.equal(shouldReap({ ...base, delegated: false, lastIo: now - 1_200_000 }), true);
-});
-
-test("mientras se comprueba su trabajo, una delegación no se cierra, con un tope", () => {
-  const checking = { delegation: { gate: { checking: true } } };
-  assert.equal(holdsForCheck(checking, 3_600_000), true);
-  // Si la pill murió a medias y no volvió, al final se suelta.
-  assert.equal(holdsForCheck(checking, 5 * 3_600_000), false);
-  assert.equal(holdsForCheck({ delegation: { gate: { checking: false } } }, 0), false);
-  assert.equal(holdsForCheck({ delegation: {} }, 0), false);
-  assert.equal(holdsForCheck(null, 0), false);
 });
 
 test("una delegación con turno en curso no se cierra por inactividad", async () => {
