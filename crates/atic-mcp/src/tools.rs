@@ -663,6 +663,23 @@ pub struct EstadoIntegracion {
     pub parent: Option<String>,
 }
 
+/// Encargar la revisión independiente de la rama de un hijo.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct Revisar {
+    /// La sesión del hijo cuya rama se revisa. Tiene que trabajar en su propio worktree.
+    pub session: String,
+    /// Agente que revisa. Vacío = el que elija Atic, de preferencia distinto del autor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Modelo del revisor. Vacío = el del rol `review`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Esfuerzo de razonamiento del revisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 /// Sacar hijos de la integración pendiente.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -1151,6 +1168,31 @@ impl AticServer {
     }
 
     #[tool(
+        name = "atic_review",
+        description = "Encarga a un revisor independiente, con contexto limpio y sin permiso de escribir, la rama de un hijo que ya terminó. Contesta de inmediato: el veredicto (aprobado, cambios pedidos o no concluyente) te llega solo como mensaje; no lo esperes ni consultes en bucle. No toca la rama ni la carpeta del hijo, y gasta cuota como cualquier delegación."
+    )]
+    async fn atic_review(
+        &self,
+        params: Parameters<Revisar>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let p = params.0;
+        let pedido = payload::ReviewRequest {
+            session: p.session,
+            backend: p.backend,
+            model: p.model,
+            effort: p.effort,
+        };
+        match hub.review(&pedido).await {
+            Ok(r) => Self::exito(&hub, &r),
+            Err(e) => Self::error(e),
+        }
+    }
+
+    #[tool(
         name = "atic_discard",
         description = "Saca hijos de la integración pendiente: sus ramas no se fusionan. Con `delete_branch` borra su rama y con `remove_worktree` su worktree (con trabajo sin fusionar se niega, salvo `force: true`, que solo usas si el usuario lo pidió). No se puede deshacer."
     )]
@@ -1406,7 +1448,7 @@ mod tests {
 
     #[test]
     fn los_esquemas_nuevos_sirven_a_todos_los_proveedores() {
-        for nombre in ["atic_delegate", "atic_spawn", "atic_worktrees", "atic_integrate", "atic_integration_status", "atic_discard"] {
+        for nombre in ["atic_delegate", "atic_spawn", "atic_worktrees", "atic_integrate", "atic_integration_status", "atic_discard", "atic_review"] {
             let esquema = esquema_de(ModoServidor::Delegate, nombre);
             assert_eq!(esquema["additionalProperties"], serde_json::json!(false), "{nombre}: sin additionalProperties");
             sin_restillos(nombre, &esquema);

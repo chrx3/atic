@@ -437,6 +437,14 @@ impl Hub {
         self.post("/v1/discard", cuerpo, 30).await
     }
 
+    /// Pide la revisión independiente de la rama de un hijo.
+    pub async fn review(
+        &self,
+        cuerpo: &crate::payload::ReviewRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/review", cuerpo, 30).await
+    }
+
     /// Anota algo «Por probar» para la persona.
     pub async fn request_test(
         &self,
