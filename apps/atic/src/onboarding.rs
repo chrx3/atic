@@ -3054,7 +3054,7 @@ impl Onboarding {
                     .py(px(10.))
                     .rounded(gpui_m3::corner::M)
                     .bg(box_bg())
-                    .child(svg().path("icons/shield.svg").size(px(16.)).text_color(hsla(MUTED)))
+                    .child(svg().path("m3/icons/shield.svg").size(px(16.)).text_color(hsla(MUTED)))
                     .child(
                         div()
                             .flex_1()

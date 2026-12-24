@@ -1948,7 +1948,7 @@ impl Terminals {
             .separator()
             .item(
                 gpui_m3::MenuItem::new("term-clear", crate::i18n::t("pill.code.terminal.clearScreen"))
-                    .icon("eraser")
+                    .icon("icons/eraser.svg")
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                         this.term_menu = None;
                         this.clear_screen(cx);

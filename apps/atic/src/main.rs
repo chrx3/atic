@@ -9449,6 +9449,54 @@ fn main() {
 }
 
 #[cfg(test)]
+mod icon_tests {
+    use super::{AssetSource, Assets};
+    use std::path::{Path, PathBuf};
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// GPUI no avisa cuando falta un ícono: deja el hueco en blanco.
+    #[test]
+    fn todos_los_iconos_que_se_piden_existen() {
+        let mut files = Vec::new();
+        rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut missing = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            // Lo que va antes del nombre, y si es una ruta de la app o un nombre de gpui-m3.
+            for (before, is_path) in [("\"icons/", true), ("Icon::new(\"", false), (".icon(\"", false)] {
+                for (at, _) in source.match_indices(before) {
+                    let rest = &source[at + before.len()..];
+                    let name = &rest[..rest.find('"').unwrap_or(0)];
+                    let plain = |c: char| c.is_ascii_alphanumeric() || "-_/.".contains(c);
+                    if name.is_empty() || !name.chars().all(plain) || (is_path && !name.ends_with(".svg")) {
+                        continue;
+                    }
+                    let path = match (is_path, name.ends_with(".svg")) {
+                        (true, _) => format!("icons/{name}"),
+                        (false, true) => name.to_string(),
+                        (false, false) => format!("{}{name}.svg", gpui_m3::ICON_PREFIX),
+                    };
+                    if !matches!(Assets.load(&path), Ok(Some(_))) {
+                        missing.push(format!("{}: {path}", file.display()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "íconos sin archivo:\n{}", missing.join("\n"));
+    }
+}
+
+#[cfg(test)]
 mod menus_tests {
     use super::{menus_due, Duration, MENUS_RECHECK};
 

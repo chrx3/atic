@@ -1229,7 +1229,7 @@ impl ComputersNotch {
                     .px(px(SIDE_PAD + 8.))
                     .child(chip(
                         "kvm-notch-recv-all",
-                        Some("icons/arrow-right.svg"),
+                        Some("icons/chevron-right.svg"),
                         tf("pill.kvm.receivedAll", &[("n", &extra)]),
                         false,
                         false,

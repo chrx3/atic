@@ -547,7 +547,7 @@ impl CodeView {
                 let pick_view = view.clone();
                 let tint = if item.usable { scheme.primary } else { scheme.on_surface_variant };
                 let entry = MenuItem::new(("mention-model", row), item.name.clone())
-                    .leading(Icon::new("sparkles").size(px(16.)).color(tint))
+                    .leading(Icon::new("icons/sparkles.svg").size(px(16.)).color(tint))
                     .sublabel(item.detail.clone())
                     .label_highlights(match_ranges(&item.name, &shown.value.query))
                     .selected(row == shown.value.selected)
@@ -574,7 +574,7 @@ impl CodeView {
             menu = menu.section(t("pill.code.mention.modelsTitle"));
             menu = menu.item(
                 MenuItem::new("mention-models-loading", t("pill.code.mention.modelsLoading"))
-                    .icon("sparkles")
+                    .icon("icons/sparkles.svg")
                     .static_row(true),
             );
         }

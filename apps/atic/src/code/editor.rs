@@ -581,7 +581,7 @@ impl CodeView {
         let field = self.tabs.goto.clone()?;
         Some(
             Dialog::new("goto-line")
-                .icon("info")
+                .icon("search")
                 .title(crate::i18n::t("pill.code.editor.goToTitle"))
                 .width(px(320.))
                 .on_dismiss(cx.listener(|view, _: &ClickEvent, _, cx| {
@@ -693,7 +693,7 @@ impl CodeView {
         let stale = open.stale.then(|| {
             Banner::new(SharedString::from(format!("stale-{index}")))
                 .warning()
-                .icon("info")
+                .icon("alert")
                 .text(crate::i18n::t("pill.code.editor.changedOnDisk"))
                 .action(Button::new("stale-reload", crate::i18n::t("pill.code.editor.reload")).text().on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     view.reload_discarding(index, cx)
@@ -745,7 +745,7 @@ impl CodeView {
         Some(
             Dialog::new("file-close")
                 .exit(shown.progress)
-                .icon("info")
+                .icon("alert")
                 .title(crate::i18n::t("pill.code.editor.unsavedTitle"))
                 .width(px(420.))
                 .on_dismiss(cx.listener(|view, _: &ClickEvent, _, cx| view.answer_close(None, cx)))
@@ -781,7 +781,7 @@ impl CodeView {
             n => tf("pill.code.editor.dirtyMany", &[("n", &n)]),
         };
         let dialog = Dialog::new("window-close")
-            .icon("info")
+            .icon("alert")
             .title(crate::i18n::t("pill.code.editor.closeTitle"))
             .width(px(430.))
             .on_dismiss(cx.listener(|view, _: &ClickEvent, _, cx| {

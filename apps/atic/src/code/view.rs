@@ -5631,7 +5631,7 @@ impl CodeView {
         };
         Some(
             gpui_m3::Dialog::new("git-discard")
-                .icon("info")
+                .icon("alert")
                 .title(crate::i18n::t("pill.code.view.discardTitle"))
                 .width(px(430.))
                 .on_dismiss(cx.listener(|view, _: &ClickEvent, _, cx| view.answer_discard(false, cx)))
