@@ -1583,6 +1583,9 @@ impl Pill {
                 // «Ver» en el vistazo no encontró la terminal: el notch dice por qué.
                 if matches!(event, agents::AgentsEvent::Explain) {
                     pill.open_notch(NotchTool::Agentes, window, cx);
+                } else if matches!(event, agents::AgentsEvent::FreeSpace) {
+                    pill.open_notch(NotchTool::Sistema, window, cx);
+                    pill.system.update(cx, |panel, cx| panel.show_space(cx));
                 } else {
                     pill.agents_event(event, cx)
                 }
@@ -4645,7 +4648,7 @@ impl Pill {
                     code::link::request_open(session, cwd, title);
                 }
             }
-            agents::AgentsEvent::Explain => {}
+            agents::AgentsEvent::Explain | agents::AgentsEvent::FreeSpace => {}
             // Un archivo que llegó del celular, soltado en otra app. Como en `start_drag`,
             // en una tarea aparte: el arrastre atiende eventos mientras dura.
             agents::AgentsEvent::DragFile(path) => {
@@ -9186,6 +9189,9 @@ fn main() {
     code::warm_up();
     config_watch::spawn();
     tweak::spawn();
+    if !alone {
+        system::low_disk::spawn();
+    }
     if !dev::on() && !alone {
         updater::spawn();
         headcount::spawn();

@@ -2004,6 +2004,7 @@ impl AgentsPanel {
                     // Una versión nueva de Atic también avisa en la bandeja.
                     panel.inbox.sync_update(crate::updater::available().map(|u| u.version).as_deref(), now_secs());
                     let now = now_secs();
+                    panel.inbox.sync_disk(crate::system::low_disk::pending(), now);
                     panel.inbox.sync_asks(now, || {
                         if crate::headcount::take_due(now) {
                             Some(tray::Kind::Headcount)
@@ -2746,6 +2747,16 @@ impl AgentsPanel {
     pub fn tray_headcount(&mut self, id: u64, yes: bool, cx: &mut Context<Self>) {
         self.inbox.accept(id);
         crate::headcount::answer(yes);
+        cx.notify();
+    }
+
+    /// La fila de poco disco: «Ahora no» o «Liberar espacio».
+    pub fn tray_low_disk(&mut self, id: u64, open: bool, cx: &mut Context<Self>) {
+        self.inbox.accept(id);
+        crate::system::low_disk::dismiss();
+        if open {
+            cx.emit(AgentsEvent::FreeSpace);
+        }
         cx.notify();
     }
 
@@ -3575,6 +3586,7 @@ impl AgentsPanel {
                     tray::Kind::Update => panel.tray_skip_update(id, cx),
                     tray::Kind::Star => panel.tray_star(id, StarAnswer::Later, cx),
                     tray::Kind::Headcount => panel.tray_headcount(id, false, cx),
+                    tray::Kind::LowDisk => panel.tray_low_disk(id, false, cx),
                     tray::Kind::Notice | tray::Kind::Message | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, true, cx)
                     }
@@ -3596,6 +3608,7 @@ impl AgentsPanel {
                     tray::Kind::Update => panel.tray_install(cx),
                     tray::Kind::Star => panel.tray_star(id, StarAnswer::Give, cx),
                     tray::Kind::Headcount => panel.tray_headcount(id, true, cx),
+                    tray::Kind::LowDisk => panel.tray_low_disk(id, true, cx),
                     tray::Kind::Message => panel.start_reply(id, cx),
                     tray::Kind::Notice | tray::Kind::Code | tray::Kind::Ringing | tray::Kind::OnCall | tray::Kind::Access => {
                         panel.tray_phone(id, false, cx)

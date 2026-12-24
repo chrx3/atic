@@ -46,6 +46,7 @@ const WORKING: u32 = 0xe8b04b;
 const READY: u32 = 0x6cc48a;
 const DECISION: u32 = 0x86b6ff;
 const INK: u32 = 0x1a1a18;
+const CRITICAL: u32 = 0xe5735f;
 const CLAUDE: u32 = 0xd97757;
 
 /// En Expressive, el texto y sus grises salen del esquema de la pill (que
@@ -69,6 +70,8 @@ pub enum Kind {
     Star,
     /// Pregunta si quiere sumarse al contador anónimo (`headcount.rs`).
     Headcount,
+    /// Queda poco disco (`system/low_disk.rs`).
+    LowDisk,
     /// Un aviso del celular (`phone.rs`).
     Notice,
     /// Un mensaje del celular que se puede contestar desde aquí.
@@ -94,6 +97,7 @@ pub enum Origin {
     Update(String),
     Star,
     Headcount,
+    LowDisk(crate::system::low_disk::Level),
     /// Los avisos de una conversación del celular `device` (la app y el título).
     PhoneNotice { device: String, group: String },
     /// La llamada del celular `device`.
@@ -370,7 +374,7 @@ impl Inbox {
         let rank = |kind: Kind| match kind {
             Kind::Ringing => 0,
             Kind::Decision | Kind::Access => 1,
-            Kind::OnCall => 2,
+            Kind::OnCall | Kind::LowDisk => 2,
             _ => 3,
         };
         items.sort_by_key(|item| (rank(item.kind), item.at, item.id));
@@ -541,6 +545,36 @@ impl Inbox {
             self.snoozed_update = Some((version, now + SNOOZE_UPDATE_SECS));
         }
         self.accept(id);
+    }
+
+    /// La fila de poco disco sigue a `low_disk::pending`: se pone al día en su lugar y,
+    /// si la cosa empeora, sale de nuevo para que se anuncie.
+    pub fn sync_disk(&mut self, warning: Option<crate::system::low_disk::Warning>, now: i64) {
+        let Some(warning) = warning else {
+            self.items.retain(|item| item.kind != Kind::LowDisk);
+            return;
+        };
+        let (title, detail) = (warning.title().to_string(), warning.detail());
+        if let Some(item) = self.items.iter_mut().find(|item| item.kind == Kind::LowDisk) {
+            if matches!(item.origin, Origin::LowDisk(shown) if warning.level <= shown) {
+                item.origin = Origin::LowDisk(warning.level);
+                item.title = title;
+                item.detail = detail;
+                return;
+            }
+        }
+        self.items.retain(|item| item.kind != Kind::LowDisk);
+        self.push(Item {
+            id: 0,
+            kind: Kind::LowDisk,
+            agent: 0,
+            title,
+            detail,
+            mono: false,
+            at: now,
+            origin: Origin::LowDisk(warning.level),
+            phone: None,
+        });
     }
 
     /// Lo que Atic pide de vez en cuando: la estrella o sumarse al contador. Una sola fila
@@ -1002,12 +1036,14 @@ pub fn button_widths(kind: Kind) -> (f32, f32) {
         Kind::Star => (56.0, 92.0),
         // No · Sí, súmame
         Kind::Headcount => (44.0, 92.0),
+        // Ahora no · Liberar espacio
+        Kind::LowDisk => (64.0, 104.0),
     }
 }
 
 pub fn row_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::LowDisk | Kind::Notice | Kind::Message | Kind::Code => ROW_REVIEW,
         // La llamada mide lo mismo sonando que en curso: al contestar el notch no
         // cambia de alto (moverse lo deja «ocupado» y cerraba el vistazo).
         Kind::Decision | Kind::Ringing | Kind::OnCall | Kind::Access => ROW_DECIDE,
@@ -1020,6 +1056,7 @@ pub fn left_label(kind: Kind) -> &'static str {
         Kind::Decision | Kind::Access => t("pill.tray.deny"),
         Kind::Update | Kind::Star => t("pill.tray.later"),
         Kind::Headcount => t("pill.tray.countNo"),
+        Kind::LowDisk => t("pill.tray.diskLater"),
         Kind::Notice | Kind::Message | Kind::Code => t("page.meetings.discard"),
         Kind::Ringing => t("pill.tray.hangUp"),
         Kind::OnCall => t("pill.tray.hide"),
@@ -1163,6 +1200,7 @@ pub fn right_label(kind: Kind) -> &'static str {
         Kind::Update => t("pill.tray.install"),
         Kind::Star => t("pill.tray.starGive"),
         Kind::Headcount => t("pill.tray.countYes"),
+        Kind::LowDisk => t("pill.tray.diskFree"),
         Kind::Notice => t("pill.tray.done"),
         Kind::Message => t("pill.tray.reply"),
         Kind::Code => t("pill.tray.copyCode"),
@@ -1207,7 +1245,7 @@ pub fn logo(agent: usize, size: f32, color: Hsla) -> impl IntoElement {
 
 fn kind_glyph(kind: Kind) -> Glyph {
     match kind {
-        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
+        Kind::Review | Kind::Update | Kind::Star | Kind::Headcount | Kind::LowDisk | Kind::Notice | Kind::Message | Kind::Code | Kind::OnCall => Glyph::Review,
         Kind::Decision | Kind::Ringing | Kind::Access => Glyph::Decision,
     }
 }
@@ -1241,6 +1279,9 @@ pub fn row_body(item: &Item, now: i64) -> Div {
     // agentes, un celular chico con la app (no se confunde con un agente).
     let lead = if item.kind == Kind::Update {
         svg().path("icons/arrow-up.svg").size(px(16.)).flex_none().text_color(hsla(READY)).into_any_element()
+    } else if let Origin::LowDisk(level) = item.origin {
+        let color = if level == crate::system::low_disk::Level::Critical { CRITICAL } else { crate::theme::AMBER };
+        svg().path("icons/hard-drive.svg").size(px(17.)).flex_none().text_color(hsla(color)).into_any_element()
     } else if item.kind == Kind::Headcount {
         svg().path("icons/users.svg").size(px(17.)).flex_none().text_color(hsla(READY)).into_any_element()
     } else if item.kind == Kind::Star {
@@ -1317,7 +1358,7 @@ pub fn row_body(item: &Item, now: i64) -> Div {
                         .items_center()
                         .gap(px(6.))
                         // Agentes: el glifo antes del título. Celular: «celular · app» al final.
-                        .map(|el| if from_phone || is_ask(item.kind) { el } else { el.child(mark) })
+                        .map(|el| if from_phone || is_ask(item.kind) || item.kind == Kind::LowDisk { el } else { el.child(mark) })
                         .child(
                             div()
                                 .min_w_0()
@@ -1831,12 +1872,17 @@ impl Banner {
                 Some(RINGING_FOR)
             } else if decision {
                 Some(DECISION_FOR)
-            } else if fresh.iter().any(|i| is_ask(i.kind)) {
+            } else if fresh.iter().any(|i| is_ask(i.kind) || i.kind == Kind::LowDisk) {
                 Some(ASK_FOR)
             } else {
                 Some(REVIEW_FOR)
             };
             self.open(now, items, stay, false);
+        } else {
+            // El de disco sale una sola vez por nivel: con el notch ocupado, espera.
+            for item in fresh.iter().filter(|i| i.kind == Kind::LowDisk) {
+                self.announced.remove(&item.id);
+            }
         }
     }
 
@@ -2242,6 +2288,7 @@ impl Pill {
                     (Kind::Update, true) => self.agents.update(cx, |panel, cx| panel.tray_skip_update(id, cx)),
                     (Kind::Update, false) => self.agents.update(cx, |panel, cx| panel.tray_install(cx)),
                     (Kind::Headcount, no) => self.agents.update(cx, |panel, cx| panel.tray_headcount(id, !no, cx)),
+                    (Kind::LowDisk, later) => self.agents.update(cx, |panel, cx| panel.tray_low_disk(id, !later, cx)),
                     (Kind::Star, later) => {
                         let answer = if later { agents::StarAnswer::Later } else { agents::StarAnswer::Give };
                         self.agents.update(cx, |panel, cx| panel.tray_star(id, answer, cx))
@@ -3137,6 +3184,40 @@ mod tests {
         banner.update(t0 + Duration::from_millis(800), quiet(&items));
         assert!(banner.is_open());
         assert_eq!(banner.ids(), vec![1]);
+    }
+
+    #[test]
+    fn el_de_poco_disco_se_pone_al_dia_y_solo_empeorar_lo_anuncia_de_nuevo() {
+        use crate::system::low_disk::{Level, Warning};
+        let warning = |level, free: u64| Some(Warning { level, free: free << 30 });
+        let mut inbox = Inbox::default();
+        inbox.sync_disk(warning(Level::Low, 9), 1_000);
+        let first = inbox.ordered()[0].id;
+        inbox.sync_disk(warning(Level::Low, 8), 1_010);
+        assert_eq!(inbox.ordered()[0].id, first);
+        inbox.sync_disk(warning(Level::Critical, 2), 1_020);
+        let critical = inbox.ordered()[0].id;
+        assert_ne!(critical, first);
+        inbox.sync_disk(warning(Level::Low, 7), 1_030);
+        assert_eq!(inbox.ordered()[0].id, critical);
+        assert_eq!(inbox.ordered().len(), 1);
+        inbox.sync_disk(None, 1_040);
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn con_el_notch_ocupado_el_de_poco_disco_espera() {
+        let t0 = Instant::now();
+        let mut banner = Banner::new();
+        let items = [Item { kind: Kind::LowDisk, ..review(1) }];
+        banner.update(t0, Inputs { busy: true, ..quiet(&items) });
+        assert!(!banner.is_open());
+        banner.update(t0 + Duration::from_secs(1), quiet(&items));
+        assert!(banner.is_open());
+        banner.update(t0 + Duration::from_secs(1) + ASK_FOR, quiet(&items));
+        assert!(!banner.is_open());
+        banner.update(t0 + Duration::from_secs(60), quiet(&items));
+        assert!(!banner.is_open());
     }
 
     #[test]

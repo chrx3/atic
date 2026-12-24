@@ -23,6 +23,7 @@
 
 #[cfg(target_os = "macos")]
 mod mac;
+pub(crate) mod low_disk;
 pub(crate) mod os;
 pub(crate) mod servers;
 mod space;
@@ -39,6 +40,19 @@ pub(crate) fn free_space(path: &std::path::Path) -> Option<u64> {
     return mac::free_space(path);
     #[cfg(windows)]
     return win::free_space(path);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Lo libre y el total del disco donde está `path`, si el sistema lo dice.
+pub(crate) fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    return mac::disk_space(path);
+    #[cfg(windows)]
+    return win::disk_space(path);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = path;
@@ -387,6 +401,21 @@ impl SystemPanel {
             space: None,
             space_closes: 0,
         }
+    }
+
+    /// Liberar espacio directo, desde el aviso de poco disco. Si ya está abierto, sigue
+    /// como está (puede estar moviendo cosas).
+    pub(crate) fn show_space(&mut self, cx: &mut Context<Self>) {
+        if !SPACE {
+            return;
+        }
+        if self.tab != Some(Tab::Vitals) {
+            self.pick_tab(Tab::Vitals, cx);
+        }
+        if self.space.is_none() {
+            self.open_space(cx);
+        }
+        cx.notify();
     }
 
     /// Al abrir: leer el estado y seguir leyéndolo mientras esté abierto.
