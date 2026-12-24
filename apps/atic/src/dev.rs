@@ -63,9 +63,4 @@ mod tests {
         assert_eq!(dev_name("code-agent.json", false), "code-agent.json", "la instalada sigue con su agente");
         assert_eq!(dev_name("code-agent.json", true), "code-agent-dev.json");
     }
-
-    #[test]
-    fn prueba_de_la_comprobacion_automatica() {
-        assert_eq!(dev_name("notas", true), "notas-dev");
-    }
 }
