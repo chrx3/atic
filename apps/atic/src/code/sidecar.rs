@@ -22,6 +22,10 @@
 //! conversación que vuelve en la foto. Un proceso viejo no los conoce: responde error y los
 //! agentes van en un tubo propio.
 //!
+//! Una sesión de Claude tiene un solo dueño entre los procesos de la instalada y la de
+//! desarrollo (ver `agent.mjs`): si trabaja en el otro, el error trae
+//! `code: "session_elsewhere"` y aquí llega marcado (`is_elsewhere`).
+//!
 //! Si el proceso es de otra versión (otro `agent.mjs`), se le pide `retire`: sigue atendiendo
 //! hasta que nada trabaje y entonces se va; la próxima petición levanta el nuevo. Sin clientes
 //! ni trabajo, se cierra solo a los 10 minutos.
@@ -44,6 +48,23 @@ use futures::channel::{mpsc, oneshot};
 use serde_json::{json, Value};
 
 pub type Reply = Result<Value, String>;
+
+/// Cierra el texto de un error con `code: "session_elsewhere"`: así se reconoce sin comparar el
+/// texto. Es invisible donde el error se muestre tal cual.
+const ELSEWHERE_MARK: char = '\u{2063}';
+
+/// ¿La conversación está trabajando en otro Atic?
+pub fn is_elsewhere(error: &str) -> bool {
+    error.ends_with(ELSEWHERE_MARK)
+}
+
+/// El error de una respuesta del proceso del agente.
+fn reply_error(message: &Value) -> String {
+    if message.get("code").and_then(Value::as_str) == Some("session_elsewhere") {
+        return format!("{}{ELSEWHERE_MARK}", crate::i18n::t("pill.code.elsewhere.text"));
+    }
+    message.get("error").and_then(Value::as_str).unwrap_or("error").to_string()
+}
 
 pub enum Incoming {
     Event { event: String, key: Option<String>, data: Value },
@@ -521,7 +542,7 @@ impl Link {
                 if let Some(id) = message.get("id").and_then(Value::as_u64) {
                     if let Some(reply) = pending.lock_or_recover().remove(&id) {
                         let result = match message.get("error") {
-                            Some(error) if !error.is_null() => Err(error.as_str().unwrap_or("error").to_string()),
+                            Some(error) if !error.is_null() => Err(reply_error(&message)),
                             _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                         };
                         let _ = reply.send(result);
@@ -659,6 +680,15 @@ impl Sidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_error_de_otro_atic_se_reconoce_por_su_codigo() {
+        let coded = reply_error(&json!({ "id": 1, "error": "lo que sea", "code": "session_elsewhere" }));
+        assert!(is_elsewhere(&coded));
+        let plain = reply_error(&json!({ "id": 1, "error": "Esta conversación está trabajando en otro Atic" }));
+        assert!(!is_elsewhere(&plain), "sin código no cuenta, diga lo que diga");
+        assert_eq!(plain, "Esta conversación está trabajando en otro Atic");
+    }
 
     #[test]
     fn lee_el_archivo_de_descubrimiento() {

@@ -19,6 +19,14 @@
 //   del mensaje en curso) para rearmar los chats. Los eventos de un cliente desconectado quedan
 //   en el registro; sus sesiones siguen trabajando.
 //
+// Una sesión de Claude tiene un solo dueño aunque haya dos procesos como este (la Atic instalada
+// y la de desarrollo): ver `owners.mjs`. `start` con `resume` (sin `forkSession`) se la pide al
+// otro; si allá está trabajando, falla con `{ id, error, code: "session_elsewhere" }`, y lo mismo
+// responden las peticiones de esa clave hasta el próximo `start` o `close`. Con `takeOver: true`
+// se le quita igual. El proceso que la entrega la cierra y manda `closed` con `elsewhere: true` (o
+// `takenOver: true` si le cortó un turno). Entre dueños se habla con `{ peer: … }` en vez del
+// saludo. Los agentes ACP quedan fuera por ahora.
+//
 // Relevo de agentes ACP (OpenCode, Codex app-server, Cursor, Grok, Antigravity): la pill no los lanza ella
 // misma sino que se los pide a este proceso (`procSpawn`), así no mueren al cerrarla. Cada
 // proceso va por la clave de su conversación: `procWrite` le escribe una línea, cada línea que
@@ -39,6 +47,7 @@ import {
 import readline from "node:readline";
 import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./codex-history.mjs";
 import { createReplServer, GUIDE as REPL_GUIDE, pickCodeMode, withOriginalCodeMode } from "./repl.mjs";
+import { createOwners } from "./owners.mjs";
 import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -121,6 +130,19 @@ export function withConfigDir(dir, fn) {
   return run;
 }
 const sessions = new Map(); // key → Session
+
+// El registro de dueños entre procesos; solo lo tiene el proceso aparte (`serve`).
+let owners = null;
+// Claves cuya sesión está esperando que otro proceso la suelte, y las que quedaron en otro.
+const opening = new Map(); // key → Promise
+const elsewhere = new Set(); // key
+
+class SessionElsewhere extends Error {
+  code = "session_elsewhere";
+  constructor() {
+    super("Esta conversación está trabajando en otro Atic");
+  }
+}
 
 const DAEMON = process.argv.includes("--daemon");
 const VERSION = process.env.ATIC_SIDECAR_VERSION || "dev";
@@ -338,6 +360,7 @@ function startSession(params, ctx) {
   // instalaran Node o Claude Code. Lo que la pill resolvió al abrir el chat vale ahora.
   const fresh = freshFrom(params);
   if (fresh) setPath(fresh);
+  elsewhere.delete(key);
   // Chats sueltos: su carpeta propia se crea la primera vez.
   if (params.createCwd) mkdirSync(cwd, { recursive: true });
   const live = sessions.get(key);
@@ -354,7 +377,7 @@ function startSession(params, ctx) {
   // otra está libre se cierra (su cliente recibe `closed`); si trabaja, no se le corta el turno.
   const twin = params.resume && !params.forkSession ? [...sessions.values()].find((s) => s.sessionId === params.resume) : null;
   if (twin) {
-    if (twin.busy || twin.awaitingTurn || twin.permissions.size > 0 || backgroundRunning(twin)) {
+    if (inUse(twin)) {
       dlog(`sesión ${key} rechazada: ${params.resume} sigue trabajando con la clave ${twin.key}`);
       throw new Error(`Esta conversación sigue trabajando en otra pestaña (${twin.key}); espera a que termine`);
     }
@@ -362,6 +385,10 @@ function startSession(params, ctx) {
     emit("closed", twin.key, {});
     methods.close({ key: twin.key });
   }
+
+  // Una sesión retomada puede tenerla el otro proceso del agente; una bifurcación es otra.
+  const claimed = params.resume && !params.forkSession ? params.resume : null;
+  if (owners && claimed && !owners.claimNow(claimed)) return takeOver(params, ctx);
 
   const input = streamingInput();
   const buffer = makeBuffer(key);
@@ -457,6 +484,8 @@ function startSession(params, ctx) {
     buffer,
     permissions,
     sessionId: params.resume ?? null,
+    // La sesión que tiene a su nombre en el registro de dueños.
+    claimed,
     // El modo de permisos que le puso la pill (al abrirla o con `setPermissionMode`).
     mode: params.permissionMode ?? null,
     known: new Set(),
@@ -498,7 +527,7 @@ function startSession(params, ctx) {
   })();
 
   // Lector de mensajes del SDK
-  (async () => {
+  session.done = (async () => {
     try {
       for await (const m of q) {
         // Un fallo al procesar un mensaje no debe cerrar la conversación: se avisa y se sigue.
@@ -518,11 +547,83 @@ function startSession(params, ctx) {
     } finally {
       buffer.flush();
       unwatch(session);
-      if (sessions.get(key) === session) sessions.delete(key);
+      if (sessions.get(key) === session) {
+        sessions.delete(key);
+        releaseClaim(session);
+      }
     }
   })();
 
   return { ok: true };
+}
+
+/* ─────────── Un solo dueño entre procesos ─────────── */
+
+// Se la pide al proceso que la tiene y, cuando la suelta, abre como siempre.
+function takeOver(params, ctx) {
+  const { key, resume } = params;
+  const open = (async () => {
+    if (!(await owners.claim(resume, { force: params.takeOver === true }))) {
+      elsewhere.add(key);
+      dlog(`sesión ${key} rechazada: ${resume} está trabajando en otro proceso`);
+      throw new SessionElsewhere();
+    }
+    opening.delete(key);
+    return startSession(params, ctx);
+  })().finally(() => opening.delete(key));
+  opening.set(key, open);
+  return open;
+}
+
+function releaseClaim(s) {
+  if (!owners || !s.claimed) return;
+  // Otra sesión de este proceso puede tener la misma a su nombre.
+  if ([...sessions.values()].some((o) => o !== s && o.claimed === s.claimed)) return;
+  owners.release(s.claimed);
+}
+
+// Los subagentes que esta conversación delegó (el `tag` de la pill) y siguen en su turno, o los
+// de ellos.
+function delegating(key, depth = 4) {
+  return (
+    depth > 0 &&
+    [...tags].some(([child, { tag }]) => {
+      if (tag?.delegation?.parent !== key) return false;
+      const s = sessions.get(child);
+      const p = procs.get(child);
+      return (s && inUse(s)) || (p && procBusy(p)) || delegating(child, depth - 1);
+    })
+  );
+}
+
+// Otro proceso del agente pide la sesión. Libre, se cierra y se suelta; trabajando, solo a la fuerza.
+async function surrender({ sessionId, force }) {
+  const mine = () => [...sessions.values()].filter((s) => s.claimed === sessionId);
+  const busy = (s) => inUse(s) || delegating(s.key);
+  if (!force && mine().some(busy)) return "busy";
+  for (const s of mine()) {
+    const cut = busy(s);
+    dlog(`sesión ${s.key} se entrega a otro proceso${cut ? " (se corta lo que hacía)" : ""}`);
+    elsewhere.add(s.key);
+    emit("closed", s.key, cut ? { takenOver: true } : { elsewhere: true });
+    drop(s);
+    // Que su Claude Code termine de escribir antes de que el otro la retome.
+    await Promise.race([s.done, new Promise((r) => setTimeout(r, 3000).unref?.())]);
+  }
+  // Se volvió a abrir aquí mientras salía.
+  if (mine().length) return "busy";
+  owners?.release(sessionId);
+  return "released";
+}
+
+// Cierra una sesión sin soltar su marca.
+function drop(s) {
+  if (!procs.has(s.key)) tags.delete(s.key);
+  dlog(`sesión ${s.key} cerrada (cliente ${s.client ?? "-"}, trabajando=${s.busy}, segundo plano=${backgroundRunning(s)})`);
+  unwatch(s);
+  s.input.close();
+  s.q.close();
+  sessions.delete(s.key);
 }
 
 // Remote Control: el ajuste remoteControlAtStartup solo deja el puente "ready" en sesiones del SDK;
@@ -538,6 +639,11 @@ function handleMessage(s, m) {
   const { key, buffer } = s;
   if (m.session_id && m.session_id !== s.sessionId) {
     s.sessionId = m.session_id;
+    // Recién se sabe cuál es (nueva, bifurcada o tras `/clear`): queda a su nombre.
+    if (owners && s.claimed !== m.session_id) {
+      releaseClaim(s);
+      s.claimed = owners.claimNow(m.session_id) ? m.session_id : null;
+    }
     emit("session", key, { sessionId: m.session_id });
   }
   // Empezó el turno que se esperaba: ya no vence (`endTurn`); dura hasta su resultado.
@@ -947,6 +1053,7 @@ function setMode(s, mode) {
 }
 
 const need = (key) => {
+  if (elsewhere.has(key)) throw new SessionElsewhere();
   const s = sessions.get(key);
   if (!s) throw new Error(`No hay una sesión activa (${key})`);
   return s;
@@ -983,14 +1090,11 @@ const methods = {
   },
   close: ({ key }) => {
     const s = sessions.get(key);
-    if (!procs.has(key)) tags.delete(key);
+    elsewhere.delete(key);
     if (s) {
-      dlog(`sesión ${key} cerrada (cliente ${s.client ?? "-"}, trabajando=${s.busy}, segundo plano=${backgroundRunning(s)})`);
-      unwatch(s);
-      s.input.close();
-      s.q.close();
-      sessions.delete(key);
-    }
+      drop(s);
+      releaseClaim(s);
+    } else if (!procs.has(key)) tags.delete(key);
     return { ok: true };
   },
   permission: ({ key, requestId, result }) => {
@@ -1154,6 +1258,9 @@ function claudeUpdate() {
 // - ACP: desde que la pill escribe `session/prompt` hasta la respuesta con el mismo id.
 // - Codex (`app-server`): desde `turn/start` hasta el aviso `turn/completed` (o un error en la
 //   respuesta a `turn/start`).
+//
+// El registro de dueños (`owners.mjs`) es solo de las sesiones de Claude: a los agentes ACP,
+// por ahora, dos Atic sí los pueden retomar a la vez.
 
 const procs = new Map(); // clave → Proc
 const tags = new Map(); // clave → { client, tag }
@@ -1418,15 +1525,21 @@ async function handle(req, ctx, reply) {
   const fn = methods[req.method];
   try {
     if (!fn) throw new Error(`Método desconocido: ${req.method}`);
+    // Lo que llega mientras su `start` espera a otro proceso va después de él.
+    const wait = opening.get(req.params?.key);
+    if (wait) await wait.catch(() => {});
     const result = await fn(req.params ?? {}, ctx);
     reply({ id: req.id, result: result ?? null });
   } catch (e) {
-    reply({ id: req.id, error: String(e?.message ?? e) });
+    reply({ id: req.id, error: String(e?.message ?? e), ...(e instanceof SessionElsewhere ? { code: e.code } : null) });
   }
 }
 
 /* ─────────── Proceso propio (`--daemon`) ─────────── */
 
+// Una sesión que no se puede cerrar: con turno (o el que viene), permiso o tareas en segundo plano.
+const inUse = (s) =>
+  s.busy || (s.autoTurn && Date.now() - s.autoTurn < AUTO_TURN_MS) || s.awaitingTurn || s.permissions.size > 0 || backgroundRunning(s);
 // Algo que no se puede cortar: un turno en curso o un permiso esperando respuesta.
 // Algo trabaja: un turno, un permiso que espera o un subagente o tarea en segundo plano. Las
 // tareas cuentan aunque el turno haya terminado: retirarse o cerrarse por inactividad las mataría.
@@ -1434,7 +1547,7 @@ const backgroundRunning = (s) =>
   (s.bgTasks?.tasks ?? []).some((t) => !t.ambient) || [...s.tasks.values()].some((t) => t.started && t.last?.subtype !== "task_notification");
 // Un agente ACP con un turno en curso también: cerrarlo lo cortaría.
 const working = () =>
-  [...sessions.values()].some((s) => s.busy || s.permissions.size > 0 || backgroundRunning(s)) || [...procs.values()].some(procBusy);
+  opening.size > 0 || [...sessions.values()].some((s) => s.busy || s.permissions.size > 0 || backgroundRunning(s)) || [...procs.values()].some(procBusy);
 
 let retiring = false;
 let idleSince = null;
@@ -1678,6 +1791,18 @@ function serve() {
         return;
       }
       if (!conn) {
+        // Otro proceso del agente, por una sesión: se contesta y se corta.
+        if (msg.peer) {
+          if (msg.peer.token !== token || msg.peer.op !== "release") return socket.destroy();
+          void surrender(msg.peer).then(
+            (state) => socket.end(JSON.stringify({ peer: { state } }) + "\n"),
+            (e) => {
+              dlog(`no se pudo entregar la sesión: ${e?.message ?? e}`);
+              socket.end(JSON.stringify({ peer: { state: "busy" } }) + "\n");
+            },
+          );
+          return;
+        }
         if (msg.hello?.token !== token) return socket.destroy();
         conn = attach(socket, msg.hello);
         return;
@@ -1697,13 +1822,26 @@ function serve() {
   });
   server.listen(0, "127.0.0.1", () => {
     const { port } = server.address();
+    // Antes de anunciarse: nadie puede pedir nada todavía.
+    if (DISCOVERY) {
+      owners = createOwners({
+        dir: join(DISCOVERY, "..", "session-owners"),
+        address: { port, token },
+        writePrivate,
+        timeoutMs: Number(process.env.ATIC_SIDECAR_PEER_TIMEOUT_MS) || undefined,
+        log: dlog,
+      });
+    }
     // Trae el token: solo para el usuario.
     if (DISCOVERY) writePrivate(DISCOVERY, JSON.stringify({ port, token, pid: process.pid, version: VERSION }));
     dlog(`arrancó (versión ${VERSION}, puerto ${port})`);
   });
   // Con delegaciones que se cierran al minuto, hay que mirar seguido: cada 15 s a lo más.
   setInterval(tick, Math.min(15_000, IDLE_EXIT_MS));
-  process.on("exit", dropDiscovery);
+  process.on("exit", () => {
+    dropDiscovery();
+    owners?.releaseAll();
+  });
 }
 
 // Al importarse (los tests) no se arranca nada: solo al correrlo directo.

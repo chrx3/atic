@@ -37,6 +37,7 @@ mod diagram_view;
 mod drafts;
 mod edits;
 mod editor;
+mod elsewhere;
 mod emulator;
 pub(crate) mod enter;
 mod error_text;
@@ -1084,6 +1085,8 @@ pub struct CodeView {
     /// El selector de «Elegir otro proveedor» de una tarjeta de fallo: qué
     /// conversación y qué tarjeta lo abrieron (`toggle_failover`).
     pub(super) failover_open: Option<(String, usize)>,
+    /// Las conversaciones que están, o estuvieron, en otro Atic (`elsewhere.rs`), por clave.
+    elsewhere: HashMap<String, elsewhere::Elsewhere>,
     /// Lo último que mostraron las capas flotantes, para que salgan animadas.
     menu_last: overlay::Last<(Menu, Point<Pixels>)>,
     session_menu_last: overlay::Last<(sidebar::SessionRef, Point<Pixels>)>,
@@ -1724,6 +1727,10 @@ impl CodeView {
                 set_reduced_motion(cx);
                 // Lo de git pudo cambiar con la ventana atrás (el sondeo se detiene).
                 view.refresh_changes(cx);
+                // Y las conversaciones pudieron seguir en otro Atic.
+                for key in view.panes.shown() {
+                    view.refresh_elsewhere(&key, cx);
+                }
                 // Y los archivos también: el árbol se relee al dibujar.
                 view.explorer.refresh();
                 // Lo que falte para chatear pudo hacerse fuera de Atic (`setup.rs`).
@@ -1976,6 +1983,7 @@ impl CodeView {
             closing: false,
             menu: None,
             failover_open: None,
+            elsewhere: HashMap::new(),
             menu_last: Default::default(),
             session_menu_last: Default::default(),
             space_menu_last: Default::default(),
@@ -2414,8 +2422,17 @@ impl CodeView {
                         self.marks.move_flags(&chat.key, session);
                     }
                 }
+                // Se la llevó el otro Atic: lo que esperaba en la cola se queda aquí.
+                let handed = (event == "closed").then(|| elsewhere::handed_over(&data)).flatten();
+                let kept = handed.map(|_| std::mem::take(&mut chat.queued));
                 chat.apply(&event, &data);
-                drop(chat);
+                if let (Some(cut), Some(kept)) = (handed, kept) {
+                    chat.queued = kept;
+                    if cut {
+                        chat.notice(crate::i18n::t("pill.code.elsewhere.takenOver"), false);
+                    }
+                    self.elsewhere.entry(key.clone()).or_default();
+                }
                 // La sesión ya tiene id: queda anotada con su cuenta para retomarla igual.
                 if let Some(session) = session_now {
                     self.configs.set_session_account(&session, account.as_deref());
@@ -3079,6 +3096,9 @@ impl CodeView {
             self.panes.put(pane, Some(new.to_string()));
         }
         self.drafts.rename(old, new, false);
+        if let Some(state) = self.elsewhere.remove(old) {
+            self.elsewhere.insert(new.to_string(), state);
+        }
         if self.draft_owner == drafts::Owner::Chat(old.to_string()) {
             self.draft_owner = drafts::Owner::Chat(new.to_string());
             if self.draft_slot == old {
@@ -3996,6 +4016,7 @@ impl CodeView {
         self.panes.put(focused, Some(key.clone()));
         self.limit_live(cx);
         self.sync_chat_settings(&key, cx);
+        self.refresh_elsewhere(&key, cx);
         self.scroll_to_end(&key);
         self.focus_composer(window, cx);
         cx.notify();
@@ -4427,6 +4448,7 @@ impl CodeView {
         }
         self.chats.retain(|c| c.key != key);
         self.handoff_drafts.remove(key);
+        self.elsewhere.remove(key);
         // Su token y su pid dejan de valer: ningún proceso huérfano sigue entrando como ella.
         hub::forget_session_token(key);
         hub::forget_agent_pid(key);
@@ -4624,6 +4646,10 @@ impl CodeView {
         // de que se instalaran Node o Claude Code. Lo resuelto al abrir el chat vale ahora
         // (el sidecar lo aplica con `setPath` en `start`).
         if chat.acp.is_none() {
+            // «Traer aquí»: se le quita al otro Atic aunque esté trabajando.
+            if self.elsewhere.get_mut(key).is_some_and(elsewhere::Elsewhere::claim_take_over) {
+                params["takeOver"] = json!(true);
+            }
             if let Some(path) = atic_agents::exe::refresh_path().map(|p| p.to_string_lossy().into_owned()) {
                 params["path"] = json!(path);
             }
@@ -4673,9 +4699,15 @@ impl CodeView {
                     // Un subagente ACP recién tiene sesión: queda anotado bajo su madre.
                     view.note_subagents();
                     view.note_subagents();
+                    // Ya es de este Atic.
+                    if !view.elsewhere.get(&key).is_some_and(elsewhere::Elsewhere::holding) {
+                        view.elsewhere.remove(&key);
+                    }
                     // La sesión abrió: su sesión vale y se olvida lo anotado.
                     view.clear_provider_note(open_agent);
                 }
+                // Trabaja en otro Atic: sin tarjeta de fallo y con la cola intacta.
+                Err(error) if sidecar::is_elsewhere(&error) => view.blocked_elsewhere(&key, None, cx),
                 Err(error) => {
                     chat.live = false;
                     chat.busy = false;
@@ -5019,27 +5051,45 @@ impl CodeView {
             }
             params["roots"] = json!(roots);
         }
-        let failed_key = key.clone();
+        // Con mensajes esperando a otro Atic, este se suma y salen todos en orden.
+        match self.elsewhere.get_mut(&key).filter(|state| state.holding()) {
+            Some(state) => {
+                state.block(Some(params));
+                self.retry_elsewhere(&key, false, cx);
+            }
+            None => self.request_send(key.clone(), params, cx),
+        }
+        self.scroll_to_end(&key);
+    }
+
+    /// El `send` de un mensaje ya armado y qué hacer si no entra.
+    fn request_send(&mut self, key: String, params: Value, cx: &mut Context<Self>) {
+        // Por si trabaja en otro Atic (solo las de Claude): no se pierde, espera.
+        let sent = self.chats.iter().any(|c| c.key == key && c.acp.is_none()).then(|| params.clone());
         self.request("send", params, cx, move |view, reply, cx| {
-            if let Err(error) = reply {
-                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
-                    return;
+            let Err(error) = reply else {
+                return;
+            };
+            if sidecar::is_elsewhere(&error) {
+                view.blocked_elsewhere(&key, sent, cx);
+                return;
+            }
+            if view.retry_transfer_if_too_large(&key, &error, cx) {
+                return;
+            }
+            if let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) {
+                chat.busy = false;
+                // Si la apertura ya dejó su tarjeta, esta se fusiona con ella.
+                let agent = chat.acp;
+                let retry = chat.last_user_text();
+                chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                if chat.listed_session().is_none() {
+                    chat.rearm_handoff();
                 }
-                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
-                    chat.busy = false;
-                    // Si la apertura ya dejó su tarjeta, esta se fusiona con ella.
-                    let agent = chat.acp;
-                    let retry = chat.last_user_text();
-                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
-                    if chat.listed_session().is_none() {
-                        chat.rearm_handoff();
-                    }
-                    // Si el agente pidió entrar, queda anotado para los selectores.
-                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
-                }
+                // Si el agente pidió entrar, queda anotado para los selectores.
+                view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
             }
         });
-        self.scroll_to_end(&key);
     }
 
     /// «Dirigir» a Codex en pleno turno: el mensaje va con `turn/steer` al turno en
@@ -5133,26 +5183,34 @@ impl CodeView {
             }
             params["roots"] = json!(roots);
         }
-        let failed_key = key.clone();
-        self.request("send", params, cx, move |view, reply, cx| {
-            if let Err(error) = reply {
-                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
-                    return;
-                }
-                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
-                    chat.busy = false;
-                    let agent = chat.acp;
-                    if summary {
+        if !summary {
+            self.request_send(key.clone(), params, cx);
+        } else {
+            let failed_key = key.clone();
+            self.request("send", params, cx, move |view, reply, cx| {
+                if let Err(error) = reply {
+                    // Trabaja en otro Atic: el pedido no se guarda, que al releer el hilo se
+                    // pierde su marca y el resumen quedaría mal.
+                    if sidecar::is_elsewhere(&error) {
+                        if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
+                            chat.handoff = None;
+                        }
+                        view.blocked_elsewhere(&failed_key, None, cx);
+                        return;
+                    }
+                    if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
+                        return;
+                    }
+                    if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
+                        chat.busy = false;
+                        let agent = chat.acp;
                         chat.lose_handoff();
                         chat.notice(error.clone(), true);
-                    } else {
-                        let retry = chat.last_user_text();
-                        chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                        view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                     }
-                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                 }
-            }
-        });
+            });
+        }
         self.scroll_to_end(&key);
         self.sync_tag(&key);
         cx.notify();
@@ -5179,21 +5237,7 @@ impl CodeView {
             }
             params["roots"] = json!(roots);
         }
-        let failed_key = key.clone();
-        self.request("send", params, cx, move |view, reply, cx| {
-            if let Err(error) = reply {
-                if view.retry_transfer_if_too_large(&failed_key, &error, cx) {
-                    return;
-                }
-                if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
-                    chat.busy = false;
-                    let agent = chat.acp;
-                    let retry = chat.last_user_text();
-                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
-                    view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
-                }
-            }
-        });
+        self.request_send(key.clone(), params, cx);
         self.scroll_to_end(&key);
     }
 
@@ -5291,6 +5335,8 @@ impl CodeView {
                 }));
             }
         }
+        // Lo que esperaba a otro Atic era de la sesión vieja (el traspaso lleva el hilo).
+        self.elsewhere.remove(key);
         // La sesión vieja se cierra; la próxima abre sin `resume` (sesión nueva).
         if self.chats.iter().any(|c| c.key == key && c.live) {
             self.retire(key, cx);

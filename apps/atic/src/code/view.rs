@@ -4400,6 +4400,37 @@ impl CodeView {
                 ),
             );
         }
+        // Trabajando en otro Atic (`elsewhere.rs`).
+        let elsewhere = self.elsewhere.get(&key).filter(|_| chat.acp.is_none()).and_then(|state| {
+            let shown = state.notice?;
+            let act = |act: fn(&mut Self, &str, &mut Context<Self>)| {
+                let key = key.clone();
+                cx.listener(move |view, _: &ClickEvent, _, cx| act(view, &key, cx))
+            };
+            let banner = Banner::new(SharedString::from(format!("elsewhere-banner-{key}"))).icon("monitor");
+            let banner = if state.confirming {
+                banner
+                    .text(crate::i18n::t("pill.code.elsewhere.confirm"))
+                    .action(Button::new("elsewhere-confirm", crate::i18n::t("pill.code.elsewhere.bring")).filled().on_click(act(|view, key, cx| view.retry_elsewhere(key, true, cx))))
+                    .action(Button::new("elsewhere-cancel", crate::i18n::t("pill.code.elsewhere.cancel")).text().on_click(act(|view, key, cx| {
+                        if let Some(state) = view.elsewhere.get_mut(key) {
+                            state.confirming = false;
+                        }
+                        cx.notify();
+                    })))
+            } else {
+                banner
+                    .text(crate::i18n::t(if state.holding() { "pill.code.elsewhere.held" } else { "pill.code.elsewhere.text" }))
+                    .action(Button::new("elsewhere-retry", crate::i18n::t("pill.code.providerError.actionRetry")).tonal().on_click(act(|view, key, cx| view.retry_elsewhere(key, false, cx))))
+                    .action(Button::new("elsewhere-bring", crate::i18n::t("pill.code.elsewhere.bring")).text().on_click(act(|view, key, cx| {
+                        if let Some(state) = view.elsewhere.get_mut(key) {
+                            state.confirming = true;
+                        }
+                        cx.notify();
+                    })))
+            };
+            Some(Presence::new(SharedString::from(format!("elsewhere-{}", chat.key)), shown).exit(Exit::Sink).child(banner))
+        });
         // Con un resumen pedido o a la vista, el aviso ya se atendió.
         let level = chat.long_level().filter(|_| chat.handoff.is_none());
         let key_ahead = key.clone();
@@ -4443,6 +4474,7 @@ impl CodeView {
             .child(Presence::new(SharedString::from(format!("long-{}", chat.key)), level.is_some()).exit(Exit::Sink).child(notice))
             .children(self.migrate_banner(cx))
             .children(self.handoff_card(chat, cx))
+            .children(elsewhere)
     }
 
     /// La caja de texto acepta archivos arrastrados desde el Explorador, con

@@ -14,9 +14,8 @@ import { freshFrom, shouldReap, withoutPhotographed } from "./agent.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 
-async function startDaemon(env = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "atic-daemon-"));
-  const discovery = join(dir, "code-agent.json");
+async function startDaemon(env = {}, { dir = mkdtempSync(join(tmpdir(), "atic-daemon-")), name = "code-agent.json" } = {}) {
+  const discovery = join(dir, name);
   const child = spawn(process.execPath, [join(here, "agent.mjs"), "--daemon"], {
     // El agente de mentira de estas pruebas corre con Node: se le permite por su ruta.
     env: { ...process.env, ATIC_SIDECAR_DISCOVERY: discovery, ATIC_SIDECAR_VERSION: "v-test", ATIC_SIDECAR_PROC_ALLOW: process.execPath, ...env },
@@ -473,15 +472,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 `;
 
 // Un daemon que usa el Claude Code de mentira, con su carpeta de proyectos aparte.
-async function startWithFakeClaude(env = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "atic-claude-"));
+// Con `shared` (otro ya levantado), un segundo daemon en sus mismas carpetas: la pill de desarrollo.
+async function startWithFakeClaude(env = {}, shared = null) {
+  const dir = shared?.dir ?? mkdtempSync(join(tmpdir(), "atic-claude-"));
   const fake = join(dir, "fake-claude.mjs");
   writeFileSync(fake, FAKE_CLAUDE);
   const config = join(dir, "config");
   const cwd = join(dir, "proyecto");
-  mkdirSync(cwd);
+  mkdirSync(cwd, { recursive: true });
   const projectDir = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
-  const daemon = await startDaemon({ ATIC_CLAUDE_PATH: fake, CLAUDE_CONFIG_DIR: config, FAKE_PROJECT_DIR: projectDir, ...env });
+  const name = shared ? "code-agent-dev.json" : "code-agent.json";
+  const daemon = await startDaemon({ ATIC_CLAUDE_PATH: fake, CLAUDE_CONFIG_DIR: config, FAKE_PROJECT_DIR: projectDir, ...env }, { dir, name });
   return { ...daemon, dir, cwd, transcript: join(projectDir, "0f0f0f0f-1111-4222-8333-444444444444.jsonl") };
 }
 
@@ -730,4 +731,228 @@ test("al reconectar, de la cola sale solo lo que la foto ya trae", () => {
   const full = { ...photo, open: "m2" };
   const [rest] = withoutPhotographed([event(8, "stream", [photographed, beyond])], new Map([["k", full]]));
   assert.deepEqual(rest.data, [beyond]);
+});
+
+/* ─────────── Un solo dueño entre dos procesos (`owners.mjs`) ─────────── */
+
+const SID = "0f0f0f0f-1111-4222-8333-444444444444";
+
+// La respuesta entera (con `code`), sin lanzar.
+function request(conn, method, params) {
+  const id = ++rpc;
+  conn.send({ id, method, params });
+  return id;
+}
+const replyTo = (conn, id) => until(conn, (m) => m.id === id);
+const ask = async (conn, method, params) => replyTo(conn, request(conn, method, params));
+const event = (name, key) => (m) => m.event === name && m.key === key;
+
+// La pill instalada y la de desarrollo, cada una con su daemon sobre los mismos datos.
+async function twoPills(env = {}) {
+  const installed = await startWithFakeClaude(env);
+  const dev = await startWithFakeClaude(env, installed);
+  const [a, b] = await Promise.all([installed, dev].map(async (d) => {
+    const conn = await connect(d.found, { client: "code", since: 0 });
+    await conn.next();
+    return conn;
+  }));
+  const marker = join(installed.dir, "session-owners", `${SID}.json`);
+  const stop = () => {
+    installed.child.kill();
+    dev.child.kill();
+  };
+  return { installed, dev, a, b, cwd: installed.cwd, marker, stop };
+}
+
+const owner = (marker) => JSON.parse(readFileSync(marker, "utf8")).pid;
+
+test("una sesión libre pasa al otro proceso sin preguntar, y al cerrarla se suelta", async () => {
+  const { installed, dev, a, b, cwd, marker, stop } = await twoPills();
+  try {
+    await call(a, "start", { key: "a1", cwd, resume: SID });
+    assert.equal(owner(marker), installed.child.pid);
+    if (process.platform !== "win32") assert.equal(statSync(marker).mode & 0o777, 0o600, "trae el token");
+
+    const id = request(b, "start", { key: "b1", cwd, resume: SID });
+    const closed = await until(a, event("closed", "a1"));
+    assert.deepEqual(closed.data, { elsewhere: true });
+    assert.equal((await replyTo(b, id)).error, undefined);
+    assert.equal(owner(marker), dev.child.pid);
+
+    // Lo que la primera le mande a la que entregó dice por qué.
+    const late = await ask(a, "send", { key: "a1", text: "hola" });
+    assert.equal(late.code, "session_elsewhere");
+
+    await call(b, "close", { key: "b1" });
+    assert.equal(existsSync(marker), false);
+  } finally {
+    stop();
+  }
+});
+
+test("trabajando no se le corta: falla con su código, y solo «takeOver» la trae", async () => {
+  const { dev, a, b, cwd, marker, stop } = await twoPills({ FAKE_TURN_MS: "2500" });
+  try {
+    await call(a, "start", { key: "a1", cwd, resume: SID });
+    await call(a, "send", { key: "a1", text: "trabaja" });
+
+    // Como la pill: `start` y el mensaje, uno tras otro sin esperar.
+    const starting = request(b, "start", { key: "b1", cwd, resume: SID });
+    const sending = request(b, "send", { key: "b1", text: "yo también" });
+    const [started, sent] = [await replyTo(b, starting), await replyTo(b, sending)];
+    assert.equal(started.code, "session_elsewhere");
+    assert.equal(sent.code, "session_elsewhere");
+
+    // Una bifurcación es otra conversación: no choca.
+    assert.equal((await ask(b, "start", { key: "rama", cwd, resume: SID, forkSession: true })).error, undefined);
+
+    // El turno de allá termina bien, sin que nadie lo cortara.
+    const seen = await collect(a, "a1", 6000, (m) => m.event === "result");
+    assert.equal(seen.at(-1)?.data.subtype, "success");
+    assert.equal(seen.some((m) => m.event === "closed"), false);
+
+    await call(a, "send", { key: "a1", text: "otra vez" });
+    const id = request(b, "start", { key: "b1", cwd, resume: SID, takeOver: true });
+    const closed = await until(a, event("closed", "a1"));
+    assert.deepEqual(closed.data, { takenOver: true });
+    assert.equal((await replyTo(b, id)).error, undefined);
+    assert.equal(owner(marker), dev.child.pid);
+    assert.equal((await ask(b, "send", { key: "b1", text: "ahora sí" })).error, undefined);
+  } finally {
+    stop();
+  }
+});
+
+test("un subagente delegado que sigue en su turno cuenta como trabajo", async () => {
+  const { a, b, cwd, stop } = await twoPills({ FAKE_DELAY: "20000" });
+  try {
+    await call(a, "start", { key: "a1", cwd, resume: SID });
+    await call(a, "procSpawn", spawnParams("hijo", { tag: { delegation: { parent: "a1" } } }));
+    await call(a, "procWrite", { key: "hijo", line: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { prompt: [] } }) });
+    assert.equal((await ask(b, "start", { key: "b1", cwd, resume: SID })).code, "session_elsewhere");
+    await call(a, "procKill", { key: "hijo" });
+    assert.equal((await ask(b, "start", { key: "b1", cwd, resume: SID })).error, undefined);
+  } finally {
+    stop();
+  }
+});
+
+test("dos procesos a la vez por la misma sesión: solo uno corre el turno", async () => {
+  const { a, b, cwd, marker, installed, dev, stop } = await twoPills({ FAKE_TURN_MS: "1500" });
+  try {
+    for (let round = 0; round < 3; round++) {
+      const tries = [
+        [a, `a${round}`, installed],
+        [b, `b${round}`, dev],
+      ].map(([conn, key, daemon]) => ({
+        conn,
+        key,
+        daemon,
+        start: request(conn, "start", { key, cwd, resume: SID }),
+        send: request(conn, "send", { key, text: "a la vez" }),
+      }));
+      for (const t of tries) {
+        // Las respuestas llegan en orden; los eventos, entremedio.
+        await replyTo(t.conn, t.start);
+        t.sent = await replyTo(t.conn, t.send);
+      }
+      const winners = tries.filter((t) => !t.sent.error);
+      assert.equal(winners.length, 1, tries.map((t) => t.sent.error ?? "ok").join(" / "));
+      assert.equal(tries.find((t) => t.sent.error).sent.code, "session_elsewhere");
+      assert.equal(owner(marker), winners[0].daemon.child.pid);
+      await until(winners[0].conn, event("result", winners[0].key));
+      for (const t of tries) await call(t.conn, "close", { key: t.key });
+    }
+  } finally {
+    stop();
+  }
+});
+
+test("la marca de un proceso muerto o de un pid reutilizado no bloquea; una que no contesta, solo sin «takeOver»", async () => {
+  const { installed, dev, a, cwd, marker, stop } = await twoPills({ ATIC_SIDECAR_PEER_TIMEOUT_MS: "300" });
+  const mute = net.createServer(() => {});
+  await new Promise((r) => mute.listen(0, "127.0.0.1", r));
+  try {
+    mkdirSync(join(installed.dir, "session-owners"), { recursive: true });
+    const leave = (mark) => writeFileSync(marker, JSON.stringify({ id: "otro", sessionId: SID, token: "nop", ...mark }));
+    const gone = spawn(process.execPath, ["-e", ""]);
+    await new Promise((r) => gone.on("exit", r));
+    const takes = async (key, extra = {}) => {
+      const reply = await ask(a, "start", { key, cwd, resume: SID, ...extra });
+      if (!reply.error) {
+        assert.equal(owner(marker), installed.child.pid);
+        await call(a, "close", { key });
+      }
+      return reply;
+    };
+
+    leave({ pid: gone.pid, port: mute.address().port });
+    assert.equal((await takes("muerto")).error, undefined);
+    // El pid es de otro programa vivo y en el puerto no hay nadie…
+    leave({ pid: process.pid, port: 1 });
+    assert.equal((await takes("sin-puerto")).error, undefined);
+    // …o hay otro agente, que no reconoce el token.
+    leave({ pid: process.pid, port: dev.found.port });
+    assert.equal((await takes("otro-agente")).error, undefined);
+
+    leave({ pid: process.pid, port: mute.address().port });
+    assert.equal((await takes("mudo")).code, "session_elsewhere");
+    assert.equal((await takes("a-la-fuerza", { takeOver: true })).error, undefined);
+  } finally {
+    mute.close();
+    stop();
+  }
+});
+
+test("al salir el proceso suelta sus marcas, y si lo matan el otro la toma igual", async () => {
+  const { installed, dev, a, b, cwd, marker, stop } = await twoPills();
+  try {
+    await call(a, "start", { key: "a1", cwd, resume: SID });
+    const gone = new Promise((r) => installed.child.on("exit", r));
+    installed.child.kill("SIGKILL");
+    await gone;
+    assert.equal(existsSync(marker), true);
+    await call(b, "start", { key: "b1", cwd, resume: SID });
+    assert.equal(owner(marker), dev.child.pid);
+
+    const quit = new Promise((r) => dev.child.on("exit", r));
+    await call(b, "shutdown", { force: true });
+    await quit;
+    assert.equal(existsSync(marker), false);
+  } finally {
+    stop();
+  }
+});
+
+// Seis procesos de verdad toman la misma sesión en el mismo instante. Cada uno atiende como
+// dueño ocupado: gana el que primero deja su marca.
+const CONTENDER = `
+const [, url, dir, at] = process.argv;
+const { createOwners } = await import(url);
+const net = await import("node:net");
+const { writeFileSync } = await import("node:fs");
+const server = net.createServer((s) => s.once("data", () => s.end(JSON.stringify({ peer: { state: "busy" } }) + "\\n")));
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const owners = createOwners({ dir, address: { port: server.address().port, token: "t" }, writePrivate: (f, text) => writeFileSync(f, text, { mode: 0o600 }) });
+await new Promise((r) => setTimeout(r, Number(at) - Date.now()));
+console.log(await owners.claim("sesion"));
+process.stdin.on("data", () => {});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+test("la marca es atómica: entre varios procesos gana uno solo", async () => {
+  const url = new URL("./owners.mjs", import.meta.url).href;
+  for (let round = 0; round < 3; round++) {
+    const dir = join(mkdtempSync(join(tmpdir(), "atic-owners-")), "session-owners");
+    const at = String(Date.now() + 700);
+    const contenders = Array.from({ length: 6 }, () =>
+      spawn(process.execPath, ["--input-type=module", "-e", CONTENDER, url, dir, at], { stdio: ["pipe", "pipe", "inherit"] }),
+    );
+    try {
+      const results = await Promise.all(contenders.map((c) => new Promise((r) => c.stdout.once("data", (d) => r(String(d).trim())))));
+      assert.equal(results.filter((r) => r === "true").length, 1, results.join(" "));
+    } finally {
+      for (const c of contenders) c.stdin.end();
+    }
+  }
 });
