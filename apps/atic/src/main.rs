@@ -4999,8 +4999,10 @@ impl Pill {
             };
             // Soltado sobre Atic Code: el texto va directo a la consola o a la caja que
             // está bajo el cursor (GPUI solo recibe archivos y el Ctrl+V de respaldo
-            // caería en lo que tenga el foco).
-            if let (Some(text), Some((window, point))) = (&text, paste::own_window_under_cursor()) {
+            // caería en lo que tenga el foco). En macOS la ventana ya lo recibió sola si
+            // aceptó el arrastre (`accept_text_drops`): no se inserta dos veces.
+            let received = cfg!(target_os = "macos") && outcome.effect != 0;
+            if let (false, Some(text), Some((window, point))) = (received, &text, paste::own_window_under_cursor()) {
                 let code = this.update(cx, |pill, _| pill.code).ok().flatten();
                 let taken = code
                     .and_then(|handle| handle.update(cx, |view, win, cx| view.drop_text(text, window, point, win, cx)).ok())

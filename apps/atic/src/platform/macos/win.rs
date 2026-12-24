@@ -229,6 +229,21 @@ pub fn glass_view(window: &Window) -> Option<Retained<objc2::runtime::AnyObject>
     ns_view(window).map(|view| unsafe { Retained::cast_unchecked(view) })
 }
 
+/// `window` acepta también texto arrastrado desde otras apps (llega como
+/// `gpui::ExternalText`). GPUI registra sus ventanas solo para archivos, y así tienen que
+/// seguir las demás: el overlay de la pill cubre la pantalla y se quedaría con el texto.
+pub fn accept_text_drops(window: &Window) {
+    let Some(ns) = ns_window(window) else {
+        return;
+    };
+    // SAFETY: constante de AppKit.
+    let text = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    let files = objc2_foundation::NSString::from_str("NSFilenamesPboardType");
+    let types = objc2_foundation::NSArray::from_slice(&[&*files, text]);
+    // SAFETY: AppKit en el hilo principal; la ventana vive mientras la de GPUI.
+    let _: () = unsafe { objc2::msg_send![&*ns, registerForDraggedTypes: &*types] };
+}
+
 /// Mueve `window` con el clic en curso, como su barra de título. GPUI tapa la
 /// barra nativa y solo hace esto en Windows (`WindowControlArea::Drag`): en
 /// macOS las zonas de arrastre no hacían nada y la ventana solo se movía desde

@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "0.10.4",
+      "date": "2026-12-23",
+      "items": [
+        {
+          "kind": "fixed",
+          "es": "En Mac puedes arrastrar texto desde cualquier app a Atic Code y soltarlo en tu mensaje o en la terminal",
+          "en": "On Mac you can drag text from any app into Atic Code and drop it in your message or the terminal"
+        }
+      ]
+    },
+    {
       "version": "0.10.3",
       "date": "2026-12-22",
       "items": [

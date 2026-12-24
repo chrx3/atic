@@ -50,11 +50,15 @@ El diff exacto contra los originales está en `vendor/gpui.patch`.
 8. **`src/window.rs`, `with_element_opacity` y `element_opacity` públicas**,
    como en 0.2 (`code/spinners.rs`).
 9. **`src/scene.rs`, `Scene::painted_extent`.** Hasta dónde pinta la escena,
-   para el lienzo recortado de Metal (punto 10).
+   para el lienzo recortado de Metal (punto 11).
+
+10. **`src/interactive.rs` y `src/window.rs`, texto de otras apps.** GPUI solo
+    recibe archivos. `FileDropEvent::TextEntered` trae el texto y llega a los
+    `on_drop` y `drag_over` de `ExternalText`, como `ExternalPaths`.
 
 ### `gpui_platform_apple`
 
-10. **`src/metal_renderer.rs`, el lienzo recortado.** La ventana de la pill es
+11. **`src/metal_renderer.rs`, el lienzo recortado.** La ventana de la pill es
     transparente y cubre la pantalla, pero solo se ve la pill. GPUI pedía tres
     drawables del tamaño de toda la ventana (unos 20 MB cada uno en Retina).
     Ahora el drawable va desde la esquina superior izquierda hasta donde pinta
@@ -66,17 +70,21 @@ El diff exacto contra los originales está en `vendor/gpui.patch`.
 
 ### `gpui_platform_macos`
 
-11. **`src/window.rs`, `setLayerContentsPlacement`.** La vista de GPUI fija su
+12. **`src/window.rs`, `setLayerContentsPlacement`.** La vista de GPUI fija su
     capa arriba a la izquierda (si no, AppKit estira el drawable recortado).
-12. **`src/window.rs`, `start_display_link`.** Si la ventana no tiene pantalla
+13. **`src/window.rs`, `start_display_link`.** Si la ventana no tiene pantalla
     (al reacomodarse, al despertar o al desbloquear), sigue la pantalla
     principal. Antes se quedaba sin display link hasta un
     `windowDidChangeScreen` que podía no llegar, y en pantalla quedaba un
     cuadro viejo.
+14. **`src/window.rs`, `dragging_entered`.** Si el arrastre no trae archivos, lee
+    su texto y manda `TextEntered` (punto 10). Las ventanas se siguen registrando
+    solo para archivos: la que quiera texto lo pide
+    (`platform/macos/win.rs`, `accept_text_drops`). En Windows todavía no está.
 
 ### `gpui_renderer_d3d11`
 
-13. **`src/directx_renderer.rs`, dos buffers.** La ventana
+15. **`src/directx_renderer.rs`, dos buffers.** La ventana
     de la pill cubre la pantalla; GPUI reservaba tres buffers de ese tamaño. El
     lienzo recortado todavía no está en Windows.
 

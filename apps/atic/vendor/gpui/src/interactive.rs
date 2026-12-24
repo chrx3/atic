@@ -1,6 +1,6 @@
 use crate::{
     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    Modifiers, Pixels, Point, Render, SharedString, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -721,6 +721,18 @@ impl ExternalPaths {
     }
 }
 
+/// Atic: text dragged in from another app. A window only gets it if it registered for text
+/// drags with the platform (on macOS, `registerForDraggedTypes:` with the string type).
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ExternalText(pub SharedString);
+
+impl Render for ExternalText {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // the platform renders the dragged text
+        Empty
+    }
+}
+
 /// Data offered to the platform when an internal drag leaves the window and is
 /// promoted to a native drag session.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -762,6 +774,14 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
+    },
+    /// Atic: text from another app has entered the window. It goes on as `Pending`, `Submit`
+    /// and `Exited`, like the files.
+    TextEntered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The text that is being dragged.
+        text: ExternalText,
     },
     /// The files are being dragged over the window
     Pending {

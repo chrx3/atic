@@ -180,7 +180,7 @@ pub(super) fn ago(time: f64) -> String {
 
 /// El aro del destino de soltar: una pista que no depende solo del color de fondo. Es una sombra
 /// sin desenfoque, así que no mueve nada al aparecer.
-fn drop_ring() -> Vec<gpui::BoxShadow> {
+pub(super) fn drop_ring() -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow { color: t().accent, offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.5), inset: false }]
 }
 

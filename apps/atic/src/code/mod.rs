@@ -1417,6 +1417,8 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<gpui::WindowHandle<CodeView>>
     };
     let handle = cx.open_window_sync(options, |window, cx| {
         crate::kit::chrome::setup(window);
+        #[cfg(target_os = "macos")]
+        crate::win::accept_text_drops(window);
         cx.new(|cx| CodeView::new(window, cx))
     })?;
     // La bandeja del notch alcanza sus conversaciones (`link.rs`).
@@ -6195,16 +6197,33 @@ impl CodeView {
             }
         }
         if let Some(text) = item.text() {
-            let text = text.replace("\r\n", "\n");
-            // Un texto largo no se pega en la caja: va como adjunto, dentro del mensaje.
-            if is_long_paste(&text) {
-                let lines = text.lines().count();
-                self.attachments.push(Attachment::Pasted { text, lines });
-                cx.notify();
-                return;
-            }
-            self.composer.update(cx, |area, cx| area.replace_text_in_range(None, &text, window, cx));
+            self.take_text(&text, window, cx);
         }
+    }
+
+    /// Texto pegado o soltado: entra donde está el cursor de la caja.
+    fn take_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.replace("\r\n", "\n");
+        // Un texto largo no se pega en la caja: va como adjunto, dentro del mensaje.
+        if is_long_paste(&text) {
+            let lines = text.lines().count();
+            self.attachments.push(Attachment::Pasted { text, lines });
+            cx.notify();
+            return;
+        }
+        self.composer.update(cx, |area, cx| area.replace_text_in_range(None, &text, window, cx));
+    }
+
+    /// Texto arrastrado desde otra app y soltado en la ventana: va a la consola si cayó en
+    /// ella; si no, a la caja de texto.
+    fn drop_external_text(&mut self, text: &gpui::ExternalText, window: &mut Window, cx: &mut Context<Self>) {
+        let point = window.mouse_position();
+        if self.terminals.update(cx, |terminals, cx| terminals.drop_text_at(point, &text.0, window, cx)) {
+            return;
+        }
+        self.take_text(&text.0, window, cx);
+        self.focus_composer(window, cx);
+        cx.notify();
     }
 
     fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -7815,6 +7834,36 @@ mod tests {
         assert_eq!(recall_step(Some(0), 3, false), Some(None));
         // Sin navegar, ↓ no hace nada.
         assert_eq!(recall_step(None, 3, false), None);
+    }
+
+    /// GPUI de crates.io solo recibe archivos: el texto de otra app lo agrega `vendor/`.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn el_texto_de_otra_app_llega_a_quien_lo_acepta(cx: &mut gpui::TestAppContext) {
+        use gpui::{ExternalText, FileDropEvent};
+
+        struct Target(Vec<String>);
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().on_drop(cx.listener(|view: &mut Self, text: &ExternalText, _, _| view.0.push(text.0.to_string())))
+            }
+        }
+
+        let (target, cx) = cx.add_window_view(|_, _| Target(Vec::new()));
+        cx.run_until_parked();
+        let position = gpui::point(px(20.), px(20.));
+        let text = ExternalText("hola\nñandú".into());
+        // Salir de la ventana lo cancela.
+        cx.simulate_event(FileDropEvent::TextEntered { position, text: text.clone() });
+        cx.simulate_event(FileDropEvent::Exited);
+        cx.simulate_event(FileDropEvent::Submit { position });
+        assert!(target.read_with(cx, |view, _| view.0.is_empty()));
+        // Soltado, llega entero y una sola vez.
+        cx.simulate_event(FileDropEvent::TextEntered { position, text });
+        cx.simulate_event(FileDropEvent::Pending { position });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.simulate_event(FileDropEvent::Exited);
+        assert_eq!(target.read_with(cx, |view, _| view.0.clone()), ["hola\nñandú"]);
     }
 
     #[test]

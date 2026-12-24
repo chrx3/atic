@@ -442,6 +442,8 @@ impl Render for CodeView {
             .on_action(cx.listener(Self::prev_message_action))
             .on_action(cx.listener(Self::next_message_action))
             .on_action(cx.listener(Self::paste))
+            // Texto arrastrado desde otra app, suelto en cualquier parte de la ventana.
+            .on_drop(cx.listener(Self::drop_external_text))
             .size_full()
             .flex()
             // Con Liquid Glass por piezas, el fondo de la ventana lo pone AppKit.
@@ -2308,6 +2310,11 @@ impl CodeView {
             .on_drop(cx.listener(move |view, paths: &gpui::ExternalPaths, window, cx| {
                 view.focus_pane(pane, window, cx);
                 view.take_files(paths.paths().to_vec(), cx);
+            }))
+            .drag_over::<gpui::ExternalText>(move |el, _, _, _| el.bg(t.control2))
+            .on_drop(cx.listener(move |view, text: &gpui::ExternalText, window, cx| {
+                view.focus_pane(pane, window, cx);
+                view.drop_external_text(text, window, cx);
             }))
             .child(header)
             .child(div().id(("pane-thread", pane)).flex_1().min_h(px(0.)).child(body))
@@ -4425,14 +4432,15 @@ impl CodeView {
     }
 
     /// La caja de texto acepta archivos arrastrados desde el Explorador, con
-    /// «Suelta para adjuntar» encima mientras pasan (como en la referencia).
+    /// «Suelta para adjuntar» encima mientras pasan (como en la referencia). Con texto lleva
+    /// solo un anillo: se inserta en el cursor y hay que ver el borrador.
     fn drop_zone(&self, id: &'static str, radius: gpui::Pixels, card: Div, cx: &mut Context<Self>) -> AnyElement {
-        gpui_m3::DropZone::new(id)
+        let zone = gpui_m3::DropZone::new(id)
             .label(crate::i18n::t("pill.code.view.dropToAttach"))
             .radius(radius)
             .on_drop(cx.listener(|view, paths: &gpui::ExternalPaths, _, cx| view.take_files(paths.paths().to_vec(), cx)))
-            .child(card)
-            .into_any_element()
+            .child(card);
+        div().rounded(radius).drag_over::<gpui::ExternalText>(|el, _, _, _| el.shadow(super::sidebar::drop_ring())).child(zone).into_any_element()
     }
 
     /// La barra de estado de Formal y Liquid Glass.

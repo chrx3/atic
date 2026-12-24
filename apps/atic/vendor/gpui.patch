@@ -55,7 +55,51 @@ diff -ruN --strip-trailing-cr a/gpui/src/color.rs b/gpui/src/color.rs
      let [r, g, b, a] = hex.to_be_bytes().map(|b| (b as f32) / 255.0);
      Rgba { r, g, b, a }
  }
-diff -ruN --strip-trailing-cr a/gpui/src/keymap/binding.rs b/gpui/src/keymap/binding.rs
+diff -ruN --strip-trailing-cr a/gpui/src/interactive.rs b/gpui/src/interactive.rs
+--- a/gpui/src/interactive.rs	2026-12-23 19:39:22
++++ b/gpui/src/interactive.rs	2026-12-23 19:39:22
+@@ -1,6 +1,6 @@
+ use crate::{
+     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
+-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
++    Modifiers, Pixels, Point, Render, SharedString, TouchDragEvent, Window, point, seal::Sealed,
+ };
+ use smallvec::SmallVec;
+ use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+@@ -721,6 +721,18 @@
+     }
+ }
+ 
++/// Atic: text dragged in from another app. A window only gets it if it registered for text
++/// drags with the platform (on macOS, `registerForDraggedTypes:` with the string type).
++#[derive(Debug, Clone, Default, Eq, PartialEq)]
++pub struct ExternalText(pub SharedString);
++
++impl Render for ExternalText {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        // the platform renders the dragged text
++        Empty
++    }
++}
++
+ /// Data offered to the platform when an internal drag leaves the window and is
+ /// promoted to a native drag session.
+ #[derive(Debug, Clone, Eq, PartialEq)]
+@@ -762,6 +774,14 @@
+         position: Point<Pixels>,
+         /// The paths of the files that are being dragged.
+         paths: ExternalPaths,
++    },
++    /// Atic: text from another app has entered the window. It goes on as `Pending`, `Submit`
++    /// and `Exited`, like the files.
++    TextEntered {
++        /// The position of the mouse relative to the window.
++        position: Point<Pixels>,
++        /// The text that is being dragged.
++        text: ExternalText,
+     },
+     /// The files are being dragged over the window
+     Pending {diff -ruN --strip-trailing-cr a/gpui/src/keymap/binding.rs b/gpui/src/keymap/binding.rs
 --- a/gpui/src/keymap/binding.rs	2026-12-11 19:12:51
 +++ b/gpui/src/keymap/binding.rs	2026-12-11 19:12:51
 @@ -32,7 +32,8 @@
@@ -173,8 +217,8 @@ diff -ruN --strip-trailing-cr a/gpui/src/view.rs b/gpui/src/view.rs
                  {
                      let prepaint_start = window.prepaint_index();
 diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
---- a/gpui/src/window.rs	2026-12-11 19:12:51
-+++ b/gpui/src/window.rs	2026-12-11 19:12:51
+--- a/gpui/src/window.rs	2026-12-23 19:39:22
++++ b/gpui/src/window.rs	2026-12-23 19:39:22
 @@ -1098,6 +1098,7 @@
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
@@ -348,7 +392,33 @@ diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
          self.invalidator.debug_assert_paint_or_prepaint();
          self.element_opacity
      }
-@@ -12429,5 +12433,33 @@
+@@ -6686,6 +6690,25 @@
+                         modifiers: Modifiers::default(),
+                     })
+                 }
++                // Atic: text dragged in from another app, like the files above.
++                FileDropEvent::TextEntered { position, text } => {
++                    self.mouse_position = position;
++                    let source_window = self.handle.window_id();
++                    if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
++                        cx.active_drag = Some(AnyDrag {
++                            value: Arc::new(text.clone()),
++                            view: cx.new(|_| text).into(),
++                            cursor_offset: position,
++                            cursor_style: None,
++                            external_payload_source: None,
++                        });
++                    }
++                    PlatformInput::MouseMove(MouseMoveEvent {
++                        position,
++                        pressed_button: Some(MouseButton::Left),
++                        modifiers: Modifiers::default(),
++                    })
++                }
+                 FileDropEvent::Pending { position } => {
+                     self.mouse_position = position;
+                     PlatformInput::MouseMove(MouseMoveEvent {
+@@ -12429,5 +12452,33 @@
              }
          })
          .expect("closed inspector has no bookkeeping and no style overrides");
@@ -381,10 +451,27 @@ diff -ruN --strip-trailing-cr a/gpui/src/window.rs b/gpui/src/window.rs
 +    } else {
 +        handle.update(cx, |_, window, cx| f(window, cx)).log_err();
      }
- }
-diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platform_macos/src/window.rs
---- a/gpui_platform_macos/src/window.rs	2026-12-11 19:12:51
-+++ b/gpui_platform_macos/src/window.rs	2026-12-11 19:12:51
+ }diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platform_macos/src/window.rs
+--- a/gpui_platform_macos/src/window.rs	2026-12-23 19:39:22
++++ b/gpui_platform_macos/src/window.rs	2026-12-23 19:39:22
+@@ -9,7 +9,7 @@
+ use dispatch2::DispatchQueue;
+ use gpui::{
+     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
+-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
++    ExternalPaths, ExternalText, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
+     KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+@@ -43,7 +43,7 @@
+     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
+     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
++    NSPasteboardTypeString, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
+     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
+     NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
 @@ -895,7 +895,13 @@
                  if let Some(existing) = frame_source.as_mut() {
                      existing.stop();
@@ -411,7 +498,51 @@ diff -ruN --strip-trailing-cr a/gpui_platform_macos/src/window.rs b/gpui_platfor
  
              let native_view: *mut AnyObject = msg_send![native_view, autorelease];
              let _: () = msg_send![content_view, addSubview: native_view];
-diff -ruN --strip-trailing-cr a/gpui_platform_apple/src/metal_renderer.rs b/gpui_platform_apple/src/metal_renderer.rs
+@@ -4053,8 +4063,14 @@
+     let is_source_window = is_drag_from_this_window(this, dragging_info);
+     let window_state = unsafe { get_window_state(this) };
+     let position = drag_event_position(&window_state, dragging_info);
+-    let paths = external_paths_from_event(dragging_info);
+-    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
++    // Atic: files first; the text only counts in windows that registered for it.
++    let event = external_paths_from_event(dragging_info)
++        .map(|paths| FileDropEvent::Entered { position, paths })
++        .or_else(|| {
++            external_text_from_event(dragging_info)
++                .map(|text| FileDropEvent::TextEntered { position, text })
++        });
++    if let Some(event) = event
+         && send_file_drop_event(window_state, event)
+     {
+         if is_source_window {
+@@ -4122,6 +4138,18 @@
+     Some(ExternalPaths(paths))
+ }
+ 
++/// Atic: the plain text of a drag from another app, if it carries any.
++fn external_text_from_event(dragging_info: *mut AnyObject) -> Option<ExternalText> {
++    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
++    if pasteboard.is_null() {
++        return None;
++    }
++    let text: Option<Retained<NSString>> =
++        unsafe { msg_send![pasteboard, stringForType: NSPasteboardTypeString] };
++    let text = text?.to_string();
++    (!text.is_empty()).then(|| ExternalText(text.into()))
++}
++
+ extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+     let window_state = unsafe { get_window_state(this) };
+     send_file_drop_event(window_state, FileDropEvent::Exited);
+@@ -4214,7 +4242,7 @@
+     file_drop_event: FileDropEvent,
+ ) -> bool {
+     let external_files_dragged = match file_drop_event {
+-        FileDropEvent::Entered { .. } => Some(true),
++        FileDropEvent::Entered { .. } | FileDropEvent::TextEntered { .. } => Some(true),
+         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
+         _ => None,
+     };diff -ruN --strip-trailing-cr a/gpui_platform_apple/src/metal_renderer.rs b/gpui_platform_apple/src/metal_renderer.rs
 --- a/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 19:12:51
 +++ b/gpui_platform_apple/src/metal_renderer.rs	2026-12-11 19:12:51
 @@ -45,6 +45,9 @@
