@@ -438,14 +438,17 @@ impl CodeView {
             return menu;
         }
         let scheme = *gpui_m3::Theme::of(cx);
-        // Una marca sin alto: al entrar por el chip, el panel baja hasta aquí una sola vez.
+        // Una marca sin alto: al entrar por el chip, el panel baja hasta aquí una sola vez, ya con
+        // «Pendientes» cargado: antes no hay contenido abajo y se quedaría a medio camino.
+        let settled = self.pending.items.is_some();
         let reveal = self.to_test.reveal.clone();
         let scroll = self.to_test.scroll.clone();
         menu = menu.item(
             div().relative().h(px(0.)).child(
                 canvas(
                     move |bounds, window, _| {
-                        if reveal.replace(false) {
+                        if reveal.get() {
+                            reveal.set(!settled);
                             let offset = scroll.offset();
                             scroll.set_offset(point(offset.x, offset.y - (bounds.top() - scroll.bounds().top())));
                             window.on_next_frame(|window, _| window.refresh());
