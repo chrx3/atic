@@ -25,6 +25,8 @@ const TICK: Duration = Duration::from_secs(4);
 const READ_TRIES: u8 = 3;
 /// Lo que se le dice a quien delegó si el hijo quedó a medias.
 const CUT: &str = "Se cortó antes de terminar: el Atic que lo atendía se cerró. Si hace falta, pídele que siga con atic_prompt.";
+/// Va delante de lo que alcanzó a responder un turno que nadie vio terminar.
+const UNSEEN: &str = "Aviso de Atic: ningún Atic vio terminar este turno, así que puede estar incompleto. Revisa lo que sigue y, si falta algo, retómalo con atic_prompt.";
 
 /// Lo que recuerda esta ventana de los subagentes anotados.
 #[derive(Default)]
@@ -43,6 +45,10 @@ pub(super) struct Recovery {
     unread: HashMap<String, u8>,
     /// Los chats que se rearmaron desde el registro.
     restored: HashSet<String>,
+    /// Aquellos cuyo historial leído muestra que el último turno cerró bien.
+    clean: HashSet<String>,
+    /// Los que se están cerrando con un aviso (`UNSEEN`).
+    unseen: HashSet<String>,
     ticking: bool,
     /// Ya se olvidaron los de sesiones borradas.
     pruned: bool,
@@ -62,7 +68,37 @@ impl Recovery {
     /// El hijo `key` empieza un turno aquí.
     pub(super) fn reopen(&mut self, key: &str) {
         self.closed.remove(key);
+        self.clean.remove(key);
     }
+
+    /// Se leyó el historial de `key`.
+    fn note_history(&mut self, key: &str, messages: &[Value]) {
+        if closed_cleanly(messages) {
+            self.clean.insert(key.to_string());
+        } else {
+            self.clean.remove(key);
+        }
+    }
+
+    /// El turno de `key` se cierra sin que ningún Atic lo haya visto terminar.
+    fn close_unseen(&mut self, key: &str) {
+        if !self.clean.contains(key) {
+            self.unseen.insert(key.to_string());
+        }
+    }
+
+    /// Antepone el aviso al resultado de `key`, si le toca (una vez).
+    pub(super) fn flag_unseen(&mut self, key: &str, reply: &mut String) {
+        if self.unseen.remove(key) {
+            *reply = format!("{UNSEEN}\n\n{reply}");
+        }
+    }
+}
+
+/// ¿El historial muestra que el turno cerró bien? Solo Claude lo dice: su último mensaje es del
+/// agente, que terminó por su cuenta (`end_turn`). Codex y los demás no traen el dato.
+fn closed_cleanly(messages: &[Value]) -> bool {
+    messages.last().is_some_and(|last| last["type"] == "assistant" && last["message"]["stop_reason"] == "end_turn" && last["interruptedByShutdown"] != true)
 }
 
 /// Un hijo anotado cuya conversación principal está abierta aquí.
@@ -361,8 +397,10 @@ impl CodeView {
                 }
                 Ok(messages) => {
                     let title = chat.title.clone();
-                    chat.reload_after_transfers(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default());
+                    let messages = messages.as_array().map(Vec::as_slice).unwrap_or_default();
+                    chat.reload_after_transfers(&view.models, messages);
                     chat.title = title;
+                    view.recovery.note_history(&key, messages);
                     view.recovery.unread.remove(&key);
                     if let Some(found) = then {
                         view.settle_child(&key, found, cx);
@@ -406,6 +444,9 @@ impl CodeView {
             delegation.wake = entry.owed && delegation.waiters.is_empty();
             // Cortado no es fallado: un worktree sin cambios no se quita, para poder seguirlo.
             let done = !reply.trim().is_empty();
+            if done {
+                self.recovery.close_unseen(key);
+            }
             self.delegate_finished(key, if done { Ended::Done } else { Ended::Cancelled }, (!done).then(|| CUT.to_string()), cx);
             return;
         };
@@ -579,6 +620,30 @@ mod tests {
         assert_eq!(found.iter().map(|found| (found.entry.session.as_str(), found.standing, found.parent_free)).collect::<Vec<_>>(), [("a", Standing::Theirs, true)]);
         assert_eq!(known.len(), 2, "los worktrees de las no abiertas tampoco quedan sin dueño");
         assert_eq!(disk.apps, vec![App { pid: 2, daemon: 3 }]);
+    }
+
+    #[test]
+    fn un_turno_que_nadie_vio_terminar_no_llega_como_terminado_a_secas() {
+        let closing = |history: &[Value]| {
+            let mut recovery = Recovery::default();
+            recovery.note_history("c2", history);
+            recovery.close_unseen("c2");
+            let mut reply = "Voy por la mitad".to_string();
+            recovery.flag_unseen("c2", &mut reply);
+            let mut again = "otro turno".to_string();
+            recovery.flag_unseen("c2", &mut again);
+            assert_eq!(again, "otro turno", "el aviso va una vez");
+            reply
+        };
+        let said = |stop: Value| json!({ "type": "assistant", "message": { "stop_reason": stop } });
+        let warned = format!("{UNSEEN}\n\nVoy por la mitad");
+        // Cortado entre herramientas, con el encargo sin responder, o sin el dato (Codex).
+        assert_eq!(closing(&[said("tool_use".into()), json!({ "type": "user" })]), warned);
+        assert_eq!(closing(&[said("end_turn".into()), json!({ "type": "user" })]), warned);
+        assert_eq!(closing(&[said(Value::Null)]), warned);
+        assert_eq!(closing(&[]), warned);
+        // El historial dice que cerró bien: va tal cual.
+        assert_eq!(closing(&[said("end_turn".into())]), "Voy por la mitad");
     }
 
     #[test]

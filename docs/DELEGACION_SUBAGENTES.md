@@ -348,9 +348,13 @@ Pasar de una a la otra, o reiniciar, no deja sin subagentes a la conversación p
   `pill-hub.json`; la de desarrollo (`dev::is_dev_build`: compilada en debug, con
   `PILL_DEV` o, en macOS, con su identificador de `.app`), los mismos con `-dev`. Sus
   conversaciones reciben `ATIC_HUB_JSON` en el entorno de `atic-mcp`. Sin esa variable,
-  `atic-mcp` usa `hub.json`: los clientes de fuera siguen hablando con la publicada, y con
-  solo la de desarrollo abierta no la encuentran. Si `hub-dev.json` ya no contesta,
-  `atic-mcp` prueba con `hub.json`.
+  `atic-mcp` usa `hub.json`: los clientes de fuera siguen hablando con la publicada.
+- **Respaldo entre las dos.** Si `hub.json` no está o no contesta, `atic-mcp` prueba
+  `hub-dev.json` de al lado (un cliente de fuera con solo la de desarrollo abierta la sigue
+  encontrando), y al revés desde `hub-dev.json`. A una conversación (`ATIC_HUB_TOKEN`) que
+  ese otro hub no conoce **no** se le repite el pedido como alguien de fuera: contesta un
+  error claro, para no dejar subagentes sueltos allá. Un `ATIC_HUB_JSON` con otro nombre
+  (los tests) no tiene respaldo.
 - **Las delegaciones quedan en disco** (`code-delegations.json`, `code/delegation_log.rs`),
   una entrada por sesión de cada hijo con lo mismo que su `tag`, sin tokens ni secretos. El
   archivo lo comparten las dos apps: se cambia con un candado (`code-delegations.lock`), se
@@ -358,9 +362,11 @@ Pasar de una a la otra, o reiniciar, no deja sin subagentes a la conversación p
 - **Al abrir la conversación principal** en cualquiera de las dos, sus hijos vuelven a colgar
   de ella (`code/recover.rs`), con su clave de antes para `atic_prompt` y compañía. Los
   terminados traen su historial; si el resultado no había llegado, llega entonces. El turno
-  que terminó o se cortó sin ninguna Atic mirando se cierra al leer su historial, con lo que
-  alcanzó a responder (o como cortado, si no dejó nada): tras un corte del equipo, ese
-  resultado puede venir a medias. Sin entrada en disco (algo anterior a esto), manda el
+  que terminó o se cortó sin ningún Atic mirando se cierra al leer su historial, con lo que
+  alcanzó a responder (o como cortado, si no dejó nada). Lleva delante un aviso de que puede
+  estar incompleto, para revisarlo y retomarlo con `atic_prompt`; solo se omite cuando el
+  historial muestra que el turno cerró bien (Claude: su último mensaje terminó en
+  `end_turn`; Codex y los agentes ACP no traen el dato). Sin entrada en disco (algo anterior a esto), manda el
   `tag` del proceso del agente, como antes.
 - **Una sola vez.** Antes de escribirle a la conversación principal se reclama el turno en el
   registro. Si la tiene el proceso del agente de la otra Atic abierta, la entrega queda para

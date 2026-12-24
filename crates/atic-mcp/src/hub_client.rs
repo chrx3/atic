@@ -21,6 +21,10 @@ use crate::payload::HubError;
 /// Sin Atic Code no hay quién apruebe permisos.
 pub const HUB_MISSING: &str = "Atic Code no está abierto: ábrelo para delegar (sin Atic no hay quién apruebe los permisos del otro agente).";
 
+/// El hub de esta conversación no contesta y el de la otra copia de Atic no la conoce: repetir
+/// el pedido con el token de su `hub.json` dejaría subagentes sueltos allá.
+pub const HUB_AJENO: &str = "El Atic de esta conversación no está abierto, y la otra copia de Atic que sí lo está no la conoce. No mandé el pedido, para no crear subagentes sueltos allá: vuelve a abrir el Atic de esta conversación y repite la llamada.";
+
 /// Aviso que lleva el resultado cuando el pedido salió con el token de
 /// `hub.json` porque el hub ya no conocía el de la conversación (Atic se
 /// reinició): se pidió como alguien de fuera.
@@ -36,6 +40,9 @@ pub struct Hub {
     /// Se pone en `true` si un pedido se repitió con el respaldo: desde
     /// entonces, todo sale como alguien de fuera.
     respaldo_usado: Arc<AtomicBool>,
+    /// Es el hub de la otra compilación, porque el propio no contestó: a una conversación que
+    /// no conoce no se le repite el pedido como alguien de fuera.
+    de_la_otra: bool,
     cliente: reqwest::Client,
 }
 
@@ -76,6 +83,8 @@ pub enum HubFallo {
     Ausente,
     /// El hub contestó `{ "error": … }`: se propaga tal cual al modelo.
     Error(HubError),
+    /// Solo contesta el hub de la otra copia de Atic, que no conoce esta conversación.
+    OtroAtic,
     /// Red rota a mitad de llamada.
     Red(String),
 }
@@ -84,6 +93,7 @@ impl HubFallo {
     pub fn mensaje(&self) -> String {
         match self {
             HubFallo::Ausente => HUB_MISSING.to_string(),
+            HubFallo::OtroAtic => HUB_AJENO.to_string(),
             // Con Atic Code cerrado el hub de la pill contesta `code_closed` en
             // las rutas de delegación: el modelo tiene que leer el mismo copy.
             HubFallo::Error(e) if e.code == "code_closed" => HUB_MISSING.to_string(),
@@ -103,22 +113,30 @@ impl HubFallo {
     }
 }
 
-/// La pill de desarrollo nombra su `hub-dev.json`. Si ya no está y la conversación siguió viva
-/// en la otra (compartían el proceso del agente), queda el `hub.json` de al lado.
-fn de_respaldo(ruta: &std::path::Path) -> Option<std::path::PathBuf> {
-    (ruta.file_name()? == "hub-dev.json").then(|| ruta.with_file_name("hub.json"))
+/// El hub de la otra compilación, al lado, que se prueba si el de `ruta` no está o no contesta.
+/// Sin `ATIC_HUB_JSON`, de la publicada a la de desarrollo (un cliente de fuera con solo esa
+/// abierta). Con él, solo desde el `hub-dev.json` que pone la de desarrollo (si la conversación
+/// siguió viva en la publicada, que compartía el proceso del agente): otros nombres no tienen
+/// respaldo.
+fn hub_de_al_lado(ruta: &std::path::Path, por_entorno: bool) -> Option<std::path::PathBuf> {
+    let otro = match ruta.file_name()?.to_str()? {
+        "hub-dev.json" => "hub.json",
+        "hub.json" if !por_entorno => "hub-dev.json",
+        _ => return None,
+    };
+    Some(ruta.with_file_name(otro))
 }
 
-/// Ruta de `hub.json`: la que diga `ATIC_HUB_JSON` (Atic Code de desarrollo, o los tests con
-/// uno de mentira) o la de siempre.
-fn hub_json_path() -> Option<std::path::PathBuf> {
+/// Ruta de `hub.json` y si la puso `ATIC_HUB_JSON` (Atic Code de desarrollo, o los tests con
+/// uno de mentira); sin él, la de siempre.
+fn hub_json_path() -> Option<(std::path::PathBuf, bool)> {
     if let Some(var) = std::env::var_os("ATIC_HUB_JSON") {
         let p = std::path::PathBuf::from(var);
         if !p.as_os_str().is_empty() {
-            return Some(p);
+            return Some((p, true));
         }
     }
-    ProjectDirs::from("com", "ciat", "atic").map(|d| d.data_dir().join("hub.json"))
+    ProjectDirs::from("com", "ciat", "atic").map(|d| (d.data_dir().join("hub.json"), false))
 }
 
 /// Cliente HTTP compartido por todas las llamadas.
@@ -138,15 +156,20 @@ fn cliente() -> &'static reqwest::Client {
 
 /// Localiza al hub y comprueba que respira (`GET /v1/health`, 1 s).
 pub async fn locate() -> Result<Hub, HubFallo> {
-    let ruta = hub_json_path().ok_or(HubFallo::Ausente)?;
-    let hub = localizar(&ruta).await;
-    match de_respaldo(&ruta) {
-        Some(otra) if hub.is_err() => localizar(&otra).await,
+    let (ruta, por_entorno) = hub_json_path().ok_or(HubFallo::Ausente)?;
+    ubicar(&ruta, por_entorno, std::env::var("ATIC_HUB_TOKEN").ok()).await
+}
+
+/// `locate` con lo del entorno ya leído.
+async fn ubicar(ruta: &std::path::Path, por_entorno: bool, de_sesion: Option<String>) -> Result<Hub, HubFallo> {
+    let hub = localizar(ruta, de_sesion.clone()).await;
+    match hub_de_al_lado(ruta, por_entorno) {
+        Some(otra) if hub.is_err() => localizar(&otra, de_sesion).await.map(|hub| Hub { de_la_otra: true, ..hub }),
         _ => hub,
     }
 }
 
-async fn localizar(ruta: &std::path::Path) -> Result<Hub, HubFallo> {
+async fn localizar(ruta: &std::path::Path, de_sesion: Option<String>) -> Result<Hub, HubFallo> {
     let texto = std::fs::read_to_string(ruta).map_err(|_| HubFallo::Ausente)?;
     let json: serde_json::Value = serde_json::from_str(&texto).map_err(|_| HubFallo::Ausente)?;
     let port = json
@@ -168,12 +191,13 @@ async fn localizar(ruta: &std::path::Path) -> Result<Hub, HubFallo> {
     if !resp.status().is_success() {
         return Err(HubFallo::Ausente);
     }
-    let (token, compartido) = elegir_tokens(std::env::var("ATIC_HUB_TOKEN").ok(), token);
+    let (token, compartido) = elegir_tokens(de_sesion, token);
     Ok(Hub {
         base: format!("http://127.0.0.1:{port}"),
         token,
         compartido,
         respaldo_usado: Arc::new(AtomicBool::new(false)),
+        de_la_otra: false,
         cliente: cliente().clone(),
     })
 }
@@ -183,6 +207,7 @@ impl Hub {
     /// hub ya no lo conoce (Atic se reinició y la conversación siguió viva),
     /// lo repite con el de `hub.json`: se pide como alguien de fuera, que es
     /// menos (sin despertar al padre) pero no deja a la conversación sin delegar.
+    /// Salvo que este sea el hub de la otra compilación: ahí es un error.
     ///
     /// `armar` recibe el token y si con él se pide como alguien de fuera (el de
     /// `hub.json`): el hub trata distinto esos pedidos y los plazos tienen que calzar.
@@ -195,6 +220,7 @@ impl Hub {
             .await
             .map_err(|e| HubFallo::Red(e.to_string()))?;
         match &self.compartido {
+            Some(_) if self.de_la_otra && resp.status() == reqwest::StatusCode::UNAUTHORIZED => Err(HubFallo::OtroAtic),
             Some(compartido) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 self.respaldo_usado.store(true, Ordering::Relaxed);
                 armar(compartido, true)
@@ -488,11 +514,82 @@ mod tests {
     }
 
     #[test]
-    fn solo_el_hub_de_desarrollo_tiene_respaldo() {
+    fn el_respaldo_va_en_los_dos_sentidos_y_los_de_mentira_no_tienen() {
         let dir = std::path::Path::new("datos");
-        assert_eq!(de_respaldo(&dir.join("hub-dev.json")), Some(dir.join("hub.json")));
-        assert_eq!(de_respaldo(&dir.join("hub.json")), None);
-        assert_eq!(de_respaldo(&dir.join("falso.json")), None);
+        let (publicada, desarrollo) = (dir.join("hub.json"), dir.join("hub-dev.json"));
+        assert_eq!(hub_de_al_lado(&publicada, false), Some(desarrollo.clone()));
+        assert_eq!(hub_de_al_lado(&desarrollo, true), Some(publicada.clone()));
+        // Nombrado por `ATIC_HUB_JSON`, solo el de desarrollo tiene respaldo.
+        assert_eq!(hub_de_al_lado(&publicada, true), None);
+        assert_eq!(hub_de_al_lado(&dir.join("falso.json"), true), None);
+    }
+
+    /// Un hub de mentira en `ruta` que solo acepta los tokens de `validos` y avisa con cuál
+    /// llegó cada pedido que no es el `health`.
+    fn hub_falso(ruta: &std::path::Path, validos: &'static [&'static str]) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{BufRead, BufReader, Write};
+        let (envio, pedidos) = std::sync::mpsc::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(ruta, format!(r#"{{"port":{port},"token":"compartido","pid":1}}"#)).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { continue };
+                let lineas: Vec<String> = BufReader::new(&conn).lines().map_while(Result::ok).take_while(|linea| !linea.is_empty()).collect();
+                let token = lineas.iter().find_map(|linea| linea.split_once("Bearer ")).map(|(_, token)| token.to_string()).unwrap_or_default();
+                if !lineas.first().is_some_and(|linea| linea.contains("/v1/health")) {
+                    let _ = envio.send(token.clone());
+                }
+                let codigo = if validos.contains(&token.as_str()) { 200 } else { 401 };
+                let _ = (&conn).write_all(format!("HTTP/1.1 {codigo} X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes());
+            }
+        });
+        pedidos
+    }
+
+    fn carpeta(nombre: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("atic-mcp-al-lado-{}-{nombre}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn catalogo(hub: &Hub) -> Result<serde_json::Value, HubFallo> {
+        hub.actions(None, None).await
+    }
+
+    #[tokio::test]
+    async fn con_solo_la_otra_abierta_el_de_fuera_la_encuentra_y_la_conversacion_ajena_no_sale_suelta() {
+        // De la publicada a la de desarrollo (sin `ATIC_HUB_JSON`) y al revés (con él).
+        for (nombre, propio, otro, por_entorno) in [("publicada", "hub.json", "hub-dev.json", false), ("desarrollo", "hub-dev.json", "hub.json", true)] {
+            let dir = carpeta(nombre);
+            let pedidos = hub_falso(&dir.join(otro), &["compartido", "conocida"]);
+            // Un cliente de fuera, sin token de conversación.
+            let hub = ubicar(&dir.join(propio), por_entorno, None).await.expect("el de al lado respira");
+            catalogo(&hub).await.expect("de fuera");
+            // Una conversación que ese hub sí conoce.
+            let hub = ubicar(&dir.join(propio), por_entorno, Some("conocida".into())).await.expect("respira");
+            catalogo(&hub).await.expect("conocida");
+            assert_eq!(pedidos.try_iter().collect::<Vec<_>>(), ["compartido", "conocida"]);
+            // Una que no conoce: error claro y ni un pedido con el token compartido.
+            let hub = ubicar(&dir.join(propio), por_entorno, Some("ajena".into())).await.expect("respira");
+            assert!(matches!(catalogo(&hub).await, Err(HubFallo::OtroAtic)));
+            assert!(!hub.respaldo_usado());
+            assert_eq!(pedidos.try_iter().collect::<Vec<_>>(), ["ajena"]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn un_hub_que_no_contesta_cede_al_de_al_lado_salvo_que_lo_nombre_el_entorno() {
+        let dir = carpeta("muerto");
+        // Quedó el archivo de una app que ya no está: su puerto no contesta.
+        let puerto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(dir.join("hub.json"), format!(r#"{{"port":{puerto},"token":"viejo","pid":1}}"#)).unwrap();
+        let _pedidos = hub_falso(&dir.join("hub-dev.json"), &["compartido"]);
+        assert!(ubicar(&dir.join("hub.json"), false, None).await.is_ok());
+        assert!(matches!(ubicar(&dir.join("hub.json"), true, None).await, Err(HubFallo::Ausente)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

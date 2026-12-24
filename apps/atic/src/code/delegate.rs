@@ -4437,6 +4437,8 @@ impl CodeView {
                 reply = format!("Error: {reason}");
             }
         }
+        // Un turno que ningún Atic vio terminar llega con su aviso (`recover.rs`).
+        self.recovery.flag_unseen(key, &mut reply);
         let turn = FinishedTurn {
             key: key.to_string(),
             ended,
