@@ -15,9 +15,14 @@
           "en": "Subagents now shows all the work waiting for your decision: merge it, save it for later or discard it, and you can undo that"
         },
         {
-          "kind": "improved",
-          "es": "El guardado automático de los subagentes deja fuera compilaciones, claves (.env) y archivos enormes",
-          "en": "Automatic saves from subagents leave out build folders, keys (.env) and huge files"
+          "kind": "new",
+          "es": "Atic comprueba el trabajo de un subagente con los comandos que apruebes, y otro agente puede revisarlo antes de integrarlo",
+          "en": "Atic checks a subagent’s work with the commands you approve, and another agent can review it before you merge it"
+        },
+        {
+          "kind": "new",
+          "es": "Los agentes te muestran capturas de una copia de tu app, y anotan en «Por probar» lo que te toca comprobar a ti",
+          "en": "Agents show you screenshots from a copy of your app, and list under “To test” what only you can check"
         },
         {
           "kind": "new",
@@ -25,14 +30,14 @@
           "en": "When a conversation gets long, continue in a new one with a summary you review before starting"
         },
         {
-          "kind": "new",
-          "es": "Lo que un agente no pudo comprobar queda en «Por probar», y si falla se lo dices desde ahí",
-          "en": "What an agent couldn’t check now lands in “To test”, and you can report a failure right there"
+          "kind": "improved",
+          "es": "Los subagentes ya no se pierden al reiniciar Atic, y te pregunta antes de lanzar uno que no cabe en tu cuota",
+          "en": "Subagents are no longer lost when Atic restarts, and it asks before launching one that doesn’t fit your quota"
         },
         {
-          "kind": "new",
-          "es": "Atic te avisa cuando queda poco disco y te lleva a Liberar espacio",
-          "en": "Atic warns you when disk space runs low and takes you to Free up space"
+          "kind": "improved",
+          "es": "Atic te avisa cuando queda poco disco, y el guardado automático de los subagentes deja fuera compilaciones y claves (.env)",
+          "en": "Atic warns you when disk space runs low, and automatic saves from subagents leave out build folders and keys (.env)"
         }
       ]
     },
