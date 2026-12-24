@@ -74,6 +74,8 @@ pub enum Act {
     Attach,
     Mention,
     Clear,
+    /// Seguir en una conversación nueva con un resumen (`handoff.rs`).
+    Handoff,
     Bookmark,
     NextFlag,
     Export,
@@ -332,6 +334,7 @@ impl CodeView {
             0 => vec![
                 row("clip", crate::i18n::t("pill.code.agentMenu.attachFile"), Trailing::Kbd(crate::keymap::hint("Ctrl+U")), Act::Attach),
                 row("at", crate::i18n::t("pill.code.agentMenu.mentionFile"), Trailing::Kbd("@"), Act::Mention),
+                row("export", crate::i18n::t("pill.code.handoff.action"), Trailing::None, Act::Handoff),
                 row("trash", crate::i18n::t("pill.code.agentMenu.clearChat"), Trailing::None, Act::Clear),
                 row("history", "Rewind", Trailing::Kbd("Esc Esc"), Act::Open(Sub::Rewind)),
                 row("chat", crate::i18n::t("pill.code.side.action"), Trailing::None, Act::SideChat),
@@ -389,6 +392,10 @@ impl CodeView {
             ],
             _ => vec![row("shield", crate::i18n::t("pill.code.agentMenu.switchAccount"), Trailing::None, Act::Login), row("x", crate::i18n::t("pill.code.agentMenu.logout"), Trailing::None, Act::Logout)],
         };
+        // El relevo solo con la conversación libre.
+        if !self.active.as_deref().is_some_and(|key| self.can_handoff(key)) {
+            rows.retain(|row| row.act != Some(Act::Handoff));
+        }
         // Con un agente ACP no van los interruptores que solo entiende Claude Code ni lo que
         // necesita su sesión (Rewind, preguntar al margen): no harían nada o dirían que no
         // hay mensajes. El esfuerzo, solo si el agente lo ofrece.
@@ -407,7 +414,7 @@ impl CodeView {
     fn row_section(tab: usize, act: Option<Act>) -> Option<&'static str> {
         match (tab, act) {
             (0, Some(Act::Attach | Act::Mention)) => Some("pill.code.actions.add"),
-            (0, Some(Act::Clear | Act::Open(Sub::Rewind) | Act::SideChat | Act::Open(Sub::Multi))) => Some("pill.code.actions.conversation"),
+            (0, Some(Act::Handoff | Act::Clear | Act::Open(Sub::Rewind) | Act::SideChat | Act::Open(Sub::Multi))) => Some("pill.code.actions.conversation"),
             (0, Some(Act::StashDraft | Act::Open(Sub::Stash) | Act::Bookmark | Act::NextFlag | Act::Export | Act::CopyRemote)) => Some("pill.code.actions.saveShare"),
             (2, Some(Act::Open(Sub::Output) | Act::Open(Sub::Permission) | Act::Open(Sub::Mcp))) => Some("pill.code.actions.modelPerms"),
             (2, Some(Act::Hooks | Act::Open(Sub::Agents) | Act::Open(Sub::Commands) | Act::Memory)) => Some("pill.code.actions.project"),
@@ -2084,6 +2091,11 @@ impl CodeView {
         match act {
             Act::Attach => self.pick_attachments(cx),
             Act::Mention => self.start_mention(window, cx),
+            Act::Handoff => {
+                if let Some(key) = self.active.clone() {
+                    self.start_handoff(&key, cx);
+                }
+            }
             Act::Clear => {
                 if let Some(workspace) = self.active_workspace() {
                     self.new_chat(workspace, window, cx);

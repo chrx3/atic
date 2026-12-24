@@ -1215,6 +1215,7 @@ fn chat_item_entries(item: &crate::code::chat::Item) -> Vec<atic_sync::AgentEntr
         Item::ProviderFailure(card) => vec![entry(EntryKind::Error, provider_failure_text(card))],
         Item::Compact => vec![entry(EntryKind::Notice, crate::i18n::t("pill.code.view.compacted").to_string())],
         Item::Model(name) => vec![entry(EntryKind::Notice, crate::i18n::tf("pill.code.view.switchedTo", &[("name", name)]))],
+        Item::Transfer(mark) if mark.handoff => vec![entry(EntryKind::Notice, crate::i18n::tf("pill.code.handoff.continues", &[("titulo", &mark.from_label)]))],
         Item::Transfer(mark) => vec![entry(EntryKind::Notice, crate::i18n::tf("pill.code.transfer.continues", &[("dest", &mark.to_label)]))],
         Item::Thinking(_) | Item::Turn(_) => Vec::new(),
     }

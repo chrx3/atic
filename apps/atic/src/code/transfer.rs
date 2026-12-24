@@ -108,6 +108,10 @@ pub struct TransferRecord {
     /// El contexto ya se mandó (`false`: pendiente, va con el próximo).
     #[serde(default = "true_default")]
     pub sent: bool,
+    /// Un relevo (`handoff.rs`): la sesión anterior sigue siendo su propia conversación,
+    /// así que no se esconde, no se sigue ni se rehidrata delante; solo se enlaza.
+    #[serde(default)]
+    pub handoff: bool,
 }
 
 fn true_default() -> bool {
@@ -152,6 +156,8 @@ pub struct TransferMark {
     pub prev_account: Option<String>,
     /// El contexto ya se mandó (`false`: pendiente, va con el próximo).
     pub sent: bool,
+    /// Un relevo desde otra conversación: `from_label` es su título.
+    pub handoff: bool,
     /// La sesión previa no se pudo cargar: con enlace para abrirla.
     pub unavailable: bool,
     /// Presupuesto con que se mandó el contexto: para reintentar más chico.
@@ -179,6 +185,7 @@ impl TransferMark {
             prev_cwd,
             new_session,
             sent: self.sent,
+            handoff: self.handoff,
         }
     }
 
@@ -196,6 +203,7 @@ impl TransferMark {
             prev_session: record.prev_session.clone(),
             prev_account: record.prev_account.clone(),
             sent: record.sent,
+            handoff: record.handoff,
             unavailable,
             // Sin presupuesto conocido no hay reintento automático.
             retry_budget: 0,
@@ -321,7 +329,7 @@ pub fn continued_as_in(map: &HashMap<String, Vec<TransferRecord>>, prev: &str) -
         let next = map
             .values()
             .flatten()
-            .filter(|r| r.prev_session.as_deref() == Some(cur))
+            .filter(|r| !r.handoff && r.prev_session.as_deref() == Some(cur))
             .filter_map(|r| {
                 let next = r.new_session.as_deref().filter(|s| !s.is_empty() && *s != cur && !seen.contains(s))?;
                 Some((r.at_ms, next))
@@ -340,7 +348,7 @@ pub fn continued_as_in(map: &HashMap<String, Vec<TransferRecord>>, prev: &str) -
 /// Las sesiones ya traspasadas que tienen al menos una continuación viva según `exists`.
 pub fn superseded_in(map: &HashMap<String, Vec<TransferRecord>>, mut exists: impl FnMut(&str) -> bool) -> HashSet<String> {
     let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
-    for record in map.values().flatten() {
+    for record in map.values().flatten().filter(|r| !r.handoff) {
         let Some(prev) = record.prev_session.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -468,6 +476,7 @@ mod tests {
             prev_cwd: Some("/repo".into()),
             new_session: Some("s1".into()),
             sent: false,
+            handoff: true,
         };
         let back = TransferRecord::from_value(&record.to_value()).expect("vuelve");
         assert_eq!(back, record);
@@ -498,6 +507,7 @@ mod tests {
             prev_cwd: None,
             new_session: None,
             sent: true,
+            handoff: false,
         };
         let mark = TransferMark::from_record(&record, false);
         assert!(mark.at.elapsed().as_secs() >= 3000, "la hora es vieja: el resorte ya terminó");
@@ -531,7 +541,20 @@ mod tests {
             prev_cwd: None,
             new_session: next.map(str::to_string),
             sent: true,
+            handoff: false,
         }
+    }
+
+    #[test]
+    fn un_relevo_no_esconde_ni_sigue_a_la_anterior() {
+        let relevo = TransferRecord { handoff: true, ..rec(Some("s0"), Some("s1"), 1) };
+        let mut map = HashMap::new();
+        record_chain(&mut map, Some("s1"), None, std::slice::from_ref(&relevo));
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["s1"], "lo de la anterior no se toca");
+        assert_eq!(continued_as_in(&map, "s0"), None);
+        assert!(superseded_in(&map, |_| true).is_empty());
+        // La nueva sí lo recuerda: es el enlace a la anterior.
+        assert_eq!(chain_for_in(&map, "s1"), vec![relevo]);
     }
 
     #[test]

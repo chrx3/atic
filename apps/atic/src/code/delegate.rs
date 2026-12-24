@@ -357,6 +357,11 @@ impl Delegation {
         self.wake || !self.waiters.is_empty()
     }
 
+    /// Todavía le debe un resultado a su padre (o lo está guardando).
+    pub(super) fn owes_delivery(&self) -> bool {
+        self.pending() || self.held()
+    }
+
     /// Lo que se guarda en el daemon para rearmarla si la pill se reinicia (sin quienes
     /// esperan: esos pedidos mueren con la pill).
     pub fn to_tag(&self) -> Value {

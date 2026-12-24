@@ -48,6 +48,8 @@ mod find;
 mod fold_bar;
 pub(crate) mod git;
 mod git_actions;
+mod handoff;
+mod handoff_ui;
 mod highlight;
 mod history_cache;
 pub(crate) mod hub;
@@ -1295,6 +1297,8 @@ pub struct CodeView {
     /// Subagentes pedidos con el tope lleno: su clave y su encargo, en el orden en que se
     /// pidieron. Arrancan solos al liberarse un cupo (`start_queued`).
     queued_children: Vec<(String, String)>,
+    /// Las cajas donde se revisa el resumen de un relevo, por conversación (`handoff_ui.rs`).
+    handoff_drafts: HashMap<String, Entity<TextArea>>,
     /// Delegaciones en una carpeta fuera del proyecto que esperan la respuesta del usuario
     /// (`delegate::OutsideAsk`), por el id de su tarjeta de permiso.
     outside_asks: HashMap<String, delegate::OutsideAsk>,
@@ -2093,6 +2097,7 @@ impl CodeView {
             perm_split: None,
             subagent_hint_closed: false,
             queued_children: Vec::new(),
+            handoff_drafts: HashMap::new(),
             outside_asks: HashMap::new(),
             outside_grants: Vec::new(),
             model_asks: HashMap::new(),
@@ -2495,6 +2500,8 @@ impl CodeView {
                     self.delegate_finished(&key, delegate::Ended::of(interrupted, &data), data.pointer("/errors/0").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string), cx);
                     // Ya entregó: si la pill se reinicia, no se vuelve a entregar.
                     self.sync_tag(&key);
+                    // Si era el resumen de un relevo, pasa a la caja de revisión.
+                    self.handoff_ready(&key, cx);
                     // Si quedaba algo en cola, sale ahora (el aviso no habló de esta),
                     // salvo que el usuario haya detenido el turno.
                     self.flush_queue(&key, interrupted, cx);
@@ -3274,8 +3281,9 @@ impl CodeView {
                         Some(SessionInfo {
                             session_id: text("sessionId")?.to_string(),
                             title: text("customTitle")
-                                .or_else(|| text("summary"))
-                                .or_else(|| text("firstPrompt"))
+                                // El último pedido puede ser el texto oculto de Atic.
+                                .or_else(|| text("summary").filter(|t| handoff::listable_title(t)))
+                                .or_else(|| text("firstPrompt").filter(|t| handoff::listable_title(t)))
                                 .unwrap_or(crate::i18n::t("pill.code.chat.fallbackTitle"))
                                 .lines()
                                 .next()
@@ -4166,6 +4174,13 @@ impl CodeView {
             return;
         };
         let rest = records[1..].to_vec();
+        // Un relevo no rehidrata la anterior, que es otra conversación: solo va el enlace.
+        if record.handoff {
+            let mut head = head;
+            head.items.push(chat::Item::Transfer(transfer::TransferMark::from_record(&record, false)));
+            self.load_transfer_head(key, head, rest, cx, done);
+            return;
+        }
         let session = record.prev_session.clone().unwrap_or_default();
         let dir = record.prev_cwd.clone().map(PathBuf::from).unwrap_or_else(|| head.cwd.clone());
         let origin = (!record.from_provider.is_empty()).then_some(record.from_provider.as_str()).or(record.prev_agent.as_deref());
@@ -4234,7 +4249,8 @@ impl CodeView {
     fn open_prev_session(&mut self, key: &str, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((workspace, session, title, agent)) = self.chats.iter().find(|c| c.key == key).and_then(|chat| match chat.items.get(index) {
             Some(chat::Item::Transfer(mark)) => mark.prev_session.clone().map(|session| {
-                let title = mark.prev_account.clone().unwrap_or_else(|| crate::i18n::t("pill.code.transfer.prevFallback").to_string());
+                let title = mark.handoff.then(|| mark.from_label.clone()).or_else(|| mark.prev_account.clone());
+                let title = title.unwrap_or_else(|| crate::i18n::t("pill.code.transfer.prevFallback").to_string());
                 let agent = (mark.from_provider != "claude").then(|| acp::agent(&mark.from_provider)).flatten().map(|a| a.cli);
                 (chat.workspace, session, title, agent)
             }),
@@ -4410,6 +4426,7 @@ impl CodeView {
             None => {}
         }
         self.chats.retain(|c| c.key != key);
+        self.handoff_drafts.remove(key);
         // Su token y su pid dejan de valer: ningún proceso huérfano sigue entrando como ella.
         hub::forget_session_token(key);
         hub::forget_agent_pid(key);
@@ -4544,7 +4561,7 @@ impl CodeView {
             let resume = chat.acp_session.clone();
             // Una conversación nueva (no un subagente) parte sin preguntar si el usuario lo
             // pidió; sin un modo así en el agente, Atic contesta «sí» a cada permiso.
-            if self.configs.bypass_by_default && chat.acp_session.is_none() && chat.delegation.is_none() {
+            if self.configs.bypass_by_default && chat.acp_session.is_none() && chat.delegation.is_none() && !chat.relay {
                 let modes = if chat.acp_cfg.is_empty() { self.acp_drafts.get(cli).map(|d| &d.modes) } else { Some(&chat.acp_cfg.modes) };
                 let offered: Vec<&str> = modes.into_iter().flatten().map(|(id, _, _)| id.as_str()).collect();
                 if config::acp_bypass_mode(cli, &offered).is_none() {
@@ -5014,6 +5031,9 @@ impl CodeView {
                     let agent = chat.acp;
                     let retry = chat.last_user_text();
                     chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    if chat.listed_session().is_none() {
+                        chat.rearm_handoff();
+                    }
                     // Si el agente pidió entrar, queda anotado para los selectores.
                     view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                 }
@@ -5078,6 +5098,12 @@ impl CodeView {
         if hidden.trim().is_empty() {
             return;
         }
+        self.send_hidden(key, hidden, false, cx);
+    }
+
+    /// `hidden` solo, sin burbuja: el contexto traspasado o, con `summary`, el pedido del
+    /// resumen de un relevo (que no se reintenta más chico ni deja tarjeta de reintento).
+    fn send_hidden(&mut self, key: String, hidden: String, summary: bool, cx: &mut Context<Self>) {
         if let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) {
             let config = self.configs.get(chat.workspace);
             chat.note_turn_model(&self.models, &config);
@@ -5089,7 +5115,7 @@ impl CodeView {
             chat.suggestion = None;
             chat.busy = true;
             chat.auto_turn = false;
-            chat.transfer_armed = true;
+            chat.transfer_armed = !summary;
             chat.guide_pending.take().filter(|_| chat.acp.is_some())
         }).flatten();
         let mut text = transfer::wrap_hidden(&hidden, "");
@@ -5116,8 +5142,13 @@ impl CodeView {
                 if let Some(chat) = view.chats.iter_mut().find(|c| c.key == failed_key) {
                     chat.busy = false;
                     let agent = chat.acp;
-                    let retry = chat.last_user_text();
-                    chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    if summary {
+                        chat.lose_handoff();
+                        chat.notice(error.clone(), true);
+                    } else {
+                        let retry = chat.last_user_text();
+                        chat.push_provider_failure(provider_error::ProviderFailureCard::new(agent, &error, retry));
+                    }
                     view.record_provider_note(agent, provider_error::classify_provider_error(agent, &error));
                 }
             }
@@ -5252,6 +5283,7 @@ impl CodeView {
                     prev_session: seed.prev_session.clone(),
                     prev_account: seed.prev_account,
                     sent: false,
+                    handoff: false,
                     unavailable: false,
                     retry_budget: seed.budget,
                     retry_tries: 0,
@@ -5314,7 +5346,16 @@ impl CodeView {
         if records.is_empty() {
             return false;
         }
-        let prev = records.iter().rev().filter_map(|r| r.prev_session.clone()).find(|s| !s.is_empty());
+        // La anterior de un relevo sigue siendo su propia conversación: no hereda ni pierde nada.
+        let prev = records.iter().rev().filter(|r| !r.handoff).filter_map(|r| r.prev_session.clone()).find(|s| !s.is_empty());
+        // La primera vez que se ve la sesión de un relevo, va a la carpeta de la anterior.
+        let fresh = session.as_deref().filter(|s| !s.is_empty() && transfer::chain_for(s).is_empty());
+        let folder = records.iter().rev().find(|r| r.handoff).and_then(|r| r.prev_session.as_deref()).and_then(|s| self.configs.group_of_session(s));
+        if let (Some(new_id), Some(folder)) = (fresh, folder) {
+            if self.configs.group_of_session(new_id).is_none() {
+                self.configs.move_session_to_group(new_id, Some(folder));
+            }
+        }
         transfer::save_chain(session.as_deref(), prev.as_deref(), &records);
         if let Some(new_id) = session.as_deref().filter(|s| !s.is_empty()) {
             if let Some(prev_id) = prev.as_deref().filter(|s| *s != new_id) {
@@ -7056,6 +7097,7 @@ impl CodeView {
             style::apply_m3(cx);
         }
         self.refresh_editor_colors(cx);
+        self.recolor_handoff_drafts(cx);
         let text = self.composer.read(cx).text().to_string();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         self.composer = new_composer(&text, cx);

@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use super::config::{model_name, same_model, ClaudeConfig};
 use super::provider_error::{ProviderFailure, ProviderFailureCard};
+use super::handoff::{self, Stage};
 use super::transfer::TransferMark;
 
 /// Lo que se guarda del resultado de una herramienta. la referencia no recorta; aquí
@@ -1137,6 +1138,11 @@ pub struct Chat {
     /// rechaza por tamaño, se reintenta solo con un paquete más chico. Se
     /// apaga al escribir de nuevo o al terminar un turno.
     pub transfer_armed: bool,
+    /// El resumen para seguir en una conversación nueva (`handoff.rs`).
+    pub handoff: Option<Stage>,
+    /// Continúa otra conversación: conserva el título heredado y no parte con más
+    /// permisos que ella.
+    pub relay: bool,
 }
 
 /// Los comandos con que Claude Code empieza una sesión nueva (`/clear` y sus alias).
@@ -1460,6 +1466,14 @@ fn snapshot_from_items(
                     turn.reply.push_str(text);
                 }
             }
+            // Lo que trajo un relevo no está en ningún mensaje: sin esto, un traspaso o un
+            // paquete automático posterior lo perdería.
+            Item::Transfer(mark) if mark.handoff && !mark.prompt.trim().is_empty() => turns.push(SnapshotTurn {
+                user: mark.prompt.clone(),
+                reply: String::new(),
+                tools: Vec::new(),
+                images: 0,
+            }),
             Item::Tool(tool) => {
                 if let Some(turn) = turns.last_mut() {
                     if EDIT_TOOLS.contains(&tool.name.as_str()) {
@@ -1556,6 +1570,8 @@ impl Chat {
             auto_title: None,
             account: None,
             transfer_armed: false,
+            handoff: None,
+            relay: false,
         }
     }
 
@@ -1863,9 +1879,18 @@ impl Chat {
         } else if std::mem::take(&mut self.cleared) {
             self.rename_pending = true;
         }
+        // Una que continúa otra trae su título puesto: se guarda en la sesión que abra.
         if self.items.iter().all(|i| !matches!(i, Item::User { .. })) && !self.clearing {
-            self.title = title_for(text);
-            self.auto_title = Some(self.title.clone());
+            if self.relay {
+                self.rename_pending = true;
+            } else {
+                self.title = title_for(text);
+                self.auto_title = Some(self.title.clone());
+            }
+        }
+        // Se siguió escribiendo: el aviso de que no salió el resumen ya no dice nada.
+        if self.handoff == Some(Stage::Failed) {
+            self.handoff = None;
         }
         self.suggestion = None;
         self.pending_echo.push(self.items.len());
@@ -1919,6 +1944,68 @@ impl Chat {
         snapshot_from_items(&self.items, &self.title, &self.cwd.to_string_lossy(), origin, &self.edited)
     }
 
+    /// El relevo: deja la marca del pedido; el resumen es lo que responda el agente después.
+    pub fn begin_handoff(&mut self) {
+        self.items.push(Item::Notice { text: t("pill.code.handoff.asked").into(), error: false });
+        self.handoff = Some(Stage::Asking);
+    }
+
+    /// La fila de la marca del último pedido de resumen (también al releer el historial).
+    fn handoff_marker(&self) -> Option<usize> {
+        let asked = t("pill.code.handoff.asked");
+        self.items.iter().rposition(|i| matches!(i, Item::Notice { text, error: false } if text == asked))
+    }
+
+    /// Lo que respondió el agente al pedido del resumen: sus textos después de la marca y
+    /// de lo último que haya hecho en el turno.
+    pub fn handoff_reply(&self) -> String {
+        let Some(marker) = self.handoff_marker() else { return String::new() };
+        let after = &self.items[marker + 1..];
+        let start = after.iter().rposition(|i| matches!(i, Item::User { .. } | Item::Tool(_) | Item::Task(_) | Item::Peer(_))).map_or(0, |at| at + 1);
+        after[start..]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(text) if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Terminó el turno del resumen (ver `handoff::after_turn`).
+    fn settle_handoff(&mut self, stopped: bool, failed: bool) {
+        if self.handoff == Some(Stage::Asking) {
+            self.handoff = handoff::after_turn(stopped, failed, &self.handoff_reply(), &handoff::headings());
+        }
+    }
+
+    /// El turno del resumen no va a llegar (no salió o se cerró el proceso).
+    pub fn lose_handoff(&mut self) {
+        if self.handoff == Some(Stage::Asking) {
+            self.handoff = Some(Stage::Failed);
+        }
+    }
+
+    /// El primer mensaje de un relevo no llegó a abrir sesión: el resumen vuelve a quedar
+    /// pendiente para el próximo intento.
+    pub fn rearm_handoff(&mut self) {
+        // Solo si es lo último traspasado: un traspaso posterior ya lleva el resumen dentro.
+        let last = self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Transfer(mark) => Some(mark),
+            _ => None,
+        });
+        if let Some(mark) = last.filter(|mark| mark.handoff) {
+            mark.sent = false;
+        }
+    }
+
+    /// El snapshot de lo que había antes de pedir el resumen: el paquete automático cuando
+    /// el agente no lo pudo escribir.
+    pub fn snapshot_before_handoff(&self, origin: &str) -> super::migrate::ChatSnapshot {
+        let end = self.handoff_marker().unwrap_or(self.items.len());
+        snapshot_from_items(&self.items[..end], &self.title, &self.cwd.to_string_lossy(), origin, &self.edited)
+    }
+
     /// Los separadores de traspaso del hilo, en orden, como registros para el
     /// tag y el archivo local.
     pub fn transfer_records(&self) -> Vec<super::transfer::TransferRecord> {
@@ -1942,8 +2029,20 @@ impl Chat {
     /// Las sesiones anteriores por las que pasó este chat antes de la actual.
     pub fn transfer_prev_sessions(&self) -> impl Iterator<Item = &str> {
         self.items.iter().filter_map(|item| match item {
-            Item::Transfer(mark) => mark.prev_session.as_deref().filter(|s| !s.is_empty()),
+            // La de un relevo sigue siendo su propia conversación.
+            Item::Transfer(mark) if !mark.handoff => mark.prev_session.as_deref().filter(|s| !s.is_empty()),
             _ => None,
+        })
+    }
+
+    /// De qué sesión toma su carpeta de la barra una que todavía no tiene la suya: un
+    /// relevo nuevo parte en la de la conversación que continúa.
+    pub fn folder_session(&self) -> Option<&str> {
+        self.listed_session().or_else(|| self.last_transfer_prev()).or_else(|| {
+            self.items.iter().find_map(|item| match item {
+                Item::Transfer(mark) if mark.handoff => mark.prev_session.as_deref(),
+                _ => None,
+            })
         })
     }
 
@@ -2117,6 +2216,8 @@ impl Chat {
         self.sent_model = None;
         self.sent_effort = None;
         self.cleared = true;
+        self.handoff = None;
+        self.relay = false;
     }
 
     /// `/clear` con un agente ACP: la conversación queda vacía y sin sesión (la anterior
@@ -2280,7 +2381,13 @@ impl Chat {
             }
             "assistant" => self.assistant(data),
             "user" => self.user(data, false),
-            "result" => self.result(data),
+            "result" => {
+                let stopped = self.interrupted || data.get("stopped").and_then(Value::as_bool) == Some(true);
+                let failed = data.get("isError").and_then(Value::as_bool).unwrap_or(false)
+                    || data.get("subtype").and_then(Value::as_str).is_some_and(|s| s != "success");
+                self.result(data);
+                self.settle_handoff(stopped, failed);
+            }
             "permission" => {
                 if let Some(permission) = Permission::from(data) {
                     self.permissions.push(permission);
@@ -2348,6 +2455,7 @@ impl Chat {
             "turn" => {
                 if data.get("queued").and_then(Value::as_bool) == Some(false) {
                     self.busy = false;
+                    self.lose_handoff();
                 } else {
                     self.busy = true;
                     self.suggestion = None;
@@ -2362,6 +2470,7 @@ impl Chat {
                 self.starting = false;
                 self.applied = None;
                 self.busy = false;
+                self.lose_handoff();
                 self.drop_agent_permissions();
                 if let Some(error) = data.get("error").and_then(Value::as_str) {
                     self.notice(tf("pill.code.chat.sessionClosed", &[("error", &error)]), true);
@@ -2373,7 +2482,7 @@ impl Chat {
                 if is_expected_end(message) {
                     self.notice(message, true);
                 } else {
-                    let retry = self.last_user_text();
+                    let retry = self.last_user_text().filter(|_| self.handoff != Some(Stage::Asking));
                     self.push_provider_failure(ProviderFailureCard::new(self.acp, message, retry));
                 }
             }
@@ -2660,6 +2769,10 @@ impl Chat {
         // queda nada, era el envío solo del contexto: ya va el separador, sin burbuja.
         let (hidden, text) = super::transfer::strip_hidden(&text);
         if hidden.is_some() && text.trim().is_empty() {
+            // Releído, el pedido de un resumen deja la misma marca que al hacerlo.
+            if history && hidden.as_deref().is_some_and(handoff::is_request) {
+                self.items.push(Item::Notice { text: t("pill.code.handoff.asked").into(), error: false });
+            }
             return;
         }
         // Terminó una tarea: una fila propia, no una burbuja con el XML (ni cuenta como
@@ -2814,7 +2927,8 @@ impl Chat {
             if is_expected_end(&message) || subtype.starts_with("error_max") {
                 self.notice(message, true);
             } else {
-                let retry = self.last_user_text();
+                // Reintentar un resumen no es repetir lo último que escribió el usuario.
+                let retry = self.last_user_text().filter(|_| self.handoff != Some(Stage::Asking));
                 self.push_provider_failure(ProviderFailureCard::new(self.acp, &message, retry));
                 failed = true;
             }
@@ -4349,11 +4463,81 @@ mod tests {
             prev_session: Some("s0".into()),
             prev_account: Some("Trabajo".into()),
             sent: false,
+            handoff: false,
             unavailable: false,
             retry_budget: 0,
             retry_tries: 0,
             at: std::time::Instant::now(),
         }
+    }
+
+    fn resumen() -> String {
+        let parts = handoff::headings();
+        format!("## {}\nx\n## {}\ny\n## {}\nz", parts[0], parts[3], parts[6])
+    }
+
+    #[test]
+    fn el_resumen_del_relevo_queda_listo_al_terminar_el_turno() {
+        let mut chat = chat();
+        chat.push_user("arregla el login", Vec::new());
+        chat.apply("result", &json!({ "subtype": "success" }));
+        chat.begin_handoff();
+        chat.busy = true;
+        chat.items.push(Item::Text(resumen()));
+        chat.apply("result", &json!({ "subtype": "success" }));
+        assert_eq!(chat.handoff, Some(Stage::Ready(resumen())));
+        // El pedido no es un mensaje del usuario: ni título ni Rewind.
+        assert_eq!(chat.items.iter().filter(|i| matches!(i, Item::User { .. })).count(), 1);
+        assert_eq!(chat.title, "arregla el login");
+        // El paquete automático no lleva lo que se respondió al pedido.
+        assert!(!chat.snapshot_before_handoff("Claude").turns[0].reply.contains("##"));
+    }
+
+    #[test]
+    fn un_resumen_que_no_sale_no_cambia_la_conversacion() {
+        let mut chat = chat();
+        chat.push_user("hola", Vec::new());
+        chat.begin_handoff();
+        chat.apply("result", &json!({ "subtype": "error", "isError": true, "errors": ["usage limit reached"] }));
+        assert_eq!(chat.handoff, Some(Stage::Failed));
+        let card = chat.items.iter().find_map(|i| match i {
+            Item::ProviderFailure(card) => Some(card),
+            _ => None,
+        });
+        assert_eq!(card.map(|c| c.retry.clone()), Some(None), "no reenvía «hola»");
+        // Detenido por el usuario: no queda nada del relevo.
+        chat.begin_handoff();
+        chat.interrupted = true;
+        chat.apply("result", &json!({ "subtype": "error_during_execution", "isError": true }));
+        assert_eq!(chat.handoff, None);
+    }
+
+    #[test]
+    fn al_releer_el_pedido_del_resumen_no_es_una_burbuja() {
+        let mut chat = chat();
+        let request = handoff::request("Resume", &handoff::headings());
+        let wrapped = super::super::transfer::wrap_hidden(&request, "");
+        chat.load_history(&[], &[json!({ "type": "user", "uuid": "u1", "message": { "role": "user", "content": wrapped } })], None);
+        assert!(!chat.items.iter().any(|i| matches!(i, Item::User { .. })));
+        assert_eq!(chat.handoff_marker(), Some(0));
+    }
+
+    #[test]
+    fn el_relevo_conserva_su_titulo_y_lo_guarda_en_la_sesion() {
+        let mut chat = chat();
+        chat.title = "Login (2)".into();
+        chat.relay = true;
+        let mut mark = marca(1, "ctx");
+        mark.handoff = true;
+        chat.items.push(Item::Transfer(mark));
+        chat.push_user("sigue", Vec::new());
+        assert_eq!(chat.title, "Login (2)");
+        assert_eq!(chat.transfer_prev_sessions().count(), 0, "la anterior no se esconde");
+        assert_eq!(chat.take_pending_transfer().as_deref(), Some("ctx"));
+        chat.rearm_handoff();
+        assert_eq!(chat.take_pending_transfer().as_deref(), Some("ctx"), "sin sesión se vuelve a mandar");
+        chat.session_id = Some("s9".into());
+        assert_eq!(chat.take_rename(), Some(("s9".to_string(), "Login (2)".to_string())));
     }
 
     #[test]

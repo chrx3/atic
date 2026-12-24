@@ -3531,6 +3531,9 @@ impl CodeView {
     /// defecto). La entrada es un fundido corto desde la hora del traspaso
     /// (regla 3 de transiciones-fluidas) y no se repite al volver a dibujar.
     fn transfer_mark(&self, chat: &super::Chat, index: usize, mark: &TransferMark, cx: &mut Context<Self>) -> AnyElement {
+        if mark.handoff {
+            return self.relay_mark(chat, index, mark, cx);
+        }
         let key = chat.key.clone();
         let id = format!("transfer-{key}-{index}");
         let open = self.expanded.contains(&id);
@@ -4397,16 +4400,26 @@ impl CodeView {
                 ),
             );
         }
-        let level = chat.long_level();
+        // Con un resumen pedido o a la vista, el aviso ya se atendió.
+        let level = chat.long_level().filter(|_| chat.handoff.is_none());
         let key_ahead = key.clone();
-        let mut notice = Banner::new(SharedString::from(format!("long-{key}-{level:?}")))
+        let new_chat = Button::new("long-new", crate::i18n::t("pill.code.view.newChat")).on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_conversation(window, cx)));
+        let compact = Button::new("long-compact", crate::i18n::t("pill.code.view.compact")).text().on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+            view.composer.update(cx, |area, cx| area.set_text("/compact", cx));
+            view.send(&super::Send, window, cx);
+        }));
+        let banner = Banner::new(SharedString::from(format!("long-{key}-{level:?}")))
             .icon("gauge")
-            .text(level.map(|l| l.text()).unwrap_or_default())
-            .action(Button::new("long-new", crate::i18n::t("pill.code.view.newChat")).tonal().on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_conversation(window, cx))))
-            .action(Button::new("long-compact", crate::i18n::t("pill.code.view.compact")).text().on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
-                view.composer.update(cx, |area, cx| area.set_text("/compact", cx));
-                view.send(&super::Send, window, cx);
-            })))
+            .text(level.map(|l| l.text()).unwrap_or_default());
+        // Seguir en una nueva es la principal; con algo en curso, el chat en blanco.
+        let banner = if level.is_some() && self.can_handoff(&chat.key) {
+            let target = chat.key.clone();
+            let relay = cx.listener(move |view, _: &ClickEvent, _, cx| view.start_handoff(&target, cx));
+            banner.action(Button::new("long-relay", crate::i18n::t("pill.code.handoff.action")).tonal().on_click(relay)).action(compact).action(new_chat.text())
+        } else {
+            banner.action(new_chat.tonal()).action(compact)
+        };
+        let mut notice = banner
             .dismiss_label(crate::i18n::t("pill.code.view.hideNotice"))
             .on_dismiss(cx.listener(move |view, _: &ClickEvent, _, cx| {
                 if let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) {
@@ -4429,6 +4442,7 @@ impl CodeView {
             .child(Presence::new(SharedString::from(format!("compact-ahead-{}", chat.key)), ahead.is_some()).exit(Exit::Sink).child(ahead_banner))
             .child(Presence::new(SharedString::from(format!("long-{}", chat.key)), level.is_some()).exit(Exit::Sink).child(notice))
             .children(self.migrate_banner(cx))
+            .children(self.handoff_card(chat, cx))
     }
 
     /// La caja de texto acepta archivos arrastrados desde el Explorador, con

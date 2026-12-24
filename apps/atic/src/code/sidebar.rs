@@ -852,7 +852,7 @@ impl CodeView {
         let live = self
             .chats
             .iter()
-            .filter(|c| c.workspace == LOOSE && self.unlisted(c) && self.chat_folder(c.listed_session().or_else(|| c.last_transfer_prev())) == folder)
+            .filter(|c| c.workspace == LOOSE && self.unlisted(c) && self.chat_folder(c.folder_session()) == folder)
             .collect();
         let sessions = self.visible_sessions(LOOSE).into_iter().filter(|info| self.chat_folder(Some(&info.session_id)) == folder).map(|info| (LOOSE, info)).collect();
         (live, sessions)
@@ -3733,6 +3733,7 @@ mod transfer_sidebar_tests {
             prev_session: prev.map(str::to_string),
             prev_account: None,
             sent: true,
+            handoff: false,
             unavailable: false,
             retry_budget: 0,
             retry_tries: 0,
