@@ -8,13 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use chrono::TimeZone;
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, SharedString};
 use gpui_m3::{Button, ButtonSize, Segment, SegmentedButtons};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::chat::{Chat, Item, Permission};
@@ -23,6 +22,7 @@ use super::delegate::{self, agent_label, backend_of, Ended};
 use super::hub::{Caller, HubFault, HubReply};
 use super::permissions::{action, shell, Weight};
 use super::provider_error::ProviderFailure;
+use super::quota_store::{self as store, Waiting};
 use super::{CodeView, SessionInfo};
 use crate::i18n::{t as tr, tf};
 use crate::quota::AgentQuota;
@@ -30,8 +30,6 @@ use crate::quota::AgentQuota;
 /// La tarjeta con que Atic pregunta antes de lanzar. Solo la contesta la persona.
 pub const QUOTA_TOOL: &str = "AticDelegateQuota";
 const QUOTA_PREFIX: &str = "atic-quota-";
-const HISTORY_FILE: &str = "child-spend.json";
-const WAITING_FILE: &str = "quota-waiting.json";
 /// Una lectura más vieja que esto se vuelve a pedir antes de decidir.
 const STALE: Duration = Duration::from_secs(5 * 60);
 /// Para medir: con una lectura de hace menos que esto no se pide otra.
@@ -44,9 +42,6 @@ const LIST_DEADLINE: Duration = Duration::from_millis(1200);
 const RESERVATION: Duration = Duration::from_secs(2 * 60);
 /// Una medición que no cierra en este rato se bota.
 const GROUP_MAX: Duration = Duration::from_secs(3 * 60 * 60);
-const MAX_WAITING: usize = 30;
-/// Margen tras la hora de renovación antes de arrancar.
-const AFTER_RESET_MS: i64 = 60_000;
 /// Las opciones del tope por tanda (0: sin tope).
 const BATCH_LIMITS: [usize; 4] = [0, 3, 6, 10];
 
@@ -85,8 +80,10 @@ pub struct State {
     approved: bool,
     /// Ya se intentó leer la cuota para este pedido.
     no_refresh: bool,
-    /// La marca de esta vista de Atic Code: lo anotado por otra reabre su conversación.
-    run: String,
+    /// Esta vista de Atic Code ante los demás Atic abiertos (`None`: sin carpeta de datos).
+    run: Option<Arc<store::Run>>,
+    /// Los que ya partieron o se cancelaron aquí: el archivo puede ir atrasado.
+    taken: HashSet<String>,
 }
 
 struct Reservation {
@@ -123,23 +120,6 @@ struct Ask {
     key: Key,
     wait_until: Option<i64>,
     task: String,
-}
-
-/// Un lanzamiento que espera a que se renueve la cuota. Se guarda con su encargo para que
-/// sobreviva a reiniciar Atic; se borra al arrancar o al cancelarlo.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct Waiting {
-    id: String,
-    body: Value,
-    parent: String,
-    session: Option<String>,
-    workspace: u64,
-    agent: Option<String>,
-    until_ms: i64,
-    task: String,
-    /// La ejecución de Atic Code que lo anotó.
-    run: String,
 }
 
 /// Los turnos que trabajaron a la vez en una cuenta: la subida de la cuota es de todos.
@@ -232,6 +212,8 @@ fn samples_from(account: &Key, group: Group, after: &AgentQuota, now_ms: i64) ->
         .filter_map(|(member, share)| {
             let child = member.child.filter(|c| c.ok)?;
             Some(Sample {
+                // Se la pone quien la anota.
+                id: String::new(),
                 at_ms: now_ms,
                 provider: account.0.clone(),
                 account: account.1.clone(),
@@ -245,33 +227,6 @@ fn samples_from(account: &Key, group: Group, after: &AgentQuota, now_ms: i64) ->
             })
         })
         .collect()
-}
-
-// --- Archivos (siempre fuera del hilo de la interfaz) ------------------------------------
-
-static FILES: Mutex<u64> = Mutex::new(0);
-
-fn read_json<T: Default + for<'de> Deserialize<'de>>(name: &str) -> T {
-    let text = crate::paths::file(name).and_then(|path| std::fs::read_to_string(path).ok());
-    text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
-}
-
-fn write_json(name: &str, value: &impl Serialize) {
-    let (Some(path), Ok(text)) = (crate::paths::file(name), serde_json::to_string(value)) else {
-        return;
-    };
-    if let Err(error) = atic_core::write_atomic_str(&path, &text) {
-        tracing::warn!(%error, name, "atic code: no se pudo guardar lo de la cuota");
-    }
-}
-
-/// Lee, cambia y guarda la lista de los que esperan, sin pisarse con otra escritura.
-fn change_waiting<R>(change: impl FnOnce(&mut Vec<Waiting>) -> R) -> R {
-    let _guard = FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut list: Vec<Waiting> = read_json(WAITING_FILE);
-    let result = change(&mut list);
-    write_json(WAITING_FILE, &list);
-    result
 }
 
 // --- Textos -------------------------------------------------------------------------------
@@ -327,21 +282,18 @@ fn awaiting_text(reason: &Reason) -> String {
 impl CodeView {
     /// Carga lo medido y lo que esperaba, y revisa cada tanto si ya se renovó la cuota.
     pub(super) fn quota_start(&mut self, cx: &mut Context<Self>) {
-        self.quota.run = format!("{:x}-{}", now_ms(), std::process::id());
-        let load = cx.background_executor().spawn(async move { (read_json::<History>(HISTORY_FILE), change_waiting(|list| list.clone())) });
+        let Some(dir) = crate::paths::data_dir() else {
+            return;
+        };
+        let run = Arc::new(store::Run::new(dir, format!("{:x}-{}", now_ms(), std::process::id())));
+        self.quota.run = Some(run.clone());
+        let first = run.clone();
+        let load = cx.background_executor().spawn(async move { (store::load_history(first.dir()), store::mine(&first)) });
         cx.spawn(async move |this, cx| {
-            let (mut history, waiting) = load.await;
+            let (history, waiting) = load.await;
             let loaded = this.update(cx, |view, cx| {
-                // Lo medido mientras cargaba va al final.
-                for sample in std::mem::take(&mut view.quota.history.samples) {
-                    history.push(sample);
-                }
-                view.quota.history = history;
-                for entry in waiting {
-                    if !view.quota.waiting.iter().any(|w| w.id == entry.id) {
-                        view.quota.waiting.push(entry);
-                    }
-                }
+                view.quota.history.merge(&history);
+                view.quota_sync(waiting, cx);
                 cx.notify();
             });
             if loaded.is_err() {
@@ -350,12 +302,36 @@ impl CodeView {
             loop {
                 // El primer vistazo espera a que vuelvan las conversaciones retomadas.
                 cx.background_executor().timer(Duration::from_secs(45)).await;
-                if this.update(cx, |view, cx| view.quota_launch_due(cx)).is_err() {
+                // Otro Atic pudo cerrarse y dejar lanzamientos sin dueño.
+                let run = run.clone();
+                let waiting = cx.background_executor().spawn(async move { store::mine(&run) }).await;
+                let seen = this.update(cx, |view, cx| {
+                    view.quota_sync(waiting, cx);
+                    view.quota_launch_due(cx);
+                });
+                if seen.is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    /// Suma lo del archivo que todavía no estaba a la vista.
+    fn quota_sync(&mut self, waiting: Vec<Waiting>, cx: &mut Context<Self>) {
+        for entry in waiting {
+            if !self.quota.taken.contains(&entry.id) && !self.quota.waiting.iter().any(|w| w.id == entry.id) {
+                self.quota.waiting.push(entry);
+                cx.notify();
+            }
+        }
+    }
+
+    fn quota_put(&self, entry: Waiting, cx: &mut Context<Self>) {
+        let Some(run) = self.quota.run.clone() else {
+            return;
+        };
+        cx.background_executor().spawn(async move { store::put(&run, entry) }).detach();
     }
 
     // --- Leer la cuota ---------------------------------------------------------------------
@@ -648,8 +624,9 @@ impl CodeView {
             return;
         };
         self.quota.next_id += 1;
+        let run = self.quota.run.as_ref().map(|run| run.id().to_string()).unwrap_or_default();
         let entry = Waiting {
-            id: format!("{}-{}", self.quota.run, self.quota.next_id),
+            id: format!("{run}-{}", self.quota.next_id),
             body: ask.body,
             parent: chat.key.clone(),
             session: chat.listed_session().map(str::to_string),
@@ -657,76 +634,119 @@ impl CodeView {
             agent: chat.acp.map(str::to_string),
             until_ms,
             task: ask.task,
-            run: self.quota.run.clone(),
+            run,
+            inherited: false,
+            stuck: false,
         };
         chat.notice(tf("pill.code.quota.waitingNotice", &[("clock", &clock(until_ms))]), false);
         self.quota.waiting.push(entry.clone());
-        cx.background_executor()
-            .spawn(async move {
-                change_waiting(|list| {
-                    list.push(entry);
-                    let over = list.len().saturating_sub(MAX_WAITING);
-                    list.drain(..over);
-                })
-            })
-            .detach();
+        self.quota_put(entry, cx);
         cx.notify();
     }
 
     fn quota_launch_due(&mut self, cx: &mut Context<Self>) {
         let now = now_ms();
-        let due: Vec<String> = self.quota.waiting.iter().filter(|w| now >= w.until_ms + AFTER_RESET_MS).map(|w| w.id.clone()).collect();
+        let due: Vec<String> = self.quota.waiting.iter().filter(|w| w.due(now)).map(|w| w.id.clone()).collect();
         for id in due {
-            self.quota_claim(id, true, cx);
+            self.quota_start_waiting(&id, false, cx);
         }
     }
 
-    /// Saca un lanzamiento de la espera y, con `launch`, lo arranca. Se saca primero del
-    /// archivo: otra ventana de Atic no debe arrancarlo también.
-    fn quota_claim(&mut self, id: String, launch: bool, cx: &mut Context<Self>) {
-        let Some(at) = self.quota.waiting.iter().position(|w| w.id == id) else {
-            return;
-        };
-        let entry = self.quota.waiting.remove(at);
-        let claim = cx.background_executor().spawn(async move {
-            change_waiting(|list| {
-                let before = list.len();
-                list.retain(|w| w.id != id);
-                list.len() < before
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            let claimed = claim.await;
-            if claimed && launch {
-                let _ = this.update(cx, |view, cx| view.quota_launch_waiting(entry, cx));
-            }
-        })
-        .detach();
+    /// Lo saca de la lista a la vista; el archivo lo cambia quien sigue.
+    fn quota_take_waiting(&mut self, id: &str) -> Option<Waiting> {
+        let at = self.quota.waiting.iter().position(|w| w.id == id)?;
+        self.quota.taken.insert(id.to_string());
+        Some(self.quota.waiting.remove(at))
+    }
+
+    /// «No lanzar» algo que esperaba.
+    fn quota_cancel_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let (Some(entry), Some(run)) = (self.quota_take_waiting(id), self.quota.run.clone()) {
+            cx.background_executor().spawn(async move { store::remove(&run, &entry.id) }).detach();
+        }
         cx.notify();
     }
 
-    fn quota_launch_waiting(&mut self, entry: Waiting, cx: &mut Context<Self>) {
+    /// Arranca algo que esperaba: solo porque se renovó la cuota o, con `manual`, porque la
+    /// persona lo pidió.
+    fn quota_start_waiting(&mut self, id: &str, manual: bool, cx: &mut Context<Self>) {
+        let Some(entry) = self.quota_take_waiting(id) else {
+            return;
+        };
+        cx.notify();
         let session = entry.session.as_deref();
         let open = self
             .chats
             .iter()
             .find(|c| session.is_some() && c.listed_session() == session)
-            .or_else(|| self.chats.iter().find(|c| entry.run == self.quota.run && c.key == entry.parent))
+            .or_else(|| self.chats.iter().find(|c| !entry.inherited && c.key == entry.parent))
             .map(|c| c.key.clone());
-        // Tras reiniciar, la conversación se vuelve a abrir desde su sesión. Si la cerraste sin
-        // reiniciar, no se reabre.
-        let run = self.quota.run.clone();
-        let parent = open.or_else(|| {
-            let session_id = entry.session.clone().filter(|_| entry.run != run)?;
-            let agent = entry.agent.as_deref().and_then(super::acp::agent).map(|a| a.cli);
-            let info = SessionInfo { session_id, title: tr("pill.code.chat.newTitle").to_string(), modified: None, branch: None, agent };
-            self.attach_session(entry.workspace, info, None, cx)
-        });
-        let Some(parent) = parent else {
-            tracing::warn!(task = %entry.task, "atic code: la conversación que esperaba cuota ya no está");
-            return;
+        if let Some(parent) = open {
+            return self.quota_depart(entry, parent, cx);
+        }
+        // Tras reiniciar, la conversación se vuelve a abrir desde su sesión. Una que cerraste
+        // sin reiniciar se reabre solo si lo pides.
+        let Some(session_id) = entry.session.clone().filter(|_| entry.inherited || manual) else {
+            return self.quota_no_parent(entry, manual, cx);
         };
-        self.quota_launch(entry.body, Caller::Session(parent.clone()), parent, cx);
+        let agent = entry.agent.as_deref().and_then(super::acp::agent).map(|a| a.cli);
+        let info = SessionInfo { session_id: session_id.clone(), title: tr("pill.code.chat.newTitle").to_string(), modified: None, branch: None, agent };
+        let (workspace, reopened) = (entry.workspace, entry.clone());
+        let after: Box<dyn FnOnce(&mut Self, &mut Context<Self>)> = Box::new(move |view, cx| view.quota_reopened(reopened, &session_id, manual, cx));
+        if self.attach_session(workspace, info, Some(after), cx).is_none() {
+            self.quota_no_parent(entry, manual, cx);
+        }
+    }
+
+    /// Ya se leyó (o no) la conversación que se volvió a abrir.
+    fn quota_reopened(&mut self, entry: Waiting, session_id: &str, manual: bool, cx: &mut Context<Self>) {
+        let found = self.chats.iter().find(|c| c.listed_session() == Some(session_id));
+        let Some((key, read)) = found.map(|c| (c.key.clone(), c.items.iter().any(|item| matches!(item, Item::User { .. })))) else {
+            return self.quota_no_parent(entry, manual, cx);
+        };
+        if read {
+            return self.quota_depart(entry, key, cx);
+        }
+        // Sin historia no es una conversación a la que volver: no se deja la pestaña vacía.
+        let used = self.active.as_deref() == Some(key.as_str()) || self.panes.pane_of(key.clone()).is_some();
+        if !used && !self.chats.iter().any(|c| c.delegation.as_ref().is_some_and(|d| d.parent == key)) {
+            self.chats.retain(|c| c.key != key);
+        }
+        self.quota_no_parent(entry, manual, cx);
+    }
+
+    /// No hay conversación a la que volver. Si la persona lo pidió, parte en la que tiene
+    /// abierta (del mismo proyecto); si no se puede, queda guardado y a la vista.
+    fn quota_no_parent(&mut self, mut entry: Waiting, manual: bool, cx: &mut Context<Self>) {
+        let here = self.active_chat().filter(|c| manual && c.delegation.is_none() && c.workspace == entry.workspace);
+        if let Some((parent, title, cli)) = here.map(|c| (c.key.clone(), c.title.clone(), c.acp)) {
+            // Colgar de otra conversación no le cambia el agente.
+            let own = entry.agent.as_deref().and_then(super::acp::agent).map(|a| a.cli);
+            if own != cli && entry.body.get("backend").and_then(Value::as_str).is_none_or(str::is_empty) {
+                entry.body["backend"] = json!(backend_of(own));
+            }
+            self.show_toast(tf("pill.code.quota.startedElsewhere", &[("title", &title)]), cx);
+            return self.quota_depart(entry, parent, cx);
+        }
+        entry.stuck = true;
+        self.quota.taken.remove(&entry.id);
+        self.quota.waiting.push(entry.clone());
+        self.quota_put(entry, cx);
+        self.show_toast(tr(if manual { "pill.code.quota.stuckManual" } else { "pill.code.quota.stuckToast" }), cx);
+        cx.notify();
+    }
+
+    /// Ya hay dónde colgarlo: se saca del archivo y solo entonces parte.
+    fn quota_depart(&mut self, entry: Waiting, parent: String, cx: &mut Context<Self>) {
+        let run = self.quota.run.clone();
+        let id = entry.id.clone();
+        let removed = cx.background_executor().spawn(async move { run.is_none_or(|run| store::remove(&run, &id)) });
+        cx.spawn(async move |this, cx| {
+            if removed.await {
+                let _ = this.update(cx, |view, cx| view.quota_launch(entry.body, Caller::Session(parent.clone()), parent, cx));
+            }
+        })
+        .detach();
     }
 
     // --- Medir ---------------------------------------------------------------------------------
@@ -760,8 +780,9 @@ impl CodeView {
         let new = !self.quota.groups.contains_key(&account);
         let group = self.quota.groups.entry(account.clone()).or_insert_with(|| Group { opened, opened_ms: now_ms(), before: None, members: Vec::new() });
         group.members.push(member);
-        // Las conversaciones que ya gastan en la misma cuenta también se llevan su parte.
-        for other in self.chats.iter().filter(|c| c.busy && c.delegation.is_none() && chat_key(c) == account) {
+        // Las conversaciones que ya gastan en la misma cuenta también se llevan su parte. Un hijo
+        // que trabaja en otro Atic gasta, pero aquí no se sabe cuánto: la medición se bota.
+        for other in self.chats.iter().filter(|c| c.busy && (c.delegation.is_none() || self.recovery.is_away(&c.key)) && chat_key(c) == account) {
             if !group.members.iter().any(|m| m.key == other.key && !m.done) {
                 group.members.push(Member { key: other.key.clone(), done: false, weight: None, tokens: None, child: None });
             }
@@ -861,7 +882,10 @@ impl CodeView {
         if samples.is_empty() {
             return;
         }
-        for sample in samples {
+        let run = self.quota.run.as_ref().map(|run| run.id().to_string()).unwrap_or_default();
+        for mut sample in samples {
+            self.quota.next_id += 1;
+            sample.id = format!("{run}-{}", self.quota.next_id);
             self.quota.history.push(sample);
         }
         self.quota_save_history(cx);
@@ -869,19 +893,21 @@ impl CodeView {
     }
 
     fn quota_save_history(&self, cx: &mut Context<Self>) {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let turn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(run) = self.quota.run.clone() else {
+            return;
+        };
         let history = self.quota.history.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let mut written = FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Una escritura atrasada no pisa a una más nueva.
-                if turn > *written {
-                    write_json(HISTORY_FILE, &history);
-                    *written = turn;
-                }
-            })
-            .detach();
+        let save = cx.background_executor().spawn(async move { store::save_history(run.dir(), &history) });
+        cx.spawn(async move |this, cx| {
+            // Lo que midió otro Atic también sirve para estimar aquí.
+            if let Some(all) = save.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.quota.history.merge(&all);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     // --- Lo que se le dice al agente ------------------------------------------------------------
@@ -1106,7 +1132,18 @@ impl CodeView {
         }
         for (index, entry) in self.quota.waiting.iter().enumerate() {
             let (launch_id, cancel_id) = (entry.id.clone(), entry.id.clone());
-            let text = tf("pill.code.quota.waitingRow", &[("clock", &clock(entry.until_ms)), ("task", &entry.task)]);
+            let encargo = entry.body.get("text").and_then(Value::as_str).unwrap_or(&entry.task).to_string();
+            let (text, label) = match entry.stuck {
+                true => (tr("pill.code.quota.stuckRow").to_string(), "pill.code.quota.launchStuck"),
+                false => (tf("pill.code.quota.waitingRow", &[("clock", &clock(entry.until_ms))]), "pill.code.quota.launch"),
+            };
+            let mut launch = Button::new(SharedString::from(format!("quota-waiting-launch-{index}")), tr(label))
+                .tonal()
+                .size(ButtonSize::Small)
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.quota_start_waiting(&launch_id, true, cx)));
+            if entry.stuck {
+                launch = launch.tooltip(tr("pill.code.quota.launchStuckTip"));
+            }
             menu = menu.item(
                 div()
                     .px(px(12.))
@@ -1114,23 +1151,15 @@ impl CodeView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(scheme.on_surface).child(text))
+                    .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(if entry.stuck { scheme.error } else { scheme.on_surface }).child(text))
+                    .child(div().text_size(px(12.)).line_height(px(16.)).line_clamp(6).text_color(scheme.on_surface_variant).child(encargo))
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                Button::new(SharedString::from(format!("quota-waiting-launch-{index}")), tr("pill.code.quota.launch"))
-                                    .tonal()
-                                    .size(ButtonSize::Small)
-                                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.quota_claim(launch_id.clone(), true, cx))),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("quota-waiting-cancel-{index}")), tr("pill.code.quota.cancel"))
-                                    .text()
-                                    .size(ButtonSize::Small)
-                                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.quota_claim(cancel_id.clone(), false, cx))),
-                            ),
+                        div().flex().gap(px(8.)).child(launch).child(
+                            Button::new(SharedString::from(format!("quota-waiting-cancel-{index}")), tr("pill.code.quota.cancel"))
+                                .text()
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.quota_cancel_waiting(&cancel_id, cx))),
+                        ),
                     )
                     .into_any_element(),
             );
@@ -1277,14 +1306,5 @@ mod tests {
         let short = card_title(&json!({ "reason": "short", "left": "12", "typical": "5" }));
         assert!(short.contains("12") && short.contains('5'), "{short}");
         assert!(card_title(&json!({ "reason": "batch", "launched": 3 })).contains('3'));
-    }
-
-    #[test]
-    fn lo_que_espera_se_guarda_y_vuelve_igual() {
-        let entry = Waiting { id: "a-1".into(), body: json!({ "text": "revisa" }), parent: "c1".into(), session: Some("s".into()), until_ms: 5, ..Default::default() };
-        change_waiting(|list| list.push(entry.clone()));
-        assert!(change_waiting(|list| list.contains(&entry)));
-        change_waiting(|list| list.retain(|w| w.id != entry.id));
-        assert!(!change_waiting(|list| list.contains(&entry)));
     }
 }

@@ -4,7 +4,7 @@
 //! Todo aquí es puro (sin disco, red ni interfaz); lo conecta `quota_gate.rs`. No guarda
 //! ningún texto de las conversaciones: solo números, el modelo y el rol.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +31,8 @@ pub type Estimates = BTreeMap<String, Stat>;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sample {
+    /// Para no repetirla al unir lo que guardaron dos Atic.
+    pub id: String,
     pub at_ms: i64,
     /// El id de la cuota (`claude`, `codex`, `cursor-agent`…).
     pub provider: String,
@@ -55,6 +57,17 @@ pub struct History {
 }
 
 impl History {
+    /// Une las muestras de otro historial sin repetirlas, de la más vieja a la más nueva.
+    pub fn merge(&mut self, other: &History) {
+        let mut all = std::mem::take(&mut self.samples);
+        let known: HashSet<String> = all.iter().map(|s| s.id.clone()).collect();
+        all.extend(other.samples.iter().filter(|s| !known.contains(&s.id)).cloned());
+        all.sort_by_key(|s| s.at_ms);
+        for sample in all {
+            self.push(sample);
+        }
+    }
+
     pub fn push(&mut self, sample: Sample) {
         let same = |other: &Sample| other.provider == sample.provider && other.account == sample.account && other.asked == sample.asked;
         let mut extra = (self.samples.iter().filter(|s| same(s)).count() + 1).saturating_sub(KEEP_PER_MODEL);

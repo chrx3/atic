@@ -135,8 +135,8 @@ La subida de una ventana no dice quién la causó, así que:
 - un padre detenido esperando el resultado (`mode: "wait"`) no cuenta;
 - una ventana que se renovó entre las dos lecturas no dice nada.
 
-Lo que gastes fuera de Atic (la CLI en una terminal, otro equipo) entra como ruido: no hay
-cómo verlo.
+Un subagente que sigue trabajando en el otro Atic también bota la medición. Lo que gastes fuera
+de Atic (la CLI en una terminal, otro equipo) entra como ruido: no hay cómo verlo.
 
 **Estimar.** Con 3 muestras o más del mismo proveedor, cuenta y modelo: la mediana (lo
 típico) y el percentil 80 (lo alto) por ventana. Con menos, «sin datos todavía».
@@ -156,11 +156,21 @@ recibe `awaiting_user` y en su conversación sale una tarjeta con:
 - **Esperar a que se renueve** (solo si la ventana dice cuándo): arranca solo un minuto
   después de la renovación. Queda en `quota-waiting.json` con su encargo hasta que parte o
   lo cancelas en el panel, y sobrevive a reiniciar Atic: arranca cuando Atic Code esté
-  abierto, reabriendo la conversación padre desde su sesión;
+  abierto, reabriendo la conversación padre desde su sesión. Si esa conversación no se puede
+  reabrir, no se pierde ni se reintenta: queda en la sección «Cuota» con su texto, Atic lo
+  avisa una vez y tú lo cancelas o lo lanzas a mano (en su conversación si se puede; si no,
+  en la que tengas abierta de ese proyecto);
 - **No lanzar**: a quien lo pidió le llega el aviso.
 
 Solo la persona la contesta: ni un agente ni `atic_permission` pueden aprobarla ni
 rechazarla. Una tarjeta sin contestar no sobrevive a reiniciar Atic.
+
+**Con dos Atic abiertos** (la instalada y la de desarrollo comparten la carpeta de datos),
+cada lanzamiento que espera es de quien lo anotó: el otro no lo muestra, no lo lanza ni lo
+cancela. Cuando ese proceso ya no existe, otro se lo queda (a lo más 45 s después). Saber si
+sigue vivo no depende del pid: cada uno mantiene un candado sobre su archivo
+`quota-run-*.lock`, que el sistema suelta al morir, y todo cambio se hace con `quota.lock`
+puesto (`code/quota_store.rs`). Al guardar lo medido se une con lo que anotó el otro.
 
 **Tope por tanda.** En el panel Subagentes y en Ajustes → Agentes: «Sin tope» (por defecto),
 3, 6 o 10. Una tanda son los subagentes que una conversación lanza desde tu último mensaje;

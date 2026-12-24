@@ -97,6 +97,7 @@ pub(crate) mod worktree_pending;
 mod child_spend;
 mod model_spend;
 mod quota_gate;
+mod quota_store;
 mod subscriptions;
 mod swap;
 mod term_find;
