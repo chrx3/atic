@@ -319,6 +319,11 @@ pub fn account_holding(provider: AccountProvider, session: &str, homes: &[(Strin
         .map(|(_, id)| id.clone())
 }
 
+/// ¿Sigue en disco el archivo de la sesión en alguna de las carpetas?
+pub fn session_exists(provider: AccountProvider, session: &str, homes: &[(String, PathBuf)]) -> bool {
+    !session.is_empty() && !session.contains(['/', '\\']) && homes.iter().any(|(_, home)| session_written(provider, home, session).is_some())
+}
+
 /// Dónde apareció cada sesión (`account_holding`). Buscar su archivo recorre las carpetas de
 /// cada cuenta (en Codex, todo `sessions/`) en el hilo de la interfaz, así que se hace una vez
 /// por sesión, se la encuentre o no. Con otras carpetas (se agregó o quitó una cuenta) se busca

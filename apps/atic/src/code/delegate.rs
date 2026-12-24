@@ -1984,6 +1984,10 @@ impl CodeView {
                 cx.notify();
                 return;
             }
+            "/v1/request-test" => {
+                self.hub_request_test(body, &caller, reply, cx);
+                return;
+            }
             _ => None,
         };
         let answer = answer.unwrap_or_else(|| Err(HubFault::new("not_found", format!("no existe la ruta {method} {path}"))));

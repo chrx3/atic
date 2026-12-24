@@ -425,6 +425,7 @@ impl CodeView {
         if pop == Pop::Subagents {
             self.ensure_subagent_stats(cx);
             self.ensure_pending(cx);
+            self.opened_to_test(cx);
         }
         cx.notify();
     }
@@ -573,6 +574,16 @@ impl CodeView {
             };
             let on_click = cx.listener(|view, _: &ClickEvent, _, cx| view.toggle_pop(Pop::Agents, cx));
             chips.push(icon_chip("agents-chip", icon, (count > 0).then(|| count.to_string()), self.pop == Some(Pop::Agents), tip, on_click, cx));
+        }
+        // Lo que un agente dejó «Por probar»: su número, y al tocarlo el panel en esa sección.
+        let to_test = self.to_test.items.len();
+        if self.configs.status_shown("agents") && to_test > 0 {
+            let icon = gpui::svg().path("icons/circle-check.svg").size(px(16.)).text_color(scheme.primary).into_any_element();
+            let on_click = cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.to_test.reveal.set(view.pop != Some(Pop::Subagents));
+                view.toggle_pop(Pop::Subagents, cx);
+            });
+            chips.push(icon_chip("to-test-chip", icon, Some(to_test.to_string()), self.pop == Some(Pop::Subagents), tf("pill.code.toTest.chip", &[("n", &to_test)]), on_click, cx));
         }
         // Remote Control: el ícono con un punto que dice si está conectado (verde), conectando
         // (ámbar) o apagado (sin punto).

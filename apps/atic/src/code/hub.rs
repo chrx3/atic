@@ -987,7 +987,7 @@ fn session_of_peer(_peer: SocketAddr) -> Option<String> {
 /// la contesta el transporte (`health`) o el registro de acciones (`/v1/actions*`).
 pub fn route(method: &str, path: &str) -> Result<bool, HubFault> {
     const GETS: [&str; 5] = ["/v1/health", "/v1/agents", "/v1/models", "/v1/sessions", "/v1/actions"];
-    const POSTS: [&str; 15] = ["/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard"];
+    const POSTS: [&str; 16] = ["/v1/actions/run", "/v1/delegate", "/v1/prompt", "/v1/wait", "/v1/cancel", "/v1/close", "/v1/permission", "/v1/spawn", "/v1/rename", "/v1/read", "/v1/health", "/v1/worktrees", "/v1/integrate", "/v1/integration", "/v1/discard", "/v1/request-test"];
     let known = GETS.contains(&path) || POSTS.contains(&path);
     if !known {
         return Err(HubFault::new("not_found", format!("no existe la ruta {path}")));
@@ -1210,6 +1210,8 @@ mod tests {
         assert_eq!(route("POST", "/v1/integrate"), Ok(true));
         assert_eq!(route("POST", "/v1/integration"), Ok(true));
         assert_eq!(route("POST", "/v1/discard"), Ok(true));
+        assert_eq!(route("POST", "/v1/request-test"), Ok(true));
+        assert_eq!(route("GET", "/v1/request-test").unwrap_err().code, "method_not_allowed");
         // El registro de acciones y la salud los contesta el transporte, no Atic Code.
         assert_eq!(route("GET", "/v1/actions"), Ok(false));
         assert_eq!(route("POST", "/v1/actions/run"), Ok(false));
@@ -1489,6 +1491,7 @@ mod tests {
             ("POST", "/v1/integrate"),
             ("POST", "/v1/integration"),
             ("POST", "/v1/discard"),
+            ("POST", "/v1/request-test"),
         ];
         for (method, path) in delegacion {
             let fault = dispatch(request(method, path, "{}"), Caller::External, None, &registry).unwrap_err();

@@ -396,6 +396,14 @@ impl Hub {
         self.post("/v1/discard", cuerpo, 30).await
     }
 
+    /// Anota algo «Por probar» para la persona.
+    pub async fn request_test(
+        &self,
+        cuerpo: &crate::payload::TestRequest,
+    ) -> Result<serde_json::Value, HubFallo> {
+        self.post("/v1/request-test", cuerpo, 30).await
+    }
+
     /// Catálogo de acciones de Atic, filtrado por dominio y texto.
     pub async fn actions(
         &self,

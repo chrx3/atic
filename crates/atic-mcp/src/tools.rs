@@ -680,6 +680,22 @@ pub struct Descartar {
     pub force: Option<bool>,
 }
 
+/// Anotar algo que la persona tiene que probar.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct PedirPrueba {
+    /// Qué probar, corto (hasta 120 caracteres). Repetirlo actualiza la entrada.
+    pub title: String,
+    /// De 1 a 8 pasos, uno por elemento (hasta 400 caracteres cada uno).
+    pub steps: Vec<String>,
+    /// Qué debería pasar si está bien.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// Cómo abrirlo, en una sola línea. La persona lo copia: Atic nunca lo ejecuta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
 /// Los pedidos malos se frenan acá, antes de llamar al hub: un `owns` con un
 /// string vacío o un `atic_discard` sin sesiones es error del pedido, no del hub.
 fn validar_owns(owns: Option<&Vec<String>>) -> Result<(), String> {
@@ -695,6 +711,17 @@ fn validar_discard(sessions: &[String]) -> Result<(), String> {
     }
     if sessions.iter().any(|s| s.trim().is_empty()) {
         return Err("sessions trae un id vacío: quítalo o pasa los ids que te dio `atic_worktrees`.".to_string());
+    }
+    Ok(())
+}
+
+/// Los largos los revisa Atic; acá solo lo que no tiene sentido mandar.
+fn validar_prueba(title: &str, steps: &[String]) -> Result<(), String> {
+    if title.trim().is_empty() {
+        return Err("title no puede ir vacío.".to_string());
+    }
+    if steps.is_empty() || steps.len() > 8 || steps.iter().any(|s| s.trim().is_empty()) {
+        return Err("steps lleva de 1 a 8 pasos, ninguno vacío.".to_string());
     }
     Ok(())
 }
@@ -1150,6 +1177,34 @@ impl AticServer {
             Err(e) => Self::error(e),
         }
     }
+
+    #[tool(
+        name = "atic_request_test",
+        description = "Anota en «Por probar» algo que terminaste y no pudiste comprobar tú, pero la persona sí (un arrastre de verdad, cómo se ve una pantalla, un equipo que no tienes). No la uses para lo que puedes probar solo (tests, compilar, correr un comando): pruébalo. El mismo título desde tu conversación actualiza la entrada, y si la persona responde que falló te llega como mensaje. Solo dentro de Atic Code."
+    )]
+    async fn atic_request_test(
+        &self,
+        params: Parameters<PedirPrueba>,
+    ) -> Result<CallToolResult, McpError> {
+        let hub = match hub_client::locate().await {
+            Ok(h) => h,
+            Err(e) => return Self::error(e),
+        };
+        let p = params.0;
+        if let Err(detalle) = validar_prueba(&p.title, &p.steps) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(detalle)]));
+        }
+        let pedido = payload::TestRequest {
+            title: p.title,
+            steps: p.steps,
+            expected: p.expected,
+            command: p.command,
+        };
+        match hub.request_test(&pedido).await {
+            Ok(r) => Self::exito(&hub, &r),
+            Err(e) => Self::error(e),
+        }
+    }
 }
 
 pub fn router(
@@ -1331,6 +1386,22 @@ mod tests {
         assert!(todas_o_algunas(None).is_none());
         assert!(todas_o_algunas(Some(vec![])).is_none(), "vacío = todas");
         assert_eq!(todas_o_algunas(Some(vec!["s1".to_string()])), Some(vec!["s1".to_string()]));
+    }
+
+    #[test]
+    fn la_prueba_pide_titulo_y_de_uno_a_ocho_pasos() {
+        let paso = "Abre la ventana".to_string();
+        assert!(validar_prueba("Arrastre", std::slice::from_ref(&paso)).is_ok());
+        assert!(validar_prueba(" ", std::slice::from_ref(&paso)).is_err());
+        assert!(validar_prueba("Arrastre", &[]).is_err());
+        assert!(validar_prueba("Arrastre", &vec![paso.clone(); 9]).is_err());
+        assert!(validar_prueba("Arrastre", &[paso, " ".to_string()]).is_err());
+
+        let esquema = esquema_de(ModoServidor::Delegate, "atic_request_test");
+        assert_eq!(esquema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(esquema["required"], serde_json::json!(["title", "steps"]));
+        assert_eq!(esquema["properties"]["steps"]["type"], "array");
+        sin_restillos("atic_request_test", &esquema);
     }
 
     #[test]

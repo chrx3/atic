@@ -249,6 +249,18 @@ pub struct IntegrationStatusRequest {
     pub parent: Option<String>,
 }
 
+/// Anota algo que la persona tiene que probar (`/v1/request-test`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TestRequest {
+    pub title: String,
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
 /// Saca hijos de la integración pendiente (`/v1/discard`). `sessions` no puede ir vacío.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

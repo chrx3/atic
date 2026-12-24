@@ -86,6 +86,8 @@ pub(crate) mod style;
 mod subagents;
 mod subagents_panel;
 mod pending_panel;
+mod to_test;
+mod to_test_panel;
 pub(crate) mod worktree_pending;
 mod model_spend;
 mod subscriptions;
@@ -1313,6 +1315,8 @@ pub struct CodeView {
     sub_cleaning: bool,
     /// El trabajo de subagentes que espera una decisión («Pendientes»).
     pending: pending_panel::PendingState,
+    /// Lo que un agente dejó «Por probar».
+    to_test: to_test_panel::ToTestState,
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
     /// menús se abren sobre ella, como en la referencia.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -2097,6 +2101,7 @@ impl CodeView {
             sub_stats_loading: false,
             sub_cleaning: false,
             pending: pending_panel::PendingState::default(),
+            to_test: Default::default(),
             composer_bounds: Rc::new(Cell::new(None)),
             composer_area_h: Rc::new(Cell::new(0.)),
             side_morph: Default::default(),
@@ -2148,6 +2153,7 @@ impl CodeView {
         view.watch_files(cx);
         view.watch_idle(cx);
         view.start_hub(cx);
+        view.load_to_test(cx);
         if std::env::var_os("CODE_DEMO").is_some() {
             view.open_demo();
         }

@@ -313,6 +313,9 @@ impl CodeView {
             }
         }
 
+        // --- Por probar ---
+        menu = self.to_test_section(menu, cx);
+
         // --- Pendientes ---
         menu = self.pending_section(menu, cx);
 
