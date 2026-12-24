@@ -339,6 +339,10 @@ impl CodeView {
             wt::Counts::Error => {
                 second = second.child(div().text_size(px(11.5)).text_color(tokens.muted).child(tr("pill.code.worktree.statusError").to_string()));
             }
+            wt::Counts::Gone(branch_left) => {
+                let text = if branch_left { tr("pill.code.worktree.goneSaved") } else { tr("pill.code.worktree.goneClosed") };
+                second = second.child(div().text_size(px(11.5)).text_color(tokens.muted).child(text.to_string()));
+            }
             wt::Counts::Clean => {
                 second = second.child(div().text_size(px(11.5)).text_color(tokens.muted).child(tr("pill.code.worktree.noChanges").to_string()));
             }
@@ -391,7 +395,11 @@ impl CodeView {
                     }),
             );
         }
-        // Los cuatro botones: ver cambios, descartar (con confirmación en la propia
+        // Sin carpeta no hay nada que decidir aquí: lo guardado sigue en «Pendientes».
+        if summary.as_ref().is_some_and(|summary| summary.gone.is_some()) {
+            return section;
+        }
+        // Los botones: ver cambios, guardar para después, descartar (con confirmación en la propia
         // tarjeta, nunca con `confirm()`), fusionar y resolver (solo con conflicto).
         let mut buttons = div().flex().flex_wrap().items_center().gap(px(4.));
         {
@@ -404,13 +412,23 @@ impl CodeView {
                 Box::new(move |event, window, cx| show(event, window, cx)),
             ));
         }
+        if !matches!(integrated, Some(wt::IntegrateState::Merged | wt::IntegrateState::Discarded)) {
+            let work = work.clone();
+            let save = cx.listener(move |view, _: &ClickEvent, _, cx| view.decide_from_card(work.clone(), true, cx));
+            buttons = buttons.child(action(
+                SharedString::from(format!("{prefix}-save")),
+                tr("pill.code.pending.save").to_string(),
+                "archive",
+                Box::new(move |event, window, cx| save(event, window, cx)),
+            ));
+        }
         let confirm_id = format!("{prefix}-discard-confirm");
         if self.expanded.contains(&confirm_id) {
             let yes_id = confirm_id.clone();
             let work = work.clone();
             let yes = cx.listener(move |view, _: &ClickEvent, _, cx| {
                 view.expanded.remove(&yes_id);
-                wt::discard_worktree(view, work.clone(), cx);
+                view.decide_from_card(work.clone(), false, cx);
             });
             let no_id = confirm_id.clone();
             let no = cx.listener(move |view, _: &ClickEvent, _, cx| {

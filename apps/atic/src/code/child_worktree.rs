@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::commit_guard::{self, Motivo};
 use super::worktrees;
 
 /// Un candado por repo para lo que quita, recrea o fusiona sus worktrees: todo eso corre en
@@ -143,6 +144,30 @@ pub fn worktree_dir(repo_root: &Path, child_key: &str) -> Option<PathBuf> {
         .filter(|nombre| !nombre.is_empty())
         .unwrap_or_else(|| "repo".to_string());
     Some(managed.join(format!("{}-{}", worktrees::slug(&nombre), hash_corto(&repo_root.to_string_lossy()))).join(child_key))
+}
+
+/// El archivo que dice de qué repo son los worktrees de su carpeta: del nombre no se puede volver a
+/// la ruta, y sin él las ramas guardadas de un repo sin worktrees no se encontrarían.
+const NOTA_REPO: &str = ".repo";
+
+/// Anota junto al worktree a qué repo pertenece. Si no se puede, solo queda en el log.
+pub(super) fn anotar_repo(worktree: &Path, repo: &Path) {
+    let Some(nota) = worktree.parent().map(|carpeta| carpeta.join(NOTA_REPO)) else {
+        return;
+    };
+    let texto = repo.to_string_lossy();
+    if std::fs::read_to_string(&nota).is_ok_and(|actual| actual == texto) {
+        return;
+    }
+    if let Err(error) = std::fs::write(&nota, texto.as_bytes()) {
+        tracing::warn!("atic code: no pude anotar el repo en «{}»: {error}", nota.display());
+    }
+}
+
+/// El repo anotado en una carpeta administrada, si sigue en su lugar.
+pub(super) fn repo_anotado(carpeta: &Path) -> Option<PathBuf> {
+    let repo = PathBuf::from(std::fs::read_to_string(carpeta.join(NOTA_REPO)).ok()?);
+    repo.is_dir().then_some(repo)
 }
 
 /// Ocho hex del hash de un texto: para distinguir carpetas sin alargarlas.
@@ -387,6 +412,7 @@ pub fn build_blocking(req: &WorktreeRequest) -> Result<BuildOutcome, String> {
     let dir = ensure_managed(&dir_corto)?;
     let creado =
         worktrees::create_worktree(&repo, &base_ref, &dir, &branch).map_err(|error| format!("no pude crear su worktree en «{}»: {error}", dir.display()))?;
+    anotar_repo(&creado.path, &repo);
     if repo.join(".gitmodules").is_file() {
         notes.push("el repo tiene submódulos sin inicializar: si los necesitas, pide `git submodule update --init` (pasa por tus permisos)".to_string());
     }
@@ -507,6 +533,8 @@ pub struct WorktreeFinish {
     /// Archivos que cambió respecto de la base.
     pub files: Vec<PathBuf>,
     pub files_total: usize,
+    /// Lo que no entró al commit automático y sigue solo en su carpeta.
+    pub left_out: Vec<commit_guard::Omitido>,
     /// El bloque para el mensaje que despierta al padre.
     pub summary: String,
 }
@@ -519,13 +547,14 @@ const MAX_FILES: usize = 20;
 /// si git no responde, el resumen lo dice.
 pub fn finish_child(work: &ChildWorktree, label: &str) -> WorktreeFinish {
     let mut done =
-        WorktreeFinish { auto_committed: false, auto_hash: None, ahead: 0, files: Vec::new(), files_total: 0, summary: String::new() };
+        WorktreeFinish { auto_committed: false, auto_hash: None, ahead: 0, files: Vec::new(), files_total: 0, left_out: Vec::new(), summary: String::new() };
     let label = label.trim();
     let label = if label.is_empty() { "el hijo" } else { label };
-    match worktrees::commit_all(&work.path, &format!("Cambios de {label} (commit automático)")) {
-        Ok(hash) => {
-            done.auto_committed = hash.is_some();
-            done.auto_hash = hash;
+    match commit_guard::commit_safe(&work.path, &format!("Cambios de {label} (commit automático)")) {
+        Ok(guardado) => {
+            done.auto_committed = guardado.hash.is_some();
+            done.auto_hash = guardado.hash;
+            done.left_out = guardado.fuera;
         }
         Err(error) => {
             done.summary = format!("No pude commitear su worktree «{}»: {}", work.path.display(), error);
@@ -586,6 +615,25 @@ pub fn junk_files(archivos: &[PathBuf]) -> Vec<String> {
     malos
 }
 
+/// Qué quedó fuera del commit automático y qué pasa con eso; vacío si entró todo.
+fn left_out_note(left_out: &[commit_guard::Omitido]) -> String {
+    if left_out.is_empty() {
+        return String::new();
+    }
+    let mut partes: Vec<String> =
+        left_out.iter().take(5).map(|o| format!("{} ({})", o.path.to_string_lossy().replace('\\', "/"), o.motivo.texto())).collect();
+    if left_out.len() > 5 {
+        partes.push(format!("{} más", left_out.len() - 5));
+    }
+    let retiene = left_out.iter().any(|o| matches!(o.motivo, Motivo::Enorme(_) | Motivo::Secreto { copia: false }));
+    let destino = if retiene {
+        "Sigue solo en su carpeta, que no se borrará sola mientras tenga claves propias o archivos enormes: si algo de eso debía ir en git, commitéalo tú."
+    } else {
+        "Sigue en su carpeta y se borra con ella."
+    };
+    format!(" Dejé fuera del commit: {}. {destino}", partes.join(", "))
+}
+
 /// El bloque del mensaje que despierta al padre: rama, carpeta, cuánto lleva y
 /// si hubo commit automático.
 fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
@@ -617,7 +665,7 @@ fn finish_summary(work: &ChildWorktree, done: &WorktreeFinish) -> String {
         archivos,
         lista,
         cierre
-    );
+    ) + &left_out_note(&done.left_out);
     let basura = junk_files(&done.files);
     if basura.is_empty() {
         return base_txt;
@@ -718,7 +766,13 @@ fn limpiar_managed(limpieza: &Limpieza) -> Cleanup {
     if status.dirty {
         let cambios = status.uncommitted.len();
         let cuantos = if cambios == 1 { "1 cambio".to_string() } else { format!("{cambios} cambios") };
-        return Cleanup::Kept { reason: format!("tiene {cuantos} sin commitear") };
+        let muestra: Vec<String> = status.uncommitted.iter().take(3).map(|ruta| ruta.to_string_lossy().replace('\\', "/")).collect();
+        let resto = if cambios > 3 { "…" } else { "" };
+        return Cleanup::Kept { reason: format!("tiene {cuantos} sin commitear ({}{resto})", muestra.join(", ")) };
+    }
+    let secretos = super::worktree_pending::secretos_unicos(&limpieza.path, &limpieza.repo);
+    if let Some(primero) = secretos.first() {
+        return Cleanup::Kept { reason: format!("tiene un archivo con claves que no está en tu repo ({})", primero.display()) };
     }
     // Con la base original, sin commits propios ya vale; sin ella, solo si su
     // punta ya está integrada en otra rama.
@@ -858,7 +912,7 @@ pub struct ManagedStats {
 
 /// Recorre `dir` sumando el tamaño de sus archivos, sin seguir enlaces.
 /// Bloqueante: córrelo fuera del hilo de la interfaz.
-fn dir_bytes(dir: &Path) -> u64 {
+pub(super) fn dir_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     let mut pila = vec![dir.to_path_buf()];
     while let Some(actual) = pila.pop() {
@@ -1868,6 +1922,7 @@ mod tests {
             ahead: 1,
             files: vec![PathBuf::from("src/main.rs"), PathBuf::from(".env"), PathBuf::from("debug.log")],
             files_total: 3,
+            left_out: Vec::new(),
             summary: String::new(),
         };
         let texto = super::finish_summary(&work, &done);
@@ -1884,6 +1939,7 @@ mod tests {
             ahead: 1,
             files: vec![PathBuf::from("src/main.rs")],
             files_total: 1,
+            left_out: Vec::new(),
             summary: String::new(),
         };
         let texto2 = super::finish_summary(&work, &limpio);

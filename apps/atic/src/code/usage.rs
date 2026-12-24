@@ -424,6 +424,7 @@ impl CodeView {
         }
         if pop == Pop::Subagents {
             self.ensure_subagent_stats(cx);
+            self.ensure_pending(cx);
         }
         cx.notify();
     }

@@ -45,6 +45,8 @@ pub struct WorktreeSummary {
     pub uncommitted: usize,
     /// Commits suyos por encima de la base.
     pub ahead: usize,
+    /// Su carpeta ya no está; dice si queda su rama (guardado) o tampoco (integrado, descartado).
+    pub gone: Option<bool>,
     /// No se pudo leer (el texto que dio git).
     pub error: Option<String>,
 }
@@ -66,6 +68,8 @@ pub enum Counts {
     Loading,
     /// Git no se pudo leer.
     Error,
+    /// Sin carpeta; `true` si queda su rama.
+    Gone(bool),
     /// Sin cambios respecto de la base.
     Clean,
     /// Con cambios: lo que suma y quita, y cuántos archivos.
@@ -95,6 +99,7 @@ pub fn summarize(status: &worktrees::Status) -> WorktreeSummary {
         dirty: status.dirty,
         uncommitted: status.uncommitted.len(),
         ahead: status.ahead,
+        gone: None,
         error: None,
     }
 }
@@ -104,6 +109,9 @@ pub fn counts(summary: Option<&WorktreeSummary>) -> Counts {
     let Some(summary) = summary else {
         return Counts::Loading;
     };
+    if let Some(branch_left) = summary.gone {
+        return Counts::Gone(branch_left);
+    }
     if summary.error.is_some() {
         return Counts::Error;
     }
@@ -208,11 +216,19 @@ pub fn cached_summary(path: &Path) -> Option<WorktreeSummary> {
     cache().lock().ok()?.get(path).map(|entry| entry.summary.clone())
 }
 
+/// Vence lo leído de todos: tras guardar, descartar o integrar, la tarjeta no espera el TTL.
+pub fn forget_summaries() {
+    if let Ok(mut cached) = cache().lock() {
+        cached.retain(|_, entry| entry.loading);
+    }
+}
+
 /// Pide el estado git en segundo plano si el caché está vencido o ausente (y
 /// no hay ya un pedido en curso): al llegar, avisa a la vista. Nunca bloquea.
 pub fn ensure_fresh(work: &ChildWorktree, cx: &mut Context<CodeView>) {
     let path = work.path.clone();
     let base = work.base_commit.clone();
+    let (repo, branch) = (work.repo_root.clone(), work.branch.clone());
     let fetch = match cache().lock() {
         Ok(mut cached) => match cached.get_mut(&path) {
             Some(entry) if entry.base != base => {
@@ -237,6 +253,9 @@ pub fn ensure_fresh(work: &ChildWorktree, cx: &mut Context<CodeView>) {
     let scan = cx.background_executor().spawn(async move {
         let summary = match worktrees::status(&path, &base) {
             Ok(status) => summarize(&status),
+            Err(_) if !path.is_dir() => {
+                WorktreeSummary { gone: Some(worktrees::branch_exists(&repo, &branch).unwrap_or(false)), ..WorktreeSummary::default() }
+            }
             Err(error) => WorktreeSummary { error: Some(error.to_string()), ..WorktreeSummary::default() },
         };
         (path, base, summary)

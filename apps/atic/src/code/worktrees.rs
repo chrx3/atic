@@ -66,7 +66,7 @@ impl std::error::Error for GitError {}
 pub type Result<T> = std::result::Result<T, GitError>;
 
 /// `git -C <dir>` con salida estable y sin ventana en Windows (como `git::git`).
-fn git(dir: &Path) -> Command {
+pub(super) fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir);
     command.env("GIT_TERMINAL_PROMPT", "0");
@@ -87,7 +87,7 @@ fn fallo_estado(estado: std::process::ExitStatus, stderr: &[u8]) -> GitError {
 }
 
 /// Corre un `Command` de git ya armado y trae su salida, o por qué falló.
-fn salida_cmd(command: &mut Command) -> Result<Vec<u8>> {
+pub(super) fn salida_cmd(command: &mut Command) -> Result<Vec<u8>> {
     match command.output() {
         Ok(output) if output.status.success() => Ok(output.stdout),
         Ok(output) => Err(fallo_estado(output.status, &output.stderr)),
@@ -97,7 +97,7 @@ fn salida_cmd(command: &mut Command) -> Result<Vec<u8>> {
 
 /// Corre git con `-C <dir>` y estos argumentos (nunca por shell) y trae su
 /// salida, o por qué falló.
-fn salida(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn salida(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     salida_cmd(git(dir).args(args))
 }
 
@@ -260,26 +260,52 @@ pub fn is_dirty(dir: &Path) -> Result<bool> {
     Ok(!texto(&salida(dir, &["status", "--porcelain=v1", "--untracked-files=all"])?).is_empty())
 }
 
+/// Una línea de `git status`: las dos letras de estado (índice y carpeta) y la ruta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Entrada {
+    indice: u8,
+    carpeta: u8,
+    pub(super) path: PathBuf,
+}
+
+impl Entrada {
+    /// Archivo nuevo que nadie agregó al índice (`??`).
+    pub(super) fn sin_seguimiento(&self) -> bool {
+        self.indice == b'?'
+    }
+
+    /// Archivo nuevo ya agregado al índice (no los `AA`/`AU` de un choque).
+    pub(super) fn agregada(&self) -> bool {
+        self.indice == b'A' && !matches!(self.carpeta, b'A' | b'U')
+    }
+
+    /// La carpeta tiene algo que el índice no.
+    pub(super) fn en_carpeta(&self) -> bool {
+        self.carpeta != b' '
+    }
+}
+
 /// Los archivos con cambios sin commitear (rutas relativas, como las da git,
 /// con espacios y acentos intactos). Los ignorados no salen.
-pub fn dirty_files(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn entradas(dir: &Path) -> Result<Vec<Entrada>> {
     let raw = salida(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
-    let mut rutas = Vec::new();
-    let mut entradas = raw.split(|b| *b == 0);
-    while let Some(entrada) = entradas.next() {
-        if entrada.len() <= 3 {
+    let mut lista = Vec::new();
+    let mut lineas = raw.split(|b| *b == 0);
+    while let Some(linea) = lineas.next() {
+        if linea.len() <= 3 {
             continue;
         }
-        let ruta = String::from_utf8_lossy(&entrada[3..]).into_owned();
         // Los renombres traen la ruta vieja en la entrada siguiente.
-        if entrada[0] == b'R' || entrada[0] == b'C' {
-            entradas.next();
+        if linea[0] == b'R' || linea[0] == b'C' {
+            lineas.next();
         }
-        if !ruta.is_empty() {
-            rutas.push(PathBuf::from(ruta));
-        }
+        #[cfg(unix)]
+        let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&linea[3..]));
+        #[cfg(not(unix))]
+        let path = PathBuf::from(String::from_utf8_lossy(&linea[3..]).into_owned());
+        lista.push(Entrada { indice: linea[0], carpeta: linea[1], path });
     }
-    Ok(rutas)
+    Ok(lista)
 }
 
 /// Un texto para usar en una rama: minúsculas, sin acentos ni `ñ`, solo letras,
@@ -547,7 +573,7 @@ pub struct Status {
 
 /// `git diff --numstat -z base...HEAD`: lo que suma y quita cada archivo desde
 /// el ancestro común hasta HEAD (los binarios van con `-`, o sea 0 y 0).
-fn parse_numstat(raw: &[u8]) -> Vec<FileStat> {
+pub(super) fn parse_numstat(raw: &[u8]) -> Vec<FileStat> {
     let mut stats = Vec::new();
     let mut partes = raw.split(|b| *b == 0);
     while let Some(entrada) = partes.next() {
@@ -589,7 +615,8 @@ pub fn status(path: &Path, base_ref: &str) -> Result<Status> {
     let mut diff = git(path);
     diff.args(["diff", "--numstat", "-z", rango.as_str()]);
     let changed = parse_numstat(&salida_cmd(&mut diff)?);
-    let uncommitted = dirty_files(path)?;
+    // Una compilación o un caché sin seguimiento no son trabajo pendiente.
+    let uncommitted = super::commit_guard::pendientes(path)?.trabajo;
     Ok(Status { branch, ahead, behind, dirty: !uncommitted.is_empty(), changed, uncommitted })
 }
 
@@ -604,11 +631,16 @@ pub fn commit_all(path: &Path, message: &str) -> Result<Option<String>> {
     if !is_dirty(path)? {
         return Ok(None);
     }
+    commit_index(path, message).map(Some)
+}
+
+/// Commitea lo que ya está en el índice y devuelve el hash.
+pub(super) fn commit_index(path: &Path, message: &str) -> Result<String> {
     let mut cmd = git(path);
     identidad(&mut cmd, path);
     cmd.arg("commit").arg("-m").arg(message);
     salida_cmd(&mut cmd)?;
-    Ok(Some(head_commit(path)?))
+    head_commit(path)
 }
 
 /// Una rama en conflicto: la rama y los archivos que chocan.
@@ -646,7 +678,7 @@ fn conflict_files(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// ¿Quedó una fusión a medias en `path` (hay `MERGE_HEAD`)?
-fn merge_in_progress(path: &Path) -> bool {
+pub(super) fn merge_in_progress(path: &Path) -> bool {
     git(path).args(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).output().is_ok_and(|salida| salida.status.success())
 }
 
@@ -897,7 +929,8 @@ pub fn preview_conflicts(repo: &Path, base_ref: &str, branches: &[String]) -> Re
 
 /// Quita el worktree de `path` (`worktree remove`, con `--force` solo si
 /// `force`; después `worktree prune`). Antes valida que sea un worktree
-/// registrado del repo y nunca borra el principal.
+/// registrado del repo y nunca borra el principal. Sin `force`, las compilaciones y los
+/// cachés sin seguimiento no lo frenan (ver `commit_guard::purgar`); lo demás sí.
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     let repo = repo_root(repo)?;
     let real = enderezar(path);
@@ -911,6 +944,8 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     cmd.arg("worktree").arg("remove");
     if force {
         cmd.arg("--force");
+    } else {
+        super::commit_guard::purgar(path);
     }
     cmd.arg(path);
     let estado = cmd.output().map_err(|error| GitError::SinGit(error.to_string()))?;
@@ -1243,7 +1278,7 @@ mod tests {
         // Sin commitear: sucio, con el archivo en la lista.
         std::fs::write(dir.join("hija.txt"), "hola\notra\n").unwrap();
         assert!(is_dirty(&dir).unwrap());
-        assert!(dirty_files(&dir).unwrap().contains(&PathBuf::from("hija.txt")));
+        assert!(entradas(&dir).unwrap().iter().any(|e| e.path == Path::new("hija.txt")));
         let estado2 = status(&dir, base.as_str()).unwrap();
         assert!(estado2.dirty);
         assert!(estado2.uncommitted.contains(&PathBuf::from("hija.txt")));

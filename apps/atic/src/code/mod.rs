@@ -25,6 +25,7 @@ mod agent_menu;
 pub(crate) mod agent_setup;
 mod agents_tab;
 mod backdrop;
+mod commit_guard;
 pub(crate) mod chat;
 pub(crate) mod child_worktree;
 pub(crate) mod config;
@@ -84,6 +85,8 @@ mod stash;
 pub(crate) mod style;
 mod subagents;
 mod subagents_panel;
+mod pending_panel;
+pub(crate) mod worktree_pending;
 mod model_spend;
 mod subscriptions;
 mod swap;
@@ -1308,6 +1311,8 @@ pub struct CodeView {
     sub_stats_loading: bool,
     /// Se está limpiando las carpetas fusionadas desde el panel (su botón se apaga).
     sub_cleaning: bool,
+    /// El trabajo de subagentes que espera una decisión («Pendientes»).
+    pending: pending_panel::PendingState,
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
     /// menús se abren sobre ella, como en la referencia.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -2091,6 +2096,7 @@ impl CodeView {
             sub_stats: None,
             sub_stats_loading: false,
             sub_cleaning: false,
+            pending: pending_panel::PendingState::default(),
             composer_bounds: Rc::new(Cell::new(None)),
             composer_area_h: Rc::new(Cell::new(0.)),
             side_morph: Default::default(),

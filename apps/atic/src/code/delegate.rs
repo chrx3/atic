@@ -4464,8 +4464,12 @@ impl CodeView {
                     reply = if reply.trim().is_empty() { done.summary.clone() } else { format!("{reply}\n\n{}", done.summary) };
                     result["text"] = json!(reply);
                 }
-                result["worktree"] =
-                    json!({ "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total, "auto_commit": done.auto_committed });
+                let left_out: Vec<Value> =
+                    done.left_out.iter().map(|o| json!({ "path": o.path.to_string_lossy().replace('\\', "/"), "reason": o.motivo.texto() })).collect();
+                result["worktree"] = json!({
+                    "branch": work.branch, "path": work.path, "ahead": done.ahead, "files": done.files_total,
+                    "auto_commit": done.auto_committed, "left_out": left_out
+                });
             }
         }
         let mut hold = None;

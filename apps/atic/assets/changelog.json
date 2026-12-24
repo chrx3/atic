@@ -8,6 +8,16 @@
           "kind": "fixed",
           "es": "En Mac puedes arrastrar texto desde cualquier app a Atic Code y soltarlo en tu mensaje o en la terminal",
           "en": "On Mac you can drag text from any app into Atic Code and drop it in your message or the terminal"
+        },
+        {
+          "kind": "new",
+          "es": "En Subagentes ves todo el trabajo que espera tu decisión: intégralo, guárdalo para después o descártalo, y puedes deshacerlo",
+          "en": "Subagents now shows all the work waiting for your decision: merge it, save it for later or discard it, and you can undo that"
+        },
+        {
+          "kind": "improved",
+          "es": "El guardado automático de los subagentes deja fuera compilaciones, claves (.env) y archivos enormes",
+          "en": "Automatic saves from subagents leave out build folders, keys (.env) and huge files"
         }
       ]
     },
