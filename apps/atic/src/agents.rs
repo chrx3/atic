@@ -196,6 +196,8 @@ pub enum AgentsEvent {
     /// No se pudo traer la terminal: abrir el notch en Agentes, que dice por qué
     /// (cuando «Ver» se tocó en el vistazo).
     Explain,
+    /// Abrir Sistema en «Liberar espacio» (el aviso de poco disco).
+    FreeSpace,
 }
 
 // --- Sesiones en curso --------------------------------------------------------
