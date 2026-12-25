@@ -1,6 +1,8 @@
+# Prueba del ciclo de comprobación.
 [workspace]
 resolver = "2"
 members = [
+    "crates/no-existe",
     "crates/core",
     "crates/agents",
     "crates/audio",
