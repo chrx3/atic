@@ -195,8 +195,21 @@ que alcanzó a responder, cuándo se renueva la ventana y que puede retomarlo co
   se copia, Atic no lo ejecuta). El mismo título desde la misma conversación actualiza la
   entrada. No es para lo que el agente puede probar solo, y un subagente no la usa: lo dice
   en su respuesta final, porque integra su padre. Solo vale dentro de Atic Code.
-- La lista sale en el panel Subagentes (`code-to-test.json` en los datos de Atic); «Falló»
+- La lista sale en la página «Por revisar» (`code-to-test.json` en los datos de Atic); «Falló»
   le manda el mensaje a la conversación que la anotó.
+
+## La página «Por revisar»
+
+Todo lo que espera a la persona, en un solo lugar. Se abre desde la barra lateral (con su
+contador, solo si hay algo), desde la paleta y con «Revisar» en el resultado de un subagente.
+
+- **Trabajos por integrar:** lo que un subagente dejó en su copia y no está en el proyecto. Cada
+  uno dice qué es, de qué conversación salió y cuánto cambia; «Ver cambios» muestra el diff por
+  archivo. Se integra en el checkout del que salió, o se descarta con «Deshacer». Guardarlo para
+  después, pedir revisión y abrir su carpeta van en «Más».
+- **Por probar:** lo de `atic_request_test`.
+- Las copias cuyo trabajo ya está en el proyecto se limpian de una vez, y lo de los demás
+  proyectos va plegado al final.
 
 ## Worktrees (un worktree y una rama por subagente)
 
@@ -252,7 +265,7 @@ Que compile y pase los tests no basta: antes de integrar, otro agente puede revi
 de un hijo que trabaja en su worktree. Los hijos que comparten tu carpeta no tienen rama
 propia y no se revisan así.
 
-- **Cómo se pide.** «Pedir revisión» en la tarjeta del hijo y en «Pendientes», o
+- **Cómo se pide.** «Pedir revisión» en la tarjeta del hijo y en «Por revisar», o
   `atic_review` (`session`; `backend`, `model` y `effort` opcionales) desde la conversación
   que lo delegó. El hijo tiene que haber terminado; lo que dejó sin commitear se guarda antes
   con un commit. `atic_review` contesta `running` al tiro y el veredicto llega solo como
@@ -276,7 +289,7 @@ propia y no se revisan así.
 - **Veredicto.** La última línea: `VEREDICTO: APROBADO`, `CAMBIOS PEDIDOS` o
   `NO CONCLUYENTE`. Se lee con tolerancia (negritas, mayúsculas, inglés); lo que no se
   entiende, o un «aprobado, pero…», es «no concluyente», nunca aprobado. Se ve en la tarjeta y
-  en «Pendientes», con los hallazgos plegables; si la rama recibe commits después, queda como
+  en «Por revisar», con los hallazgos plegables; si la rama recibe commits después, queda como
   «anterior a los últimos cambios».
 - **Con cambios pedidos.** «Mandar al autor» envía los hallazgos al mismo hijo. «Integrar»
   pide confirmación; `atic_integrate` lo avisa en `revision`.

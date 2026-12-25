@@ -249,6 +249,17 @@ pub fn pendientes(path: &Path) -> Result<Pendientes> {
     Ok(salida)
 }
 
+/// Los archivos nuevos de un worktree: los que entrarían en el commit automático y los frenados.
+pub fn nuevos(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut filtro = Filtro::new(path);
+    let entradas = worktrees::entradas(path)?;
+    Ok(entradas
+        .into_iter()
+        .filter(|entrada| entrada.sin_seguimiento() || entrada.agregada())
+        .map(|entrada| entrada.path)
+        .partition(|ruta| filtro.revisar(ruta).is_none()))
+}
+
 /// Borra lo desechable sin seguimiento, para que git acepte quitar el worktree sin --force. Si
 /// hay trabajo sin commitear no borra nada: el worktree se va a conservar.
 pub fn purgar(path: &Path) {

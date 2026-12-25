@@ -170,7 +170,7 @@ impl CodeView {
         }
         self.chats.push(chat);
         self.cancel_handoff(key, cx);
-        self.history_page = false;
+        self.page = super::Page::Chat;
         self.new_pick = false;
         self.select_chat(new_key, window, cx);
         self.focus_composer(window, cx);

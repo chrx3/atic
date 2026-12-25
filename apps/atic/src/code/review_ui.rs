@@ -1,5 +1,5 @@
 //! Cómo se ve la revisión independiente de la rama de un subagente: su estado en la tarjeta
-//! del hijo y en «Pendientes», los hallazgos plegables, «Pedir revisión», «Mandar al autor» y
+//! del hijo y en «Por revisar», los hallazgos plegables, «Pedir revisión», «Mandar al autor» y
 //! la confirmación al integrar lo que el revisor no aprobó. Solo dibuja: lee lo que está en
 //! memoria (`review.rs`) y el git va en segundo plano.
 

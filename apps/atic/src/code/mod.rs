@@ -57,6 +57,7 @@ mod handoff_ui;
 mod highlight;
 mod history_cache;
 pub(crate) mod hub;
+mod inbox_page;
 pub(crate) mod integrate;
 pub(crate) mod link;
 mod marks;
@@ -212,6 +213,15 @@ const HIDDEN_EVENT_FPS: f32 = 2.;
 /// Los atajos salen de `shortcuts::TABLE` con lo que el usuario cambió (Configuración > Atajos).
 pub fn bind_keys(cx: &mut App) {
     shortcuts::bind_keys(cx, &Configs::load().shortcuts);
+}
+
+/// Lo que ocupa el centro de la ventana.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Chat,
+    History,
+    /// «Por revisar» (`inbox_page`).
+    Inbox,
 }
 
 /// Los menús de la caja de texto y de la barra de estado.
@@ -1206,10 +1216,10 @@ pub struct CodeView {
     agents_done_open: bool,
     /// Los comandos terminados de la pestaña Agentes, desplegados.
     commands_done_open: bool,
-    /// La barra lateral de Expressive: abierta o el riel, la página de
-    /// historial, el menú contextual y el renombrar en el sitio.
+    /// La barra lateral de Expressive: abierta o el riel, la página al
+    /// centro, el menú contextual y el renombrar en el sitio.
     sidebar_open: bool,
-    history_page: bool,
+    page: Page,
     /// «Nueva conversación» sin proyecto activo: el panel con las tres salidas
     /// (elegir proyecto, abrir carpeta, sin proyecto), en vez de un callejón
     /// que exige proyecto sin decir cómo salir.
@@ -1336,8 +1346,10 @@ pub struct CodeView {
     sub_stats_loading: bool,
     /// Se está limpiando las carpetas fusionadas desde el panel (su botón se apaga).
     sub_cleaning: bool,
-    /// El trabajo de subagentes que espera una decisión («Pendientes»).
+    /// El trabajo de subagentes que espera una decisión («Por revisar»).
     pending: pending_panel::PendingState,
+    /// La página «Por revisar»: los cambios abiertos de cada trabajo.
+    inbox: inbox_page::InboxState,
     /// Lo que un agente dejó «Por probar».
     to_test: to_test_panel::ToTestState,
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
@@ -2061,7 +2073,7 @@ impl CodeView {
             agents_done_open: false,
             commands_done_open: false,
             sidebar_open: true,
-            history_page: false,
+            page: Page::Chat,
             new_pick: false,
             loose_all: false,
             settled_open: HashSet::new(),
@@ -2132,6 +2144,7 @@ impl CodeView {
             sub_stats_loading: false,
             sub_cleaning: false,
             pending: pending_panel::PendingState::default(),
+            inbox: Default::default(),
             to_test: Default::default(),
             composer_bounds: Rc::new(Cell::new(None)),
             composer_area_h: Rc::new(Cell::new(0.)),
@@ -2186,6 +2199,7 @@ impl CodeView {
         view.watch_recovery(cx);
         view.start_hub(cx);
         view.load_to_test(cx);
+        view.watch_pending(cx);
         if std::env::var_os("CODE_DEMO").is_some() {
             view.open_demo();
         }
@@ -2196,7 +2210,7 @@ impl CodeView {
     }
 
     /// `CODE_OPEN`: deja a la vista lo que se quiere revisar con una captura. Varias
-    /// acciones separadas por coma: `settings[:pestaña]`, `history`, `usage`, `agents`, `subagents`, `to-test`,
+    /// acciones separadas por coma: `settings[:pestaña]`, `history`, `inbox[:open]`, `usage`, `agents`, `subagents`,
     /// `agent:<cli>` (el agente ACP de la conversación nueva),
     /// `terminal`, `files`, `changes`, `menu:actions|model|mode|project`, `open:<ruta>`
     /// (el editor) y `split` (una segunda conversación de ejemplo al lado; con `CODE_DEMO`).
@@ -2212,15 +2226,12 @@ impl CodeView {
                     self.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
                     self.settings_tab = arg.parse().unwrap_or(0);
                 }
-                "history" => self.history_page = true,
+                "history" => self.page = Page::History,
                 "usage" => self.toggle_pop(usage::Pop::Usage, cx),
                 "agents" => self.pop = Some(usage::Pop::Agents),
                 "subagents" => self.toggle_pop(usage::Pop::Subagents, cx),
-                // El mismo panel, bajado hasta «Por probar» (como su chip).
-                "to-test" => {
-                    self.to_test.reveal.set(true);
-                    self.toggle_pop(usage::Pop::Subagents, cx);
-                }
+                "inbox" if arg == "open" || arg == "end" => self.open_inbox_for_capture(arg == "end", cx),
+                "inbox" => self.open_inbox(cx),
                 "terminal" => self.toggle_terminal(window, cx),
                 "files" => self.set_side(Some(Side::Files), cx),
                 "changes" => self.set_side(Some(Side::Changes), cx),
@@ -3751,7 +3762,7 @@ impl CodeView {
     /// Un chat suelto nuevo, sin proyecto (`newLooseChat` de la referencia). La sesión
     /// se abre al mandar el primer mensaje, como las demás.
     pub(super) fn new_loose_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_page = false;
+        self.page = Page::Chat;
         let Some(dir) = loose_dir() else {
             self.show_toast(crate::i18n::t("pill.code.mod.noDataFolder"), cx);
             return;

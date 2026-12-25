@@ -1,4 +1,4 @@
-//! «Pendientes»: el trabajo de subagentes que ya terminó y espera una decisión de la persona.
+//! «Por revisar»: el trabajo de subagentes que ya terminó y espera una decisión de la persona.
 //!
 //! Lista los worktrees administrados (y las ramas guardadas) que aún no se integraron al checkout
 //! principal, y hace las tres cosas que se le pueden pedir a cada uno: guardarlo para después
@@ -486,6 +486,105 @@ fn diff_stats(repo: &Path, args: &[&str]) -> (usize, usize, usize) {
             (0, 0, 0)
         }
     }
+}
+
+/// Un archivo de un trabajo y lo que cambió en él, para «Ver cambios».
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    /// Relativa al repo, con `/`.
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    /// El diff unificado de ese archivo; vacío si es binario o solo cambió de nombre o permisos.
+    pub patch: String,
+}
+
+/// Lo que cambia un trabajo respecto de donde se integraría, archivo por archivo. Con carpeta se
+/// mira lo que hay en ella, así entra también lo que no alcanzó a commitear. Bloqueante.
+pub fn changes(item: &Pending) -> Result<Vec<FileChange>, String> {
+    let rango;
+    let (dir, args): (&Path, Vec<&str>) = match (&item.path, &item.base) {
+        (Some(path), Some(base)) => (path, vec![base]),
+        (None, Some(base)) => {
+            rango = format!("{base}...{}", item.branch);
+            (&item.repo_root, vec![&rango])
+        }
+        (_, None) => (&item.repo_root, vec!["HEAD", &item.branch]),
+    };
+    let mut todos = vec!["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src-prefix=a/", "--dst-prefix=b/"];
+    todos.extend(args);
+    let mut lista = partir_diff(&String::from_utf8_lossy(&salida_git(dir, &todos)?));
+    // Un archivo nuevo sin commitear no sale en el diff: se arma el suyo. Lo que frena el commit
+    // automático no se integra, así que tampoco se muestra: un .env tendría sus claves a la vista.
+    if let Some(path) = &item.path {
+        let con_barras = |ruta: &Path| ruta.to_string_lossy().replace('\\', "/");
+        let (entran, frenados) = commit_guard::nuevos(path).map_err(|error| error.to_string())?;
+        let frenados: Vec<String> = frenados.iter().map(|ruta| con_barras(ruta)).collect();
+        lista.retain(|cambio| !frenados.contains(&cambio.path));
+        for ruta in entran {
+            let nombre = con_barras(&ruta);
+            let completa = path.join(&ruta);
+            if lista.iter().any(|cambio| cambio.path == nombre) || !completa.is_file() {
+                continue;
+            }
+            lista.push(archivo_nuevo(nombre, std::fs::read_to_string(&completa).ok().as_deref()));
+        }
+    }
+    lista.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(lista)
+}
+
+/// El cambio de un archivo que todavía no está en git; sin texto, es binario.
+fn archivo_nuevo(path: String, texto: Option<&str>) -> FileChange {
+    let Some(texto) = texto.filter(|texto| !texto.is_empty()) else {
+        return FileChange { path, added: 0, removed: 0, patch: String::new() };
+    };
+    let added = texto.lines().count();
+    let mut patch = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{added} @@\n");
+    for linea in texto.lines() {
+        patch.push('+');
+        patch.push_str(linea);
+        patch.push('\n');
+    }
+    FileChange { path, added, removed: 0, patch }
+}
+
+/// Un `git diff` de varios archivos, partido en uno por archivo.
+fn partir_diff(diff: &str) -> Vec<FileChange> {
+    let mut lista: Vec<FileChange> = Vec::new();
+    // Dentro de un tramo, un «+++ …» es una línea del archivo y no su cabecera.
+    let mut en_tramo = false;
+    for linea in diff.lines() {
+        if let Some(nombres) = linea.strip_prefix("diff --git ") {
+            en_tramo = false;
+            // «a/x b/x»: sin cambio de nombre, las dos mitades son la misma ruta.
+            let mitad = nombres.len().saturating_sub(1) / 2;
+            let path = nombres.get(..mitad).and_then(|a| a.strip_prefix("a/")).unwrap_or(nombres).to_string();
+            lista.push(FileChange { path, added: 0, removed: 0, patch: String::new() });
+            continue;
+        }
+        let Some(actual) = lista.last_mut() else { continue };
+        if linea.starts_with("@@") {
+            en_tramo = true;
+        } else if en_tramo {
+            match linea.as_bytes().first() {
+                Some(b'+') => actual.added += 1,
+                Some(b'-') => actual.removed += 1,
+                _ => {}
+            }
+        } else {
+            // Con espacios en la ruta, git cierra estas líneas con un tabulador.
+            let ruta = |resto: &str| resto.trim_end_matches('\t').to_string();
+            if let Some(resto) = linea.strip_prefix("rename to ").or_else(|| linea.strip_prefix("+++ b/")).or_else(|| linea.strip_prefix("--- a/")) {
+                actual.path = ruta(resto);
+            }
+        }
+        if en_tramo || linea.starts_with("--- ") || linea.starts_with("+++ ") {
+            actual.patch.push_str(linea);
+            actual.patch.push('\n');
+        }
+    }
+    lista
 }
 
 /// La punta de la rama (hash completo).
@@ -1010,6 +1109,35 @@ mod tests {
         assert!(!child.path.exists());
         let suelto = format!("{}:suelto.txt", child.branch);
         assert_eq!(gg(&repo, &["show", suelto.as_str()]), "suelto");
+        limpiar_repo(&repo);
+    }
+
+    #[test]
+    fn el_diff_se_parte_por_archivo_sin_confundir_lineas_con_cabeceras() {
+        let diff = "diff --git a/src/a b.rs b/src/a b.rs\nindex 1..2 100644\n--- a/src/a b.rs\t\n+++ b/src/a b.rs\t\n@@ -1,2 +1,2 @@\n igual\n--- era un comentario\n+++ ahora es otro\n\
+                    diff --git a/logo.png b/logo.png\nindex 1..2 100644\nBinary files a/logo.png and b/logo.png differ\n\
+                    diff --git a/viejo.txt b/nuevo.txt\nsimilarity index 100%\nrename from viejo.txt\nrename to nuevo.txt\n";
+        let lista = partir_diff(diff);
+        let resumen: Vec<(&str, usize, usize, bool)> = lista.iter().map(|c| (c.path.as_str(), c.added, c.removed, c.patch.is_empty())).collect();
+        assert_eq!(resumen, vec![("src/a b.rs", 1, 1, false), ("logo.png", 0, 0, true), ("nuevo.txt", 0, 0, true)]);
+    }
+
+    #[test]
+    fn los_cambios_traen_lo_commiteado_y_lo_suelto() {
+        let Some(repo) = repo_o_salta() else {
+            return;
+        };
+        let child = hijo(&repo, "ver-cambios");
+        commitear(&child, "hecho.txt", "uno\ndos\n", "hecho");
+        std::fs::write(child.path.join("suelto.txt"), "tres\n").unwrap();
+        std::fs::write(child.path.join(".env"), "CLAVE=1\n").unwrap();
+        std::fs::write(child.path.join(".env.local"), "CLAVE=2\n").unwrap();
+        gg(&child.path, &["add", "-f", ".env.local"]);
+        let resumen = |lista: Vec<FileChange>| lista.into_iter().map(|c| (c.path, c.added, c.removed)).collect::<Vec<_>>();
+        let mut item = pendiente_de(&child);
+        assert_eq!(resumen(changes(&item).unwrap()), vec![("hecho.txt".to_string(), 2, 0), ("suelto.txt".to_string(), 1, 0)]);
+        item.path = None;
+        assert_eq!(resumen(changes(&item).unwrap()), vec![("hecho.txt".to_string(), 2, 0)], "guardado: solo lo de su rama");
         limpiar_repo(&repo);
     }
 

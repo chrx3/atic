@@ -2185,7 +2185,7 @@ impl CodeView {
             }
             Act::Usage => self.toggle_pop(super::usage::Pop::Usage, cx),
             Act::Resume => {
-                self.history_page = true;
+                self.page = super::Page::History;
                 self.load_history(cx);
             }
             Act::Terminal => {

@@ -11,8 +11,8 @@
         },
         {
           "kind": "new",
-          "es": "En Subagentes ves todo el trabajo que espera tu decisión: intégralo, guárdalo para después o descártalo, y puedes deshacerlo",
-          "en": "Subagents now shows all the work waiting for your decision: merge it, save it for later or discard it, and you can undo that"
+          "es": "En «Por revisar», en la barra lateral, ves lo que dejaron los subagentes: mira qué cambia, intégralo o descártalo",
+          "en": "“To review”, in the sidebar, shows what subagents left for you: see what changes, then merge or discard it"
         },
         {
           "kind": "new",

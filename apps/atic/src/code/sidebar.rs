@@ -358,7 +358,7 @@ impl CodeView {
         // Sin proyecto activo, la «Nueva conversación» ofrece dónde empezar; sin
         // ningún proveedor listo, el chat nuevo lo avisa con un botón a Agentes.
         let pick = self.new_pick.then(|| self.new_pick_panel(cx));
-        let warn = (!self.history_page && self.active_chat().is_none_or(|chat| chat.items.is_empty() && chat.session_id.is_none()) && self.no_provider_ready(cx))
+        let warn = (self.page == super::Page::Chat && self.active_chat().is_none_or(|chat| chat.items.is_empty() && chat.session_id.is_none()) && self.no_provider_ready(cx))
             .then(|| self.no_provider_panel(cx));
         let nav = div()
             .flex()
@@ -369,13 +369,25 @@ impl CodeView {
             .child(div().flex().mt(px(2.)).mb(px(6.)).child(self.new_chat_button("chat-new", crate::i18n::t("pill.code.sidebar.newConversation"), on_new)))
             .children(pick)
             .children(warn)
-            .child(div().relative().child(crate::glide::mark_on(self.side_glide(cx), super::view::side_key("nav-history"), self.history_page, Some(17.))).child(NavItem::new("nav-history", crate::i18n::t("pill.code.sidebar.history")).icon("history").indicator(false).selected(self.history_page).on_click(cx.listener(
+            .child(div().relative().child(crate::glide::mark_on(self.side_glide(cx), super::view::side_key("nav-history"), self.page == super::Page::History, Some(17.))).child(NavItem::new("nav-history", crate::i18n::t("pill.code.sidebar.history")).icon("history").indicator(false).selected(self.page == super::Page::History).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
-                    view.history_page = true;
+                    view.page = super::Page::History;
                     view.load_history(cx);
                     cx.notify();
                 },
-            ))));
+            ))))
+            .children(self.inbox_listed().then(|| {
+                let on = self.page == super::Page::Inbox;
+                let count = self.inbox_count();
+                let mut item = NavItem::new("nav-inbox", crate::i18n::t("pill.code.inbox.title")).icon("check").indicator(false).selected(on);
+                if count > 0 {
+                    item = item.trailing(Badge::new(count.to_string()));
+                }
+                div()
+                    .relative()
+                    .child(crate::glide::mark_on(self.side_glide(cx), super::view::side_key("nav-inbox"), on, Some(17.)))
+                    .child(item.on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_inbox(cx))))
+            }));
 
         let list_mode = self.configs.sidebar_list;
         let layout = IconButton::new("side-layout", if list_mode { "folder" } else { "layers" })
@@ -946,7 +958,7 @@ impl CodeView {
         let new_here = IconButton::new(("project-new", id as usize), "plus").size(px(22.)).tooltip(crate::i18n::t("pill.code.sidebar.newConversation")).on_click(cx.listener(
             move |view, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                view.history_page = false;
+                view.page = super::Page::Chat;
                 view.new_chat(id, window, cx);
             },
         ));
@@ -975,7 +987,7 @@ impl CodeView {
         let row = NavItem::new(("project", id as usize), name.clone())
             .group(group.clone())
             .leading(Avatar::new(name).size(px(22.)).hover_spin(("project-spin", id as usize)).hovered(hovered))
-            .selected(active && !self.history_page && !in_list && collapsed)
+            .selected(active && self.page == super::Page::Chat && !in_list && collapsed)
             .trailing(
                 div()
                     .flex()
@@ -1070,7 +1082,7 @@ impl CodeView {
         let (mut list, active, settled) = self.grouped_convs(list, live, sessions, LIST_SHOWN, true, window, cx);
         if active > LIST_SHOWN {
             let all = cx.listener(|view, _: &ClickEvent, _, cx| {
-                view.history_page = true;
+                view.page = super::Page::History;
                 cx.notify();
             });
             let label = tf("pill.code.sidebar.seeAllChats", &[("total", &total)]);
@@ -1518,7 +1530,7 @@ impl CodeView {
         });
         if open {
             let shelf = self.shelf_views.get(&(key, snoozed)).copied();
-            let selected = items.iter().position(|(_, _, chat)| !self.history_page && chat.is_some_and(|c| self.active.as_deref() == Some(c.key.as_str())));
+            let selected = items.iter().position(|(_, _, chat)| self.page == super::Page::Chat && chat.is_some_and(|c| self.active.as_deref() == Some(c.key.as_str())));
             let (rows, hidden) = shelf_rows(items.len(), shelf.map_or(1, |s| s.pages), selected);
             for index in rows {
                 let (workspace, info, chat) = items[index];
@@ -1570,7 +1582,7 @@ impl CodeView {
         if active > SHOWN {
             let all = cx.listener(move |view, _: &ClickEvent, _, cx| {
                 view.select_workspace(workspace, cx);
-                view.history_page = true;
+                view.page = super::Page::History;
                 cx.notify();
             });
             let label = tf("pill.code.sidebar.seeAllChats", &[("total", &total)]);
@@ -1606,7 +1618,7 @@ impl CodeView {
         // Mientras espera a sus subagentes o a algo en segundo plano no está «por revisar».
         let pending = matches!(state, super::chat::RowState::Waiting(_));
         let unread = !running && !pending && chat.is_some_and(|c| c.unread);
-        let on = !self.history_page && chat.is_some_and(|c| self.active.as_deref() == Some(c.key.as_str()));
+        let on = self.page == super::Page::Chat && chat.is_some_and(|c| self.active.as_deref() == Some(c.key.as_str()));
         // El borrador sin enviar de una conversación que no es la activa (la activa lo tiene en la
         // caja); una guardada que no está abierta lo tiene con su sesión.
         let draft = match chat {
@@ -2205,17 +2217,28 @@ impl CodeView {
                     Fab::new("rail-fab", "plus").on_click(cx.listener(|view, _: &ClickEvent, window, cx| view.new_conversation(window, cx))),
                 ),
             )
-            .child(RailItem::new("rail-chat", "chat", crate::i18n::t("pill.code.sidebar.chat")).selected(!self.history_page).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                view.history_page = false;
+            .child(RailItem::new("rail-chat", "chat", crate::i18n::t("pill.code.sidebar.chat")).selected(self.page == super::Page::Chat).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.page = super::Page::Chat;
                 cx.notify();
             })))
-            .child(RailItem::new("rail-history", "history", crate::i18n::t("pill.code.sidebar.history")).selected(self.history_page).on_click(cx.listener(
+            .child(RailItem::new("rail-history", "history", crate::i18n::t("pill.code.sidebar.history")).selected(self.page == super::Page::History).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
-                    view.history_page = true;
+                    view.page = super::Page::History;
                     view.load_history(cx);
                     cx.notify();
                 },
             )))
+            .children(self.inbox_listed().then(|| {
+                let count = self.inbox_count();
+                div()
+                    .relative()
+                    .child(
+                        RailItem::new("rail-inbox", "check", crate::i18n::t("pill.code.inbox.title"))
+                            .selected(self.page == super::Page::Inbox)
+                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_inbox(cx))),
+                    )
+                    .when(count > 0, |el| el.child(div().absolute().top(px(0.)).right(px(8.)).child(Badge::new(count.to_string()))))
+            }))
             .child(RailItem::new("rail-search", "search", crate::i18n::t("pill.code.sidebar.search")).selected(self.palette_open).on_click(cx.listener(
                 |view, _: &ClickEvent, window, cx| view.open_palette(window, cx),
             )))
@@ -3070,7 +3093,7 @@ impl CodeView {
         if !name.is_empty() {
             self.workspaces.rename(id, &name);
         }
-        self.history_page = false;
+        self.page = super::Page::Chat;
         self.select_workspace(id, cx);
     }
 
@@ -3376,7 +3399,7 @@ impl CodeView {
     /// activo parte suelta, sin proyecto, lista para escribir: el panel de elegir queda
     /// como opción, no como paso obligatorio.
     pub(super) fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_page = false;
+        self.page = super::Page::Chat;
         // Parte con el proyecto activo o, sin él, suelta sin proyecto (ver `initial_workspace`).
         let initial = Self::initial_workspace(self.active_workspace(), |id| self.workspaces.get(id).is_some());
         if let Some(id) = initial {
@@ -3406,7 +3429,7 @@ impl CodeView {
                 Button::new(("new-pick-proj", id as usize), name).text().icon("folder").full_width(true).truncate(true).on_click(cx.listener(
                     move |view, _: &ClickEvent, window, cx| {
                         view.new_pick = false;
-                        view.history_page = false;
+                        view.page = super::Page::Chat;
                         view.new_chat(id, window, cx);
                     },
                 )),

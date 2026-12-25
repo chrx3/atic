@@ -1,17 +1,16 @@
-//! La sección «Por probar» del panel de subagentes: lo que un agente terminó y falta que la
+//! La parte «Por probar» de la página «Por revisar»: lo que un agente terminó y falta que la
 //! persona pruebe. La lista y su guardado viven en `to_test`; aquí se dibuja, se atiende
 //! `atic_request_test` y se contesta a la conversación que lo pidió. El disco va siempre en
 //! segundo plano y nada se redibuja solo.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::mpsc;
 
 use futures::channel::oneshot;
-use gpui::{canvas, div, point, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Entity, ScrollHandle, SharedString, Window};
-use gpui_m3::{Button, ButtonSize, Icon};
+use gpui::{div, prelude::*, px, AnyElement, ClickEvent, ClipboardItem, Context, Entity, SharedString, Window};
+use gpui_m3::theme::type_scale::{self, TypeScaleExt};
+use gpui_m3::{corner, Button, ButtonSize, Icon};
 use serde_json::{json, Value};
 
 use super::hub::{Caller, HubFault, HubReply};
@@ -36,17 +35,14 @@ pub(super) struct ToTestState {
     /// Lo que hay, ya leído: el chip y la sección no tocan el disco al dibujar.
     pub(super) items: Vec<Item>,
     rev: u64,
-    /// Filas desplegadas.
-    open: HashSet<String>,
+    /// Pruebas plegadas a mano: por defecto se ven sus pasos.
+    folded: HashSet<String>,
     failing: HashMap<String, Failing>,
     /// Lo último marcado como «Funciona», para deshacerlo.
     undo: Option<Item>,
     /// Avisa cuando termina el último cambio pedido: el siguiente lo espera.
     written: Option<oneshot::Receiver<()>>,
     show_all: bool,
-    /// El scroll del panel, para llevarlo a la sección al entrar por su chip.
-    scroll: ScrollHandle,
-    pub(super) reveal: Rc<Cell<bool>>,
     /// Ya se avisó que el archivo estaba dañado.
     warned: bool,
 }
@@ -86,7 +82,7 @@ impl CodeView {
         cx.notify();
     }
 
-    /// Lee la lista en segundo plano (al abrir la ventana y al abrir el panel).
+    /// Lee la lista en segundo plano (al abrir la ventana y al abrir la página).
     pub(super) fn load_to_test(&mut self, cx: &mut Context<Self>) {
         let read = cx.background_executor().spawn(async move { to_test::store().snapshot() });
         cx.spawn(async move |this, cx| {
@@ -99,10 +95,9 @@ impl CodeView {
         .detach();
     }
 
-    /// Se abrió el panel: arriba del todo, sin el «Deshacer» de la vez anterior.
+    /// Se abrió la página: sin el «Deshacer» de la vez anterior.
     pub(super) fn opened_to_test(&mut self, cx: &mut Context<Self>) {
         self.to_test.undo = None;
-        self.to_test.scroll.set_offset(point(px(0.), px(0.)));
         self.load_to_test(cx);
     }
 
@@ -246,7 +241,7 @@ impl CodeView {
                 return;
             };
             view.pop = None;
-            view.history_page = false;
+            view.page = super::Page::Chat;
             view.select_chat(key, window, cx);
         });
         self.find_chat_of(item, then, window, cx);
@@ -394,7 +389,7 @@ impl CodeView {
             }
         }
         self.to_test.failing.remove(&id);
-        self.to_test.open.remove(&id);
+        self.to_test.folded.remove(&id);
         self.show_toast(tr(if queued { "pill.code.toTest.queued" } else { "pill.code.toTest.sent" }), cx);
         // Si no se guarda, la fila sigue a la vista.
         self.change_to_test(move |items| drop(to_test::take(items, &id)), |_, _| {}, cx);
@@ -405,7 +400,7 @@ impl CodeView {
     fn works(&mut self, item: Item, cx: &mut Context<Self>) {
         let id = item.id.clone();
         self.to_test.failing.remove(&id);
-        self.to_test.open.remove(&id);
+        self.to_test.folded.remove(&id);
         self.to_test.items.retain(|other| other.id != id);
         self.to_test.undo = Some(item.clone());
         let failed = move |view: &mut Self, cx: &mut Context<Self>| {
@@ -430,80 +425,39 @@ impl CodeView {
         }
     }
 
-    /// La sección «Por probar» del panel. Sin nada que probar (ni que deshacer), no se dibuja.
-    pub(super) fn to_test_section(&self, menu: gpui_m3::Menu, cx: &mut Context<Self>) -> gpui_m3::Menu {
-        let mut menu = menu.scroll_handle(self.to_test.scroll.clone());
+    /// Lo «Por probar», una tarjeta por prueba, con el «Deshacer» de la última marcada. Vacío si
+    /// no hay nada.
+    pub(super) fn to_test_cards(&self, scheme: gpui_m3::Scheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let total = self.to_test.items.len();
-        if total == 0 && self.to_test.undo.is_none() {
-            return menu;
-        }
-        let scheme = *gpui_m3::Theme::of(cx);
-        // Una marca sin alto: al entrar por el chip, el panel baja hasta aquí una sola vez, ya con
-        // «Pendientes» cargado: antes no hay contenido abajo y se quedaría a medio camino.
-        let settled = self.pending.items.is_some();
-        let reveal = self.to_test.reveal.clone();
-        let scroll = self.to_test.scroll.clone();
-        menu = menu.item(
-            div().relative().h(px(0.)).child(
-                canvas(
-                    move |bounds, window, _| {
-                        if reveal.get() {
-                            reveal.set(!settled);
-                            let offset = scroll.offset();
-                            scroll.set_offset(point(offset.x, offset.y - (bounds.top() - scroll.bounds().top())));
-                            window.on_next_frame(|window, _| window.refresh());
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            ),
-        );
-        menu = menu.section(tr("pill.code.toTest.title"));
+        let mut cards = Vec::new();
         if let Some(gone) = &self.to_test.undo {
-            menu = menu.item(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(6.))
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(12.5)).text_color(scheme.on_surface_variant).child(tf("pill.code.toTest.marked", &[("title", &gone.title)])))
-                    .child(
-                        Button::new("to-test-undo", tr("pill.code.toTest.undo"))
-                            .text()
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.undo_works(cx))),
-                    )
-                    .into_any_element(),
-            );
+            let undo = Button::new("to-test-undo", tr("pill.code.toTest.undo")).on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.undo_works(cx)));
+            cards.push(super::inbox_page::notice(tf("pill.code.toTest.marked", &[("title", &gone.title)]), undo, scheme));
         }
         let shown = if self.to_test.show_all { total } else { total.min(ROWS_SHOWN) };
         for item in self.to_test.items.iter().take(shown) {
-            menu = menu.item(self.to_test_row(item, scheme, cx));
+            cards.push(self.to_test_card(item, scheme, cx));
         }
         if total > ROWS_SHOWN {
             let label = if self.to_test.show_all { tr("pill.code.toTest.showLess").to_string() } else { tf("pill.code.toTest.showAll", &[("n", &total)]) };
-            menu = menu.item(
+            cards.push(
                 div()
-                    .px(px(12.))
-                    .py(px(4.))
-                    .child(Button::new("to-test-toggle-all", label).text().size(ButtonSize::Small).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                    .flex()
+                    .child(Button::new("to-test-toggle-all", label).text().on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                         view.to_test.show_all = !view.to_test.show_all;
                         cx.notify();
                     })))
                     .into_any_element(),
             );
         }
-        menu
+        cards
     }
 
-    /// Una fila: título, proyecto y hace cuánto; desplegada, los pasos, lo esperado y el
-    /// comando. Las acciones están siempre.
-    fn to_test_row(&self, item: &Item, scheme: gpui_m3::Scheme, cx: &mut Context<Self>) -> AnyElement {
+    /// Una prueba: título, proyecto y hace cuánto; debajo los pasos, lo esperado y el comando, que
+    /// se pliegan con un clic en el título. Las acciones están siempre.
+    fn to_test_card(&self, item: &Item, scheme: gpui_m3::Scheme, cx: &mut Context<Self>) -> AnyElement {
         let id = item.id.clone();
-        let open = self.to_test.open.contains(&id);
+        let open = !self.to_test.folded.contains(&id);
         let named = |part: &str| SharedString::from(format!("to-test-{part}:{id}"));
         let project = self.workspaces.get(item.workspace).map(|w| w.name.clone()).unwrap_or_else(|| item.project.clone());
         let project = if item.workspace == LOOSE || project.is_empty() { tr("pill.code.sidebar.noProject").to_string() } else { project };
@@ -515,8 +469,8 @@ impl CodeView {
             .gap(px(6.))
             .cursor_pointer()
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                if !view.to_test.open.remove(&toggle) {
-                    view.to_test.open.insert(toggle.clone());
+                if !view.to_test.folded.remove(&toggle) {
+                    view.to_test.folded.insert(toggle.clone());
                 }
                 cx.notify();
             }))
@@ -526,14 +480,14 @@ impl CodeView {
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .child(div().w_full().min_w(px(0.)).when(!open, |el| el.truncate()).text_size(px(13.)).text_color(scheme.on_surface).child(item.title.clone()))
-                    .child(div().w_full().min_w(px(0.)).truncate().text_size(px(12.)).line_height(px(16.)).text_color(scheme.on_surface_variant).child(subtitle(&project, &super::sidebar::ago(item.updated_ms as f64)))),
+                    .child(div().w_full().min_w(px(0.)).when(!open, |el| el.truncate()).type_emphasized(type_scale::TITLE_SMALL).text_color(scheme.on_surface).child(item.title.clone()))
+                    .child(div().w_full().min_w(px(0.)).truncate().type_style(type_scale::BODY_SMALL).text_color(scheme.on_surface_variant).child(subtitle(&project, &super::sidebar::ago(item.updated_ms as f64)))),
             )
             .child(Icon::new("chevron-right").size(px(16.)).color(scheme.on_surface_variant).when(open, |icon| icon.rotate(std::f32::consts::FRAC_PI_2)));
-        let mut col = div().px(px(12.)).py(px(8.)).flex().flex_col().gap(px(6.)).child(header);
+        let mut col = div().p(px(16.)).rounded(corner::LI).bg(scheme.surface_container).flex().flex_col().gap(px(10.)).child(header);
 
         if open {
-            let mut detail = div().flex().flex_col().gap(px(4.)).text_size(px(12.5)).line_height(px(17.)).text_color(scheme.on_surface);
+            let mut detail = div().flex().flex_col().gap(px(4.)).text_size(px(13.)).line_height(px(19.)).text_color(scheme.on_surface);
             for (number, step) in item.steps.iter().enumerate() {
                 detail = detail.child(
                     div()
@@ -556,7 +510,7 @@ impl CodeView {
                         .items_center()
                         .gap(px(8.))
                         .rounded(px(12.))
-                        .bg(scheme.surface_container_high)
+                        .bg(scheme.surface_container_highest)
                         .px(px(10.))
                         .py(px(6.))
                         // Entero, sin recortar: lo que se copia tiene que verse.
@@ -578,11 +532,11 @@ impl CodeView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.))
-                .child(Button::new(named("works"), tr("pill.code.toTest.works")).tonal().size(ButtonSize::Small).on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.works(works.clone(), cx))))
+                .child(Button::new(named("works"), tr("pill.code.toTest.works")).tonal().icon("check").on_click(cx.listener(move |view, _: &ClickEvent, _, cx| view.works(works.clone(), cx))))
                 .when(failing.is_none(), |el| {
-                    el.child(Button::new(named("failed"), tr("pill.code.toTest.failed")).text().size(ButtonSize::Small).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_failing(fail.clone(), window, cx))))
+                    el.child(Button::new(named("failed"), tr("pill.code.toTest.failed")).text().on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_failing(fail.clone(), window, cx))))
                 })
-                .child(Button::new(named("go"), tr("pill.code.toTest.goTo")).text().size(ButtonSize::Small).on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.go_to_tested(go.clone(), window, cx)))),
+                .child(Button::new(named("go"), tr("pill.code.toTest.goTo")).text().on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.go_to_tested(go.clone(), window, cx)))),
         );
 
         if let Some(failing) = failing {

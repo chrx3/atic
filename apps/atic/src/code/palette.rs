@@ -22,6 +22,8 @@ pub enum PaletteAct {
     OpenFolder,
     ImportVscode,
     History,
+    /// La página «Por revisar».
+    Inbox,
     Settings,
     Changes,
     Files,
@@ -58,6 +60,7 @@ fn recent_key(act: &PaletteAct) -> String {
         PaletteAct::OpenFolder => "open-folder".into(),
         PaletteAct::ImportVscode => "import-vscode".into(),
         PaletteAct::History => "history".into(),
+        PaletteAct::Inbox => "inbox".into(),
         PaletteAct::Settings => "settings".into(),
         PaletteAct::Changes => "changes".into(),
         PaletteAct::Files => "files".into(),
@@ -134,6 +137,7 @@ impl CodeView {
             (with_shortcut(Command::new("folder", t("pill.code.palette.openFolder")), &keys, "open_folder"), PaletteAct::OpenFolder),
             (Command::new("import", t("pill.code.palette.importVscode")), PaletteAct::ImportVscode),
             (Command::new("history", t("pill.code.palette.history")), PaletteAct::History),
+            (Command::new("check", t("pill.code.inbox.title")), PaletteAct::Inbox),
             (with_shortcut(Command::new("gear", t("pill.code.palette.settings")), &keys, "settings"), PaletteAct::Settings),
             (Command::new("refresh", t("pill.code.palette.updateClaude")), PaletteAct::SettingsTab(super::settings_search::AGENTS_TAB)),
             (with_shortcut(Command::new("command", t("pill.code.palette.shortcuts")), &keys, "show_shortcuts"), PaletteAct::SettingsTab(super::settings_search::SHORTCUTS_TAB)),
@@ -232,9 +236,10 @@ impl CodeView {
             PaletteAct::OpenFolder => self.pick_folders(None, cx),
             PaletteAct::ImportVscode => self.open_new_space(window, cx),
             PaletteAct::History => {
-                self.history_page = true;
+                self.page = super::Page::History;
                 self.load_history(cx);
             }
+            PaletteAct::Inbox => self.open_inbox(cx),
             PaletteAct::Settings => self.settings_open = true,
             PaletteAct::SettingsTab(tab) => {
                 self.settings_tab = tab;

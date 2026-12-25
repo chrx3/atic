@@ -450,7 +450,7 @@ impl CodeView {
             Dropped::Focus(pane) => self.focus_pane(pane, window, cx),
             Dropped::Place { panes, dest } => {
                 self.save_draft(cx);
-                self.history_page = false;
+                self.page = super::Page::Chat;
                 self.panes = panes;
                 self.panes.focused = dest;
                 match (&drag.key, &drag.session) {
@@ -475,7 +475,7 @@ impl CodeView {
     /// como grupo en la barra, o la pone en el panel enfocado. Si está en un grupo guardado,
     /// vuelve ese grupo con ella enfocada.
     pub(super) fn pick_chat(&mut self, key: Option<String>, session: Option<SessionInfo>, workspace: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_page = false;
+        self.page = super::Page::Chat;
         let key = key.or_else(|| {
             let id = session.as_ref()?.session_id.clone();
             self.chats.iter().find(|c| c.listed_session() == Some(id.as_str())).map(|c| c.key.clone())
@@ -517,7 +517,7 @@ impl CodeView {
             return;
         };
         self.save_draft(cx);
-        self.history_page = false;
+        self.page = super::Page::Chat;
         let group = self.pane_state.groups.remove(at);
         let current = std::mem::replace(&mut self.panes, group.panes);
         let current_id = self.pane_state.live_group.replace(group.id);
@@ -562,7 +562,7 @@ impl CodeView {
 
     /// Hace activo a `pane` con lo que tiene (o un inicio vacío).
     fn enter_pane(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_page = false;
+        self.page = super::Page::Chat;
         self.panes.focused = pane;
         match self.panes.card_in(pane) {
             Some(key) => self.select_chat(key, window, cx),

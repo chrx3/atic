@@ -4338,6 +4338,7 @@ impl CodeView {
                     texto.push_str(&format!("\n{nota}."));
                 }
                 self.show_toast(tf("pill.code.worktree.mergeDone", &[("merged", &fusionadas.len().to_string()), ("conflicts", &conflictos.len().to_string())]), cx);
+                self.ensure_pending(cx);
                 self.wake_parent(&parent, integration_message(&texto), cx);
             }
         }
@@ -4693,6 +4694,8 @@ impl CodeView {
         // este commit) pedía `integrate: "auto"` y ya no queda ninguno trabajando, se fusiona.
         if isolated {
             integrate::note_finished(&parent, &key);
+            // Lo que dejó entra a «Por revisar».
+            self.ensure_pending(cx);
             if integra_auto || sibling_waits {
                 self.maybe_auto_integrate(&parent, cx);
             }

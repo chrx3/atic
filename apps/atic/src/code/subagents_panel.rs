@@ -316,12 +316,6 @@ impl CodeView {
             }
         }
 
-        // --- Por probar ---
-        menu = self.to_test_section(menu, cx);
-
-        // --- Pendientes ---
-        menu = self.pending_section(menu, cx);
-
         // --- Carpetas de subagentes ---
         menu = menu.section(tr("pill.code.subagents.worktreesTitle"));
         let stats_line = match &self.sub_stats {

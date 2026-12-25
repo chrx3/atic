@@ -556,6 +556,10 @@ impl Render for CodeView {
                 if self.undo.as_ref().is_some_and(|(generation, _)| *generation == self.toast_gen) {
                     toast = toast.action(crate::i18n::t("pill.code.sidebar.undo"), cx.listener(|view, _: &ClickEvent, _, cx| view.undo_marks(cx)));
                 }
+                // Y mientras es el de un trabajo descartado.
+                if self.pending.undo_toast.is_some_and(|generation| generation == self.toast_gen) && !self.pending.undo.is_empty() {
+                    toast = toast.action(crate::i18n::t("pill.code.pending.undo"), cx.listener(|view, _: &ClickEvent, _, cx| view.undo_pending_discard(cx)));
+                }
                 // «Nueva consola» solo mientras el aviso es el de un agente recién instalado.
                 if self.toast_console.is_some_and(|generation| generation == self.toast_gen) {
                     toast = toast.action(
@@ -1248,7 +1252,7 @@ impl CodeView {
         let page = |id: &'static str, icon: &'static str, tip: &'static str, on: bool| {
             icon_button(id, icon, tip).size(px(36.)).rounded(px(r_ctl().min(12.))).child(crate::glide::mark(glide.clone(), side_key(id)))
         };
-        let current = side_key(if self.history_page { "rail-history" } else { "rail-chat" });
+        let current = side_key(if self.page == super::Page::History { "rail-history" } else { "rail-chat" });
         div()
             .relative()
             .child(crate::glide::indicator(glide.clone(), Some(current), crate::glide::Look { fill: accent_soft(), radius: r_ctl().min(12.), edge: None }))
@@ -1270,18 +1274,18 @@ impl CodeView {
             )))
             .child(item("rail-new", "icons/plus.svg", crate::i18n::t("pill.code.view.newConversation"), false).on_click(cx.listener(
                 |view, _: &ClickEvent, window, cx| {
-                    view.history_page = false;
+                    view.page = super::Page::Chat;
                     view.new_conversation(window, cx);
                 },
             )))
-            .child(page("rail-chat", "icons/bubble.svg", "Chat", !self.history_page).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                view.history_page = false;
+            .child(page("rail-chat", "icons/bubble.svg", "Chat", self.page == super::Page::Chat).on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.page = super::Page::Chat;
                 cx.notify();
             })))
-            .child(page("rail-history", "icons/history.svg", crate::i18n::t("pill.code.view.history"), self.history_page).on_click(cx.listener(
+            .child(page("rail-history", "icons/history.svg", crate::i18n::t("pill.code.view.history"), self.page == super::Page::History).on_click(cx.listener(
                 |view, _: &ClickEvent, _, cx| {
-                    view.history_page = !view.history_page;
-                    if view.history_page {
+                    view.page = if view.page == super::Page::History { super::Page::Chat } else { super::Page::History };
+                    if view.page == super::Page::History {
                         view.load_history(cx);
                     }
                     cx.notify();
@@ -1344,7 +1348,7 @@ impl CodeView {
         let new_on = self.active.is_none() && self.workspaces.active().is_some();
         let t = t();
         let on_new = cx.listener(|view, _: &ClickEvent, window, cx| {
-            view.history_page = false;
+            view.page = super::Page::Chat;
             if let Some(id) = view.active_workspace() {
                 view.new_chat(id, window, cx);
             }
@@ -1423,11 +1427,11 @@ impl CodeView {
             .child(div().px(px(10.)).pt(px(4.)).child(new_chat))
             .child(
                 div().px(px(10.)).pt(px(2.)).child(
-                    nav_row("nav-history", "icons/history.svg", crate::i18n::t("pill.code.view.history"), self.history_page, false)
-                        .child(crate::glide::mark_on(self.side_glide(cx), side_key("nav-history"), self.history_page, None))
+                    nav_row("nav-history", "icons/history.svg", crate::i18n::t("pill.code.view.history"), self.page == super::Page::History, false)
+                        .child(crate::glide::mark_on(self.side_glide(cx), side_key("nav-history"), self.page == super::Page::History, None))
                         .on_click(cx.listener(
                         |view, _: &ClickEvent, _, cx| {
-                            view.history_page = true;
+                            view.page = super::Page::History;
                             view.load_history(cx);
                             cx.notify();
                         },
@@ -1535,7 +1539,7 @@ impl CodeView {
         }
         let active = self.workspaces.active_id() == Some(id);
         let in_list = self.active_chat().is_some_and(|c| c.workspace == id);
-        let selected = active && !self.history_page && !in_list && collapsed;
+        let selected = active && self.page == super::Page::Chat && !in_list && collapsed;
         let group = SharedString::from(format!("ws-row-{id}"));
         let favorite = self.configs.favorites.contains(&id);
         let toggle_favorite = cx.listener(move |view, _: &bool, _, cx| {
@@ -1565,7 +1569,7 @@ impl CodeView {
                 crate::i18n::t("pill.code.view.newConversation"),
                 cx.listener(move |view, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    view.history_page = false;
+                    view.page = super::Page::Chat;
                     view.new_chat(id, window, cx);
                 }),
             ))
@@ -1656,10 +1660,10 @@ impl CodeView {
         let pane = ctx.pane;
         let has_workspace = self.workspaces.active().is_some();
         let loose = chat.is_some_and(|c| c.workspace == LOOSE);
-        let title = if self.history_page {
-            crate::i18n::t("pill.code.view.history").into()
-        } else {
-            chat.map(|c| c.title.clone()).unwrap_or_else(|| crate::i18n::t("pill.code.view.newConversation").into())
+        let title = match self.page {
+            super::Page::History => crate::i18n::t("pill.code.view.history").into(),
+            super::Page::Inbox => crate::i18n::t("pill.code.inbox.title").into(),
+            super::Page::Chat => chat.map(|c| c.title.clone()).unwrap_or_else(|| crate::i18n::t("pill.code.view.newConversation").into()),
         };
         let changed = self.changed_files();
         // Terminal, Vista previa, Cambios y Archivos van como íconos con su globito, en
@@ -1691,7 +1695,7 @@ impl CodeView {
         let terminal = if native { self.terminal_native(icons, window, cx) } else { self.terminal_button(icons, cx) };
         let native_tabs = (native && has_workspace && !loose && !tight).then(|| self.side_tabs_native(icons, changed, window, cx));
         // Con la conversación empezada, el título se renombra con un clic (como en la referencia).
-        let renamable = !self.history_page && chat.is_some_and(|c| c.listed_session().is_some() && !c.items.is_empty());
+        let renamable = self.page == super::Page::Chat && chat.is_some_and(|c| c.listed_session().is_some() && !c.items.is_empty());
         let renaming_here = self.rename_in_header && self.renaming.is_some();
         let title_el: AnyElement = if renaming_here {
             chrome::no_drag(div().w(px((ctx.width - 220.).clamp(120., 320.))).child(self.rename_field.clone())).into_any_element()
@@ -1863,12 +1867,13 @@ impl CodeView {
         let t = t();
         // Sin conversación, el inicio de la referencia con la caja al centro, en los tres
         // estilos (`Hero`, `Chat.tsx:199`); las formas animadas son solo de Expressive.
-        let history = self.history_page;
+        // Una página (Historial, «Por revisar») en vez de la conversación.
+        let paged = self.page != super::Page::Chat;
         // Un chat suelto vacío también muestra el inicio, como en la referencia.
         // Y una vaciada con `/clear`: es una conversación nueva.
-        let hero = !history
+        let hero = !paged
             && chat.is_none_or(|c| c.items.is_empty() && ((c.workspace == LOOSE && c.session_id.is_none()) || c.cleared));
-        let swap_frame = self.swap_frame(pane, chat, hero, history, window, cx);
+        let swap_frame = self.swap_frame(pane, chat, hero, paged, window, cx);
         div()
             .flex_1()
             .min_w(px(0.))
@@ -1881,15 +1886,16 @@ impl CodeView {
             .child(header)
             .when_some(self.find_bar(cx), |el, bar| el.child(bar))
             // Un subagente: de quién es y cómo volver a la conversación principal.
-            .when_some(chat.filter(|_| !self.history_page).and_then(|c| self.subagent_bar(c, cx)), |el, bar| el.child(bar))
+            .when_some(chat.filter(|_| self.page == super::Page::Chat).and_then(|c| self.subagent_bar(c, cx)), |el, bar| el.child(bar))
             .child({
-                // Entre el chat y el Historial, la página nueva entra deslizándose desde su
-                // lado: el Historial desde la derecha y el chat, de vuelta, desde la izquierda.
-                let page = Enter::new(("page-swap", pane)).from(if history { 24. } else { -24. }, 0.).on_change(u64::from(history));
+                // Entre el chat y una página, la nueva entra deslizándose desde su lado: la
+                // página desde la derecha y el chat, de vuelta, desde la izquierda.
+                let page = Enter::new(("page-swap", pane)).from(if paged { 24. } else { -24. }, 0.).on_change(self.page as u64);
                 page.apply(div().flex_1().min_h(px(0.)).flex().flex_col(), window, cx)
             .when(hero, |el| el.child(self.hero(has_workspace, ctx.fit, pane, window, cx)))
-            .when(history, |el| el.child(self.history_view(window, cx)))
-            .when(!hero && !history, |el| {
+            .when(self.page == super::Page::History, |el| el.child(self.history_view(window, cx)))
+            .when(self.page == super::Page::Inbox, |el| el.child(self.inbox_view(cx)))
+            .when(!hero && !paged, |el| {
                 // Al cambiar de conversación, «fade through» (`swap.rs`): la anterior se desvanece
                 // en una capa debajo y la nueva entra con fundido, subiendo unos píxeles.
                 let side = self.thread_side(&ctx);
@@ -1932,7 +1938,7 @@ impl CodeView {
                     ),
                 )
             })
-            .when((has_workspace || loose) && !hero && !history, |el| {
+            .when((has_workspace || loose) && !hero && !paged, |el| {
                 // Un subagente recibe sus mensajes de la conversación principal: en vez de la caja,
                 // el aviso y el botón para ir a ella (sus permisos se contestan en el hilo).
                 match chat.filter(|c| c.delegation.is_some()) {

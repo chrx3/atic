@@ -159,7 +159,7 @@ impl CodeView {
         chat.account = Some(self.effective_account(from));
         let dir = chat.cwd.clone();
         self.chats.push(chat);
-        self.history_page = false;
+        self.page = super::Page::Chat;
         self.select_chat(key.clone(), window, cx);
         self.ensure_live(&key, cx);
         self.request("sessionMessages", json!({ "sessionId": session, "dir": dir, "key": key.clone() }), cx, move |view, reply, _| {

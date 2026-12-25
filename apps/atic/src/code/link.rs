@@ -1373,7 +1373,7 @@ impl CodeView {
             .or_else(|| self.workspaces.active().map(|w| w.id));
         match workspace {
             Some(id) => {
-                self.history_page = false;
+                self.page = super::Page::Chat;
                 self.new_chat(id, window, cx);
             }
             None => self.new_loose_chat(window, cx),

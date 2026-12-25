@@ -421,12 +421,11 @@ impl CodeView {
         }
         if pop == Pop::Agents {
             self.start_agent_clock(cx);
+            self.ensure_pending(cx);
         }
         if pop == Pop::Subagents {
             self.ensure_subagent_stats(cx);
             self.quota_panel_opened(cx);
-            self.ensure_pending(cx);
-            self.opened_to_test(cx);
         }
         cx.notify();
     }
@@ -576,15 +575,13 @@ impl CodeView {
             let on_click = cx.listener(|view, _: &ClickEvent, _, cx| view.toggle_pop(Pop::Agents, cx));
             chips.push(icon_chip("agents-chip", icon, (count > 0).then(|| count.to_string()), self.pop == Some(Pop::Agents), tip, on_click, cx));
         }
-        // Lo que un agente dejó «Por probar»: su número, y al tocarlo el panel en esa sección.
-        let to_test = self.to_test.items.len();
-        if self.configs.status_shown("agents") && to_test > 0 {
+        // Lo que espera a la persona, con su número: lleva a «Por revisar» aunque la barra
+        // lateral esté escondida.
+        let inbox = self.inbox_count();
+        if self.configs.status_shown("agents") && inbox > 0 {
             let icon = gpui::svg().path("icons/circle-check.svg").size(px(16.)).text_color(scheme.primary).into_any_element();
-            let on_click = cx.listener(|view, _: &ClickEvent, _, cx| {
-                view.to_test.reveal.set(view.pop != Some(Pop::Subagents));
-                view.toggle_pop(Pop::Subagents, cx);
-            });
-            chips.push(icon_chip("to-test-chip", icon, Some(to_test.to_string()), self.pop == Some(Pop::Subagents), tf("pill.code.toTest.chip", &[("n", &to_test)]), on_click, cx));
+            let on_click = cx.listener(|view, _: &ClickEvent, _, cx| view.open_inbox(cx));
+            chips.push(icon_chip("inbox-chip", icon, Some(inbox.to_string()), false, tf("pill.code.inbox.chip", &[("n", &inbox)]), on_click, cx));
         }
         // Remote Control: el ícono con un punto que dice si está conectado (verde), conectando
         // (ámbar) o apagado (sin punto).

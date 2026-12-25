@@ -143,7 +143,7 @@ impl CodeView {
     fn open_chat_listener(&self, key: String, cx: &mut Context<Self>) -> OnClick {
         Box::new(cx.listener(move |view, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
-            view.history_page = false;
+            view.page = super::Page::Chat;
             view.select_chat(key.clone(), window, cx);
         }))
     }
@@ -330,10 +330,10 @@ impl CodeView {
         self.collapsible(id, label, header, under, body, cx)
     }
 
-    /// La sección git de un hijo con worktree, para su tarjeta y su fila del mapa:
+    /// La sección git de un hijo con worktree, para su tarjeta:
     /// rama y carpeta (con elisión del medio y sin salirse nunca del ancho),
-    /// cuánto cambió, su chip de estado y los cuatro botones. `prefix` distingue
-    /// las ids de la tarjeta y del mapa. El estado de integración llega vacío
+    /// cuánto cambió, su chip de estado y los cuatro botones. `prefix` arma
+    /// sus ids. El estado de integración llega vacío
     /// hasta que la fase de fusión lo informe (`None`).
     fn worktree_section(&self, prefix: &str, state: &ChildState, work: &super::child_worktree::ChildWorktree, child_key: &str, parent: &str, cx: &mut Context<Self>) -> Div {
         use super::worktree_card as wt;
@@ -433,7 +433,7 @@ impl CodeView {
                     }),
             );
         }
-        // Sin carpeta no hay nada que decidir aquí: lo guardado sigue en «Pendientes».
+        // Sin carpeta no hay nada que decidir aquí: lo guardado sigue en «Por revisar».
         if summary.as_ref().is_some_and(|summary| summary.gone.is_some()) {
             return section;
         }
@@ -547,6 +547,25 @@ impl CodeView {
         section.child(buttons)
     }
 
+    /// «Revisar», si el hijo `key` dejó trabajo que todavía no está en el proyecto. Va dentro de
+    /// filas y cabeceras que también se tocan: su clic no las abre.
+    fn review_button(&self, prefix: &str, key: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let item = self.pending_of_child(key)?;
+        let files = if item.files == 1 { tr("pill.code.inbox.oneFile").to_string() } else { tf("pill.code.inbox.manyFiles", &[("n", &item.files)]) };
+        let key = key.to_string();
+        Some(
+            Button::new(SharedString::from(format!("{prefix}-review")), tr("pill.code.inbox.review"))
+                .tonal()
+                .size(gpui_m3::ButtonSize::Tiny)
+                .tooltip(files)
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    view.review_child(&key, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// El resultado de un subagente en el padre (`<atic-subagent>`), en una línea: quién
     /// terminó y cómo, cuánto tardó y el ícono para abrirlo. Al abrirla, la respuesta en
     /// Markdown.
@@ -570,6 +589,7 @@ impl CodeView {
             .child(logo(&backend, 14.))
             .child(div().flex_1().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD).child(note.heading()))
             .when(!meta.is_empty(), |el| el.child(div().flex_none().text_size(px(12.)).text_color(tokens.muted).child(meta)))
+            .children(self.review_button(&id, &note.task_id, cx))
             .when_some(self.child_of(&chat.key, &note.task_id), |el, child| {
                 el.child(open_icon(SharedString::from(format!("{id}-open")), self.open_chat_listener(child.key.clone(), cx)))
             });
@@ -736,12 +756,8 @@ impl CodeView {
                     .into_any_element()
             };
             let open = self.open_chat_listener(child.key.clone(), cx);
-            // Su worktree y rama, si trabaja aislado: la misma sección que en su
-            // tarjeta. La fila de integración la agrega otra fase al final.
-            let work_section = child.delegation.as_ref().and_then(|d| d.worktree.as_ref()).map(|work| {
-                super::worktree_card::ensure_fresh(work, cx);
-                self.worktree_section(&format!("wtmap-{}", child.key), &state, work, &child.key, &child.delegation.as_ref().map(|d| d.parent.clone()).unwrap_or_default(), cx)
-            });
+            // Dejó trabajo por decidir: aquí solo se dice y se lleva a «Por revisar».
+            let review = (!live).then(|| self.review_button(&format!("subagent-row-{}", child.key), &child.key, cx)).flatten();
             let row = div()
                 .id(SharedString::from(format!("subagent-row-{}", child.key)))
                 .flex()
@@ -770,9 +786,9 @@ impl CodeView {
                                 .text_color(if matches!(state, ChildState::Permission(_)) { tokens.accent } else { tokens.muted })
                                 .truncate()
                                 .child(third),
-                        )
-                        .children(work_section),
+                        ),
                 )
+                .children(review)
                 .into_any_element();
             if live {
                 working.push((delegation.started, row));
