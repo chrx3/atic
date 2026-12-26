@@ -83,7 +83,9 @@ resetsAtMs?}]}]}`. Lo que el PC ya sabe: no sale a internet ni gasta cuota por p
 
 Al mirar (`watch_agent`), en vez de `AgentEntries` llega `ChatPatch`:
 
-1. El primero trae `reset`, `rev: 1`, un `epoch`, las últimas partes, `older` y `queued`.
+1. El primero trae `reset`, su `rev`, un `epoch`, las últimas partes, `older` y `queued`. Si el
+   `epoch` es el que el celular ya tenía y lo nuevo se toca con lo suyo, conserva lo anterior que
+   había pedido por páginas; con otro `epoch`, o con un hueco en medio, lo bota.
 2. Después, solo lo que cambió: `appends` (el texto que va escribiendo), `entries` (nuevas, o que
    reemplazan a su clave), `removed` y `queued` si cambió la cola. `rev` sube de a uno.
 3. Si `rev` se salta, el celular vuelve a pedir mirar y recibe todo de nuevo.
