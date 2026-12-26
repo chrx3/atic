@@ -79,7 +79,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Cuánto vale un snapshot antes de volver a salir a la red.
 ///
@@ -90,7 +90,7 @@ use serde::Serialize;
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Una ventana de cupo ya normalizada.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindow {
     /// Identificador crudo de la ventana (`5h`, `weekly`, `primary`, …).
@@ -105,7 +105,7 @@ pub struct QuotaWindow {
 }
 
 /// Consumo on-demand, sin techo conocido. Hoy solo Cursor, y solo si cobra extra.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaSpend {
     pub cents: f64,
@@ -113,7 +113,7 @@ pub struct QuotaSpend {
     pub period_end: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentQuota {
     /// Mismo id que usa el catálogo de agentes (`claude`, `codex`,
@@ -133,7 +133,7 @@ pub struct AgentQuota {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaOverview {
     pub agents: Vec<AgentQuota>,
@@ -173,6 +173,7 @@ pub fn fetch_overview(force: bool) -> QuotaOverview {
     }
 
     let value = collect();
+    keep_on_disk(&value.agents, true);
     if let Ok(mut guard) = cache().lock() {
         *guard = Some(Cache {
             at: Instant::now(),
@@ -186,6 +187,14 @@ pub fn fetch_overview(force: bool) -> QuotaOverview {
 /// La cuota de una sola cuenta de un agente, sin consultar a los demás (`None`: no hay sesión o
 /// ese agente no la publica). Bloquea: nunca en el hilo de la interfaz.
 pub fn fetch_one(agent: &str, account: &str) -> Option<AgentQuota> {
+    let found = fetch_one_row(agent, account);
+    if let Some(row) = &found {
+        keep_on_disk(std::slice::from_ref(row), false);
+    }
+    found
+}
+
+fn fetch_one_row(agent: &str, account: &str) -> Option<AgentQuota> {
     use crate::code::accounts::{installed_account_dirs, AccountProvider};
     let dir_of = |provider| installed_account_dirs(provider).into_iter().find(|(id, _)| id == account).map(|(_, dir)| dir);
     match agent {
@@ -200,6 +209,71 @@ pub fn fetch_one(agent: &str, account: &str) -> Option<AgentQuota> {
         "grok" => grok_usage::detected().then(grok_quota),
         _ => None,
     }
+}
+
+/// Donde queda lo último consultado. La pill y Atic Code son procesos distintos en macOS: lo
+/// que midió uno lo lee el otro de aquí (`usage.get` del celular). Solo porcentajes, plan y
+/// horas: ni credenciales ni los motivos de error.
+const SAVED_FILE: &str = "quota-overview.json";
+
+/// Lo guardado por cualquiera de los procesos. No sale a la red.
+pub fn saved_overview() -> Option<QuotaOverview> {
+    read_saved(&crate::paths::file(SAVED_FILE)?)
+}
+
+fn read_saved(path: &std::path::Path) -> Option<QuotaOverview> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn keep_on_disk(rows: &[AgentQuota], complete: bool) {
+    if let Some(path) = crate::paths::file(SAVED_FILE) {
+        keep_in(&path, rows, complete);
+    }
+}
+
+/// Anota `rows` sobre lo guardado. `complete`: son todos los agentes con sesión, así que los
+/// que no vienen se olvidan. Una consulta que falló no borra las barras que ya había.
+fn keep_in(path: &std::path::Path, rows: &[AgentQuota], complete: bool) {
+    let before = read_saved(path).map(|saved| saved.agents).unwrap_or_default();
+    let same = |a: &AgentQuota, b: &AgentQuota| a.agent == b.agent && a.account == b.account;
+    let mut agents: Vec<AgentQuota> = if complete {
+        Vec::new()
+    } else {
+        before.iter().filter(|old| !rows.iter().any(|new| same(old, new))).cloned().collect()
+    };
+    for row in rows {
+        let empty = row.windows.is_empty() && row.spend.is_none();
+        match before.iter().find(|old| empty && row.error.is_some() && same(old, row)) {
+            Some(old) => agents.push(old.clone()),
+            None => agents.push(AgentQuota { error: None, ..row.clone() }),
+        }
+    }
+    let saved = QuotaOverview { agents, fetched_at: Utc::now().timestamp_millis() };
+    let written = serde_json::to_string(&saved).map_err(|e| e.to_string()).and_then(|text| atic_core::write_atomic_str(path, &text).map_err(|e| e.to_string()));
+    if let Err(error) = written {
+        tracing::debug!(%error, "no se pudo guardar lo de la cuota");
+    }
+}
+
+/// Los cupos de Codex que ya están en sus archivos de sesión: ni red ni app-server.
+pub fn codex_from_disk() -> Vec<AgentQuota> {
+    use crate::code::accounts::{installed_account_dirs, AccountProvider};
+    let mut homes: Vec<(Option<String>, Option<std::path::PathBuf>)> = Vec::new();
+    if codex_usage::detected() {
+        homes.push((None, watch_codex::sessions_root()));
+    }
+    for (id, dir) in installed_account_dirs(AccountProvider::Codex) {
+        if codex_usage::detected_in(&dir) {
+            homes.push((Some(id), Some(dir.join("sessions"))));
+        }
+    }
+    homes
+        .into_iter()
+        .filter_map(|(account, sessions)| {
+            let usage = codex_usage::fetch_from_rollout_in(sessions.as_deref()).ok()?;
+            Some(codex_row(account.as_deref(), Ok(usage)))
+        })
+        .collect()
 }
 
 /// Los agentes con sesión, en paralelo.
@@ -460,7 +534,11 @@ fn codex_quota_for(account: Option<String>, home: Option<std::path::PathBuf>) ->
         // falla, se conserva el motivo original, que es más accionable.
         Err(err) => codex_fetch_fresh_with(&env).map_err(|_| err),
     };
-    row("codex", account.as_deref(), usage, |u| {
+    codex_row(account.as_deref(), usage)
+}
+
+fn codex_row(account: Option<&str>, usage: Result<codex_usage::CodexAccountUsage, String>) -> AgentQuota {
+    row("codex", account, usage, |u| {
         let mut windows = Vec::new();
         let mut push = |kind: &str, win: Option<codex_usage::CodexUsageWindow>| {
             if let Some(win) = win {
@@ -690,6 +768,36 @@ fn rfc3339_ms(stamp: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lo_guardado_en_disco_no_lo_borra_una_consulta_que_fallo() {
+        let dir = std::env::temp_dir().join(format!("atic-cupos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quota-overview.json");
+        let _ = std::fs::remove_file(&path);
+        let with = |agent: &str, used: f64| AgentQuota {
+            agent: agent.into(),
+            account: None,
+            plan: Some("max".into()),
+            windows: vec![QuotaWindow { kind: "5h".into(), minutes: Some(300), used_percent: used, resets_at: None }],
+            spend: None,
+            fetched_at: Some(7),
+            error: None,
+        };
+        keep_in(&path, &[with("claude", 10.0), with("codex", 20.0)], true);
+        // Una sola cuenta que falla: no pisa sus barras ni toca las demás.
+        let failed = AgentQuota { windows: Vec::new(), plan: None, error: Some("sin red".into()), ..with("claude", 0.0) };
+        keep_in(&path, &[failed], false);
+        let saved = read_saved(&path).unwrap();
+        assert_eq!(saved.agents.len(), 2);
+        assert!(saved.agents.iter().all(|a| !a.windows.is_empty() && a.error.is_none()));
+        // La vuelta completa olvida al que ya no tiene sesión.
+        keep_in(&path, &[with("claude", 30.0)], true);
+        let saved = read_saved(&path).unwrap();
+        assert_eq!(saved.agents.len(), 1);
+        assert_eq!(saved.agents[0].windows[0].used_percent, 30.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn normaliza_fechas_rfc3339_a_milisegundos() {
