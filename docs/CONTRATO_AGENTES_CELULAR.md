@@ -79,6 +79,55 @@ credenciales (`scrub` de `git_actions.rs`).
 `usage.get` `{}` → `{providers: [{id, name, plan?, updatedMs?, windows: [{id, label, usedPercent,
 resetsAtMs?}]}]}`. Lo que el PC ya sabe: no sale a internet ni gasta cuota por pedirlo.
 
+### Terminal (`phone/ops/terminal.rs`, sin ventana)
+
+Consolas propias del celular, en el proceso de la pill: no son las de la ventana de Atic Code, y
+cada celular ve solo las suyas. Todas piden `devices.terminal`, un permiso aparte, **apagado de
+fábrica**: con una consola se puede leer y borrar cualquier cosa del usuario del PC, también lo que
+el resto del contrato bloquea. Sin él no se anuncia ninguna; apagarlo, o desvincular el celular,
+cierra las que haya. En el celular se entra con huella o PIN.
+
+| Operación | Entrada | Respuesta |
+| --- | --- | --- |
+| `terminal.list` | `{}` | `{terminals: [{id, title, folder, agentId?, projectId?, running, exitCode?, openedAtMs}]}` |
+| `terminal.open` | `{agentId? \| projectId?, cols, rows, clientId}` (uno de los dos: de ahí sale la carpeta) | `{id}` |
+| `terminal.watch` | `{id \| null, cols?, rows?}` (`null` deja de mirar) | la pantalla entera (abajo), o `{}` |
+| `terminal.ack` | `{id, rev}` | `{}` |
+| `terminal.input` | `{id, seq, text?, paste?, key?: {name, ctrl?, alt?, shift?}}` (uno de los tres) | `{}` |
+| `terminal.resize` | `{id, cols, rows}` | `{}` |
+| `terminal.scroll` | `{id, epoch, before, limit}` | `{lines: [{row, runs}], next: número \| null}` |
+| `terminal.close` | `{id}` | `{}` |
+
+- `clientId` como en `chat.prompt`: repetir `terminal.open` no abre dos.
+- `input.seq` lo pone el celular, sube de a uno por consola desde 1: el PC escribe en ese orden y
+  bota un `seq` repetido (las operaciones se atienden a la vez y podrían llegar cruzadas). Si falta
+  uno más de 2 s, sigue con lo que hay.
+- `text` son caracteres tal cual; `paste` va entre marcas de pegado si el programa las pidió;
+  `key.name`: `enter`, `tab`, `escape`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`,
+  `end`, `pageup`, `pagedown`, `f1`…`f12`, o un carácter (`c` con `ctrl`). Lo traduce el PC, que sabe
+  en qué modo está el programa.
+- Tamaño: de 20×5 a 400×200; fuera de eso se ajusta.
+
+**La pantalla** (respuesta de `terminal.watch`, y aviso `terminal` solo al celular que mira):
+
+`{id, epoch, rev, reset, cols, rows, cursor: {row, col, visible}, lines: [{row, runs}], history, alt,
+title?, running, exitCode?}`
+
+- `reset: true` trae todas las filas; si no, solo las que cambiaron. `rev` sube de a uno; si se
+  salta, o cambia el `epoch` (otro tamaño, pantalla limpiada), se vuelve a pedir con `terminal.watch`.
+- `row` parte en 0 arriba. `history` es cuántas líneas hay sobre la pantalla; en `terminal.scroll`,
+  `before` y `row` cuentan hacia arriba desde ella (1 es la que está justo encima) y `next` es el
+  `before` de la página siguiente.
+- `runs: [{c, t, w?, f?, b?, s?}]`: columna donde parte, texto, `w: 2` si son caracteres de ancho doble,
+  color de letra y de fondo (0–255 de la paleta, o `"#rrggbb"`; sin él, el del tema) y estilo, con
+  letras: `b` negrita, `d` tenue, `i` cursiva, `u` subrayado, `x` tachado, `r` invertido. Lo que falta de la
+  fila son espacios sin color.
+- A lo más ~15 avisos por segundo, con lo último: lo intermedio no se manda. Con más de 30 sin
+  `terminal.ack`, el PC espera y después manda solo cómo quedó.
+
+El PC avisa en su pantalla cuando un celular abre una consola, y en Ajustes → Celular se ven y se
+cierran. A lo más 6 por celular; se cierran solas tras 12 horas sin que nadie las mire.
+
 ## La conversación en vivo (`chat_patch`)
 
 Al mirar (`watch_agent`), en vez de `AgentEntries` llega `ChatPatch`:
