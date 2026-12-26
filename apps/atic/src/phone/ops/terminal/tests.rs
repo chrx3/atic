@@ -154,6 +154,7 @@ async fn se_abre_se_teclea_y_se_lee_la_pantalla() {
     let list = bench.registry.list(PHONE);
     let terminal = &list["terminals"][0];
     assert_eq!((terminal["id"].as_str(), terminal["running"].as_bool(), terminal["projectId"].as_str()), (Some(id.as_str()), Some(true), Some("1")));
+    assert!(terminal["nextSeq"].as_u64() > Some(1), "{terminal}");
     assert!(terminal.get("exitCode").is_none() && terminal.get("agentId").is_none());
 }
 

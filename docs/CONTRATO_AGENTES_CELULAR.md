@@ -89,7 +89,7 @@ cierra las que haya. En el celular se entra con huella o PIN.
 
 | Operación | Entrada | Respuesta |
 | --- | --- | --- |
-| `terminal.list` | `{}` | `{terminals: [{id, title, folder, agentId?, projectId?, running, exitCode?, openedAtMs}]}` |
+| `terminal.list` | `{}` | `{terminals: [{id, title, folder, agentId?, projectId?, running, exitCode?, openedAtMs, nextSeq}]}` |
 | `terminal.open` | `{agentId? \| projectId?, cols, rows, clientId}` (uno de los dos: de ahí sale la carpeta) | `{id}` |
 | `terminal.watch` | `{id \| null, cols?, rows?}` (`null` deja de mirar) | la pantalla entera (abajo), o `{}` |
 | `terminal.ack` | `{id, rev}` | `{}` |
@@ -101,8 +101,8 @@ cierra las que haya. En el celular se entra con huella o PIN.
 - `clientId` como en `chat.prompt`: repetir `terminal.open` no abre dos.
 - `input.seq` lo pone el celular, sube de a uno por consola desde 1: el PC escribe en ese orden y
   bota un `seq` repetido (las operaciones se atienden a la vez y podrían llegar cruzadas). Si falta
-  uno más de 2 s, sigue con lo que hay. Tras `terminal.list`, o tras un corte, el celular puede
-  volver a partir de 1 (la app se cerró): por eso pide la lista antes de retomar una.
+  uno más de 2 s, sigue con lo que hay. Al retomar una consola que abrió una vida anterior de la
+  app, se sigue desde el `nextSeq` de `terminal.list`.
 - `text` son caracteres tal cual; `paste` va entre marcas de pegado si el programa las pidió;
   `key.name`: `enter`, `tab`, `escape`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`,
   `end`, `pageup`, `pagedown`, `f1`…`f12`, o un carácter (`c` con `ctrl`). Lo traduce el PC, que sabe

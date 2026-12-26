@@ -70,6 +70,7 @@ struct Listed<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
     opened_at_ms: i64,
+    next_seq: u64,
 }
 
 /// Lo que lleva mirada una consola.
@@ -274,14 +275,12 @@ impl Registry {
     }
 
     pub fn list(&self, device: &str) -> Value {
-        let mut inner = self.inner.lock_or_recover();
-        let mut mine: Vec<(&String, &mut Entry)> = inner.consoles.iter_mut().filter(|(_, entry)| entry.device == device).collect();
+        let inner = self.inner.lock_or_recover();
+        let mut mine: Vec<(&String, &Entry)> = inner.consoles.iter().filter(|(_, entry)| entry.device == device).collect();
         mine.sort_by_key(|(id, entry)| (entry.opened_at_ms, (*id).clone()));
         let terminals: Vec<Listed> = mine
             .into_iter()
             .map(|(id, entry)| {
-                // Pide la lista al entrar: puede que la app haya partido de nuevo.
-                entry.input.fresh = true;
                 let folder_name = entry.folder.file_name().map(|name| name.to_string_lossy().into_owned());
                 Listed {
                     id,
@@ -292,6 +291,7 @@ impl Registry {
                     running: !entry.console.exited(),
                     exit_code: entry.console.exit_code(),
                     opened_at_ms: entry.opened_at_ms,
+                    next_seq: entry.input.upcoming(),
                 }
             })
             .collect();
@@ -338,11 +338,7 @@ impl Registry {
 
     /// Se cortó la conexión: se deja de mirar y las consolas siguen vivas.
     pub fn disconnected(&self, device: &str) {
-        let mut inner = self.inner.lock_or_recover();
-        inner.unwatch(device);
-        for entry in inner.consoles.values_mut().filter(|entry| entry.device == device) {
-            entry.input.fresh = true;
-        }
+        self.inner.lock_or_recover().unwatch(device);
     }
 
     pub fn ack(&self, device: &str, id: &str, rev: u64) -> Result<(), OpError> {

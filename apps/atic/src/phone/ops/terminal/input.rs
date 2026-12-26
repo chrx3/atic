@@ -75,25 +75,17 @@ pub struct Queue {
     /// El `seq` que toca escribir.
     next: u64,
     waiting: BTreeMap<u64, Input>,
-    /// El celular volvió a pedir la lista o se cortó: puede haber partido de nuevo desde 1.
-    pub fresh: bool,
 }
 
 impl Default for Queue {
     fn default() -> Self {
-        Self { next: 1, waiting: BTreeMap::new(), fresh: false }
+        Self { next: 1, waiting: BTreeMap::new() }
     }
 }
 
 impl Queue {
     /// Suma una entrada y devuelve lo que ya se puede escribir, en orden.
     pub fn push(&mut self, seq: u64, input: Input) -> Vec<Input> {
-        // La app se cerró y volvió a contar desde 1: sin esto, todo lo nuevo se botaría por
-        // repetido. Con 1 o 2 escritas puede ser un reintento, y no se escribe dos veces.
-        if std::mem::take(&mut self.fresh) && seq == 1 && self.next > 2 {
-            self.next = 1;
-            self.waiting.clear();
-        }
         if seq >= self.next {
             self.waiting.entry(seq).or_insert(input);
         }
@@ -102,6 +94,11 @@ impl Queue {
             ready.extend(self.skip(self.next));
         }
         ready
+    }
+
+    /// Por cuál seguir contando: la app que se cerró y volvió no sabe en cuánto iba.
+    pub fn upcoming(&self) -> u64 {
+        self.waiting.keys().last().map_or(self.next, |last| last.saturating_add(1))
     }
 
     /// El `seq` que se espera, si hay entradas detenidas por él.
@@ -189,18 +186,15 @@ mod tests {
     }
 
     #[test]
-    fn si_la_app_parte_de_nuevo_se_vuelve_a_contar() {
+    fn dice_por_donde_seguir_contando() {
         let mut queue = Queue::default();
+        assert_eq!(queue.upcoming(), 1);
         for seq in 1..=5 {
             queue.push(seq, text("x"));
         }
-        // Sin haber vuelto a pedir la lista, un 1 es un repetido.
-        assert!(queue.push(1, text("a")).is_empty());
-        queue.fresh = true;
-        assert_eq!(queue.push(1, text("a")), vec![text("a")]);
-        assert_eq!(queue.push(2, text("b")), vec![text("b")]);
-        // La que sigue contando desde donde iba no se ve afectada.
-        queue.fresh = true;
-        assert_eq!(queue.push(3, text("c")), vec![text("c")]);
+        assert_eq!(queue.upcoming(), 6);
+        // Con una adelantada esperando, después de ella: el hueco se salta solo.
+        assert!(queue.push(8, text("y")).is_empty());
+        assert_eq!(queue.upcoming(), 9);
     }
 }
