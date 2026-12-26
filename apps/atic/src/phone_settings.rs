@@ -277,7 +277,7 @@ impl Render for PhonePane {
                 let unpair_id = id.clone();
                 devices = devices.child(row(
                     name,
-                    if connected { t("settings.phone.connected") } else { t("settings.phone.offline") },
+                    phone::link_state(&status, &id, connected),
                     button(
                         SharedString::from(format!("phone-unpair-{index}")),
                         t("settings.phone.unpair"),

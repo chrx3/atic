@@ -207,8 +207,10 @@ fn read() -> Vec<PhoneUse> {
     if let Some(demo) = demo() {
         return demo;
     }
+    phone::note_same_phone();
     let status = phone::status();
-    let connected: Vec<_> = status.devices.iter().filter(|(_, _, on)| *on).collect();
+    // Con dos apps de Atic en el mismo celular, sale una vez.
+    let connected: Vec<_> = status.devices.iter().filter(|(id, _, on)| *on && !status.repeated.contains(id)).collect();
     if connected.is_empty() {
         return Vec::new();
     }

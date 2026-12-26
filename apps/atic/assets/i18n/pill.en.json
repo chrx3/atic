@@ -4879,6 +4879,7 @@
  "pill.phoneSetup.renamePlaceholder": "Phone name",
  "pill.phoneSetup.renameSave": "Save",
  "pill.phoneSetup.replaces": "Already paired as “{name}”: it replaces it",
+ "pill.phoneSetup.sameOther": "another Atic app on the same phone",
  "pill.phoneSetup.sendFile": "Send a file to the phone",
  "pill.phoneSetup.sendNoPhone": "No connected phone can receive files",
  "pill.phoneSetup.sending": "Sending to the phone…",

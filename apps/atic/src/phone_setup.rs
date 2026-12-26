@@ -509,7 +509,7 @@ impl Render for PhoneSetup {
                                 div()
                                     .small_text(10.5)
                                     .text_color(if connected { c.muted } else { c.faint })
-                                    .child(if connected { t("settings.phone.connected") } else { t("settings.phone.offline") }),
+                                    .child(phone::link_state(&status, &id_for_row, connected)),
                             )
                             .into_any_element(),
                     })

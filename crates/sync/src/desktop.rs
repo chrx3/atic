@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
@@ -10,7 +11,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::{
     endpoint::{presets, Connection, RecvStream, SendStream},
-    Endpoint, EndpointId, SecretKey,
+    Endpoint, EndpointId, SecretKey, TransportAddr,
 };
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -518,6 +519,25 @@ impl Desktop {
             return Vec::new();
         };
         self.shared.phone_features.lock_or_recover().get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Las direcciones propias de un celular conectado, por las que llega directo: dos
+    /// conexiones que comparten una salen del mismo aparato. Sin las IPv4 públicas, que son
+    /// del router y las usa toda la casa. Vacío si va por un relé.
+    pub fn phone_addrs(&self, device_id: &str) -> Vec<IpAddr> {
+        let Ok(id) = device_id.parse::<EndpointId>() else {
+            return Vec::new();
+        };
+        let Some(conn) = self.shared.live.lock_or_recover().get(&id).cloned() else {
+            return Vec::new();
+        };
+        conn.paths()
+            .iter()
+            .filter_map(|path| match path.remote_addr() {
+                TransportAddr::Ip(addr) => own_addr(addr.ip()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Manda algo a un celular si los dos tienen la función `f`.
@@ -1373,6 +1393,16 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
     result
 }
 
+/// La dirección, si es de un solo aparato (ver [`Desktop::phone_addrs`]).
+fn own_addr(ip: IpAddr) -> Option<IpAddr> {
+    let ip = ip.to_canonical();
+    let own = match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+    };
+    own.then_some(ip)
+}
+
 /// Bota lo ofrecido a los celulares que se fueron hace más de [`OFFERED_TTL`].
 fn forget_old_offers(departed: &mut HashMap<EndpointId, Instant>, offered: &mut HashMap<(EndpointId, String), Offered>, now: Instant) {
     departed.retain(|device, left| {
@@ -2090,6 +2120,18 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_cuentan_las_direcciones_de_un_aparato() {
+        let own = |ip: &str| own_addr(ip.parse().unwrap()).map(|ip| ip.to_string());
+        assert_eq!(own("192.168.1.5").as_deref(), Some("192.168.1.5"));
+        assert_eq!(own("::ffff:10.0.0.7").as_deref(), Some("10.0.0.7"));
+        assert_eq!(own("2800:300::7").as_deref(), Some("2800:300::7"));
+        // La pública es del router: detrás puede haber varios celulares.
+        assert_eq!(own("190.20.30.40"), None);
+        assert_eq!(own("127.0.0.1"), None);
+        assert_eq!(own("::1"), None);
+    }
 
     #[test]
     fn la_salida_de_un_agente_cabe_en_un_mensaje() {

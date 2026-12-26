@@ -10,6 +10,7 @@
 //! (si no, el canal es de la app de Tauri).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -471,6 +472,10 @@ struct Device {
     /// El nombre que le puso el usuario («S24 dev»). Sin él, el del celular.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
+    /// El aparato, si tiene más de una app de Atic vinculada (la de Play y la de pruebas):
+    /// el mismo valor en todas. Se aprende al verlas llegar juntas (`learn_same_phone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
 }
 
 impl Device {
@@ -486,9 +491,88 @@ fn add_paired(devices: &mut Devices, id: String, name: String, install: Option<S
     let same = |d: &Device| d.id == id || (install.is_some() && d.install == install);
     let alias = devices.devices.iter().filter(|d| same(d)).find_map(|d| d.alias.clone());
     let replaced: Vec<String> = devices.devices.iter().filter(|d| same(d) && d.id != id).map(|d| d.id.clone()).collect();
+    let phone = devices.devices.iter().filter(|d| same(d)).find_map(|d| d.phone.clone());
     devices.devices.retain(|d| !same(d));
-    devices.devices.push(Device { id, name, paired_at: now, install, alias });
+    devices.devices.push(Device { id, name, paired_at: now, install, alias, phone });
     replaced
+}
+
+/// Si dos conexiones salen del mismo aparato: comparten una dirección propia. `None` si no
+/// se puede saber (una va por un relé, o una por IPv4 y la otra por IPv6).
+fn same_place(a: &[IpAddr], b: &[IpAddr]) -> Option<bool> {
+    if a.iter().any(|ip| b.contains(ip)) {
+        return Some(true);
+    }
+    let v4 = |ips: &[IpAddr]| ips.iter().any(IpAddr::is_ipv4);
+    (v4(a) && v4(b)).then_some(false)
+}
+
+/// Aprende qué vínculos son dos apps de Atic en el mismo celular: mismo nombre y misma
+/// dirección, conectadas a la vez. Dos celulares iguales («Galaxy S24») llegan de
+/// direcciones distintas y siguen aparte. `true` si algo cambió.
+fn learn_same_phone(devices: &mut [Device], addrs: impl Fn(&str) -> Vec<IpAddr>) -> bool {
+    let addrs: Vec<Vec<IpAddr>> = devices.iter().map(|d| addrs(&d.id)).collect();
+    let mut changed = false;
+    for a in 0..devices.len() {
+        for b in a + 1..devices.len() {
+            let Some(place) = same_place(&addrs[a], &addrs[b]) else { continue };
+            let same = place && devices[a].name == devices[b].name;
+            let together = devices[a].phone.is_some() && devices[a].phone == devices[b].phone;
+            if same && !together {
+                let phone = devices[a].phone.clone().unwrap_or_else(|| devices[a].id.clone());
+                devices[a].phone = Some(phone.clone());
+                devices[b].phone = Some(phone);
+                changed = true;
+            } else if !same && together {
+                devices[b].phone = None;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// De los celulares con más de una app vinculada, las que no son la que se usa: gana la que
+/// está en uso, después la conectada que ofrece más funciones y al final la más nueva.
+fn repeated(devices: &[Device], rank: impl Fn(&str) -> (bool, usize)) -> Vec<String> {
+    let rank = |d: &Device| (rank(&d.id), d.paired_at);
+    devices
+        .iter()
+        .enumerate()
+        .filter(|(at, d)| {
+            d.phone.is_some()
+                && devices.iter().enumerate().any(|(other, o)| other != *at && o.phone == d.phone && (rank(o), other) > (rank(d), *at))
+        })
+        .map(|(_, d)| d.id.clone())
+        .collect()
+}
+
+/// Cómo está un vínculo, para las listas donde se desvincula. El que repite un celular lo
+/// dice: los dos se llaman igual.
+pub(crate) fn link_state(status: &Status, id: &str, connected: bool) -> gpui::SharedString {
+    use crate::i18n::t;
+    let state = if connected { t("settings.phone.connected") } else { t("settings.phone.offline") };
+    if status.repeated.iter().any(|x| x == id) {
+        return format!("{state} · {}", t("pill.phoneSetup.sameOther")).into();
+    }
+    state.into()
+}
+
+/// Mira si dos de los conectados son el mismo celular y lo guarda (`Status::repeated`).
+pub(crate) fn note_same_phone() {
+    let desktop = match RUNNING.lock_or_recover().as_ref() {
+        Some(running) if running.connected.len() > 1 => running.desktop.clone(),
+        _ => return,
+    };
+    let mut devices = load_devices();
+    if !learn_same_phone(&mut devices.devices, |id| desktop.phone_addrs(id)) {
+        return;
+    }
+    let groups: Vec<_> = devices.devices.iter().filter(|d| d.phone.is_some()).map(|d| d.id.get(..10).unwrap_or(&d.id)).collect();
+    tracing::info!(equipos = ?groups, "celular: vínculos del mismo aparato");
+    if let Err(error) = save_devices(&devices) {
+        tracing::warn!(%error, "celular: no se pudo guardar qué vínculos son del mismo aparato");
+    }
 }
 
 /// Lo que muestra Ajustes → Celular.
@@ -500,6 +584,9 @@ pub struct Status {
     pub control: bool,
     /// Id, nombre y si está conectado.
     pub devices: Vec<(String, String, bool)>,
+    /// Los que son otra app de Atic en un celular que ya está en `devices`: se listan para
+    /// desvincularlos, pero lo que se usa del celular va una sola vez.
+    pub repeated: Vec<String>,
     /// Un celular que escaneó el QR y espera que lo acepten: id y nombre.
     pub pending: Option<(String, String)>,
     /// Ese celular ya estaba vinculado (la app se reinstaló): con qué nombre.
@@ -692,8 +779,14 @@ pub fn status() -> Status {
     let pending_install = guard.as_ref().and_then(|r| r.pending_install.clone());
     let pending_replaces = pending_install
         .and_then(|install| devices.devices.iter().find(|d| d.install.as_deref() == Some(install.as_str())).map(Device::shown_name));
+    let (camera_waiting, camera_live) = (camera_waiting(), crate::phone_camera::live_devices());
+    let repeated = repeated(&devices.devices, |id| {
+        let busy = camera_live.iter().chain(&camera_waiting).any(|x| x == id);
+        (busy, guard.as_ref().map_or(0, |running| running.desktop.phone_features(id).len()))
+    });
     Status {
         pending_replaces,
+        repeated,
         running: guard.is_some(),
         clipboard: devices.clipboard,
         prompt: devices.prompt,
@@ -707,8 +800,8 @@ pub fn status() -> Status {
         can_mic,
         can_cursor,
         can_ask_cursor,
-        camera_waiting: camera_waiting(),
-        camera_live: crate::phone_camera::live_devices(),
+        camera_waiting,
+        camera_live,
         files: devices.files,
         bypass: devices.bypass,
         terminal: devices.terminal,
@@ -1134,6 +1227,13 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                     running.connected.insert(device_id.clone());
                 }
                 crate::phone_cursor::note_connected(&device_id, &features);
+                // La conexión parte por un relé y encuentra el camino directo a los segundos.
+                tokio::spawn(async {
+                    for wait in [5, 25] {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        note_same_phone();
+                    }
+                });
             }
             DesktopEvent::Disconnected { device_id } => {
                 tracing::info!(equipo = %device_id, "celular desconectado");
@@ -3508,6 +3608,7 @@ mod tests {
             paired_at: 0,
             install: install.map(Into::into),
             alias: None,
+            phone: None,
         };
         let mut devices = Devices::default();
         devices.devices = vec![device("play-viejo", Some("play")), device("dev", Some("dev")), device("sin-instalacion", None)];
@@ -3523,6 +3624,50 @@ mod tests {
         let replaced = add_paired(&mut devices, "otro".into(), "S24".into(), None, 2);
         assert!(replaced.is_empty());
         assert_eq!(devices.devices.len(), 4);
+    }
+
+    #[test]
+    fn dos_apps_del_mismo_celular_cuentan_como_uno() {
+        let device = |id: &str, name: &str, paired_at: i64| Device {
+            id: id.into(),
+            name: name.into(),
+            paired_at,
+            install: Some(id.into()),
+            alias: None,
+            phone: None,
+        };
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let mut devices = vec![device("play", "S24", 1), device("dev", "S24", 2), device("otro", "S24", 3), device("tablet", "Tab", 4)];
+        // Por un relé todavía no se sabe nada.
+        assert!(!learn_same_phone(&mut devices, |_| Vec::new()));
+        // Las dos apps llegan de la misma dirección; el otro S24, de la suya. La tablet
+        // comparte dirección pero no nombre (está detrás de otro router).
+        let place = |id: &str| match id {
+            "otro" => ips(&["192.168.1.9"]),
+            "dev" => ips(&["2800:300::7", "192.168.1.5"]),
+            _ => ips(&["192.168.1.5"]),
+        };
+        assert!(learn_same_phone(&mut devices, place));
+        assert!(!learn_same_phone(&mut devices, place), "ya estaba aprendido");
+        assert_eq!(devices.iter().map(|d| d.phone.as_deref()).collect::<Vec<_>>(), [Some("play"), Some("play"), None, None]);
+        // Se usa la que ofrece más; si la otra es la única conectada, esa.
+        assert_eq!(repeated(&devices, |id| (false, if id == "dev" { 30 } else { 20 })), ["play"]);
+        assert_eq!(repeated(&devices, |id| (false, if id == "play" { 20 } else { 0 })), ["dev"]);
+        // La que está dando la cámara no se esconde. Y empatadas, la vinculada al final.
+        assert_eq!(repeated(&devices, |id| (id == "play", 20)), ["dev"]);
+        assert_eq!(repeated(&devices, |_| (false, 20)), ["play"]);
+        // Si volviera a la red la reinstalada, sigue siendo del mismo celular.
+        let mut saved = Devices { devices, ..Devices::default() };
+        add_paired(&mut saved, "play-nuevo".into(), "S24".into(), Some("play".into()), 9);
+        assert_eq!(saved.devices.last().unwrap().phone.as_deref(), Some("play"));
+        // Conectadas desde lugares distintos no eran el mismo.
+        let apart = |id: &str| match id {
+            "dev" => ips(&["192.168.1.5"]),
+            "otro" => ips(&["192.168.1.9"]),
+            _ => ips(&["192.168.1.6"]),
+        };
+        assert!(learn_same_phone(&mut saved.devices, apart));
+        assert!(repeated(&saved.devices, |_| (false, 20)).is_empty());
     }
 
     #[test]

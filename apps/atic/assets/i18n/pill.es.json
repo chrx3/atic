@@ -4879,6 +4879,7 @@
  "pill.phoneSetup.renamePlaceholder": "Nombre del celular",
  "pill.phoneSetup.renameSave": "Guardar",
  "pill.phoneSetup.replaces": "Ya estaba vinculado como «{name}»: lo reemplaza",
+ "pill.phoneSetup.sameOther": "otra app de Atic en el mismo celular",
  "pill.phoneSetup.sendFile": "Enviar un archivo al celular",
  "pill.phoneSetup.sendNoPhone": "No hay un celular conectado que reciba archivos",
  "pill.phoneSetup.sending": "Enviando al celular…",
