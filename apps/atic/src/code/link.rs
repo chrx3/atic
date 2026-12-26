@@ -318,7 +318,12 @@ pub fn chat_links(cx: &App) -> Vec<ChatLink> {
         .unwrap_or_default()
 }
 
-/// Las conversaciones que el celular mira sin registro en disco (`phone::watched_chats`):
+/// La sesión en la que sigue `session`: si se traspasó en el mismo chat, la nueva.
+pub fn followed_session(session: &str) -> String {
+    super::transfer::continued_as(session).filter(|next| next != session).unwrap_or_else(|| session.to_string())
+}
+
+/// Las conversaciones que el celular mira (`phone::watched_chats`):
 /// sus últimas partes, desde lo que la ventana tiene en memoria. Con la ventana cerrada
 /// no hay ninguna. Lo llama el sondeo del notch (`agents.rs`), cada segundo.
 /// Si la sesión se traspasó en el mismo chat, se sigue a la nueva (`continued_as`).
@@ -363,17 +368,31 @@ fn watched_entries(cx: &App, wanted: &[String]) -> Option<Vec<(String, Option<cr
                 .read_with(cx, |view, _| {
                     wanted
                         .iter()
-                        .map(|session| {
-                            let followed = super::transfer::continued_as(session).filter(|next| next != session).unwrap_or_else(|| session.clone());
-                            let chat = view.chats.iter().find(|chat| {
-                                [chat.session_id.as_deref(), chat.acp_session.as_deref()].into_iter().flatten().any(|s| s == followed.as_str())
-                            });
-                            (session.clone(), chat.map(|chat| crate::agents::chat_entries(&chat.items, crate::phone::CODE_WATCH_ENTRIES)))
-                        })
+                        .map(|session| (session.clone(), view.chat_of_session(session).map(|chat| watched(chat, crate::agents::chat_entries(&chat.items, crate::phone::CODE_WATCH_ENTRIES)))))
                         .collect::<Vec<_>>()
                 })
                 .ok()
         })
+}
+
+/// Las partes de `chat` con lo que necesitan los parches: su cola y su sesión.
+pub(super) fn watched(chat: &Chat, mut found: crate::agents::ChatEntries) -> crate::agents::ChatEntries {
+    // Claude y Codex dejan registro en disco, con lo que la ventana no carga.
+    found.session = match chat.acp {
+        None => chat.session_id.clone(),
+        Some("codex") => chat.acp_session.clone(),
+        Some(_) => None,
+    };
+    found.queued = chat
+        .queued
+        .iter()
+        .map(|message| {
+            let text = super::delegate::without_guide(&message.text);
+            let (text, files) = super::split_attached_files(text);
+            atic_sync::QueuedPrompt { id: message.id.to_string(), text: text.to_string(), attachments: (files.len() + message.images.len()) as u32 }
+        })
+        .collect();
+    found
 }
 
 /// Una conversación de un proyecto, como la ve el celular (`phone::reply_projects`).
@@ -852,7 +871,7 @@ fn first_prompt(content: Option<&serde_json::Value>) -> Option<String> {
 }
 
 /// Las imágenes de un mensaje como bloques para el agente y miniaturas para la burbuja.
-fn image_blocks(images: Vec<(String, Vec<u8>)>) -> (Vec<serde_json::Value>, Vec<std::sync::Arc<gpui::Image>>) {
+pub(super) fn image_blocks(images: Vec<(String, Vec<u8>)>) -> (Vec<serde_json::Value>, Vec<std::sync::Arc<gpui::Image>>) {
     use base64::Engine;
     let mut blocks = Vec::new();
     let mut thumbs = Vec::new();
@@ -881,6 +900,16 @@ fn images_bytes(images: Vec<(String, String)>) -> Vec<(String, Vec<u8>)> {
         .into_iter()
         .filter_map(|(mime, data)| base64::engine::general_purpose::STANDARD.decode(data).ok().map(|bytes| (mime, bytes)))
         .collect()
+}
+
+/// Qué pasó con un mensaje que no salió de la caja (`send_from_outside`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outside {
+    Sent,
+    /// Entró en el turno en curso.
+    Steered,
+    /// Espera a que termine el turno, con este id en la cola.
+    Queued(u64),
 }
 
 /// «Aceptar» en la bandeja: la conversación queda leída.
@@ -918,7 +947,7 @@ pub fn send_with_images(cx: &mut App, key: &str, text: &str, images: Vec<(String
         return false;
     }
     handle
-        .update(cx, |view, _, cx| view.send_from_outside(key, text.to_string(), blocks, thumbs, steer, cx))
+        .update(cx, |view, _, cx| view.send_from_outside(key, text.to_string(), blocks, thumbs, steer, cx).is_some())
         .unwrap_or(false)
 }
 
@@ -1384,6 +1413,14 @@ fn run_remote(request: Remote, cx: &mut App) {
     }
 }
 impl CodeView {
+    /// La conversación que tiene la sesión `session` (o la que la sigue tras un traspaso).
+    pub(super) fn chat_of_session(&self, session: &str) -> Option<&Chat> {
+        let followed = followed_session(session);
+        self.chats
+            .iter()
+            .find(|chat| [chat.session_id.as_deref(), chat.acp_session.as_deref()].into_iter().flatten().any(|s| s == followed.as_str()))
+    }
+
     /// La ↗ de una sesión de Claude en el notch: se retoma aquí y no en una consola.
     /// Va al espacio que arranca en esa carpeta (la sesión se busca por la carpeta
     /// donde corrió) o crea uno con ella.
@@ -1448,7 +1485,8 @@ impl CodeView {
         cx.notify();
     }
 
-    fn send_from_outside(
+    /// Un mensaje que no viene de la caja. `None`: esa conversación no está.
+    pub(super) fn send_from_outside(
         &mut self,
         key: &str,
         text: String,
@@ -1456,35 +1494,37 @@ impl CodeView {
         thumbs: Vec<std::sync::Arc<gpui::Image>>,
         steer: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<Outside> {
         let turn_known = self.acp.codex_turn(key).is_some();
-        let Some(chat) = self.chats.iter_mut().find(|c| c.key == key) else {
-            return false;
-        };
+        let chat = self.chats.iter_mut().find(|c| c.key == key)?;
         chat.unread = false;
         // «Dirigir» desde el celular entra en el turno en curso, como Alt+Enter; un agente ACP
         // sin entrada a mitad de turno lo detiene y manda el mensaje al llegar el resultado,
         // y donde no se puede (Codex sin turno dirigible), queda en la cola.
         let mode = if chat.busy && steer { chat.steer_mode(turn_known) } else { super::chat::SteerMode::None };
-        if !chat.busy {
+        let outcome = if !chat.busy {
             self.dispatch_message(key.to_string(), text, images, thumbs, cx);
+            Outside::Sent
         } else {
             match mode {
                 super::chat::SteerMode::Native if chat.acp == Some("codex") => {
                     self.dispatch_steer(key.to_string(), text, images, thumbs, cx);
+                    Outside::Steered
                 }
-                super::chat::SteerMode::Native => self.dispatch_message(key.to_string(), text, images, thumbs, cx),
+                super::chat::SteerMode::Native => {
+                    self.dispatch_message(key.to_string(), text, images, thumbs, cx);
+                    Outside::Steered
+                }
                 super::chat::SteerMode::CancelResend => {
                     chat.cancel_and_resend(text, images, thumbs);
                     self.fire("interrupt", serde_json::json!({ "key": key }), cx);
+                    Outside::Steered
                 }
-                super::chat::SteerMode::None => {
-                    chat.enqueue(text, images, thumbs);
-                }
+                super::chat::SteerMode::None => Outside::Queued(chat.enqueue(text, images, thumbs)),
             }
-        }
+        };
         cx.notify();
-        true
+        Some(outcome)
     }
 }
 
