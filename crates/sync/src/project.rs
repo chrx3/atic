@@ -37,7 +37,7 @@ impl Refusal {
             Self::Blocked => "Ese archivo no se puede bajar desde el celular.",
             Self::NotFound => "El archivo ya no está.",
             Self::Outside => "El archivo está fuera del proyecto.",
-            Self::TooBig => "El archivo pasa el tope de 2 GB.",
+            Self::TooBig => "El archivo es demasiado grande para mandarlo.",
             Self::NotOffered => "Vuelve a cargar la lista de cambios.",
         }
     }

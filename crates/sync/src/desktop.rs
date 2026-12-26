@@ -47,6 +47,12 @@ const MAX_OUTPUT_BYTES: usize = 1 << 20;
 /// El puntero aparte ([`ToPhone::Cursor`]) llega a ~60 Hz como mucho: lo que cae
 /// dentro de este plazo del anterior para el mismo celular se descarta.
 const CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(12);
+/// Mensajes que esperan salir hacia un celular. Llegar acá es que no lee hace
+/// rato: se le corta la sesión en vez de ir botando mensajes.
+const OUTBOX: usize = 4096;
+/// Cuánto se recuerda lo ofrecido a un celular que se desconectó: al volver puede
+/// pedir de nuevo (y seguir) una bajada cortada sin recargar la lista.
+const OFFERED_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub struct DesktopConfig {
     pub secret_key: [u8; 32],
@@ -241,12 +247,27 @@ fn check_fetch(
     crate::project::resolve(&list.root, rel_path)
 }
 
-/// Una imagen para un celular en particular.
-struct ImageReply {
-    to: EndpointId,
-    id: String,
-    mime: String,
-    data: Option<Vec<u8>>,
+/// La cola de salida de una sesión.
+struct Outbox {
+    tx: mpsc::Sender<ToPhone>,
+    conn: Connection,
+}
+
+impl Outbox {
+    /// Nunca se descarta en silencio: una respuesta perdida dejaba a la operación
+    /// esperando para siempre. Con la cola llena se corta la sesión y el celular,
+    /// al volver, lo pide todo de nuevo.
+    fn queue(&self, msg: ToPhone) -> bool {
+        match self.tx.try_send(msg) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(equipo = %self.conn.remote_id(), "el celular no recibe lo que se le manda; se corta la sesión");
+                self.conn.close(0u32.into(), b"backlog");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 /// Un texto copiado y de dónde salió, para no devolvérselo a quien lo mandó.
@@ -265,10 +286,13 @@ struct Shared {
     agents: watch::Sender<Vec<AgentCard>>,
     pc: watch::Sender<PcState>,
     history: watch::Sender<Vec<ClipItem>>,
-    images: broadcast::Sender<Arc<ImageReply>>,
-    media_commands: broadcast::Sender<(EndpointId, PcCommand)>,
-    /// Pedidos y avisos para un celular en particular o para todos (`None`).
-    notices: broadcast::Sender<(Option<EndpointId>, ToPhone)>,
+    /// La cola de cada celular conectado: por ahí va todo lo que no se puede perder
+    /// ([`Shared::post`]).
+    outboxes: Mutex<HashMap<EndpointId, Outbox>>,
+    /// El puntero, que a 60 por segundo sí se puede botar si el celular se atrasa.
+    cursor_feed: broadcast::Sender<(EndpointId, ToPhone)>,
+    /// Desde cuándo está desconectado cada celular del que se guarda lo ofrecido.
+    departed: Mutex<HashMap<EndpointId, Instant>>,
     clips: broadcast::Sender<Outgoing>,
     events: mpsc::UnboundedSender<DesktopEvent>,
     /// Lo que este PC prendió ([`Desktop::enable`]); se anuncia al saludar.
@@ -342,6 +366,16 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
+    /// Encola un mensaje para un celular, o para todos (`None`). `false` si no
+    /// salió a ninguno.
+    fn post(&self, to: Option<EndpointId>, msg: ToPhone) -> bool {
+        let outboxes = self.outboxes.lock_or_recover();
+        match to {
+            Some(to) => outboxes.get(&to).is_some_and(|outbox| outbox.queue(msg)),
+            None => outboxes.values().fold(false, |sent, outbox| outbox.queue(msg.clone()) || sent),
+        }
+    }
+
     fn enabled(&self, f: &str) -> bool {
         self.features.lock_or_recover().iter().any(|x| x == f)
     }
@@ -374,6 +408,9 @@ impl Desktop {
             .await
             .map_err(|e| anyhow!("no se pudo abrir el canal: {e:#}"))?;
         crate::add_mdns(&endpoint);
+        if let Some(inbox) = &config.inbox {
+            crate::files::clean_partials(inbox);
+        }
 
         let (events, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
@@ -385,11 +422,9 @@ impl Desktop {
             agents: watch::Sender::new(Vec::new()),
             pc: watch::Sender::new(PcState::default()),
             history: watch::Sender::new(Vec::new()),
-            images: broadcast::Sender::new(4),
-            media_commands: broadcast::Sender::new(8),
-            // Lleva también la salida en vivo de un agente y las respuestas: con
-            // poco espacio, un celular que se atrasa un momento las pierde.
-            notices: broadcast::Sender::new(128),
+            outboxes: Mutex::new(HashMap::new()),
+            cursor_feed: broadcast::Sender::new(64),
+            departed: Mutex::new(HashMap::new()),
             clips: broadcast::Sender::new(16),
             events,
             features: Mutex::new(config.features),
@@ -434,6 +469,9 @@ impl Desktop {
             let screen_off = was.iter().any(|f| f == feature::SCREEN_OUT) && !features.iter().any(|f| f == feature::SCREEN_OUT);
             (changed, camera_off, mic_off, screen_off)
         };
+        if let Some(inbox) = &inbox {
+            crate::files::clean_partials(inbox);
+        }
         *self.shared.inbox.lock_or_recover() = inbox;
         // Apagar cámara, micrófono o ver este PC corta lo que venga en curso: el
         // video de cámara recibe `Stop`; el audio y la pantalla se cierran.
@@ -464,7 +502,7 @@ impl Desktop {
             .map(|(id, _)| *id)
             .collect();
         for phone in phones {
-            let _ = self.shared.notices.send((Some(phone), ToPhone::Features { features: features.clone() }));
+            self.shared.post(Some(phone), ToPhone::Features { features: features.clone() });
         }
     }
 
@@ -487,7 +525,7 @@ impl Desktop {
         let Ok(to) = device_id.parse::<EndpointId>() else {
             return false;
         };
-        self.shared.both(&to, f) && self.shared.notices.send((Some(to), msg)).is_ok()
+        self.shared.both(&to, f) && self.shared.post(Some(to), msg)
     }
 
     /// Si el celular permite controlar su pantalla ahora.
@@ -548,7 +586,7 @@ impl Desktop {
         if !cursor_fresh(cursors.get(&to).copied(), Instant::now(), visible) {
             return false;
         }
-        if self.shared.notices.send((Some(to), ToPhone::Cursor { x, y, visible })).is_err() {
+        if self.shared.cursor_feed.send((to, ToPhone::Cursor { x, y, visible })).is_err() {
             return false;
         }
         cursors.insert(to, (Instant::now(), visible));
@@ -614,7 +652,7 @@ impl Desktop {
         let wanted = |on: bool, f: &str| !on || (self.shared.enabled(f) && phone.iter().any(|x| x == f));
         wanted(camera, feature::CAMERA)
             && wanted(mic, feature::MIC)
-            && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: true, camera, mic })).is_ok()
+            && self.shared.post(Some(to), ToPhone::ShareCamera { open: true, camera, mic })
     }
 
     /// Le pide al celular que pare su cámara y su micrófono (`open: false`).
@@ -633,7 +671,7 @@ impl Desktop {
         // Si algo está llegando, el celular conoce el mensaje aunque recién haya
         // apagado su interruptor y ya no lo anuncie.
         let live = self.shared.cameras.lock_or_recover().contains_key(device_id) || self.shared.audios.lock_or_recover().contains_key(&to);
-        (knows || live) && self.shared.notices.send((Some(to), ToPhone::ShareCamera { open: false, camera: false, mic: false })).is_ok()
+        (knows || live) && self.shared.post(Some(to), ToPhone::ShareCamera { open: false, camera: false, mic: false })
     }
 
     /// Le pide al celular que deje controlarlo ([`feature::CONTROL_REQUEST`]). Decide el
@@ -665,7 +703,7 @@ impl Desktop {
             return has && self.shared.enabled(feature::WATCH);
         }
         has && self.shared.enabled(feature::WATCH)
-            && self.shared.notices.send((Some(to), ToPhone::AgentEntries { agent_id, entries: cap_entries(entries), reset })).is_ok()
+            && self.shared.post(Some(to), ToPhone::AgentEntries { agent_id, entries: cap_entries(entries), reset })
     }
 
     /// Contesta [`PhoneRequest::ListProjects`]. Lo que pasa de los topes se omite.
@@ -788,15 +826,16 @@ impl Desktop {
         let name = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mime = crate::project::mime_for(&name).to_string();
         let result = ToPhone::FetchResult { req_id: req_id.clone(), ok: true, reason: None, size: file.size, name: name.clone(), mime: mime.clone() };
-        if self.shared.notices.send((Some(to), result)).is_err() {
+        if !self.shared.post(Some(to), result) {
             return false;
         }
         let events = self.shared.events.clone();
         let answers = self.shared.both(&to, feature::FILE_OFFER).then(|| self.shared.file_answers.clone());
+        let resume = self.shared.both(&to, feature::FILE_RESUME);
         tokio::spawn(async move {
             let meta = serde_json::json!({ "agentId": agent_id, "path": path }).to_string();
             let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false, key: None };
-            let sent = send_to_phone(&conn, header, &file.path, answers).await;
+            let sent = send_to_phone(&conn, header, &file.path, answers, resume).await;
             let error = sent.err().map(|e| format!("{e:#}"));
             let request = PhoneRequest::FileFetched { agent_id, rel_path: path, size: file.size, error };
             let _ = events.send(DesktopEvent::Phone { device_id: to.to_string(), request });
@@ -806,7 +845,7 @@ impl Desktop {
 
     fn send_fetch_failure(&self, to: EndpointId, req_id: String, reason: &str) -> bool {
         let msg = ToPhone::FetchResult { req_id, ok: false, reason: Some(reason.to_string()), size: 0, name: String::new(), mime: String::new() };
-        self.shared.notices.send((Some(to), msg)).is_ok()
+        self.shared.post(Some(to), msg)
     }
 
     /// Contesta [`PhoneRequest::RunAction`] ([`feature::ACTIONS`]). Si el resultado
@@ -884,7 +923,7 @@ impl Desktop {
                 list.paths.insert(rel.clone());
             }
             let msg = ToPhone::ArtifactReady { agent_id: agent_id.to_string(), rel_path: rel.clone(), size, mime: crate::project::mime_for(&rel).to_string() };
-            if self.shared.notices.send((Some(phone), msg)).is_ok() {
+            if self.shared.post(Some(phone), msg) {
                 sent += 1;
             }
         }
@@ -909,7 +948,7 @@ impl Desktop {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let header = FileHeader { id: new_token(), name, mime, size, kind, meta, offer: false, key: None };
         let answers = self.shared.both(&to, feature::FILE_OFFER).then(|| self.shared.file_answers.clone());
-        send_to_phone(&conn, header, path, answers).await
+        send_to_phone(&conn, header, path, answers, self.shared.both(&to, feature::FILE_RESUME)).await
     }
 
     /// Tope de un archivo que manda el celular, en bytes (nunca más que
@@ -1002,7 +1041,7 @@ impl Desktop {
             return false;
         };
         let data = data.filter(|d| d.len() <= crate::proto::MAX_IMAGE_BYTES);
-        self.shared.images.send(Arc::new(ImageReply { to, id, mime, data })).is_ok()
+        self.shared.post(Some(to), ToPhone::Image { id, mime, data })
     }
 
     /// Pide a un celular las imágenes de su historial que el PC no tiene.
@@ -1010,12 +1049,12 @@ impl Desktop {
         let Ok(to) = device_id.parse::<EndpointId>() else {
             return false;
         };
-        !ids.is_empty() && self.shared.notices.send((Some(to), ToPhone::ClipNeed { ids })).is_ok()
+        !ids.is_empty() && self.shared.post(Some(to), ToPhone::ClipNeed { ids })
     }
 
     /// Avisa a todos los celulares conectados que se borraron ítems en el PC.
     pub fn clips_deleted(&self, ids: Vec<String>) -> bool {
-        !ids.is_empty() && self.shared.notices.send((None, ToPhone::ClipDeleted { ids })).is_ok()
+        !ids.is_empty() && self.shared.post(None, ToPhone::ClipDeleted { ids })
     }
 
     /// Controla la música de un celular (play/pausa, siguiente, anterior).
@@ -1023,7 +1062,7 @@ impl Desktop {
         let Ok(to) = device_id.parse::<EndpointId>() else {
             return false;
         };
-        self.shared.media_commands.send((to, command)).is_ok()
+        self.shared.post(Some(to), ToPhone::MediaCommand { command })
     }
 
     /// El historial del portapapeles para el celular. Solo sale si cambió.
@@ -1069,7 +1108,7 @@ impl Desktop {
 
     /// Manda un texto copiado en el PC a un celular en particular, para que
     /// quede en su portapapeles. Es el mismo mensaje que [`Desktop::send_clip`]
-    /// pero dirigido a un solo equipo (por el canal de avisos), sin función
+    /// pero dirigido a un solo equipo (por su cola), sin función
     /// que lo frene: un celular viejo lo entiende igual. `false` si el texto
     /// es vacío o demasiado largo, el id no vale o el mensaje no salió.
     pub fn send_clip_to(&self, device_id: &str, text: String, copied_at_ms: i64) -> bool {
@@ -1090,7 +1129,7 @@ impl Desktop {
             width: 0,
             height: 0,
         };
-        self.shared.notices.send((Some(to), ToPhone::Clip { item })).is_ok()
+        self.shared.post(Some(to), ToPhone::Clip { item })
     }
 
     /// Deja de aceptar a un equipo y corta su conexión si está abierta.
@@ -1100,6 +1139,8 @@ impl Desktop {
         let live = self.shared.live.lock_or_recover().remove(&id);
         self.shared.phone_features.lock_or_recover().remove(&id);
         self.shared.cursors.lock_or_recover().remove(&id);
+        self.shared.outboxes.lock_or_recover().remove(&id);
+        self.shared.departed.lock_or_recover().remove(&id);
         self.shared.offered.lock_or_recover().retain(|(d, _), _| *d != id);
         // Revocar corta también la cámara y el audio en curso de ese equipo.
         let camera = self.shared.cameras.lock_or_recover().remove(&device_id.to_string());
@@ -1278,17 +1319,32 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
     let features = shared.features.lock_or_recover().clone();
     write_frame(&mut send, &ToPhone::Welcome { desktop_name: shared.name.clone(), features }).await?;
     shared.phone_features.lock_or_recover().insert(device, phone_features.clone());
+    forget_old_offers(&mut shared.departed.lock_or_recover(), &mut shared.offered.lock_or_recover(), Instant::now());
+    shared.departed.lock_or_recover().remove(&device);
     // Una conexión nueva del mismo equipo reemplaza a la anterior.
     if let Some(old) = shared.live.lock_or_recover().insert(device, conn.clone()) {
         old.close(0u32.into(), b"replaced");
     }
+    // La cola va antes de avisar: lo que quien hospeda mande apenas sabe que entró
+    // ya tiene dónde esperar.
+    let (queue, queued) = mpsc::channel(OUTBOX);
+    shared.outboxes.lock_or_recover().insert(device, Outbox { tx: queue, conn: conn.clone() });
     shared.emit(DesktopEvent::Connected {
         device_id: device.to_string(),
         device_name,
         features: phone_features,
         install_id,
     });
-    let result = session(&mut send, recv, &conn, device, shared.clone()).await;
+    let result = session(&mut send, recv, &conn, device, queued, shared.clone()).await;
+    // Los archivos a medias tienen su propio asidero a la conexión: cerrarla los
+    // corta ya y sueltan su parcial para retomarlo al volver.
+    conn.close(0u32.into(), b"ended");
+    {
+        let mut outboxes = shared.outboxes.lock_or_recover();
+        if outboxes.get(&device).is_some_and(|o| o.conn.stable_id() == conn.stable_id()) {
+            outboxes.remove(&device);
+        }
+    }
     // Si otra conexión del mismo equipo la reemplazó, el celular sigue
     // conectado: avisar que se fue lo sacaba de la lista de quien hospeda.
     let current = {
@@ -1298,7 +1354,9 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
             live.remove(&device);
             shared.phone_features.lock_or_recover().remove(&device);
             shared.cursors.lock_or_recover().remove(&device);
-            shared.offered.lock_or_recover().retain(|(d, _), _| *d != device);
+            // Lo ofrecido queda un rato ([`OFFERED_TTL`]): es lo mismo que ya podía
+            // ver ese equipo, y con eso sigue una bajada cortada al volver.
+            shared.departed.lock_or_recover().insert(device, Instant::now());
         }
         current
     };
@@ -1308,34 +1366,72 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> Result<()> {
     result
 }
 
+/// Bota lo ofrecido a los celulares que se fueron hace más de [`OFFERED_TTL`].
+fn forget_old_offers(departed: &mut HashMap<EndpointId, Instant>, offered: &mut HashMap<(EndpointId, String), Offered>, now: Instant) {
+    departed.retain(|device, left| {
+        let recent = now.saturating_duration_since(*left) <= OFFERED_TTL;
+        if !recent {
+            offered.retain(|(d, _), _| d != device);
+        }
+        recent
+    });
+}
+
 /// Manda un archivo a un celular; con `answers` (los dos lados tienen
-/// [`feature::FILE_OFFER`]), ofreciéndolo primero.
-async fn send_to_phone(conn: &Connection, header: FileHeader, path: &Path, answers: Option<crate::files::Answers>) -> Result<()> {
+/// [`feature::FILE_OFFER`]), ofreciéndolo primero, y con `resume`
+/// ([`feature::FILE_RESUME`]), siguiendo desde donde quedó.
+async fn send_to_phone(conn: &Connection, header: FileHeader, path: &Path, answers: Option<crate::files::Answers>, resume: bool) -> Result<()> {
     match answers {
-        Some(answers) => crate::files::send_offered(conn, header, path, &answers, |_, _| {}).await,
+        Some(answers) => crate::files::send_offered(conn, header, path, &answers, resume, crate::files::Cancel::never(), |_, _| {}).await,
         None => crate::files::send(conn, header, path, |_, _| {}).await,
     }
 }
 
-/// Recibe un archivo del celular en `dir`. Uno ofrecido ([`FileHeader::offer`], con
-/// `offers`: los dos lados tienen [`feature::FILE_OFFER`]) se contesta con `answer`
-/// antes de leer su contenido: se acepta salvo que pase el tope (`limit`). Preguntarle
-/// a quien está en el PC queda para quien hospeda; acá se decide solo por el tamaño.
-async fn receive_from_phone(mut stream: RecvStream, dir: &Path, offers: bool, limit: u64, answer: impl Fn(ToPhone)) -> Result<(FileHeader, PathBuf)> {
+/// Lo que se decide de un archivo del celular antes de leer su contenido.
+struct Incoming {
+    conn: Connection,
+    /// Los dos lados tienen [`feature::FILE_OFFER`].
+    offers: bool,
+    /// Y además [`feature::FILE_RESUME`].
+    resume: bool,
+    /// Tope de un archivo, en bytes.
+    limit: u64,
+}
+
+/// Recibe un archivo del celular en `dir`. Uno ofrecido ([`FileHeader::offer`]) se
+/// contesta con `answer` antes de leer su contenido: se acepta salvo que pase el tope
+/// o no quepa en el disco. Preguntarle a quien está en el PC queda para quien hospeda;
+/// acá se decide solo por el tamaño.
+async fn receive_from_phone(mut stream: RecvStream, dir: &Path, how: Incoming, answer: impl Fn(ToPhone)) -> Result<(FileHeader, PathBuf)> {
     let header = crate::files::read_header(&mut stream).await?;
-    let too_large = header.size > limit;
-    if header.offer && offers {
-        if header.id.is_empty() || header.id.len() > MAX_FILE_ID {
-            crate::files::refuse(&mut stream, false);
-            bail!("archivo ofrecido con un id fuera de tope");
+    let offered = header.offer && how.offers;
+    let resume = offered && how.resume;
+    if offered && (header.id.is_empty() || header.id.len() > MAX_FILE_ID) {
+        crate::files::refuse(&mut stream, false);
+        bail!("archivo ofrecido con un id fuera de tope");
+    }
+    let answer = |accept: bool, too_large: bool, offset: u64| {
+        if offered {
+            answer(ToPhone::FileAnswer { id: header.id.clone(), accept, too_large, offset });
         }
-        answer(ToPhone::FileAnswer { id: header.id.clone(), accept: !too_large, too_large, offset: 0 });
+    };
+    if let Err(e) = tokio::fs::create_dir_all(dir).await {
+        answer(false, false, 0);
+        crate::files::refuse(&mut stream, false);
+        return Err(e.into());
     }
-    if too_large {
+    crate::files::clean_partials(dir);
+    if header.size > how.limit || !crate::files::fits(dir, &header, resume) {
+        answer(false, true, 0);
         crate::files::refuse(&mut stream, true);
-        bail!("el archivo pasa el tope");
+        bail!("el archivo no cabe");
     }
-    let path = crate::files::receive_body(stream, &header, dir, |_, _| {}).await?;
+    let conn = how.conn;
+    let partial = crate::files::Partial::open(dir, &header, resume, move || conn.close_reason().is_some()).await;
+    answer(true, false, partial.offset);
+    let path = crate::files::receive_body(stream, &header, dir, partial, crate::files::Cancel::never(), |_, _| {})
+        .await
+        .map_err(|cut| cut.error)?;
     Ok((header, path))
 }
 
@@ -1539,6 +1635,7 @@ async fn session(
     recv: RecvStream,
     conn: &Connection,
     device: EndpointId,
+    mut queued: mpsc::Receiver<ToPhone>,
     shared: Arc<Shared>,
 ) -> Result<()> {
     let (mut incoming, _reader) = crate::proto::spawn_reader::<_, ToDesktop>(recv);
@@ -1546,40 +1643,42 @@ async fn session(
     let mut clips = shared.clips.subscribe();
     let mut pc = shared.pc.subscribe();
     let mut history = shared.history.subscribe();
-    let mut images = shared.images.subscribe();
-    let mut media_commands = shared.media_commands.subscribe();
-    let mut notices = shared.notices.subscribe();
-    let first = agents.borrow_and_update().clone();
-    write_frame(send, &ToPhone::Agents { agents: first }).await?;
-    let first_pc = pc.borrow_and_update().clone();
-    write_frame(send, &ToPhone::Pc { pc: first_pc }).await?;
-    let first_history = history.borrow_and_update().clone();
-    write_frame(send, &ToPhone::ClipHistory { items: first_history }).await?;
-    loop {
-        tokio::select! {
-            changed = agents.changed() => {
-                if changed.is_err() {
-                    return Ok(());
+    let mut cursor_feed = shared.cursor_feed.subscribe();
+    // Se escribe aparte de lo que se lee: mientras sale algo grande (la respuesta de
+    // una operación, una página) lo que manda el celular se sigue atendiendo.
+    let writing = async {
+        let first = agents.borrow_and_update().clone();
+        write_frame(send, &ToPhone::Agents { agents: first }).await?;
+        let first_pc = pc.borrow_and_update().clone();
+        write_frame(send, &ToPhone::Pc { pc: first_pc }).await?;
+        let first_history = history.borrow_and_update().clone();
+        write_frame(send, &ToPhone::ClipHistory { items: first_history }).await?;
+        loop {
+            tokio::select! {
+                changed = agents.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let snapshot = agents.borrow_and_update().clone();
+                    write_frame(send, &ToPhone::Agents { agents: snapshot }).await?;
                 }
-                let snapshot = agents.borrow_and_update().clone();
-                write_frame(send, &ToPhone::Agents { agents: snapshot }).await?;
-            }
-            changed = pc.changed() => {
-                if changed.is_err() {
-                    return Ok(());
+                changed = pc.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let state = pc.borrow_and_update().clone();
+                    write_frame(send, &ToPhone::Pc { pc: state }).await?;
                 }
-                let state = pc.borrow_and_update().clone();
-                write_frame(send, &ToPhone::Pc { pc: state }).await?;
-            }
-            changed = history.changed() => {
-                if changed.is_err() {
-                    return Ok(());
+                changed = history.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    let items = history.borrow_and_update().clone();
+                    write_frame(send, &ToPhone::ClipHistory { items }).await?;
                 }
-                let items = history.borrow_and_update().clone();
-                write_frame(send, &ToPhone::ClipHistory { items }).await?;
-            }
-            notice = notices.recv() => match notice {
-                Ok((to, msg)) if to.is_none_or(|t| t == device) => {
+                // Si la cola se cierra (revocado o reemplazado), quien lo hizo cierra
+                // además la conexión, con su motivo: aquí no hay que adelantarse.
+                Some(msg) = queued.recv() => {
                     // La entrada compartida sale solo con `screen_control` en los
                     // dos lados; la del cursor cruzado, solo con `cursor_in` en
                     // los dos. Ninguna debilita a la otra.
@@ -1591,38 +1690,27 @@ async fn session(
                     if allowed {
                         write_frame(send, &msg).await?;
                     }
+                }
+                cursor = cursor_feed.recv() => match cursor {
+                    Ok((to, msg)) if to == device => write_frame(send, &msg).await?,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 },
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            command = media_commands.recv() => match command {
-                Ok((to, command)) if to == device => {
-                    write_frame(send, &ToPhone::MediaCommand { command }).await?;
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            reply = images.recv() => match reply {
-                Ok(reply) if reply.to == device => {
-                    write_frame(send, &ToPhone::Image {
-                        id: reply.id.clone(),
-                        mime: reply.mime.clone(),
-                        data: reply.data.clone(),
-                    })
-                    .await?;
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            clip = clips.recv() => match clip {
-                Ok(Outgoing { item, from }) if from != Some(device) => {
-                    write_frame(send, &ToPhone::Clip { item }).await?;
-                }
-                Ok(_) => {}
-                // Si el celular se atrasó, se pierden los copiados viejos: solo importa el último.
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
+                clip = clips.recv() => match clip {
+                    Ok(Outgoing { item, from }) if from != Some(device) => {
+                        write_frame(send, &ToPhone::Clip { item }).await?;
+                    }
+                    Ok(_) => {}
+                    // Si el celular se atrasó, se pierden los copiados viejos: solo importa el último.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+            }
+        }
+    };
+    let reading = async {
+    loop {
+        tokio::select! {
             // Un archivo del celular: cada uno en su tarea, para no frenar los mensajes.
             stream = conn.accept_uni() => {
                 let Ok(stream) = stream else { return Ok(()) };
@@ -1630,14 +1718,18 @@ async fn session(
                 match inbox {
                     Some(dir) if shared.enabled(feature::FILES) && shared.is_trusted(&device) => {
                         let events = shared.events.clone();
-                        let offers = shared.both(&device, feature::FILE_OFFER);
-                        let limit = shared.file_limit.load(Ordering::Relaxed);
-                        let notices = shared.notices.clone();
+                        let how = Incoming {
+                            conn: conn.clone(),
+                            offers: shared.both(&device, feature::FILE_OFFER),
+                            resume: shared.both(&device, feature::FILE_RESUME),
+                            limit: shared.file_limit.load(Ordering::Relaxed),
+                        };
+                        let replies = shared.clone();
                         tokio::spawn(async move {
                             let answer = |msg| {
-                                let _ = notices.send((Some(device), msg));
+                                replies.post(Some(device), msg);
                             };
-                            match receive_from_phone(stream, &dir, offers, limit, answer).await {
+                            match receive_from_phone(stream, &dir, how, answer).await {
                                 Ok((header, path)) => {
                                     let _ = events.send(DesktopEvent::Phone {
                                         device_id: device.to_string(),
@@ -1802,7 +1894,7 @@ async fn session(
                         debug!("chat nuevo con datos fuera de tope de {device}");
                     } else if text.trim().is_empty() && images.is_empty() {
                         let reason = "Escribe el primer mensaje del chat.".to_string();
-                        write_frame(send, &ToPhone::ChatCreated { req_id, ok: false, reason: Some(reason), chat_key: None }).await?;
+                        shared.post(Some(device), ToPhone::ChatCreated { req_id, ok: false, reason: Some(reason), chat_key: None });
                     } else {
                         let request = PhoneRequest::NewChat { req_id, project_id, agent, model, text, images };
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request });
@@ -1835,19 +1927,20 @@ async fn session(
                     match checked {
                         Err(reason) => {
                             tracing::info!(equipo = %device, %rel_path, %reason, "celular: archivo de proyecto rechazado");
-                            write_frame(send, &ToPhone::FetchResult { req_id, ok: false, reason: Some(reason), size: 0, name: String::new(), mime: String::new() }).await?;
+                            shared.post(Some(device), ToPhone::FetchResult { req_id, ok: false, reason: Some(reason), size: 0, name: String::new(), mime: String::new() });
                         }
                         Ok(file) => {
                             let name = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             let mime = crate::project::mime_for(&name).to_string();
-                            write_frame(send, &ToPhone::FetchResult { req_id: req_id.clone(), ok: true, reason: None, size: file.size, name: name.clone(), mime: mime.clone() }).await?;
+                            shared.post(Some(device), ToPhone::FetchResult { req_id: req_id.clone(), ok: true, reason: None, size: file.size, name: name.clone(), mime: mime.clone() });
                             let conn = conn.clone();
                             let events = shared.events.clone();
                             let answers = shared.both(&device, feature::FILE_OFFER).then(|| shared.file_answers.clone());
+                            let resume = shared.both(&device, feature::FILE_RESUME);
                             tokio::spawn(async move {
                                 let meta = serde_json::json!({ "agentId": agent_id, "relPath": rel_path }).to_string();
                                 let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false, key: None };
-                                let sent = send_to_phone(&conn, header, &file.path, answers).await;
+                                let sent = send_to_phone(&conn, header, &file.path, answers, resume).await;
                                 let error = sent.err().map(|e| format!("{e:#}"));
                                 let request = PhoneRequest::FileFetched { agent_id, rel_path, size: file.size, error };
                                 let _ = events.send(DesktopEvent::Phone { device_id: device.to_string(), request });
@@ -1866,7 +1959,7 @@ async fn session(
                     // La raíz es la misma que usa `FetchFile`: la que trajo `send_changes` o un artefacto.
                     let root = shared.offered.lock_or_recover().get(&(device, agent_id.clone())).map(|o| o.root.clone());
                     let Some(root) = root else {
-                        write_frame(send, &ToPhone::FileMatches { agent_id, req_id, files: vec![], truncated: false }).await?;
+                        shared.post(Some(device), ToPhone::FileMatches { agent_id, req_id, files: vec![], truncated: false });
                         continue;
                     };
                     // Recorrer el disco tarda: en una tarea aparte, y la respuesta sale por el canal de siempre.
@@ -1896,7 +1989,7 @@ async fn session(
                             let mime = crate::project::mime_for(&hit.rel_path).to_string();
                             files.push(FileMatch { rel_path: hit.rel_path, size: hit.size, mime, modified_ms: crate::project::modified_ms(hit.modified) });
                         }
-                        let _ = pending.notices.send((Some(device), ToPhone::FileMatches { agent_id, req_id, files, truncated }));
+                        pending.post(Some(device), ToPhone::FileMatches { agent_id, req_id, files, truncated });
                     });
                 }
                 Some(ToDesktop::FileAnswer { id, accept, too_large, offset }) if shared.enabled(feature::FILE_OFFER) => {
@@ -1915,7 +2008,7 @@ async fn session(
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::FetchPath { agent_id, path, req_id } });
                     } else {
                         let reason = "El celular no recibe archivos.".to_string();
-                        write_frame(send, &ToPhone::FetchResult { req_id, ok: false, reason: Some(reason), size: 0, name: String::new(), mime: String::new() }).await?;
+                        shared.post(Some(device), ToPhone::FetchResult { req_id, ok: false, reason: Some(reason), size: 0, name: String::new(), mime: String::new() });
                     }
                 }
                 Some(ToDesktop::ListCommands { agent_id, req_id }) if shared.both(&device, feature::COMMANDS) => {
@@ -1936,7 +2029,7 @@ async fn session(
                         None
                     };
                     if let Some((code, message)) = bad {
-                        write_frame(send, &ToPhone::CodeReply { req_id, ok: false, result: None, code: Some(code.into()), message: Some(message.into()) }).await?;
+                        shared.post(Some(device), ToPhone::CodeReply { req_id, ok: false, result: None, code: Some(code.into()), message: Some(message.into()) });
                         continue;
                     }
                     shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::CodeOp { req_id, op, input } });
@@ -1964,7 +2057,7 @@ async fn session(
                             code: Some("bad_request".to_string()),
                             message: Some("id o entrada de la acción fuera de tope".to_string()),
                         };
-                        write_frame(send, &msg).await?;
+                        shared.post(Some(device), msg);
                         continue;
                     }
                     shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::RunAction { req_id, id, input } });
@@ -1979,6 +2072,11 @@ async fn session(
                 Some(other) => debug!("mensaje fuera de lugar de {device}: {other:?}"),
             },
         }
+    }
+    };
+    tokio::select! {
+        done = writing => done,
+        done = reading => done,
     }
 }
 
@@ -2154,4 +2252,18 @@ mod tests {
         assert!(fit_patch(crate::ChatPatch { reset: false, entries: vec![], appends, ..patch }).is_none());
     }
 
+    #[test]
+    fn lo_ofrecido_se_olvida_pasado_el_plazo() {
+        let device = SecretKey::from_bytes(&[1; 32]).public();
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        let now = Instant::now();
+        let mut departed = HashMap::from([(device, now), (other, now + Duration::from_secs(60))]);
+        let mut offered = offer(Path::new("/p"), device, &["a"]);
+        offered.extend(offer(Path::new("/p"), other, &["a"]));
+        forget_old_offers(&mut departed, &mut offered, now + OFFERED_TTL);
+        assert_eq!((departed.len(), offered.len()), (2, 2));
+        forget_old_offers(&mut departed, &mut offered, now + OFFERED_TTL + Duration::from_secs(1));
+        assert!(departed.contains_key(&other) && !departed.contains_key(&device));
+        assert!(offered.keys().all(|(d, _)| *d == other));
+    }
 }

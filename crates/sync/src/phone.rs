@@ -6,7 +6,7 @@
 //! PC, quien hospeda lo reparte a los otros (ver `SyncLink` en Android).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}},
     time::Duration,
@@ -24,6 +24,7 @@ use tokio::{
 };
 
 use crate::{
+    files::{Cancel, Transfers},
     lock::MutexExt,
     proto::{
         read_frame, write_frame, AgentCard, ClipItem, Decision, PcCommand, PcState, ToDesktop, ToPhone, ALPN,
@@ -269,7 +270,17 @@ type Outbox = Arc<Mutex<Option<mpsc::UnboundedSender<ToDesktop>>>>;
 type Offers = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 /// Los archivos que este celular le pidió a un PC ([`Phone::fetch_file`]) y todavía
 /// no llegan: esos no se le preguntan a nadie.
-type Requested = Arc<Mutex<HashSet<String>>>;
+type Requested = Arc<Mutex<HashMap<String, Pending>>>;
+
+/// Un archivo pedido que todavía no llega.
+#[derive(Debug, Default)]
+struct Pending {
+    /// Lo que dijo el PC al aceptar ([`ToPhone::FetchResult`]); vacío antes.
+    name: String,
+    total: u64,
+    /// Se canceló antes de llegar: cuando llegue, no se recibe.
+    canceled: bool,
+}
 
 /// Qué PC puede manejar la pantalla que comparte el celular.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -314,10 +325,23 @@ struct Session {
     answers: crate::files::Answers,
     offers: Offers,
     requested: Requested,
+    /// Los envíos y bajadas en camino ([`Phone::cancel_file`]).
+    transfers: Transfers,
     events: mpsc::UnboundedSender<PhoneEvent>,
     task: JoinHandle<()>,
     /// Corta la espera entre intentos: la red cambió y vale la pena probar ya.
     wake: Arc<Notify>,
+}
+
+impl Session {
+    fn end(self) {
+        self.task.abort();
+        // Los archivos en camino tienen la conexión tomada: sin cerrarla seguirían
+        // solos después de desvincular.
+        if let Some((conn, _)) = self.live.lock_or_recover().take() {
+            conn.close(0u32.into(), b"bye");
+        }
+    }
 }
 
 pub struct Phone {
@@ -345,10 +369,14 @@ impl Phone {
     pub async fn start(config: PhoneConfig) -> Result<Self> {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(SecretKey::from_bytes(&config.secret_key))
+            .transport_config(crate::files::transport())
             .bind()
             .await
             .map_err(|e| anyhow!("no se pudo abrir el canal: {e:#}"))?;
         crate::add_mdns(&endpoint);
+        if let Some(inbox) = &config.inbox {
+            crate::files::clean_partials(inbox);
+        }
         Ok(Self {
             endpoint,
             device_name: config.device_name,
@@ -364,7 +392,8 @@ impl Phone {
     }
 
     /// Tope de un archivo que manda un PC, en bytes (nunca más que
-    /// [`crate::MAX_FILE_BYTES`]). Se revisa con el encabezado, antes de escribir nada.
+    /// [`crate::MAX_FILE_BYTES`]). Se revisa con el encabezado, antes de escribir nada,
+    /// igual que el espacio libre de la carpeta de entrada.
     pub fn set_file_limit(&self, bytes: u64) {
         self.file_limit.store(bytes.min(MAX_FILE_BYTES), Ordering::Relaxed);
     }
@@ -537,6 +566,7 @@ impl Phone {
         let answers = crate::files::Answers::default();
         let offers = Offers::default();
         let requested = Requested::default();
+        let transfers = Transfers::default();
         let task = tokio::spawn(supervise(
             Ctx {
                 endpoint: self.endpoint.clone(),
@@ -556,11 +586,12 @@ impl Phone {
                 answers: answers.clone(),
                 offers: offers.clone(),
                 requested: requested.clone(),
+                transfers: transfers.clone(),
             },
             target,
             wake.clone(),
         ));
-        self.sessions.lock_or_recover().insert(id.clone(), Session { outbox, live, sharing, answers, offers, requested, events, task, wake });
+        self.sessions.lock_or_recover().insert(id.clone(), Session { outbox, live, sharing, answers, offers, requested, transfers, events, task, wake });
         id
     }
 
@@ -932,7 +963,7 @@ impl Phone {
         let Some(requested) = self.sessions.lock_or_recover().get(desktop).map(|s| s.requested.clone()) else {
             return false;
         };
-        requested.lock_or_recover().insert(req_id.clone());
+        requested.lock_or_recover().insert(req_id.clone(), Pending::default());
         let sent = self.send_to(desktop, ToDesktop::FetchFile { agent_id, rel_path, req_id: req_id.clone() });
         if !sent {
             requested.lock_or_recover().remove(&req_id);
@@ -977,7 +1008,7 @@ impl Phone {
         let Some(requested) = self.sessions.lock_or_recover().get(desktop).map(|s| s.requested.clone()) else {
             return false;
         };
-        requested.lock_or_recover().insert(req_id.clone());
+        requested.lock_or_recover().insert(req_id.clone(), Pending::default());
         let sent = self.send_to(desktop, ToDesktop::FetchPath { agent_id, path, req_id: req_id.clone() });
         if !sent {
             requested.lock_or_recover().remove(&req_id);
@@ -1023,10 +1054,40 @@ impl Phone {
 
     /// Corta un archivo que va o viene de ese PC, por el `id` de su encabezado. Lo que ya
     /// llegó se guarda para seguirlo después. `false` si no hay ninguno con ese id.
+    ///
+    /// Un envío cancelado termina en [`PhoneEvent::FileFailed`]; una bajada, en
+    /// [`PhoneEvent::FileReceiveFailed`] con `canceled`.
     pub fn cancel_file(&self, desktop: &str, id: &str) -> bool {
-        // TODO(agente A): cortar de verdad el envío o la bajada.
-        let _ = (desktop, id);
-        false
+        let sessions = self.sessions.lock_or_recover();
+        let Some(session) = sessions.get(desktop) else {
+            return false;
+        };
+        if session.transfers.cancel(id) {
+            return true;
+        }
+        // Uno ofrecido que espera respuesta: es decir que no.
+        if let Some(offer) = session.offers.lock_or_recover().remove(id) {
+            return offer.send(false).is_ok();
+        }
+        // Uno pedido que todavía no empieza a llegar.
+        let mut requested = session.requested.lock_or_recover();
+        let found = match requested.get_mut(id) {
+            Some(pending) if !pending.canceled => {
+                pending.canceled = true;
+                let _ = session.events.send(PhoneEvent::FileReceiveFailed {
+                    id: id.to_string(),
+                    name: pending.name.clone(),
+                    received: 0,
+                    total: pending.total,
+                    resumable: false,
+                    canceled: true,
+                    reason: CANCELED_DOWNLOAD.to_string(),
+                });
+                true
+            }
+            _ => false,
+        };
+        found
     }
 
     /// Pide a ese PC la lista de sus acciones; llega [`PhoneEvent::Actions`] con `req_id`.
@@ -1067,7 +1128,7 @@ impl Phone {
     /// `FileFailed`). Devuelve el id del envío, o `None` si no se puede. Con un PC que
     /// tiene [`feature::FILE_OFFER`] se ofrece primero y el contenido sale cuando acepta.
     pub fn send_file(&self, desktop: &str, path: &Path, name: String, mime: String, kind: FileKind, meta: Option<String>) -> Option<String> {
-        let (conn, events, answers) = {
+        let (conn, events, answers, resume, transfers) = {
             let sessions = self.sessions.lock_or_recover();
             let session = sessions.get(desktop)?;
             let live = session.live.lock_or_recover();
@@ -1077,24 +1138,29 @@ impl Phone {
             if !has(feature::FILES) || (kind == FileKind::Attachment && !has(feature::ATTACH_FILES)) {
                 return None;
             }
-            let answers = features.iter().any(|f| f == feature::FILE_OFFER).then(|| session.answers.clone());
-            (conn.clone(), session.events.clone(), answers)
+            let answers = has(feature::FILE_OFFER).then(|| session.answers.clone());
+            (conn.clone(), session.events.clone(), answers, has(feature::FILE_RESUME), session.transfers.clone())
         };
         let size = std::fs::metadata(path).ok()?.len();
         let id = crate::ticket::new_token();
         let header = FileHeader { id: id.clone(), name, mime, size, kind, meta, offer: false, key: None };
         let path = path.to_path_buf();
         let file_id = id.clone();
+        // Anotado antes de salir: se puede cancelar apenas se devuelve el id.
+        let transfer = transfers.start(&id);
         tokio::spawn(async move {
             let progress = |sent, total| {
                 let _ = events.send(PhoneEvent::FileProgress { id: file_id.clone(), sent, total });
             };
+            let cancel = transfer.cancel.clone();
             let sent = match answers {
-                Some(answers) => crate::files::send_offered(&conn, header, &path, &answers, progress).await,
-                None => crate::files::send(&conn, header, &path, progress).await,
+                Some(answers) => crate::files::send_offered(&conn, header, &path, &answers, resume, cancel, progress).await,
+                None => crate::files::send_plain(&conn, header, &path, cancel, progress).await,
             };
+            drop(transfer);
             let event = match sent {
                 Ok(()) => PhoneEvent::FileSent { id: file_id.clone() },
+                Err(e) if e.is::<crate::files::Canceled>() => PhoneEvent::FileFailed { id: file_id.clone(), reason: "Envío cancelado.".into() },
                 Err(e) => PhoneEvent::FileFailed { id: file_id.clone(), reason: format!("{e:#}") },
             };
             let _ = events.send(event);
@@ -1160,7 +1226,7 @@ impl Phone {
             self.emit_cursor_leave(desktop);
         }
         if let Some(session) = self.sessions.lock_or_recover().remove(desktop) {
-            session.task.abort();
+            session.end();
         }
     }
 
@@ -1169,7 +1235,7 @@ impl Phone {
             self.emit_cursor_leave(&desktop);
         }
         for (_, session) in self.sessions.lock_or_recover().drain() {
-            session.task.abort();
+            session.end();
         }
     }
 
@@ -1181,54 +1247,101 @@ impl Phone {
 
 /// Lo que necesita la tarea que recibe un archivo de un PC.
 struct Receiving {
+    conn: Connection,
     dir: PathBuf,
     events: mpsc::UnboundedSender<PhoneEvent>,
     /// Por dónde sale la respuesta a un archivo ofrecido.
     outbox: mpsc::UnboundedSender<ToDesktop>,
     /// Ese PC tiene [`feature::FILE_OFFER`]: lo que ofrece se contesta.
     offers_on: bool,
+    /// Y además [`feature::FILE_RESUME`]: lo cortado se sigue.
+    resume_on: bool,
     /// Tope de un archivo, en bytes.
     limit: u64,
     offers: Offers,
     requested: Requested,
+    transfers: Transfers,
 }
 
+const CANCELED_DOWNLOAD: &str = "Bajada cancelada.";
+
 /// Un archivo del PC. Uno ofrecido ([`FileHeader::offer`]) se decide con el encabezado
-/// antes de leer su contenido: lo que pasa el tope no se recibe, lo que pidió este
-/// celular sigue de corrido y lo demás se le pregunta a quien hospeda. Uno sin
+/// antes de leer su contenido: lo que pasa el tope o no cabe no se recibe, lo que pidió
+/// este celular sigue de corrido y lo demás se le pregunta a quien hospeda. Uno sin
 /// ofrecer (un PC viejo) llega entero como siempre.
 async fn receive_file(mut stream: iroh::endpoint::RecvStream, r: Receiving) -> Result<()> {
-    let mut header = crate::files::read_header(&mut stream).await?;
-    let too_large = header.size > r.limit;
+    let header = crate::files::read_header(&mut stream).await?;
     // Llegó (o se ofrece): ya no está pendiente, con un PC nuevo o con uno viejo.
-    let requested = r.requested.lock_or_recover().remove(&header.id);
-    if header.offer && r.offers_on {
-        if header.id.is_empty() || header.id.len() > MAX_FILE_ID {
-            crate::files::refuse(&mut stream, false);
-            bail!("archivo ofrecido con un id fuera de tope");
-        }
-        let answer = |accept: bool| {
-            let _ = r.outbox.send(ToDesktop::FileAnswer { id: header.id.clone(), accept, too_large: !accept && too_large, offset: 0 });
-        };
-        if too_large || !(requested || offer_accepted(&mut stream, &header, &r).await) {
-            answer(false);
-            crate::files::refuse(&mut stream, too_large);
-            return Ok(());
-        }
-        answer(true);
-    } else if too_large {
-        bail!("el archivo pasa el tope");
+    let pending = r.requested.lock_or_recover().remove(&header.id);
+    let requested = pending.is_some();
+    let offered = header.offer && r.offers_on;
+    let resume = offered && r.resume_on;
+    if offered && (header.id.is_empty() || header.id.len() > MAX_FILE_ID) {
+        crate::files::refuse(&mut stream, false);
+        bail!("archivo ofrecido con un id fuera de tope");
     }
+    let answer = |accept: bool, too_large: bool, offset: u64| {
+        if offered {
+            let _ = r.outbox.send(ToDesktop::FileAnswer { id: header.id.clone(), accept, too_large, offset });
+        }
+    };
+    if pending.is_some_and(|p| p.canceled) {
+        // Ya se avisó al cancelar.
+        answer(false, false, 0);
+        crate::files::refuse_canceled(&mut stream);
+        return Ok(());
+    }
+    let failed = |received: u64, resumable: bool, canceled: bool, reason: String| {
+        let name = crate::proto::safe_file_name(&header.name);
+        let _ = r.events.send(PhoneEvent::FileReceiveFailed { id: header.id.clone(), name, received, total: header.size, resumable, canceled, reason });
+    };
+    if let Err(e) = tokio::fs::create_dir_all(&r.dir).await {
+        answer(false, false, 0);
+        crate::files::refuse(&mut stream, false);
+        failed(0, false, false, format!("{e}"));
+        return Err(e.into());
+    }
+    crate::files::clean_partials(&r.dir);
+    let too_large = header.size > r.limit || !crate::files::fits(&r.dir, &header, resume);
+    if too_large {
+        answer(false, true, 0);
+        crate::files::refuse(&mut stream, true);
+        // A uno que nadie pidió no hace falta avisarle: no se le preguntó nada.
+        if requested {
+            failed(0, false, false, "No queda espacio para el archivo en el celular.".into());
+        }
+        bail!("el archivo no cabe");
+    }
+    if offered && !(requested || offer_accepted(&mut stream, &header, &r).await) {
+        answer(false, false, 0);
+        crate::files::refuse(&mut stream, false);
+        return Ok(());
+    }
+    let transfer = r.transfers.start(&header.id);
+    let conn = r.conn.clone();
+    let partial = crate::files::Partial::open(&r.dir, &header, resume, move || conn.close_reason().is_some()).await;
+    answer(true, false, partial.offset);
     // Ya se usó para decidir: lo que llega entero no es un ofrecimiento.
-    header.offer = false;
+    let mut shown = header.clone();
+    shown.offer = false;
     let events = r.events.clone();
     let progress = move |header: &FileHeader, received| {
         let name = crate::proto::safe_file_name(&header.name);
         let _ = events.send(PhoneEvent::FileReceiving { id: header.id.clone(), name, received, total: header.size });
     };
-    let path = crate::files::receive_body(stream, &header, &r.dir, progress).await?;
-    let _ = r.events.send(PhoneEvent::FileReceived { header, path });
-    Ok(())
+    let cancel: Cancel = transfer.cancel.clone();
+    match crate::files::receive_body(stream, &header, &r.dir, partial, cancel, progress).await {
+        Ok(path) => {
+            drop(transfer);
+            let _ = r.events.send(PhoneEvent::FileReceived { header: shown, path });
+            Ok(())
+        }
+        Err(cut) => {
+            let reason = if cut.canceled { CANCELED_DOWNLOAD.to_string() } else { format!("{:#}", cut.error) };
+            failed(cut.received, cut.resumable, cut.canceled, reason);
+            Err(cut.error)
+        }
+    }
 }
 
 /// Le pregunta a quien hospeda por un archivo que nadie pidió y espera su respuesta
@@ -1321,6 +1434,7 @@ struct Ctx {
     answers: crate::files::Answers,
     offers: Offers,
     requested: Requested,
+    transfers: Transfers,
 }
 
 impl Ctx {
@@ -1356,7 +1470,11 @@ async fn supervise(ctx: Ctx, mut target: Target, wake: Arc<Notify>) {
         let mut welcomed = false;
         let ended = session(&ctx, &mut target, &mut welcomed).await;
         *ctx.outbox.lock_or_recover() = None;
-        *ctx.live.lock_or_recover() = None;
+        // Los archivos a medias tienen su propio asidero a la conexión: cerrarla
+        // los corta ya y sueltan su parcial para retomarlo al volver.
+        if let Some((conn, _)) = ctx.live.lock_or_recover().take() {
+            conn.close(0u32.into(), b"ended");
+        }
         // Si el cursor de este PC estaba adentro, la sesión cortada lo deja
         // afuera: la app suelta lo apretado con [`PhoneEvent::CursorLeave`].
         let was_inside = {
@@ -1369,7 +1487,21 @@ async fn supervise(ctx: Ctx, mut target: Target, wake: Arc<Notify>) {
         // Lo que esperaba respuesta de esta sesión ya no la va a tener.
         ctx.answers.clear();
         ctx.offers.lock_or_recover().clear();
-        ctx.requested.lock_or_recover().clear();
+        // Lo pedido que no alcanzó a empezar no va a llegar.
+        let unstarted: Vec<(String, Pending)> = ctx.requested.lock_or_recover().drain().collect();
+        for (id, pending) in unstarted {
+            if !pending.canceled {
+                emit(PhoneEvent::FileReceiveFailed {
+                    id,
+                    name: pending.name,
+                    received: 0,
+                    total: pending.total,
+                    resumable: false,
+                    canceled: false,
+                    reason: "Se cortó la conexión con el PC.".into(),
+                });
+            }
+        }
         let reason = match ended {
             // Un ticket rechazado no sirve más. Un PC ya vinculado que no
             // reconoce al celular, en cambio, puede volver a hacerlo (se
@@ -1477,6 +1609,15 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
     }
     // Lectura en tarea propia: dentro del `select!` se cortaría a medias.
     let (mut incoming, _reader) = crate::proto::spawn_reader::<_, ToPhone>(recv);
+    // Se escribe aparte de lo que se lee: mientras sale algo grande (una imagen, la
+    // entrada de una operación) lo que manda el PC se sigue atendiendo.
+    let writing = async {
+        while let Some(out) = rx.recv().await {
+            write_frame(&mut send, &out).await?;
+        }
+        anyhow::Ok(())
+    };
+    let reading = async {
     loop {
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None))? {
@@ -1555,13 +1696,13 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 // con lo nuevo, y lo que se puede mandar cambia desde ya.
                 Some(ToPhone::Features { features }) => {
                     if features.iter().any(|f| f == feature::SCREEN_CONTROL || f == feature::CAMERA || f == feature::MIC || f == feature::CURSOR_IN) {
-                        write_frame(&mut send, &ToDesktop::Features { features: phone_features(ctx.control(), ctx.switches()) }).await?;
+                        let _ = tx.send(ToDesktop::Features { features: phone_features(ctx.control(), ctx.switches()) });
                     }
                     // El PC la acaba de prender: le falta el tamaño de esta pantalla.
                     if ctx.switches().cursor_in && features.iter().any(|f| f == feature::CURSOR_IN) && !ctx.desktop_knows_cursor() {
                         let display = *ctx.display.lock_or_recover();
                         if let Some((width, height)) = display {
-                            write_frame(&mut send, &ToDesktop::PhoneDisplay { width, height }).await?;
+                            let _ = tx.send(ToDesktop::PhoneDisplay { width, height });
                         }
                     }
                     // Si este PC dejó de anunciar el cursor con el suyo adentro,
@@ -1588,6 +1729,8 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::FetchResult { req_id, ok, reason, size, name, mime }) => {
                     if !ok {
                         ctx.requested.lock_or_recover().remove(&req_id);
+                    } else if let Some(pending) = ctx.requested.lock_or_recover().get_mut(&req_id) {
+                        (pending.name, pending.total) = (crate::proto::safe_file_name(&name), size);
                     }
                     emit(PhoneEvent::FetchResult { req_id, ok, reason, size, name: crate::proto::safe_file_name(&name), mime })
                 }
@@ -1630,13 +1773,16 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 match (&ctx.inbox, has(feature::FILES)) {
                     (Some(dir), true) => {
                         let receiving = Receiving {
+                            conn: conn.clone(),
                             dir: dir.clone(),
                             events: events.clone(),
                             outbox: tx.clone(),
                             offers_on: has(feature::FILE_OFFER),
+                            resume_on: has(feature::FILE_RESUME),
                             limit: ctx.file_limit.load(Ordering::Relaxed),
                             offers: ctx.offers.clone(),
                             requested: ctx.requested.clone(),
+                            transfers: ctx.transfers.clone(),
                         };
                         tokio::spawn(async move {
                             if let Err(e) = receive_file(stream, receiving).await {
@@ -1649,8 +1795,12 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                     }
                 }
             }
-            Some(out) = rx.recv() => write_frame(&mut send, &out).await?,
         }
+    }
+    };
+    tokio::select! {
+        ended = reading => ended,
+        written = writing => written.map(|()| Ended::Closed),
     }
 }
 
