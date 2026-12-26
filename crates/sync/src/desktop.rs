@@ -1437,23 +1437,53 @@ fn tools_for(entries: Vec<crate::AgentEntry>, tools: bool) -> Vec<crate::AgentEn
         .collect()
 }
 
-/// Las partes con clave que caben en un mensaje, con los topes de [`cap_entries`]: si no
-/// caben todas quedan las últimas.
+/// Las partes con clave que caben en un mensaje: si no caben todas quedan las últimas,
+/// y siempre al menos una (una página vacía con `older` se pediría sin fin). Lo que no
+/// entra se pide por páginas, así que no se le quitan imágenes a las que sí van.
 fn cap_keyed(entries: Vec<crate::KeyedEntry>) -> Vec<crate::KeyedEntry> {
-    let keys: Vec<crate::EntryKey> = entries.iter().map(|e| e.key).collect();
-    let capped = cap_entries(tools_for(entries.into_iter().map(|e| e.entry).collect(), true));
-    let skip = keys.len() - capped.len();
-    keys.into_iter().skip(skip).zip(capped).map(|(key, entry)| crate::KeyedEntry { key, entry }).collect()
+    let (mut json, mut images) = (0, 0);
+    let mut kept: Vec<crate::KeyedEntry> = Vec::new();
+    for mut keyed in entries.into_iter().rev() {
+        let text = &mut keyed.entry.text;
+        if text.len() > MAX_KEYED_TEXT {
+            let mut end = MAX_KEYED_TEXT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push('…');
+        }
+        if let Some(tool) = &mut keyed.entry.tool {
+            tool.cap();
+        }
+        // Se mide ya en JSON: un texto lleno de caracteres de control pesa seis veces
+        // más al mandarlo, y un mensaje pasado de tope corta la sesión.
+        let pictures = std::mem::take(&mut keyed.entry.images);
+        let size = serde_json::to_vec(&keyed).map_or(0, |json| json.len());
+        keyed.entry.images = pictures;
+        let weight: usize = keyed.entry.images.iter().map(|i| i.data.len()).sum();
+        if !kept.is_empty() && (json + size > MAX_KEYED_JSON || images + weight > MAX_ENTRY_IMAGES) {
+            break;
+        }
+        // Una sola con más imágenes que las que caben: van las que quepan.
+        keyed.entry.images.retain(|image| {
+            let fits = images + image.data.len() <= MAX_ENTRY_IMAGES;
+            if fits {
+                images += image.data.len();
+            }
+            fits
+        });
+        json += size;
+        kept.push(keyed);
+    }
+    kept.reverse();
+    kept
 }
 
 /// Un parche dentro de los topes de un mensaje. Con `reset`, lo más viejo que no cabe se
 /// quita y queda `older` (se pide por páginas); sin él, `None` si no cabe entero: perder una
 /// parte en silencio dejaría la conversación con un hueco.
 fn fit_patch(mut patch: crate::ChatPatch) -> Option<crate::ChatPatch> {
-    let appended: usize = patch.appends.iter().map(|a| a.text.len() + 32).sum();
-    if appended > MAX_OUTPUT_BYTES {
-        return None;
-    }
     let total = patch.entries.len();
     patch.entries = cap_keyed(patch.entries);
     if patch.entries.len() < total {
@@ -1462,8 +1492,18 @@ fn fit_patch(mut patch: crate::ChatPatch) -> Option<crate::ChatPatch> {
         }
         patch.older = true;
     }
-    Some(patch)
+    // Con lo que crece, lo borrado y la cola, el mensaje entero tiene que caber.
+    let size = serde_json::to_vec(&patch).map_or(usize::MAX, |json| json.len());
+    (size <= MAX_PATCH_JSON).then_some(patch)
 }
+
+/// Tope del texto de una parte con clave. Más alto que en [`cap_entries`]: lo que se corta
+/// sigue creciendo por trozos y quedaría con un hueco al medio.
+const MAX_KEYED_TEXT: usize = 256 * 1024;
+/// Lo que pesan juntas, ya en JSON y sin las imágenes, las partes de un mensaje.
+const MAX_KEYED_JSON: usize = MAX_OUTPUT_BYTES;
+/// Tope de un parche entero en JSON: queda holgura bajo el tope de un mensaje (8 MB).
+const MAX_PATCH_JSON: usize = 15 << 19;
 
 const MAX_ENTRY_TEXT: usize = 32 * 1024;
 const MAX_ENTRY_IMAGES: usize = 4 << 20;
@@ -2073,4 +2113,45 @@ mod tests {
         assert_eq!(new.len(), 2);
         assert!(new.iter().all(|e| e.tool.as_ref().is_some_and(|t| t.truncated)));
     }
+
+    fn keyed(seq: u64, text: String, images: &[usize]) -> crate::KeyedEntry {
+        let images = images.iter().map(|len| crate::EntryImage { mime: "image/jpeg".into(), data: vec![0; *len], width: 1, height: 1 }).collect();
+        let entry = crate::AgentEntry { kind: crate::EntryKind::Assistant, text, images, tool: None };
+        crate::KeyedEntry { key: crate::EntryKey { seq, part: 0 }, entry }
+    }
+
+    fn seqs(entries: &[crate::KeyedEntry]) -> Vec<u64> {
+        entries.iter().map(|e| e.key.seq).collect()
+    }
+
+    #[test]
+    fn una_pagina_deja_fuera_partes_enteras_y_nunca_queda_vacia() {
+        // Imágenes que no caben juntas: la vieja queda para la página anterior, entera.
+        let kept = cap_keyed(vec![keyed(1, "a".into(), &[3 << 20]), keyed(2, "b".into(), &[3 << 20]), keyed(3, "c".into(), &[])]);
+        assert_eq!((seqs(&kept), kept[0].entry.images.len()), (vec![2, 3], 1));
+        // Una sola con más de las que caben: van las que entran, también las chicas
+        // que vienen después de una que no.
+        let kept = cap_keyed(vec![keyed(1, "a".into(), &[3 << 20, 3 << 20, 10])]);
+        let sizes: Vec<usize> = kept[0].entry.images.iter().map(|i| i.data.len()).collect();
+        assert_eq!(sizes, [3 << 20, 10]);
+        // Un texto enorme se corta más arriba que en la vista en vivo, y va igual.
+        let kept = cap_keyed(vec![keyed(1, "ñ".repeat(MAX_KEYED_TEXT), &[])]);
+        assert!(kept[0].entry.text.len() <= MAX_KEYED_TEXT + '…'.len_utf8() && kept[0].entry.text.len() > MAX_ENTRY_TEXT);
+        assert!(cap_keyed(vec![]).is_empty());
+    }
+
+    #[test]
+    fn un_parche_cabe_en_un_mensaje_tambien_con_caracteres_que_pesan_mas_en_json() {
+        // Cada carácter de control pesa seis bytes en JSON.
+        let control: Vec<_> = (0..60).map(|seq| keyed(seq, "\u{1}".repeat(32 * 1024), &[])).collect();
+        let patch = crate::ChatPatch { agent_id: "a".into(), epoch: "e".into(), rev: 1, reset: true, entries: control, ..Default::default() };
+        let fitted = fit_patch(patch.clone()).unwrap();
+        assert!(fitted.older && fitted.entries.last().is_some_and(|e| e.key.seq == 59));
+        assert!(serde_json::to_vec(&ToPhone::ChatPatch { patch: fitted }).unwrap().len() < 8 << 20);
+        assert!(fit_patch(crate::ChatPatch { reset: false, ..patch.clone() }).is_none());
+        // Lo que crece tampoco puede pasar de largo.
+        let appends = vec![crate::TextAppend { key: crate::EntryKey { seq: 1, part: 0 }, text: "\u{1}".repeat(2 << 20) }];
+        assert!(fit_patch(crate::ChatPatch { reset: false, entries: vec![], appends, ..patch }).is_none());
+    }
+
 }
