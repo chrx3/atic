@@ -99,6 +99,7 @@ mod home_panel;
 mod pomodoro_panel;
 mod phone_settings;
 mod phone_setup;
+mod phone_use;
 mod photo_editor;
 use hover::HoverExt;
 use theme::SmallText;
@@ -9407,6 +9408,9 @@ fn main() {
         // `PILL_OPEN=settings`: los Ajustes junto a la pill.
         if matches!(std::env::var("PILL_OPEN").as_deref(), Ok("settings" | "appearance")) {
             settings::open(cx);
+            if phone_use::demo_on() {
+                settings::open_at(settings::Section::Phone, cx);
+            }
         }
         // `PILL_CLIP_DEMO=ajustes` (solo en debug): Ajustes en Portapapeles.
         if cfg!(debug_assertions) && std::env::var("PILL_CLIP_DEMO").as_deref() == Ok("ajustes") {

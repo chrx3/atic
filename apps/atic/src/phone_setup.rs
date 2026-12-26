@@ -157,7 +157,7 @@ impl PhoneSetup {
 
     /// Hay algún celular vinculado (sin ninguno, el panel abre aquí).
     pub fn paired(&self) -> bool {
-        !self.status.devices.is_empty()
+        !self.status.devices.is_empty() || crate::phone_use::demo_on()
     }
 
     /// Con el QR a la vista o un celular esperando que lo acepten, el notch

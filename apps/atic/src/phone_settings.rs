@@ -23,6 +23,9 @@ pub struct PhonePane {
     error: Option<SharedString>,
     /// Se apretó el interruptor de la terminal y falta confirmarlo.
     confirm_terminal: bool,
+    /// Pantalla, cámara, micrófono y mouse de los conectados.
+    phone_use: Entity<crate::phone_use::PhoneUseView>,
+    _phone_use_changed: Subscription,
     /// Filtra la grilla de apps por nombre o paquete.
     search: Entity<TextInput>,
     _search_changed: Subscription,
@@ -51,7 +54,9 @@ pub fn phone_pane(cx: &mut App) -> Entity<PhonePane> {
         .detach();
         let search = cx.new(|cx| TextInput::new(t("pill.phone.appsSearch"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let _search_changed = cx.subscribe(&search, |_, _, _: &text_input::Changed, cx| cx.notify());
-        PhonePane { status: phone::status(), qr: None, busy: false, error: None, confirm_terminal: false, search, _search_changed }
+        let phone_use = cx.new(|cx| crate::phone_use::PhoneUseView::new(crate::phone_use::Place::Settings, cx));
+        let _phone_use_changed = cx.observe(&phone_use, |_, _, cx| cx.notify());
+        PhonePane { status: phone::status(), qr: None, busy: false, error: None, confirm_terminal: false, phone_use, _phone_use_changed, search, _search_changed }
     })
 }
 
@@ -266,82 +271,14 @@ impl Render for PhonePane {
             .child(div().px(px(4.)).pb(px(8.)).type_style(type_scale::BODY_MEDIUM).text_color(hsla(MUTED)).child(t("pill.phone.hint")))
             .child(card().child(pair));
 
-        if !status.devices.is_empty() {
+        if !status.devices.is_empty() || crate::phone_use::demo_on() {
             let mut devices = card();
             for (index, (id, name, connected)) in status.devices.iter().cloned().enumerate() {
                 let unpair_id = id.clone();
-                let mut actions = div().flex().gap(px(6.));
-                // Cámara y micrófono del celular: se piden aquí y se aceptan
-                // allá, cada vez. Si ya está llegando algo, «Detener» lo corta
-                // aunque no haya ventana (micrófono solo).
-                if status.camera_live.contains(&id) {
-                    let stop_id = id.clone();
-                    actions = actions.child(button(
-                        SharedString::from(format!("phone-camera-stop-{index}")),
-                        t("pill.phone.stop"),
-                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            phone::stop_camera(&stop_id);
-                            crate::phone_camera::close_camera_windows_for(&stop_id, cx);
-                            pane.status = phone::status();
-                            cx.notify();
-                        }),
-                    ));
-                } else {
-                    if status.can_camera.contains(&id) {
-                        let cam_id = id.clone();
-                        // Con el micrófono también permitido van juntos: en el celular se
-                        // ve qué se pide, y se acepta de una vez.
-                        let with_mic = status.can_mic.contains(&id);
-                        actions = actions.child(button(
-                            SharedString::from(format!("phone-camera-{index}")),
-                            t("pill.phone.cameraButton"),
-                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                pane.error = (!phone::request_camera(&cam_id, true, with_mic)).then(|| t("pill.phone.cameraFailed").into());
-                                pane.status = phone::status();
-                                cx.notify();
-                            }),
-                        ));
-                    }
-                    if status.can_mic.contains(&id) {
-                        let mic_id = id.clone();
-                        actions = actions.child(button(
-                            SharedString::from(format!("phone-mic-{index}")),
-                            t("pill.phone.micButton"),
-                            cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                pane.error = (!phone::request_camera(&mic_id, false, true)).then(|| t("pill.phone.cameraFailed").into());
-                                pane.status = phone::status();
-                                cx.notify();
-                            }),
-                        ));
-                    }
-                }
-                if status.camera_waiting.contains(&id) {
-                    actions = actions.child(
-                        div()
-                            .flex_none()
-                            .type_style(type_scale::BODY_MEDIUM)
-                            .text_color(hsla(MUTED))
-                            .child(t("pill.phone.cameraWaiting"))
-                            .into_any_element(),
-                    );
-                }
-                // Pedirle la pantalla al celular: allá hay que aceptar.
-                if status.can_screen.contains(&id) {
-                    actions = actions.child(button(
-                        SharedString::from(format!("phone-screen-{index}")),
-                        t("pill.phone.viewScreen"),
-                        cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                            pane.error = (!phone::request_screen(&id, None)).then(|| t("pill.phone.viewScreenFailed").into());
-                            // Si la ventana del celular ya estaba abierta, pasa al frente.
-                            crate::phone_screen::raise(cx);
-                            cx.notify();
-                        }),
-                    ));
-                }
                 devices = devices.child(row(
                     name,
                     if connected { t("settings.phone.connected") } else { t("settings.phone.offline") },
-                    actions.child(button(
+                    button(
                         SharedString::from(format!("phone-unpair-{index}")),
                         t("settings.phone.unpair"),
                         cx.listener(move |pane, _: &ClickEvent, _, cx| {
@@ -351,14 +288,12 @@ impl Render for PhonePane {
                             pane.status = phone::status();
                             cx.notify();
                         }),
-                    )),
+                    ),
                 ));
             }
             let clipboard = status.clipboard;
             let (prompt, control) = (status.prompt, status.control);
             let (files, bypass) = (status.files, status.bypass);
-            let (camera, mic) = (status.camera, status.mic);
-            let cursor_in = status.cursor_in;
             let actions = status.actions;
             let terminal = status.terminal;
             // Prenderla pide leer qué se está dando y confirmarlo; apagarla, no.
@@ -414,6 +349,13 @@ impl Render for PhonePane {
                     ),
                 )
             });
+            // Con uno conectado, lo que se puede usar de él va antes que la lista: no hay
+            // que buscar interruptores para pedírselo.
+            if !self.phone_use.read(cx).is_empty() {
+                body = body
+                    .child(heading(t("pill.phoneUse.title")))
+                    .child(card().child(div().pt(px(4.)).pb(px(10.)).child(self.phone_use.clone())));
+            }
             body = body
                 .child(heading(t("settings.phone.devices")))
                 .child(devices)
@@ -521,60 +463,6 @@ impl Render for PhonePane {
                         ))
                         .children(confirm)
                         .children(open)
-                        // La cámara y el micrófono del celular: apagados de
-                        // fábrica. El celular pide permiso cada vez (no basta
-                        // este interruptor). Apagarlos corta lo que llegue.
-                        .child(row(
-                            t("pill.phone.camera"),
-                            t("pill.phone.cameraHint"),
-                            switch(
-                                "phone-camera",
-                                camera,
-                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                    if let Err(error) = phone::set_camera_access(!camera, mic) {
-                                        pane.error = Some(error.into());
-                                    }
-                                    if camera {
-                                        crate::phone_camera::close_camera_windows(cx);
-                                    }
-                                    pane.status = phone::status();
-                                    cx.notify();
-                                }),
-                            ),
-                        ))
-                        .child(row(
-                            t("pill.phone.mic"),
-                            t("pill.phone.micHint"),
-                            switch(
-                                "phone-mic",
-                                mic,
-                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                    if let Err(error) = phone::set_camera_access(camera, !mic) {
-                                        pane.error = Some(error.into());
-                                    }
-                                    pane.status = phone::status();
-                                    cx.notify();
-                                }),
-                            ),
-                        ))
-                        // Pasar el mouse y el teclado del PC al celular: el
-                        // celular es un rectángulo más en «Dónde está cada
-                        // equipo» (Computadores). Apagado de fábrica.
-                        .child(row(
-                            t("pill.phone.cursorIn"),
-                            t("pill.phone.cursorInHint"),
-                            switch(
-                                "phone-cursor-in",
-                                cursor_in,
-                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
-                                    if let Err(error) = phone::set_cursor_access(!cursor_in) {
-                                        pane.error = Some(error.into());
-                                    }
-                                    pane.status = phone::status();
-                                    cx.notify();
-                                }),
-                            ),
-                        ))
                         // Listar y correr acciones del registro desde el celular:
                         // prendido por defecto (D3); las sensibles se confirman allá.
                         .child(row(

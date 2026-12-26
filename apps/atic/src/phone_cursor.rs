@@ -379,6 +379,56 @@ pub fn forget(id: &str) {
     refresh();
 }
 
+/// Cómo está el paso del mouse a un celular, para mostrarlo (`phone_use.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Crossing {
+    /// Apagado aquí, o el celular no lo deja entrar.
+    #[default]
+    Off,
+    /// Los dos lados listos; kvm todavía lo está poniendo.
+    Starting,
+    /// kvm no lo aceptó: falta un permiso de este equipo.
+    Blocked,
+    /// Se cruza por ese lado.
+    Ready(Side),
+}
+
+/// Si el mouse ya cruza a ese celular y por dónde. Lee las preferencias del disco: fuera
+/// del hilo de la ventana.
+pub(crate) fn crossing(id: &str) -> Crossing {
+    {
+        let bridge = BRIDGE.lock_or_recover();
+        let open = bridge.enabled && bridge.phones.get(id).is_some_and(|s| s.connected && s.announces_cursor);
+        if !open {
+            return Crossing::Off;
+        }
+        if bridge.failed.contains_key(id) {
+            return Crossing::Blocked;
+        }
+        if !bridge.pushed.contains_key(id) {
+            return Crossing::Starting;
+        }
+    }
+    let (doc, this_id) = crate::computers::placing_doc();
+    let this = this_rect(&doc, &this_id);
+    Crossing::Ready(crate::computers::phone_rects().get(id).map_or(Side::Right, |rect| side_of(&this, rect)))
+}
+
+/// Pone el celular pegado a ese lado de este equipo, sin pasar por el lienzo de
+/// Computadores. `false` si ahí ya hay otro equipo (o no se conoce su pantalla).
+pub(crate) fn place(id: &str, side: Side) -> bool {
+    let Some((w, h)) = known_size(id) else { return false };
+    let (doc, this_id) = crate::computers::placing_doc();
+    let rects = crate::computers::phone_rects();
+    let avoid: Vec<DeviceRect> = doc.devices.iter().chain(rects.values()).cloned().collect();
+    let rect = beside(&this_rect(&doc, &this_id), id, (f64::from(w), f64::from(h)), side);
+    if overlaps(&rect, &avoid) {
+        return false;
+    }
+    crate::computers::set_phone_rect(id, rect);
+    true
+}
+
 /// El tamaño conocido del celular, si llegó alguno.
 pub(crate) fn known_size(id: &str) -> Option<(u32, u32)> {
     BRIDGE.lock_or_recover().phones.get(id).and_then(|state| state.size)
@@ -673,39 +723,48 @@ pub(crate) fn effective_rect(
 /// proporción del celular, pegado a la derecha; si ese lado está ocupado,
 /// el primer lado libre de este equipo (izquierda, abajo, arriba).
 pub(crate) fn default_phone_rect(doc: &Layout3, this_id: &str, phone_id: &str, size: (f64, f64), avoid: &[DeviceRect]) -> DeviceRect {
-    let this = doc
-        .devices
-        .iter()
-        .find(|d| d.id == this_id)
-        .cloned()
-        .unwrap_or(DeviceRect { id: this_id.to_string(), x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, rot: 0 });
-    let long = if this.h > 0.0 { this.h * 0.5 } else { 540.0 };
-    let (w, h) = proportional(size, long);
-    let beside = |side: Side| {
-        let (x, y) = match side {
-            Side::Right => (this.x + this.w, this.y + this.h / 2.0 - h / 2.0),
-            Side::Left => (this.x - w, this.y + this.h / 2.0 - h / 2.0),
-            Side::Bottom => (this.x + this.w / 2.0 - w / 2.0, this.y + this.h),
-            Side::Top => (this.x + this.w / 2.0 - w / 2.0, this.y - h),
-        };
-        DeviceRect { id: phone_id.to_string(), x, y, w, h, rot: 0 }
-    };
-    let overlaps = |r: &DeviceRect| {
-        avoid.iter().filter(|d| d.id != phone_id).any(|d| {
-            r.x < d.x + d.w - 0.5 && d.x < r.x + r.w - 0.5 && r.y < d.y + d.h - 0.5 && d.y < r.y + r.h - 0.5
-        })
-    };
+    let this = this_rect(doc, this_id);
     for side in [Side::Right, Side::Left, Side::Bottom, Side::Top] {
-        let rect = beside(side);
-        if !overlaps(&rect) {
+        let rect = beside(&this, phone_id, size, side);
+        if !overlaps(&rect, avoid) {
             return rect;
         }
     }
     // Los cuatro lados ocupados: a la derecha, bajo el más bajo de los
     // que ya están (nunca encimado: no se cruzaría a él).
-    let mut rect = beside(Side::Right);
+    let mut rect = beside(&this, phone_id, size, Side::Right);
     rect.y = avoid.iter().map(|d| d.y + d.h).fold(f64::MIN, f64::max).max(this.y + this.h);
     rect
+}
+
+/// Este equipo en el documento; sin él, una pantalla común en el origen.
+fn this_rect(doc: &Layout3, this_id: &str) -> DeviceRect {
+    doc.devices
+        .iter()
+        .find(|d| d.id == this_id)
+        .cloned()
+        .unwrap_or(DeviceRect { id: this_id.to_string(), x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, rot: 0 })
+}
+
+/// Un celular de pantalla `size` pegado a ese lado de `this`, centrado: su lado largo
+/// mide la mitad del alto de este equipo.
+fn beside(this: &DeviceRect, phone_id: &str, size: (f64, f64), side: Side) -> DeviceRect {
+    let long = if this.h > 0.0 { this.h * 0.5 } else { 540.0 };
+    let (w, h) = proportional(size, long);
+    let (x, y) = match side {
+        Side::Right => (this.x + this.w, this.y + this.h / 2.0 - h / 2.0),
+        Side::Left => (this.x - w, this.y + this.h / 2.0 - h / 2.0),
+        Side::Bottom => (this.x + this.w / 2.0 - w / 2.0, this.y + this.h),
+        Side::Top => (this.x + this.w / 2.0 - w / 2.0, this.y - h),
+    };
+    DeviceRect { id: phone_id.to_string(), x, y, w, h, rot: 0 }
+}
+
+/// Si `rect` queda encima de otro equipo (el mismo no cuenta).
+fn overlaps(rect: &DeviceRect, avoid: &[DeviceRect]) -> bool {
+    avoid.iter().filter(|d| d.id != rect.id).any(|d| {
+        rect.x < d.x + d.w - 0.5 && d.x < rect.x + rect.w - 0.5 && rect.y < d.y + d.h - 0.5 && d.y < rect.y + rect.h - 0.5
+    })
 }
 
 /// `(w, h)` con la proporción de `size` y el lado largo en `long`.

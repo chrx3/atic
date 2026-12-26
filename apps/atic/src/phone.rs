@@ -416,15 +416,16 @@ struct Devices {
     /// El celular puede poner a Claude en «Omitir permisos».
     #[serde(default)]
     bypass: bool,
-    /// El celular puede usar su cámara en este PC (`feature::CAMERA`): apagado
-    /// de fábrica; el celular pide permiso en cada sesión.
+    /// El celular puede usar su cámara en este PC (`feature::CAMERA`): apagado de
+    /// fábrica, se prende al pedirla (`allow_camera`); el celular pide permiso en cada sesión.
     #[serde(default)]
     camera: bool,
     /// El micrófono del celular en este PC (`feature::MIC`): apagado de fábrica.
     #[serde(default)]
     mic: bool,
     /// Pasar el mouse y el teclado del PC a este celular
-    /// (`feature::CURSOR_IN`): apagado de fábrica. Allá también hay que prenderlo.
+    /// (`feature::CURSOR_IN`): apagado de fábrica, se prende con «Mouse» (`phone_use.rs`).
+    /// Allá también hay que permitirlo.
     #[serde(default)]
     cursor_in: bool,
     /// Listar y correr acciones del registro (`feature::ACTIONS`): prendido de fábrica
@@ -509,14 +510,14 @@ pub struct Status {
     pub apps: Vec<(String, String, bool, Option<PathBuf>)>,
     /// Los celulares conectados a los que se les puede pedir la pantalla (`request_screen`).
     pub can_screen: Vec<String>,
-    /// Usar el celular como cámara (`feature::CAMERA` prendida aquí).
-    pub camera: bool,
-    /// Usar el micrófono del celular (`feature::MIC` prendida aquí).
-    pub mic: bool,
-    /// Conectados que anuncian la cámara y la tienen prendida aquí: se les puede pedir.
+    /// Conectados que ofrecen su cámara: se les puede pedir.
     pub can_camera: Vec<String>,
-    /// Conectados que anuncian el micrófono y lo tienen prendido aquí.
+    /// Conectados que ofrecen su micrófono.
     pub can_mic: Vec<String>,
+    /// Conectados que dejan entrar el mouse de este PC (`feature::CURSOR_IN` allá).
+    pub can_cursor: Vec<String>,
+    /// Conectados a los que se les puede pedir que lo dejen entrar (`request_control`).
+    pub can_ask_cursor: Vec<String>,
     /// A estos celulares se les pidió la cámara o el micrófono y se espera su respuesta.
     pub camera_waiting: Vec<String>,
     /// De estos celulares se está recibiendo cámara y/o micrófono ahora.
@@ -668,33 +669,17 @@ pub fn status() -> Status {
     let terminals = ops::terminal::count();
     let guard = RUNNING.lock_or_recover();
     let connected = guard.as_ref().map(|r| r.connected.clone()).unwrap_or_default();
-    let can_screen = guard.as_ref().map_or_else(Vec::new, |running| {
-        connected
-            .iter()
-            .filter(|id| running.desktop.phone_features(id).iter().any(|f| f == feature::SCREEN_REQUEST))
-            .cloned()
-            .collect()
-    });
-    let can_camera = guard.as_ref().map_or_else(Vec::new, |running| {
-        if !devices.camera {
-            return Vec::new();
-        }
-        connected
-            .iter()
-            .filter(|id| running.desktop.phone_features(id).iter().any(|f| f == feature::CAMERA))
-            .cloned()
-            .collect()
-    });
-    let can_mic = guard.as_ref().map_or_else(Vec::new, |running| {
-        if !devices.mic {
-            return Vec::new();
-        }
-        connected
-            .iter()
-            .filter(|id| running.desktop.phone_features(id).iter().any(|f| f == feature::MIC))
-            .cloned()
-            .collect()
-    });
+    // Lo que ofrece cada uno, esté o no prendido aquí: pedirlo lo prende (`phone_use.rs`).
+    let offering = |f: &str| {
+        guard.as_ref().map_or_else(Vec::new, |running| {
+            connected.iter().filter(|id| running.desktop.phone_features(id).iter().any(|x| x == f)).cloned().collect::<Vec<_>>()
+        })
+    };
+    let can_screen = offering(feature::SCREEN_REQUEST);
+    let can_camera = offering(feature::CAMERA);
+    let can_mic = offering(feature::MIC);
+    let can_cursor = offering(feature::CURSOR_IN);
+    let can_ask_cursor = offering(feature::CONTROL_REQUEST);
     let mut apps: Vec<(String, String, bool, Option<PathBuf>)> = devices
         .known_apps
         .iter()
@@ -716,12 +701,12 @@ pub fn status() -> Status {
         pending: guard.as_ref().and_then(|r| r.pending.clone()),
         apps,
         can_screen,
-        camera: devices.camera,
-        mic: devices.mic,
         cursor_in: devices.cursor_in,
         actions: devices.actions,
         can_camera,
         can_mic,
+        can_cursor,
+        can_ask_cursor,
         camera_waiting: camera_waiting(),
         camera_live: crate::phone_camera::live_devices(),
         files: devices.files,
@@ -793,26 +778,21 @@ pub fn set_allowed(prompt: bool, control: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Prende o apaga usar el celular como cámara y/o micrófono. Vale al tiro:
-/// apagarlos corta lo que llegue en curso (`Desktop::enable` manda `Stop` y
-/// cierra el audio) y suelta el micrófono remoto; la ventana de la cámara la
-/// cierra quien la tenga a mano (`phone_camera::close_camera_windows`).
-pub fn set_camera_access(camera: bool, mic: bool) -> Result<(), String> {
+/// Deja que este PC reciba la cámara y/o el micrófono de los celulares: se prende con el
+/// primer pedido (`phone_use.rs`) y queda así. No enciende nada: en el celular hay que
+/// aceptar cada vez. `true` si recién se prendió algo.
+pub fn allow_camera(camera: bool, mic: bool) -> Result<bool, String> {
     let mut devices = load_devices();
-    let (was_camera, was_mic) = (devices.camera, devices.mic);
-    devices.camera = camera;
-    devices.mic = mic;
+    if (!camera || devices.camera) && (!mic || devices.mic) {
+        return Ok(false);
+    }
+    devices.camera |= camera;
+    devices.mic |= mic;
     save_devices(&devices)?;
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
     }
-    if was_mic && !mic {
-        crate::phone_camera::release_mic_all();
-    }
-    if was_camera && !camera {
-        crate::phone_camera::clear_camera_state();
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// Prende o apaga pasar el mouse y el teclado del PC a los celulares

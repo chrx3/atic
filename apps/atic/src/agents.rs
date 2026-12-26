@@ -2150,6 +2150,10 @@ pub struct AgentsPanel {
     phone_paired: bool,
     setup_open: bool,
     _setup_sub: gpui::Subscription,
+    /// Pantalla, cámara, micrófono y mouse del celular, arriba de sus avisos (`phone_use.rs`).
+    phone_use: Entity<crate::phone_use::PhoneUseView>,
+    phone_use_h: f32,
+    _phone_use_sub: gpui::Subscription,
     /// «Computadores» del Celular (`computers_notch.rs`): el mouse y el teclado
     /// compartidos con otro computador. Se pide con su botón de la franja, o
     /// la abre la pill cuando otro equipo pide vincularse.
@@ -2245,6 +2249,11 @@ impl AgentsPanel {
             panel.sync_setup(cx);
             cx.notify();
         });
+        let phone_use = cx.new(|cx| crate::phone_use::PhoneUseView::new(crate::phone_use::Place::Notch, cx));
+        let phone_use_sub = cx.observe(&phone_use, |panel, phone_use, cx| {
+            panel.phone_use_h = phone_use.read(cx).height();
+            cx.notify();
+        });
         let computers = cx.new(crate::computers_notch::ComputersNotch::new);
         let computers_h = computers.read(cx).height();
         let computers_sub = cx.observe(&computers, |panel, computers, cx| {
@@ -2272,6 +2281,9 @@ impl AgentsPanel {
             phone_paired,
             setup_open: false,
             _setup_sub: setup_sub,
+            phone_use,
+            phone_use_h: 0.0,
+            _phone_use_sub: phone_use_sub,
             computers,
             computers_h,
             computers_open: false,
@@ -2405,6 +2417,12 @@ impl AgentsPanel {
         if self.computers.read(cx).is_visible() != shown {
             self.computers.update(cx, |computers, cx| computers.set_visible(shown, cx));
         }
+        let shown = self.phone_mode && !self.phone_setup_shown() && !self.computers_shown();
+        if self.phone_use.read(cx).is_visible() != shown {
+            self.phone_use.update(cx, |phone_use, cx| phone_use.set_visible(shown, cx));
+        }
+        // Su alto ya, como el de Computadores: el notch nace con él.
+        self.phone_use_h = if shown { self.phone_use.read(cx).height() } else { 0.0 };
     }
 
     fn toggle_setup(&mut self, cx: &mut Context<Self>) {
@@ -2770,8 +2788,19 @@ impl AgentsPanel {
         if items.is_empty() {
             return EMPTY_H;
         }
-        let rows: f32 = items.iter().take(MAX_INBOX_ROWS).map(|item| tray::row_height(item.kind)).sum();
-        rows + if items.len() > MAX_INBOX_ROWS { MORE_H } else { 0.0 }
+        let max = self.inbox_rows();
+        let rows: f32 = items.iter().take(max).map(|item| tray::row_height(item.kind)).sum();
+        rows + if items.len() > max { MORE_H } else { 0.0 }
+    }
+
+    /// Las filas de la bandeja que caben: menos con los botones de uno o dos celulares arriba,
+    /// para que el panel no pase de su alto.
+    fn inbox_rows(&self) -> usize {
+        match (self.phone_use_h / crate::phone_use::BLOCK_H).round() as usize {
+            0 => MAX_INBOX_ROWS,
+            1 => MAX_INBOX_ROWS - 1,
+            _ => MAX_INBOX_ROWS - 3,
+        }
     }
 
     /// Lo del notch que no es «En curso»: franja, bandeja, «Nuevo» y pie.
@@ -3389,7 +3418,7 @@ impl AgentsPanel {
         if self.phone_mode {
             let received = if crate::phone::received().is_empty() { 0.0 } else { RECEIVED_H };
             let received = received + if self.shows_sent() { RECEIVED_H } else { 0.0 };
-            return (BAND_H + self.reply_height() + self.pending_height() + received + FOOTER_H + SIDE_PAD)
+            return (BAND_H + self.reply_height() + self.phone_use_h + self.pending_height() + received + FOOTER_H + SIDE_PAD)
                 .min(self.max_height.unwrap_or(MAX_HEIGHT));
         }
         // Conversando, el chat ocupa el lugar de las listas.
@@ -4090,6 +4119,7 @@ impl Render for AgentsPanel {
         } else {
             crate::i18n::t("pill.agentsList.emptyReview")
         };
+        let max_rows = self.inbox_rows();
         let pending = if let (true, Some(s)) = (items.is_empty(), self.colors.m3) {
             empty_m3(&s, gpui_m3::ShapeName::Cookie6, "icons/circle-check.svg", empty_pending)
         } else if items.is_empty() {
@@ -4111,11 +4141,11 @@ impl Render for AgentsPanel {
                 .children(
                     items
                         .iter()
-                        .take(MAX_INBOX_ROWS)
+                        .take(max_rows)
                         .enumerate()
                         .map(|(index, item)| self.render_item(index, item, now, cx)),
                 )
-                .when(items.len() > MAX_INBOX_ROWS, |el| {
+                .when(items.len() > max_rows, |el| {
                     el.child(
                         div()
                             .h(px(MORE_H))
@@ -4127,7 +4157,7 @@ impl Render for AgentsPanel {
                             .text_color(self.colors.faint)
                             .child(SharedString::from(crate::i18n::tf(
                                 "pill.agentsList.moreInTray",
-                                &[("n", &(items.len() - MAX_INBOX_ROWS))],
+                                &[("n", &(items.len() - max_rows))],
                             ))),
                     )
                 })
@@ -4222,6 +4252,7 @@ impl Render for AgentsPanel {
                 .text_color(self.colors.text)
                 .child(self.render_band(cx))
                 .children(self.render_reply(cx))
+                .when(self.phone_use_h > 0.0, |el| el.child(self.phone_use.clone()))
                 .child(pending)
                 .children(self.render_received(cx))
                 .children(self.render_sent(cx))

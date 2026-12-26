@@ -155,6 +155,12 @@ pub fn live_devices() -> Vec<String> {
     ids
 }
 
+/// Si de ese celular llega la cámara y si llega el micrófono.
+pub fn live_kinds(device: &str) -> (bool, bool) {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.get(device).map_or((false, false), |e| (e.camera.is_some(), e.mic))
+}
+
 /// Recorta un nombre para que calce en el tab de la pill.
 fn short_name(name: &str) -> String {
     if name.chars().count() <= 18 {
@@ -194,21 +200,6 @@ pub fn release_mic(device: &str) {
     drop(handle);
     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     prune(device, &mut live);
-}
-
-/// Suelta todos los micrófonos remotos (al apagar la opción en Ajustes).
-pub fn release_mic_all() {
-    for device in live_devices() {
-        release_mic(&device);
-    }
-}
-
-/// Al apagar la cámara en Ajustes, el estado guardado ya no vale.
-pub fn clear_camera_state() {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    for entry in live.values_mut() {
-        entry.state = None;
-    }
 }
 
 /// Silencia o activa el micrófono de un celular: va por el canal de audio y
@@ -269,14 +260,6 @@ pub fn close_camera_windows_for(device: &str, cx: &mut App) {
                 window.remove_window();
             }
         });
-    }
-}
-
-/// Cierra todas las ventanas de cámara (al apagar la opción en Ajustes).
-pub fn close_camera_windows(cx: &mut App) {
-    let handles: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<PhoneCamera>()).collect();
-    for handle in handles {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
 }
 

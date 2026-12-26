@@ -1412,6 +1412,11 @@ pub(crate) fn service_handle() -> Option<(Arc<Service>, tokio::runtime::Handle)>
     RUNNING.lock_or_recover().as_ref().map(|running| (running.service.clone(), running.rt.handle().clone()))
 }
 
+/// Si Computadores está en pausa: el mouse tampoco cruza al celular.
+pub(crate) fn is_paused() -> bool {
+    load_prefs().paused()
+}
+
 /// El gancho no se pudo instalar para el celular: falta el permiso.
 pub(crate) fn notice_permission() {
     set_notice(Some(Notice::Permission));
