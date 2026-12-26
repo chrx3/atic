@@ -781,6 +781,13 @@ impl Desktop {
             .count()
     }
 
+    /// Como [`Desktop::push_code`], pero solo a ese celular (la pantalla de su terminal).
+    /// `false` si no salió.
+    pub fn push_code_to(&self, device_id: &str, topic: &str, payload: &str) -> bool {
+        payload.len() <= crate::MAX_CODE_RESULT
+            && self.send_if(device_id, feature::CODE_OPS, ToPhone::CodePush { topic: topic.to_string(), payload: payload.to_string() })
+    }
+
     /// Lo que cambió en la conversación que mira ese celular ([`feature::CHAT_PATCH`]).
     /// `false` si no lo entiende (va por [`Desktop::agent_entries`]) o si, ya recortado,
     /// no cabe en un mensaje: quien hospeda lo parte en varios (`rev` seguidos).
