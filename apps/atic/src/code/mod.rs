@@ -60,7 +60,7 @@ pub(crate) mod hub;
 mod inbox_page;
 pub(crate) mod integrate;
 pub(crate) mod link;
-mod marks;
+pub(crate) mod marks;
 mod mention;
 mod mic;
 mod migrate;

@@ -11,7 +11,10 @@ use crate::i18n::{t, tf};
 use gpui::{Context, Point};
 use serde_json::{json, Value};
 
+use crate::phone::ops::{OpError, OpResult};
+
 use super::agent_menu::Sub;
+use super::phone_ops::OpDone;
 use super::chat::Chat;
 use super::split::{ChatDrag, Zone};
 use super::{CodeView, Menu};
@@ -29,6 +32,17 @@ impl Rewind {
     pub fn destructive(self) -> bool {
         self != Rewind::Conversation
     }
+}
+
+/// Por qué desde el celular no se puede volver atrás en una conversación: lo mismo que
+/// en el PC, donde el menú no ofrece Rewind con otro agente.
+pub(super) fn rewind_refusal(acp: Option<&str>, subagent: bool) -> Option<String> {
+    if let Some(cli) = acp {
+        let name = super::acp::agent(cli).map_or(cli, |a| a.name);
+        return Some(tf("pill.phone.op.sessions.rewindAgent", &[("agent", &name)]));
+    }
+    // A un subagente solo le escribe la conversación que lo delegó.
+    subagent.then(|| t("pill.phone.op.sessions.rewindSubagent").to_string())
 }
 
 /// El alcance elegido en el submenú Rewind (Código, Conversación o Ambos): una
@@ -98,6 +112,109 @@ impl CodeView {
             _ => self.new_conversation(window, cx),
         }
         self.prefill(&text, window, cx);
+    }
+
+    /// `chat.rewind`: lo mismo que `rewind` en la conversación `key`, pedido desde el
+    /// celular. No le quita la vista ni la caja al PC: el texto del mensaje vuelve al
+    /// celular. La rama se crea al tiro (`forkSession`) para que el celular la tenga con
+    /// su id y pueda escribirle; en el PC queda en la barra junto a la original.
+    pub(super) fn rewind_for_phone(&mut self, key: String, point: String, what: Rewind, done: OpDone, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.iter().find(|c| c.key == key) else {
+            return done(Err(OpError::not_found(t("pill.phone.code.gone"))));
+        };
+        if let Some(reason) = rewind_refusal(chat.acp, chat.delegation.is_some()) {
+            return done(Err(OpError::not_allowed(reason)));
+        }
+        let Some(text) = chat.user_turns().into_iter().find(|(uuid, _)| *uuid == point).map(|(_, text)| text) else {
+            return done(Err(OpError::not_found(t("pill.phone.op.sessions.pointGone"))));
+        };
+        // Devolver archivos bajo un agente que los está escribiendo los deja a medias.
+        if what != Rewind::Conversation && chat.in_use() {
+            return done(Err(OpError::new("conflict", t("pill.phone.op.sessions.rewindBusy"))));
+        }
+        if what == Rewind::Conversation {
+            return self.branch_for_phone(key, point, text, done, cx);
+        }
+        // Los puntos de restauración son del proceso: si estaba cerrado, se reabre.
+        self.ensure_live(&key, cx);
+        self.request("rewindFiles", json!({ "key": key, "messageId": point }), cx, move |view, reply, cx| {
+            let restored = match reply {
+                Ok(result) if result.get("canRewind").and_then(Value::as_bool).unwrap_or(false) => Ok(result),
+                Ok(result) => Err(result.get("error").and_then(Value::as_str).unwrap_or(t("pill.code.rewind.nothingToRestore")).to_string()),
+                Err(error) => Err(error),
+            };
+            match restored {
+                Ok(result) => {
+                    let files = result.get("filesChanged").and_then(Value::as_array).map_or(0, Vec::len);
+                    let detail = if files > 0 { tf("pill.code.rewind.filesDetail", &[("files", &files)]) } else { String::new() };
+                    view.show_toast(tf("pill.code.rewind.restored", &[("detail", &detail)]), cx);
+                    if what == Rewind::Code {
+                        done(Ok(json!({ "text": text })));
+                    } else {
+                        view.branch_for_phone(key, point, text, done, cx);
+                    }
+                }
+                Err(error) => done(Err(OpError::failed(tf("pill.phone.op.sessions.filesFailed", &[("error", &error)])))),
+            }
+        });
+    }
+
+    /// La conversación sigue en una rama nueva desde el mensaje anterior a `point`. Antes
+    /// del primero no hay nada: el celular parte una conversación nueva (`newChat`).
+    fn branch_for_phone(&mut self, source: String, point: String, text: String, done: OpDone, cx: &mut Context<Self>) {
+        let Some(from) = self.chats.iter().find(|c| c.key == source) else {
+            return done(Err(OpError::not_found(t("pill.phone.code.gone"))));
+        };
+        let (Some(session), Some(before)) = (from.session_id.clone(), from.uuid_before(&point)) else {
+            return done(Ok(json!({ "text": text, "projectId": from.workspace.to_string(), "newChat": true })));
+        };
+        let config_dir = self.config_dir_for_key(&source);
+        let params = json!({ "sessionId": session, "upToMessageId": before, "dir": from.cwd, "title": from.title, "configDir": config_dir });
+        self.request("forkSession", params, cx, move |view, reply, cx| {
+            let forked = reply.and_then(|result| {
+                result.get("sessionId").and_then(Value::as_str).map(str::to_string).ok_or_else(|| t("pill.code.mod.noAnswer").to_string())
+            });
+            match forked {
+                Ok(forked) => view.adopt_branch(source, forked, text, done, cx),
+                Err(error) => done(Err(OpError::failed(tf("pill.phone.op.sessions.forkFailed", &[("error", &error)])))),
+            }
+        });
+    }
+
+    /// La rama ya guardada entra a la barra con lo de la conversación de la que sale. Se
+    /// contesta con su historial cargado: antes, un mensaje del celular se perdía al
+    /// cargarlo.
+    fn adopt_branch(&mut self, source: String, session: String, text: String, done: OpDone, cx: &mut Context<Self>) {
+        let key = self.new_key();
+        let Some(from) = self.chats.iter().find(|c| c.key == source) else {
+            return done(Err(OpError::not_found(t("pill.phone.code.gone"))));
+        };
+        let mut chat = Chat::new(key.clone(), from.workspace, from.cwd.clone());
+        chat.title = from.title.clone();
+        chat.want_model = from.want_model.clone();
+        chat.want_effort = from.want_effort.clone();
+        chat.sent_model = from.sent_model.clone();
+        chat.session_id = Some(session.clone());
+        // Sigue en la cuenta de la original: en otra carpeta su sesión no existe.
+        chat.account = Some(self.effective_account(from));
+        let (workspace, dir) = (chat.workspace, chat.cwd.clone());
+        self.chats.push(chat);
+        let params = json!({ "sessionId": session, "dir": dir, "key": key.clone() });
+        self.request("sessionMessages", params, cx, move |view, reply, cx| {
+            if let Some(chat) = view.chats.iter_mut().find(|c| c.key == key) {
+                match reply {
+                    Ok(messages) => {
+                        let title = chat.title.clone();
+                        chat.load_history(&view.models, messages.as_array().map(Vec::as_slice).unwrap_or_default(), None);
+                        chat.title = title;
+                    }
+                    Err(error) => chat.notice(tf("pill.code.rewind.readFailed", &[("error", &error)]), true),
+                }
+            }
+            view.load_history_for(workspace, cx);
+            cx.notify();
+            done(Ok::<Value, OpError>(json!({ "text": text, "agentId": session, "chatKey": key })) as OpResult);
+        });
     }
 
     /// «Preguntar al margen»: una rama de la conversación de ahora, con todo su contexto,
