@@ -427,7 +427,7 @@ fn sessions_of(chats: &[Chat], saved: &[super::SessionInfo], workspace: u64) -> 
     sessions_of_filtered(chats, saved, workspace, &std::collections::HashSet::new())
 }
 
-fn sessions_of_filtered(
+pub(super) fn sessions_of_filtered(
     chats: &[Chat],
     saved: &[super::SessionInfo],
     workspace: u64,
@@ -566,40 +566,258 @@ fn new_chat_here(
     images: Vec<(String, Vec<u8>)>,
 ) -> Result<String, String> {
     let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
-    let (blocks, thumbs) = image_blocks(images);
-    if blocks.is_empty() && text.trim().is_empty() {
-        return Err(crate::i18n::t("pill.phone.code.empty").into());
-    }
+    let spec = NewChatSpec {
+        workspace,
+        agent: agent.map(str::to_string),
+        model: model.filter(|m| !m.is_empty()),
+        text: text.to_string(),
+        images,
+        ..Default::default()
+    };
     handle
-        .update(cx, |view, _, cx| {
-            if view.workspaces.get(workspace).is_none() {
-                return Err(crate::i18n::t("pill.phone.code.noProject").to_string());
-            }
-            let cwd = view.workspace_dir(workspace).ok_or_else(|| crate::i18n::t("pill.phone.code.noProject").to_string())?;
-            let acp = match agent.filter(|a| *a != "claude") {
-                None => None,
-                Some(cli) => Some(view.acp_installed.iter().copied().find(|c| *c == cli).ok_or_else(|| crate::i18n::t("pill.phone.code.noAgent").to_string())?),
-            };
-            let key = view.new_key();
-            let mut chat = Chat::new(key.clone(), workspace, cwd);
-            chat.acp = acp;
-            if let Some(draft) = acp.and_then(|cli| view.acp_drafts.get(cli)) {
-                chat.acp_cfg = draft.clone();
-            }
-            if acp.is_none() {
-                chat.want_model = model.filter(|m| !m.is_empty());
-            }
-            view.chats.push(chat);
-            view.dispatch_message(key.clone(), text.to_string(), blocks, thumbs, cx);
-            cx.notify();
-            Ok(key)
-        })
+        .update(cx, |view, _, cx| create_chat(view, spec, cx))
         .unwrap_or_else(|_| Err(crate::i18n::t("pill.phone.code.closed").into()))
 }
 
+/// Con qué parte un chat nuevo del celular. Lo que no viene queda como en el PC.
+#[derive(Default)]
+pub(super) struct NewChatSpec {
+    pub workspace: u64,
+    pub agent: Option<String>,
+    /// En Claude, vacío es «Predeterminado» elegido a propósito.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub text: String,
+    /// (tipo, bytes) de las imágenes, que van como imagen.
+    pub images: Vec<(String, Vec<u8>)>,
+    /// Los demás adjuntos, que van como `@ruta`.
+    pub files: Vec<PathBuf>,
+    /// El PC permite «Omitir permisos» desde el celular.
+    pub allow_bypass: bool,
+}
+
+/// El agente ACP que se llama `cli`, si está instalado. Recién abierta la ventana la
+/// detección todavía no termina: ahí se mira el PATH.
+pub(super) fn installed_agent(view: &CodeView, cli: &str) -> Option<&'static str> {
+    view.acp_installed
+        .iter()
+        .copied()
+        .find(|c| *c == cli)
+        .or_else(|| super::acp::AGENTS.iter().find(|a| a.cli == cli && crate::agents::on_path(a.cli)).map(|a| a.cli))
+}
+
+/// Un chat nuevo en la ventana, con su primer mensaje; devuelve su clave. Queda en la
+/// barra sin quitarle la vista a lo que se está mirando.
+pub(super) fn create_chat(view: &mut CodeView, spec: NewChatSpec, cx: &mut Context<CodeView>) -> Result<String, String> {
+    let t = |key: &'static str| crate::i18n::t(key).to_string();
+    let workspace = spec.workspace;
+    if view.workspaces.get(workspace).is_none() {
+        return Err(t("pill.phone.code.noProject"));
+    }
+    let cwd = view.workspace_dir(workspace).ok_or_else(|| t("pill.phone.code.noProject"))?;
+    let acp = match spec.agent.as_deref().filter(|a| !a.is_empty() && *a != "claude") {
+        None => None,
+        Some(cli) => Some(installed_agent(view, cli).ok_or_else(|| t("pill.phone.code.noAgent"))?),
+    };
+    let mut images = Vec::new();
+    let mut files = spec.files;
+    // Las imágenes adjuntas van como imagen; las que pasan el tope de un mensaje, como archivo.
+    let mut count = spec.images.len();
+    files.retain(|path| {
+        let Some(mime) = super::image_type(path).filter(|_| count < super::MAX_IMAGES) else {
+            return true;
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                images.push((mime.to_string(), bytes));
+                count += 1;
+                false
+            }
+            Err(_) => true,
+        }
+    });
+    let mut all = spec.images;
+    all.append(&mut images);
+    let (blocks, thumbs) = image_blocks(all);
+    let files: Vec<String> = files.iter().map(|path| super::relative_to(path, std::slice::from_ref(&cwd))).collect();
+    if blocks.is_empty() && files.is_empty() && spec.text.trim().is_empty() {
+        return Err(t("pill.phone.code.empty"));
+    }
+    let text = super::compose_message(&spec.text, None, &files, !blocks.is_empty());
+    let key = view.new_key();
+    let mut chat = Chat::new(key.clone(), workspace, cwd);
+    chat.acp = acp;
+    let mut claude_mode = None;
+    match acp {
+        Some(cli) => {
+            if let Some(draft) = view.acp_drafts.get(cli) {
+                chat.acp_cfg = draft.clone();
+            }
+            apply_acp_choices(cli, &mut chat.acp_cfg, spec.model.as_deref(), spec.effort.as_deref(), spec.mode.as_deref(), spec.allow_bypass)?;
+        }
+        None => {
+            chat.want_model = spec.model;
+            if let Some(effort) = spec.effort.filter(|e| !e.is_empty()) {
+                if !super::config::EFFORTS.iter().any(|(id, _)| *id == effort) {
+                    return Err(crate::i18n::tf("pill.phone.code.badEffort", &[("effort", &effort)]));
+                }
+                chat.want_effort = Some(effort);
+            }
+            if let Some(mode) = spec.mode.filter(|m| !m.is_empty()) {
+                if !super::config::MODES.iter().any(|(id, _)| *id == mode) {
+                    return Err(t("pill.phone.code.noMode"));
+                }
+                if mode == "bypassPermissions" && !spec.allow_bypass {
+                    return Err(t("pill.phone.code.bypassOff"));
+                }
+                claude_mode = Some(mode);
+            }
+        }
+    }
+    view.chats.push(chat);
+    // El modo de Claude es uno para todos los proyectos, como al cambiarlo en el PC.
+    if let Some(mode) = claude_mode {
+        view.apply_permission_mode(workspace, &mode, cx);
+    }
+    view.dispatch_message(key.clone(), text, blocks, thumbs, cx);
+    cx.notify();
+    Ok(key)
+}
+
+/// ¿Este modo no pregunta nada? Cada agente le pone su nombre.
+pub fn is_bypass_mode(agent: Option<&str>, mode: &str) -> bool {
+    const ANY: [&str; 5] = ["bypasspermissions", "full-access", "danger-full-access", "yolo", "bypass"];
+    ANY.iter().any(|known| mode.eq_ignore_ascii_case(known)) || agent.is_some_and(|cli| super::config::acp_bypass_mode(cli, &[mode]).is_some())
+}
+
+/// Deja en `cfg` el modelo, el razonamiento y el modo que se piden, con las opciones que
+/// el agente ofrece de verdad. Devuelve lo cambiado (opción, o `None` para el modo, y su
+/// valor) para avisarle a una sesión abierta.
+pub(super) fn apply_acp_choices(
+    cli: &str,
+    cfg: &mut super::chat::AcpConfig,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: Option<&str>,
+    allow_bypass: bool,
+) -> Result<Vec<(Option<String>, String)>, String> {
+    let t = |key: &'static str| crate::i18n::t(key).to_string();
+    let mut changes: Vec<(Option<String>, String)> = Vec::new();
+    let mut new_model = false;
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        let option = cfg
+            .options
+            .iter()
+            .find(|o| o.category == "model" && o.choices.iter().any(|c| c.value == model))
+            .ok_or_else(|| t("pill.phone.code.noModel"))?;
+        new_model = option.current != model;
+        changes.push((Some(option.id.clone()), model.to_string()));
+    }
+    if let Some(effort) = effort {
+        // Vacío: el predeterminado, si el agente tiene ese valor; si no, no se toca.
+        let wanted = if effort.is_empty() { "default" } else { effort };
+        let option = cfg.options.iter().find(|o| o.category == "thought_level");
+        let offered = option.is_some_and(|o| o.choices.iter().any(|c| c.value == wanted));
+        match option {
+            // Con otro modelo sus niveles pueden ser otros: decide el agente al abrir.
+            Some(option) if offered || (new_model && !effort.is_empty()) => changes.push((Some(option.id.clone()), wanted.to_string())),
+            _ if effort.is_empty() => {}
+            _ => return Err(crate::i18n::tf("pill.phone.code.badEffort", &[("effort", &effort)])),
+        }
+    }
+    if let Some(mode) = mode.filter(|m| !m.is_empty()) {
+        // El celular viejo ofrece los modos de Claude: se traducen al del agente que se parece.
+        let mode = acp_mode_for(mode, &cfg.modes).ok_or_else(|| t("pill.phone.code.noMode"))?;
+        if !allow_bypass && is_bypass_mode(Some(cli), &mode) {
+            return Err(t("pill.phone.code.bypassOff"));
+        }
+        changes.push((cfg.mode_config.clone(), mode));
+    }
+    for (option, value) in &changes {
+        match option {
+            Some(id) => cfg.set(id, value),
+            None => cfg.mode = Some(value.clone()),
+        }
+    }
+    Ok(changes)
+}
+
+/// Lo que se deja en una conversación que todavía no abre su sesión para cambiarle algo:
+/// solo lo cambiado. Con el borrador entero, al retomarla le pisaría lo que traía.
+fn only_changed(cfg: super::chat::AcpConfig, changes: &[(Option<String>, String)]) -> super::chat::AcpConfig {
+    let changed = |id: &str| changes.iter().any(|(option, _)| option.as_deref() == Some(id));
+    let mode_changed = changes.iter().any(|(option, _)| option.is_none() || option.as_deref() == cfg.mode_config.as_deref());
+    super::chat::AcpConfig {
+        options: cfg.options.into_iter().filter(|o| changed(&o.id)).collect(),
+        mode: cfg.mode.filter(|_| mode_changed),
+        mode_config: cfg.mode_config,
+        modes: cfg.modes,
+        commands: cfg.commands,
+    }
+}
+
+/// Todo lo que se puede elegir en `cfg`, y lo que ya se había cambiado. Una conversación
+/// guardada que todavía no abre su sesión solo lleva eso: el resto sale del borrador.
+pub(super) fn full_acp_cfg(draft: Option<&super::chat::AcpConfig>, cfg: &super::chat::AcpConfig) -> (super::chat::AcpConfig, Vec<(Option<String>, String)>) {
+    let Some(draft) = draft.filter(|draft| cfg.is_empty() || cfg.options.len() < draft.options.len()) else {
+        return (cfg.clone(), Vec::new());
+    };
+    let mut full = draft.clone();
+    let mut chosen: Vec<(Option<String>, String)> = cfg.options.iter().map(|o| (Some(o.id.clone()), o.current.clone())).collect();
+    for option in &cfg.options {
+        full.set(&option.id, &option.current);
+    }
+    if let Some(mode) = &cfg.mode {
+        full.mode = Some(mode.clone());
+        chosen.push((full.mode_config.clone(), mode.clone()));
+    }
+    (full, chosen)
+}
+
+/// Cambia opciones del agente ACP de la conversación `key`, abierta o no.
+fn choose_acp(
+    view: &mut CodeView,
+    key: &str,
+    cli: &'static str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: Option<&str>,
+    allow_bypass: bool,
+    cx: &mut Context<CodeView>,
+) -> Result<(), String> {
+    let gone = || crate::i18n::t("pill.phone.code.gone").to_string();
+    let draft = view.acp_drafts.get(cli).cloned();
+    let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(gone)?;
+    // Guardada y sin abrir: no se sabe con qué quedó su sesión.
+    let unopened = !chat.live && chat.acp_session.is_some();
+    let (mut cfg, mut kept) = if unopened || chat.acp_cfg.is_empty() { full_acp_cfg(draft.as_ref(), &chat.acp_cfg) } else { (chat.acp_cfg.clone(), Vec::new()) };
+    let changes = apply_acp_choices(cli, &mut cfg, model, effort, mode, allow_bypass)?;
+    if unopened {
+        kept.extend(changes.iter().cloned());
+        chat.acp_cfg = only_changed(cfg, &kept);
+        // Se abre de una vez con lo elegido: así el PC vuelve a ver todas sus opciones.
+        view.ensure_live(key, cx);
+        cx.notify();
+        return Ok(());
+    }
+    // Una conversación sin sesión todavía parte con el borrador, como en el PC.
+    chat.acp_cfg = cfg;
+    if chat.live {
+        for (option, value) in changes {
+            match option {
+                Some(id) => view.fire("setConfig", serde_json::json!({ "key": key, "configId": id, "value": value }), cx),
+                None => view.fire("setMode", serde_json::json!({ "key": key, "modeId": value }), cx),
+            }
+        }
+    }
+    cx.notify();
+    Ok(())
+}
+
 /// El modelo (vacío: el predeterminado) y el esfuerzo de una conversación, desde el
-/// celular. En un agente ACP, el modelo es su opción de modelo. `done` recibe si se pudo,
-/// como en `new_chat_from_phone`.
+/// celular. En un agente ACP son sus opciones de modelo y de razonamiento. `done` recibe
+/// si se pudo, como en `new_chat_from_phone`.
 pub fn set_model_from_phone(cx: &mut App, key: &str, model: &str, effort: Option<&str>, done: impl FnOnce(Result<(), String>) + Send + 'static) {
     if handle(cx).is_none() {
         let (key, model, effort) = (key.to_string(), model.to_string(), effort.map(str::to_string));
@@ -613,21 +831,11 @@ fn set_model_here(cx: &mut App, key: &str, model: &str, effort: Option<&str>) ->
     handle
         .update(cx, |view, _, cx| {
             let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
-            if chat.acp.is_some() {
-                let option = chat
-                    .acp_cfg
-                    .options
-                    .iter()
-                    .find(|o| o.category == "model" && o.choices.iter().any(|c| c.value == model))
-                    .map(|o| o.id.clone())
-                    .ok_or_else(|| crate::i18n::t("pill.phone.code.noModel").to_string())?;
-                chat.acp_cfg.set(&option, model);
-                let live = chat.live;
-                if live {
-                    view.fire("setConfig", serde_json::json!({ "key": key, "configId": option, "value": model }), cx);
+            if let Some(cli) = chat.acp {
+                if model.is_empty() && effort.is_none_or(str::is_empty) {
+                    return Err(crate::i18n::t("pill.phone.code.noModel").to_string());
                 }
-                cx.notify();
-                return Ok(());
+                return choose_acp(view, key, cli, Some(model), effort, None, false, cx);
             }
             if let Some(effort) = effort.filter(|e| !e.is_empty() && !super::config::EFFORTS.iter().any(|(id, _)| id == e)) {
                 return Err(crate::i18n::tf("pill.phone.code.badEffort", &[("effort", &effort)]));
@@ -659,24 +867,12 @@ fn set_mode_here(cx: &mut App, key: &str, mode: &str) -> Result<(), String> {
     let handle = handle(cx).ok_or_else(|| crate::i18n::t("pill.phone.code.closed").to_string())?;
     handle
         .update(cx, |view, _, cx| {
-            let chat = view.chats.iter_mut().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
-            if chat.acp.is_some() {
-                // El celular ofrece los modos de Claude: se traducen al del agente que se parece.
-                let mode = acp_mode_for(mode, &chat.acp_cfg.modes).ok_or_else(|| crate::i18n::t("pill.phone.code.noMode").to_string())?;
-                let mode = mode.as_str();
-                let option = chat.acp_cfg.mode_config.clone();
-                match &option {
-                    Some(id) => chat.acp_cfg.set(id, mode),
-                    None => chat.acp_cfg.mode = Some(mode.to_string()),
-                }
-                if chat.live {
-                    match option {
-                        Some(id) => view.fire("setConfig", serde_json::json!({ "key": key, "configId": id, "value": mode }), cx),
-                        None => view.fire("setMode", serde_json::json!({ "key": key, "modeId": mode }), cx),
-                    }
-                }
-                cx.notify();
-                return Ok(());
+            let chat = view.chats.iter().find(|c| c.key == key).ok_or_else(|| crate::i18n::t("pill.phone.code.gone").to_string())?;
+            if let Some(cli) = chat.acp {
+                // Los modos propios del agente que no preguntan (`full-access`, `yolo`…) piden
+                // el mismo permiso que «Omitir permisos».
+                let allow_bypass = bypass_allowed_here(view);
+                return choose_acp(view, key, cli, None, None, Some(mode), allow_bypass, cx);
             }
             if chat.delegation.is_some() {
                 return Err(crate::i18n::t("pill.phone.code.subagentMode").into());
@@ -689,6 +885,12 @@ fn set_mode_here(cx: &mut App, key: &str, mode: &str) -> Result<(), String> {
             Ok(())
         })
         .unwrap_or_else(|_| Err(crate::i18n::t("pill.phone.code.closed").into()))
+}
+
+/// Lo mismo que decide la pill (`phone::bypass_allowed`), visto desde la ventana: se prendió
+/// en Ajustes → Celular o alguna conversación ya está en ese modo.
+fn bypass_allowed_here(view: &CodeView) -> bool {
+    crate::phone::bypass_allowed() || view.chats.iter().any(|c| c.delegation.is_none() && c.acp.is_none() && view.mode_and_effort(c).0.as_deref() == Some("bypassPermissions"))
 }
 
 /// El modo de un agente ACP que corresponde a `requested`. El celular recibe una sola lista
@@ -750,7 +952,12 @@ fn resume_here(cx: &mut App, workspace: u64, session: String, title: String, tex
                     view.send_from_outside(&key, text, blocks, thumbs, false, cx);
                 }
             });
-            let info = super::SessionInfo { session_id: followed, title, modified: None, branch: None, agent: None };
+            // Una que no está en el historial de la barra (salió en `sessions.list`) necesita
+            // saber de qué agente es: sin eso se retomaba como si fuera de Claude.
+            let agent = super::marks::listed(&followed)
+                .and_then(|listed| listed.agent)
+                .or_else(|| super::acp_sessions::entries().iter().find(|e| e.session_id == followed).and_then(|e| super::acp::agent(&e.cli)).map(|a| a.cli));
+            let info = super::SessionInfo { session_id: followed, title, modified: None, branch: None, agent };
             view.attach_session(workspace, info, Some(send), cx).map(|_| ()).ok_or_else(|| crate::i18n::t("pill.phone.code.noProject").to_string())
         })
         .unwrap_or_else(|_| Err(crate::i18n::t("pill.phone.code.closed").into()))
@@ -791,7 +998,7 @@ pub fn saved_on_disk(dir: &std::path::Path, limit: usize) -> Vec<PhoneSession> {
 
 /// La carpeta de `~/.claude/projects` de un directorio: Claude Code cambia todo lo
 /// que no es letra o número ASCII por `-` (`C:\a\b` → `C--a-b`).
-fn claude_folder(dir: &std::path::Path) -> String {
+pub(super) fn claude_folder(dir: &std::path::Path) -> String {
     dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
@@ -824,7 +1031,8 @@ fn saved_title(path: &std::path::Path) -> Option<(String, Option<String>)> {
             branch = text("gitBranch");
         }
         match v.get("type").and_then(serde_json::Value::as_str) {
-            Some("custom-title") => custom = text("customTitle").or(custom),
+            // Una vacía devuelve el nombre automático (`marks::reset_claude_title`).
+            Some("custom-title") => custom = v.get("customTitle").and_then(serde_json::Value::as_str).map(|_| text("customTitle")).unwrap_or(custom),
             Some("summary") => summary = summary.or_else(|| text("summary")),
             Some("user") if first.is_none() && !v.get("isMeta").and_then(serde_json::Value::as_bool).unwrap_or(false) => {
                 first = first_prompt(v.pointer("/message/content"));

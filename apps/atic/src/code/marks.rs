@@ -6,7 +6,7 @@
 //! Un mensaje se identifica por su tipo y su texto: así la marca sobrevive a
 //! reabrir la conversación (las filas cambian al recargar).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -303,6 +303,54 @@ impl Marks {
         }
     }
 
+    /// Lo que el celular muestra de `session`; un pospuesto vencido ya no cuenta.
+    pub(crate) fn phone_mark(&self, session: &str, now: u64) -> PhoneMark {
+        PhoneMark {
+            pinned: self.is_bookmarked(session),
+            settled: self.is_settled(session),
+            snoozed_until_ms: self.snoozed_until(session).filter(|until| *until > now).map_or(0, |until| until.saturating_mul(1000)),
+            title: None,
+        }
+    }
+
+    /// Todas las conversaciones con algo que mostrar: marcas o un nombre puesto a mano
+    /// (`titles`).
+    pub(crate) fn phone_marks(&self, now: u64, titles: &HashMap<String, String>) -> BTreeMap<String, PhoneMark> {
+        let ids = self.bookmarks.iter().chain(&self.settled).chain(self.snoozed.keys()).chain(titles.keys());
+        ids.filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), PhoneMark { title: titles.get(id).cloned(), ..self.phone_mark(id, now) }))
+            .filter(|(_, mark)| !mark.is_empty())
+            .collect()
+    }
+
+    /// Cuándo vence el pospuesto más próximo (segundos desde 1970).
+    pub(crate) fn next_wake(&self, now: u64) -> Option<u64> {
+        self.snoozed.values().copied().filter(|until| *until > now).min()
+    }
+
+    /// Los cambios del celular con Atic Code cerrada: las mismas reglas que la barra
+    /// (fijar saca de «Hechas» y hacerla suelta la fijada). Con la ventana abierta van por
+    /// ella, para que se vea el efecto y no la pise al guardar.
+    pub(crate) fn apply_phone(&mut self, session: &str, change: &MarkChange, now: u64) {
+        match change.settled {
+            Some(true) => self.settle(session),
+            Some(false) => {
+                self.unsettle(session);
+            }
+            None => {}
+        }
+        if change.pinned.is_some_and(|pinned| pinned != self.is_bookmarked(session)) {
+            self.toggle_bookmark(session);
+        }
+        match change.snooze_until(now) {
+            Some(Some(until)) => self.snooze(session, until, now),
+            Some(None) => {
+                self.unsnooze(session);
+            }
+            None => {}
+        }
+    }
+
     /// Lo de una conversación eliminada.
     pub fn forget(&mut self, session: &str) {
         let had = self.flags.remove(session).is_some();
@@ -315,6 +363,181 @@ impl Marks {
             self.save();
         }
     }
+}
+
+// --- Lo que el celular pide ------------------------------------------------------------
+
+/// La marca de una conversación como la ve el celular (`sessions.marks`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PhoneMark {
+    pub pinned: bool,
+    pub settled: bool,
+    /// 0: no está pospuesta.
+    pub snoozed_until_ms: u64,
+    /// El nombre puesto a mano, si se sabe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl PhoneMark {
+    fn is_empty(&self) -> bool {
+        !self.pinned && !self.settled && self.snoozed_until_ms == 0 && self.title.is_none()
+    }
+}
+
+/// Lo que cambia `sessions.update`: lo que no viene no se toca.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct MarkChange {
+    pub pinned: Option<bool>,
+    pub settled: Option<bool>,
+    /// 0 quita el pospuesto.
+    pub snoozed_until_ms: Option<u64>,
+    /// Vacío vuelve al nombre automático.
+    pub title: Option<String>,
+}
+
+impl MarkChange {
+    /// `None`: no toca el pospuesto. `Some(None)`: lo quita (0 o una hora que ya pasó).
+    /// Si no, hasta cuándo, en segundos (hacia arriba, para no volver antes de la hora).
+    pub(crate) fn snooze_until(&self, now: u64) -> Option<Option<u64>> {
+        self.snoozed_until_ms.map(|ms| Some(ms.div_ceil(1000)).filter(|until| *until > now))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pinned.is_none() && self.settled.is_none() && self.snoozed_until_ms.is_none() && self.title.is_none()
+    }
+}
+
+/// Los nombres puestos a mano a conversaciones de un agente ACP: son los únicos que se
+/// saben sin leer cada archivo (los de Claude van en el título de la conversación).
+fn custom_titles() -> HashMap<String, String> {
+    super::acp_sessions::entries().into_iter().filter(|e| e.custom && !e.title.trim().is_empty()).map(|e| (e.session_id, e.title)).collect()
+}
+
+pub(super) fn custom_title(session: &str) -> Option<String> {
+    custom_titles().remove(session)
+}
+
+/// Las marcas tal como están en disco, para la pill (en macOS la ventana es otro
+/// proceso) y cuándo vence el próximo pospuesto.
+pub(crate) fn phone_marks_now() -> (BTreeMap<String, PhoneMark>, Option<u64>) {
+    let marks = Marks::load();
+    let now = now_secs();
+    (marks.phone_marks(now, &custom_titles()), marks.next_wake(now))
+}
+
+/// Las fechas de los archivos de donde salen las marcas: con un `stat` se sabe si
+/// cambiaron.
+pub(crate) fn phone_marks_stamp() -> [Option<std::time::SystemTime>; 2] {
+    [FILE, "code-acp-sessions.json"].map(|name| crate::paths::file(name).and_then(|path| std::fs::metadata(path).ok()).and_then(|meta| meta.modified().ok()))
+}
+
+/// Deja una sesión de Claude sin nombre puesto a mano: `renameSession` del SDK no acepta
+/// uno vacío, pero una línea `custom-title` vacía al final del archivo devuelve el
+/// automático (el SDK toma la última). `false`: no está su archivo.
+pub(crate) fn reset_claude_title(dir: &std::path::Path, session: &str) -> bool {
+    use std::io::Write;
+    let Some(path) = claude_session_file(dir, session) else {
+        return false;
+    };
+    let line = serde_json::json!({ "type": "custom-title", "customTitle": "", "sessionId": session });
+    std::fs::OpenOptions::new().append(true).open(path).and_then(|mut file| writeln!(file, "{line}")).is_ok()
+}
+
+/// El JSONL de una sesión de Claude que corrió en `dir`, en cualquiera de sus cuentas.
+pub(crate) fn claude_session_file(dir: &std::path::Path, session: &str) -> Option<std::path::PathBuf> {
+    let folder = super::link::claude_folder(dir);
+    crate::agents::claude_roots().into_iter().map(|root| root.join(&folder).join(format!("{session}.jsonl"))).find(|path| path.is_file())
+}
+
+/// `sessions.update` sin la ventana: las marcas van al archivo y el nombre, donde lo lee
+/// cada agente. `dir`: la carpeta de la conversación, si se sabe (para renombrar).
+pub(crate) fn update_without_window(session: &str, change: &MarkChange, dir: Option<&std::path::Path>) -> Result<PhoneMark, ()> {
+    let mut title = None;
+    if let Some(new) = &change.title {
+        let acp = super::acp_sessions::entries().into_iter().find(|e| e.session_id == session);
+        match (acp, dir) {
+            (Some(entry), _) => {
+                if new.is_empty() {
+                    super::acp_sessions::unrename(session, "");
+                } else {
+                    super::acp_sessions::rename(session, &entry.cli, std::path::Path::new(&entry.cwd), new);
+                }
+            }
+            // Una de Claude: la misma línea que escribe `renameSession`.
+            (None, Some(dir)) if new.is_empty() => {
+                if !reset_claude_title(dir, session) {
+                    return Err(());
+                }
+            }
+            (None, Some(dir)) => {
+                use std::io::Write;
+                let path = claude_session_file(dir, session).ok_or(())?;
+                let line = serde_json::json!({ "type": "custom-title", "customTitle": new, "sessionId": session });
+                std::fs::OpenOptions::new().append(true).open(path).and_then(|mut file| writeln!(file, "{line}")).map_err(|_| ())?;
+            }
+            (None, None) => return Err(()),
+        }
+        title = Some(new.clone()).filter(|t| !t.is_empty());
+    }
+    let mut marks = Marks::load();
+    let now = now_secs();
+    marks.apply_phone(session, change, now);
+    Ok(PhoneMark { title: title.or_else(|| custom_title(session)), ..marks.phone_mark(session, now) })
+}
+
+/// Las conversaciones que se le listaron al celular (`sessions.list`): de qué espacio y
+/// agente es cada una, para retomarlas aunque no quepan en el historial de la barra.
+static LISTED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Listed>>> = std::sync::LazyLock::new(Default::default);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Listed {
+    pub workspace: u64,
+    pub agent: Option<&'static str>,
+    pub title: String,
+}
+
+pub(super) fn remember_listed(entries: impl IntoIterator<Item = (String, Listed)>) {
+    use atic_core::MutexExt;
+    LISTED.lock_or_recover().extend(entries);
+}
+
+pub(super) fn listed(session: &str) -> Option<Listed> {
+    use atic_core::MutexExt;
+    LISTED.lock_or_recover().get(session).cloned()
+}
+
+/// Todas las conversaciones del espacio `workspace` sin la ventana: las de Claude del
+/// disco, las de agentes ACP anotadas por Atic y, para las de Codex, la última lista que
+/// guardó la barra. Lee el disco: fuera del hilo de la ventana.
+pub(crate) fn saved_without_window(workspace: u64, dir: &std::path::Path) -> Vec<super::link::PhoneSession> {
+    let mut list: Vec<super::SessionInfo> = super::link::saved_on_disk(dir, usize::MAX)
+        .into_iter()
+        .map(|s| super::SessionInfo { session_id: s.id, title: s.title, modified: s.updated_ms.map(|ms| ms as f64), branch: s.branch, agent: None })
+        .collect();
+    let (mut history, _) = super::history_cache::load();
+    for info in history.remove(&workspace).unwrap_or_default() {
+        if info.agent.is_some() && !list.iter().any(|i| i.session_id == info.session_id) {
+            list.push(info);
+        }
+    }
+    super::acp_sessions::merge(&mut list, dir, usize::MAX);
+    let superseded = super::transfer::superseded_with(|next| list.iter().any(|i| i.session_id == next));
+    list.into_iter()
+        .filter(|info| !superseded.contains(&info.session_id))
+        .map(|info| super::link::PhoneSession {
+            id: info.session_id,
+            title: info.title,
+            updated_ms: info.modified.map(|at| if at < 1e12 { (at * 1000.0) as i64 } else { at as i64 }),
+            branch: info.branch,
+            open: false,
+            busy: false,
+            unread: false,
+            agent: Some(info.agent.unwrap_or("claude").to_string()),
+        })
+        .collect()
 }
 
 /// `ids` con `id` movida `delta` lugares (negativo, hacia arriba); `None` si no hay a dónde ir.
@@ -670,6 +893,47 @@ mod tests {
         marks.snooze("s3", 900, 300);
         marks.forget("s3");
         assert!(!marks.is_snoozed("s3", 300));
+    }
+
+    #[test]
+    fn el_celular_ve_solo_lo_que_tiene_algo() {
+        let mut marks = Marks::in_memory();
+        marks.toggle_bookmark("fija");
+        marks.settle("hecha");
+        marks.snooze("luego", 500, 100);
+        marks.snoozed.insert("vencida".into(), 50);
+        let titles = HashMap::from([("con-nombre".to_string(), "Mi nombre".to_string())]);
+        let seen = marks.phone_marks(100, &titles);
+        assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["con-nombre", "fija", "hecha", "luego"]);
+        assert!(seen["fija"].pinned && !seen["fija"].settled);
+        assert_eq!(seen["luego"].snoozed_until_ms, 500_000);
+        assert_eq!(seen["con-nombre"].title.as_deref(), Some("Mi nombre"));
+        assert_eq!(marks.next_wake(100), Some(500));
+        // Vencida: ya no se manda, ni sola ni como pospuesta.
+        assert!(!marks.phone_marks(600, &titles).contains_key("luego"));
+        assert_eq!(marks.next_wake(600), None);
+    }
+
+    #[test]
+    fn los_cambios_del_celular_siguen_las_reglas_de_la_barra() {
+        let mut marks = Marks::in_memory();
+        let change = |pinned, settled, snoozed_until_ms| MarkChange { pinned, settled, snoozed_until_ms, title: None };
+        marks.apply_phone("s", &change(Some(true), None, None), 100);
+        // Hacerla la suelta de las fijadas; fijarla la saca de «Hechas».
+        marks.apply_phone("s", &change(None, Some(true), None), 100);
+        assert!(marks.is_settled("s") && !marks.is_bookmarked("s"));
+        marks.apply_phone("s", &change(Some(true), None, None), 100);
+        assert!(marks.is_bookmarked("s") && !marks.is_settled("s"));
+        // Repetirlo no lo da vuelta.
+        marks.apply_phone("s", &change(Some(true), None, None), 100);
+        assert!(marks.is_bookmarked("s"));
+        marks.apply_phone("s", &change(None, None, Some(200_500)), 100);
+        assert_eq!(marks.snoozed_until("s"), Some(201));
+        // Cero (o una hora pasada) lo quita.
+        marks.apply_phone("s", &change(None, None, Some(0)), 100);
+        assert_eq!(marks.snoozed_until("s"), None);
+        assert_eq!(change(None, None, Some(50_000)).snooze_until(100), Some(None));
+        assert_eq!(change(None, None, None).snooze_until(100), None);
     }
 
     #[test]

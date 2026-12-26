@@ -98,6 +98,17 @@ pub fn rename(session_id: &str, cli: &str, cwd: &Path, title: &str) {
     update(|entries| rename_in(entries, session_id, cli, cwd, title));
 }
 
+/// Quita el nombre puesto a mano: vuelve a mandar el de la lista del agente o, en los que
+/// no la tienen, `auto` (vacío: se anota de nuevo con el próximo mensaje).
+pub fn unrename(session_id: &str, auto: &str) {
+    update(|entries| {
+        if let Some(entry) = entries.iter_mut().find(|e| e.session_id == session_id) {
+            entry.custom = false;
+            entry.title = auto.to_string();
+        }
+    });
+}
+
 /// Todo lo anotado (para reconocer las que fueron subagentes: `delegate::delegated_sessions`).
 pub fn entries() -> Vec<Entry> {
     load()
