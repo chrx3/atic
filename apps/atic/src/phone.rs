@@ -129,7 +129,7 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         // Buscar cualquier archivo del proyecto para bajarlo (mismo permiso que bajarlos).
         features.push(feature::PROJECT_SEARCH);
         // Imágenes y archivos que el agente nombró en la conversación, aunque estén fuera
-        // del proyecto (`chat_paths`): mismo permiso, con lista de bloqueo y tope de tamaño.
+        // del proyecto (`chat_paths`): mismo permiso, con lista de bloqueo.
         features.push(feature::CHAT_FILES);
     }
     if devices.prompt {
@@ -1889,7 +1889,6 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
     let (branch, entries) = crate::code::git::changes_in(root).unwrap_or_default();
     let mut files: Vec<ChangedFile> = entries
         .into_iter()
-        .take(atic_sync::MAX_CHANGED_FILES)
         .map(|(rel, status, added, removed)| {
             let path = root.join(&rel);
             let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
@@ -1907,7 +1906,9 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
         })
         .collect();
     let week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
-    for artifact in atic_sync::project::find_artifacts(root, week, 50) {
+    let artifacts = atic_sync::project::find_artifacts(root, week, CHANGE_ARTIFACTS + 1);
+    let more_artifacts = artifacts.len() > CHANGE_ARTIFACTS;
+    for artifact in artifacts.into_iter().take(CHANGE_ARTIFACTS) {
         if files.iter().any(|f| f.rel_path == artifact.rel_path) {
             continue;
         }
@@ -1923,7 +1924,39 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
             ignored: true,
         });
     }
+    say_cut(&mut files, "", more_artifacts);
     (branch, files)
+}
+
+/// Cuántos artefactos recientes acompañan a los cambios.
+const CHANGE_ARTIFACTS: usize = 50;
+
+/// La lista viaja con un tope de entradas ([`atic_sync::MAX_CHANGED_FILES`]): si no cabe todo,
+/// la última lo dice. Va marcada como bloqueada, para que el celular no ofrezca bajarla.
+/// `more`: ya venía cortada de antes (no se sabe por cuántas).
+fn say_cut(files: &mut Vec<ChangedFile>, prefix: &str, more: bool) {
+    let fits = files.len() <= atic_sync::MAX_CHANGED_FILES;
+    if fits && !more {
+        return;
+    }
+    let room = atic_sync::MAX_CHANGED_FILES - 1;
+    let text = if fits {
+        crate::i18n::t("pill.phone.op.git.more").to_string()
+    } else {
+        crate::i18n::tf("pill.phone.op.git.moreFiles", &[("count", &(files.len() - room))])
+    };
+    files.truncate(room);
+    files.push(ChangedFile {
+        rel_path: format!("{prefix}{text}"),
+        status: String::new(),
+        added: 0,
+        removed: 0,
+        size: 0,
+        mime: "text/plain".into(),
+        binary: false,
+        ignored: false,
+        blocked: true,
+    });
 }
 
 /// Un archivo con un byte nulo al comienzo es binario (lo mismo que mira git).
@@ -1990,8 +2023,6 @@ const TREE_HIDDEN: &[&str] = &[".git"];
 /// `src/code/chat.rs` cuando vive en `apps/atic/src/code/chat.rs`). Un celular viejo
 /// no lo pide; un PC viejo lo toma por una carpeta que no existe y contesta un error.
 const TREE_FIND: &str = "?find=";
-/// Cuántos archivos con ese nombre se devuelven, como mucho (los más recientes).
-const TREE_FOUND: usize = 50;
 /// Cuántas entradas se recorren al buscar, como mucho (el tope del índice del panel Archivos).
 const TREE_WALK_MAX: usize = 60_000;
 
@@ -2009,7 +2040,8 @@ fn find_in_tree(root: &std::path::Path, name: &str) -> Vec<ChangedFile> {
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     let mut found: Vec<(std::time::SystemTime, ChangedFile)> = Vec::new();
-    for entry in walker.flatten().take(TREE_WALK_MAX) {
+    let mut walker = walker.flatten();
+    for entry in walker.by_ref().take(TREE_WALK_MAX) {
         if entry.file_name() != name || !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -2033,7 +2065,9 @@ fn find_in_tree(root: &std::path::Path, name: &str) -> Vec<ChangedFile> {
         ));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().take(TREE_FOUND).map(|(_, file)| file).collect()
+    let mut files: Vec<ChangedFile> = found.into_iter().map(|(_, file)| file).collect();
+    say_cut(&mut files, "", walker.next().is_some());
+    files
 }
 
 /// Lista una carpeta para el explorador del celular: su raíz y sus entradas (carpetas
@@ -2103,6 +2137,7 @@ fn list_tree(id: &str) -> Result<(PathBuf, Vec<ChangedFile>), String> {
         })
         .collect();
     entries.sort_by_key(|f| (f.mime != DIR_MIME, f.rel_path.to_lowercase()));
+    say_cut(&mut entries, &prefix, false);
     Ok((root, entries))
 }
 
@@ -3405,6 +3440,22 @@ mod tests {
         assert!(find_in_tree(&root, "../mod.rs").is_empty());
         assert!(find_in_tree(&root, "..").is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn una_lista_cortada_lo_dice_en_la_ultima_entrada() {
+        let entry = |i: usize| ChangedFile { rel_path: format!("src/{i}"), status: String::new(), added: 0, removed: 0, size: 1, mime: "text/plain".into(), binary: false, ignored: false, blocked: false };
+        let max = atic_sync::MAX_CHANGED_FILES;
+        let mut files: Vec<ChangedFile> = (0..max + 10).map(entry).collect();
+        say_cut(&mut files, "src/", false);
+        assert_eq!(files.len(), max);
+        let last = files.last().unwrap();
+        assert!(last.blocked && last.rel_path.starts_with("src/…") && last.rel_path.contains("11"), "{}", last.rel_path);
+        let mut few = vec![entry(0)];
+        say_cut(&mut few, "", false);
+        assert_eq!(few.len(), 1);
+        say_cut(&mut few, "", true);
+        assert_eq!(few.len(), 2);
     }
 
     #[test]

@@ -41,7 +41,7 @@ impl Default for GitState {
 
 /// Sin `://usuario:clave@` en lo que se muestra: git puede repetir el remoto
 /// en sus errores y las credenciales no se imprimen ni se mandan.
-fn scrub(text: &str) -> String {
+pub(crate) fn scrub(text: &str) -> String {
     let mut out = text.to_string();
     let mut from = 0;
     while let Some(scheme) = out[from..].find("://") {

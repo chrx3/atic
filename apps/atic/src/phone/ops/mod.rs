@@ -102,7 +102,9 @@ pub(super) async fn serve(device: String, req_id: String, op: String, input: Str
         Err(_) => Err(OpError::bad_request()),
     };
     if let Err(error) = &result {
-        tracing::info!(equipo = %device, %op, code = %error.code, message = %error.message, "celular: operación sin hacer");
+        // Lo que dijo un hook o git puede citar líneas de los archivos: eso no va al log.
+        let message = if error.code == "failed" { "" } else { error.message.as_str() };
+        tracing::info!(equipo = %device, %op, code = %error.code, message, "celular: operación sin hacer");
     }
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.reply_op(&device, req_id, result.map(|value| value.to_string()).map_err(|error| (error.code, error.message)));
