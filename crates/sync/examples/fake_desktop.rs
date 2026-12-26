@@ -267,6 +267,14 @@ async fn main() -> anyhow::Result<()> {
                         println!("→ Pide los comandos ({req_id})");
                         host.send_commands(&device_id, req_id, vec![]);
                     }
+                    PhoneRequest::CodeOp { req_id, op, input } => {
+                        println!("→ Pide {op} {input} ({req_id})");
+                        host.reply_op(&device_id, req_id, Err(("failed".into(), "El PC de prueba no hace eso.".into())));
+                    }
+                    PhoneRequest::ChatHistory { agent_id, req_id, .. } => {
+                        println!("→ Pide el historial de {agent_id} ({req_id})");
+                        host.send_chat_page(&device_id, agent_id, req_id, String::new(), Ok((vec![], false)));
+                    }
                 },
                 DesktopEvent::Disconnected { .. } => println!("→ Desconectado"),
                 DesktopEvent::Decide { agent_id, permission_id, decision, .. } => {

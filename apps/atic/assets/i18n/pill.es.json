@@ -3764,6 +3764,8 @@
  "pill.phone.code.bypassOff": "«Omitir permisos» desde el celular está apagado en Ajustes → Celular del PC.",
  "pill.phone.code.noChat": "Ese agente no vive en una conversación de Atic Code.",
  "pill.phone.code.noFolder": "No sé en qué carpeta trabaja ese agente.",
+ "pill.phone.op.badRequest": "El pedido del celular no se entiende.",
+ "pill.phone.op.attachmentGone": "Un adjunto no terminó de llegar al PC. Mándalo de nuevo.",
  "pill.phone.fetched": "Se bajó al celular",
  "pill.phone.fetchFailed": "No se pudo bajar al celular",
  "pill.phone.path.disabled": "Bajar archivos está apagado en el PC.",

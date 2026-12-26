@@ -24,6 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{App, Context, Global, Window, WindowHandle};
 
 use crate::kit::workspaces::same;
+use crate::phone::ops::{OpError, OpResult};
+
+use super::phone_ops::OpDone;
 
 use super::chat::Chat;
 use super::CodeView;
@@ -1099,6 +1102,9 @@ enum Remote {
     NewChat { req_id: String, workspace: u64, agent: Option<String>, model: Option<String>, text: String, images: Vec<(String, String)> },
     /// Una conversación guardada que se retoma con un mensaje (`resume_from_phone`).
     Resume { req_id: String, workspace: u64, session: String, title: String, text: String, images: Vec<(String, String)> },
+    /// Una operación con nombre (`phone_ops`), con su entrada en JSON. Se contesta el
+    /// `OpResult` en JSON, cuando esté: puede tardar más que este pedido.
+    Op { req_id: String, op: String, input: String },
 }
 
 static LAST_PUBLISHED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
@@ -1186,6 +1192,25 @@ fn write_request(name: &str, request: &Remote) -> Option<PathBuf> {
     let tmp = dir.join(format!("{name}.tmp"));
     let path = dir.join(format!("{name}.json"));
     (std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &path).is_ok()).then_some(path)
+}
+
+/// Una operación con nombre del celular, en la ventana de este proceso o en la Atic Code de
+/// al lado. `open`: `main.rs` la acaba de mandar a abrir, así que se la espera.
+pub fn op_from_phone(cx: &mut App, op: &str, input: String, open: bool, done: OpDone) {
+    if handle(cx).is_some() {
+        return super::phone_ops::run(cx, op, input, done);
+    }
+    let expected = if open { remote_expected() } else { remote_published().is_some() };
+    if !expected {
+        return done(Err(OpError::closed()));
+    }
+    let op = op.to_string();
+    ask_remote_reply(true, |req_id| Remote::Op { req_id, op, input }, move |reply| {
+        done(match reply {
+            Ok(body) => serde_json::from_str(&body).unwrap_or_else(|error| Err(OpError::failed(error.to_string()))),
+            Err(message) => Err(OpError::new("timeout", message)),
+        })
+    });
 }
 
 /// Le deja un pedido a la Atic Code de al lado. `false` si no hay una abierta.
@@ -1312,6 +1337,14 @@ pub fn take_remote_requests(cx: &mut App) {
 }
 
 fn run_remote(request: Remote, cx: &mut App) {
+    if let Remote::Op { req_id, op, input } = request {
+        let done = move |result: OpResult| {
+            if let Some(dir) = crate::paths::file(REPLIES_DIR) {
+                write_reply(&dir, &req_id, &serde_json::to_string(&result).map_err(|error| error.to_string()));
+            }
+        };
+        return super::phone_ops::run(cx, &op, input, Box::new(done));
+    }
     // Lo que no vuelve con nada es `Ok` con un texto vacío.
     let plain = |result: Result<(), String>| result.map(|_| String::new());
     let (what, req_id, result) = match request {
@@ -1339,6 +1372,8 @@ fn run_remote(request: Remote, cx: &mut App) {
         Remote::Resume { req_id, workspace, session, title, text, images } => {
             ("retomar la conversación", Some(req_id), plain(resume_here(cx, workspace, session, title, text, images_bytes(images))))
         }
+        // Se atiende arriba: contesta después.
+        Remote::Op { .. } => return,
     };
     if let Err(error) = &result {
         tracing::warn!(pedido = what, %error, "atic code: no se pudo hacer lo que pidió la pill");

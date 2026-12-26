@@ -74,6 +74,7 @@ mod panel;
 mod path_menu;
 mod peers;
 mod permissions;
+mod phone_ops;
 mod profile;
 pub(crate) mod provider_error;
 mod rewind;

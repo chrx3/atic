@@ -64,6 +64,8 @@ pub(crate) struct FileAnswer {
     pub accept: bool,
     /// Se rechazó por el tamaño del encabezado.
     pub too_large: bool,
+    /// Desde qué byte seguir ([`crate::feature::FILE_RESUME`]); 0, desde el principio.
+    pub offset: u64,
 }
 
 impl FileAnswer {

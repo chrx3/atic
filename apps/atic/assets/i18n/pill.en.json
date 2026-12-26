@@ -3764,6 +3764,8 @@
  "pill.phone.code.bypassOff": "\"Bypass permissions\" from the phone is off in the PC's Settings → Phone.",
  "pill.phone.code.noChat": "That agent doesn't live in an Atic Code conversation.",
  "pill.phone.code.noFolder": "I don't know which folder that agent works in.",
+ "pill.phone.op.badRequest": "The phone's request isn't valid.",
+ "pill.phone.op.attachmentGone": "An attachment didn't finish reaching the PC. Send it again.",
  "pill.phone.fetched": "Downloaded to the phone",
  "pill.phone.fetchFailed": "Couldn't download to the phone",
  "pill.phone.path.disabled": "Downloading files is off on the PC.",

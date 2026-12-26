@@ -213,6 +213,32 @@ pub enum PhoneEvent {
         code: Option<String>,
         message: Option<String>,
     },
+    /// Respuesta a [`Phone::code_op`]: el JSON del resultado, o el código y el mensaje.
+    CodeReply {
+        req_id: String,
+        ok: bool,
+        result: Option<String>,
+        code: Option<String>,
+        message: Option<String>,
+    },
+    /// Algo de Atic Code cambió en ese PC (`payload` es JSON).
+    CodePush { topic: String, payload: String },
+    /// Lo que cambió en la conversación que se mira, a un PC con [`feature::CHAT_PATCH`]
+    /// (en vez de `AgentEntries`).
+    ChatPatch { patch: crate::ChatPatch },
+    /// Respuesta a [`Phone::chat_history`], de lo más viejo a lo más nuevo.
+    ChatPage {
+        agent_id: String,
+        req_id: String,
+        epoch: String,
+        entries: Vec<crate::KeyedEntry>,
+        older: bool,
+        error: Option<String>,
+    },
+    /// Un archivo que venía de ese PC no terminó de llegar. `resumable`: lo que alcanzó a
+    /// bajar (`received`) se guardó y al pedirlo de nuevo sigue desde ahí
+    /// ([`feature::FILE_RESUME`]). Si se canceló aquí ([`Phone::cancel_file`]), `canceled`.
+    FileReceiveFailed { id: String, name: String, received: u64, total: u64, resumable: bool, canceled: bool, reason: String },
 }
 
 pub enum Target {
@@ -970,6 +996,39 @@ impl Phone {
             && self.send_to(desktop, ToDesktop::ListCommands { agent_id, req_id })
     }
 
+    /// Pide una operación de Atic Code a ese PC; llega [`PhoneEvent::CodeReply`] con `req_id`.
+    /// `input` es un objeto JSON como texto. `false` si ese PC no anuncia
+    /// [`feature::CODE_OPS`] y [`crate::op_feature`] de `op`, o algo está fuera de tope.
+    pub fn code_op(&self, desktop: &str, req_id: String, op: String, input: String) -> bool {
+        !req_id.is_empty()
+            && req_id.len() <= crate::MAX_CODE_REQ_ID
+            && crate::op_name_ok(&op)
+            && input.len() <= crate::MAX_CODE_INPUT
+            && self.supports(desktop, feature::CODE_OPS)
+            && self.supports(desktop, &crate::op_feature(&op))
+            && self.send_to(desktop, ToDesktop::CodeOp { req_id, op, input })
+    }
+
+    /// Pide lo anterior a `before` en la conversación que se mira (sin él, lo último);
+    /// llega [`PhoneEvent::ChatPage`] con `req_id`. `limit` 0 es el tope
+    /// ([`crate::MAX_CHAT_PAGE`]). `false` si ese PC no anuncia [`feature::CHAT_PATCH`].
+    pub fn chat_history(&self, desktop: &str, agent_id: String, req_id: String, before: Option<crate::EntryKey>, limit: u32) -> bool {
+        !agent_id.is_empty()
+            && agent_id.len() <= 128
+            && !req_id.is_empty()
+            && req_id.len() <= crate::MAX_CODE_REQ_ID
+            && self.supports(desktop, feature::CHAT_PATCH)
+            && self.send_to(desktop, ToDesktop::ChatHistory { agent_id, req_id, before, limit })
+    }
+
+    /// Corta un archivo que va o viene de ese PC, por el `id` de su encabezado. Lo que ya
+    /// llegó se guarda para seguirlo después. `false` si no hay ninguno con ese id.
+    pub fn cancel_file(&self, desktop: &str, id: &str) -> bool {
+        // TODO(agente A): cortar de verdad el envío o la bajada.
+        let _ = (desktop, id);
+        false
+    }
+
     /// Pide a ese PC la lista de sus acciones; llega [`PhoneEvent::Actions`] con `req_id`.
     /// `false` si ese PC no anuncia [`feature::ACTIONS`] o el `req_id` no vale.
     pub fn list_actions(&self, desktop: &str, req_id: String) -> bool {
@@ -1013,7 +1072,9 @@ impl Phone {
             let session = sessions.get(desktop)?;
             let live = session.live.lock_or_recover();
             let (conn, features) = live.as_ref()?;
-            if !features.iter().any(|f| f == feature::FILES) {
+            let has = |wanted: &str| features.iter().any(|f| f == wanted);
+            // Un PC que no conoce los adjuntos falla al leer el encabezado.
+            if !has(feature::FILES) || (kind == FileKind::Attachment && !has(feature::ATTACH_FILES)) {
                 return None;
             }
             let answers = features.iter().any(|f| f == feature::FILE_OFFER).then(|| session.answers.clone());
@@ -1021,7 +1082,7 @@ impl Phone {
         };
         let size = std::fs::metadata(path).ok()?.len();
         let id = crate::ticket::new_token();
-        let header = FileHeader { id: id.clone(), name, mime, size, kind, meta, offer: false };
+        let header = FileHeader { id: id.clone(), name, mime, size, kind, meta, offer: false, key: None };
         let path = path.to_path_buf();
         let file_id = id.clone();
         tokio::spawn(async move {
@@ -1147,7 +1208,7 @@ async fn receive_file(mut stream: iroh::endpoint::RecvStream, r: Receiving) -> R
             bail!("archivo ofrecido con un id fuera de tope");
         }
         let answer = |accept: bool| {
-            let _ = r.outbox.send(ToDesktop::FileAnswer { id: header.id.clone(), accept, too_large: !accept && too_large });
+            let _ = r.outbox.send(ToDesktop::FileAnswer { id: header.id.clone(), accept, too_large: !accept && too_large, offset: 0 });
         };
         if too_large || !(requested || offer_accepted(&mut stream, &header, &r).await) {
             answer(false);
@@ -1551,7 +1612,13 @@ async fn session(ctx: &Ctx, target: &mut Target, welcomed: &mut bool) -> Result<
                 Some(ToPhone::ActionResult { req_id, ok, result, code, message }) => {
                     emit(PhoneEvent::ActionResult { req_id, ok, result, code, message })
                 }
-                Some(ToPhone::FileAnswer { id, accept, too_large }) => ctx.answers.deliver(&id, crate::files::FileAnswer { accept, too_large }),
+                Some(ToPhone::FileAnswer { id, accept, too_large, offset }) => ctx.answers.deliver(&id, crate::files::FileAnswer { accept, too_large, offset }),
+                Some(ToPhone::CodeReply { req_id, ok, result, code, message }) => emit(PhoneEvent::CodeReply { req_id, ok, result, code, message }),
+                Some(ToPhone::CodePush { topic, payload }) => emit(PhoneEvent::CodePush { topic, payload }),
+                Some(ToPhone::ChatPatch { patch }) => emit(PhoneEvent::ChatPatch { patch }),
+                Some(ToPhone::ChatPage { agent_id, req_id, epoch, entries, older, error }) => {
+                    emit(PhoneEvent::ChatPage { agent_id, req_id, epoch, entries, older, error })
+                }
                 Some(_) => {}
                 None => return Ok(Ended::Closed),
             },

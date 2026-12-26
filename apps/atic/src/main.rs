@@ -4807,6 +4807,12 @@ impl Pill {
                     None => done(Err(crate::i18n::t("pill.phone.code.noChat").to_string())),
                 }
             }
+            phone::CodeRequest::Op { ticket, op, input, open } => {
+                if open {
+                    self.open_code_behind(cx);
+                }
+                link::op_from_phone(cx, &op, input, open, Box::new(move |result| phone::ops::answered(ticket, result)));
+            }
         }
     }
 

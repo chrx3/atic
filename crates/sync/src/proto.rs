@@ -763,6 +763,102 @@ pub struct SlashCommand {
     pub description: String,
 }
 
+/// La función con que un PC anuncia que atiende la operación `op` ([`feature::CODE_OPS`]).
+pub fn op_feature(op: &str) -> String {
+    format!("op:{op}")
+}
+
+/// Si `op` tiene forma de operación: `git.status`, `chat.queue.remove`.
+pub fn op_name_ok(op: &str) -> bool {
+    !op.is_empty() && op.len() <= MAX_CODE_OP && op.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_'))
+}
+
+/// Topes de [`ToDesktop::CodeOp`], [`ToPhone::CodeReply`] y [`ToPhone::CodePush`]. Como texto
+/// dentro del JSON del mensaje cada comilla pesa doble: por eso quedan bajo `MAX_FRAME`.
+pub const MAX_CODE_OP: usize = 64;
+pub const MAX_CODE_REQ_ID: usize = 128;
+pub const MAX_CODE_INPUT: usize = 1 << 20;
+pub const MAX_CODE_RESULT: usize = 3 << 20;
+
+/// La clave de una parte de una conversación ([`KeyedEntry`]): crece con la conversación
+/// (`seq`, y `part` dentro de él) y no cambia mientras no cambie [`ChatPatch::epoch`]. Sus
+/// números no significan nada para el celular: solo sirven para ordenar y reemplazar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct EntryKey {
+    pub seq: u64,
+    #[serde(default)]
+    #[cfg_attr(feature = "uniffi", uniffi(default = 0))]
+    pub part: u32,
+}
+
+/// Una parte de la conversación con su clave.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct KeyedEntry {
+    pub key: EntryKey,
+    pub entry: AgentEntry,
+}
+
+/// Texto que se suma al final de una parte que el celular ya tiene.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct TextAppend {
+    pub key: EntryKey,
+    pub text: String,
+}
+
+/// Un mensaje que espera a que el agente termine el turno.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    /// Cuántas imágenes y archivos lleva.
+    #[serde(default)]
+    #[cfg_attr(feature = "uniffi", uniffi(default = 0))]
+    pub attachments: u32,
+}
+
+/// Lo que cambió en la conversación que mira el celular ([`ToPhone::ChatPatch`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatPatch {
+    pub agent_id: String,
+    /// De dónde salen las claves: si cambia (se abrió o cerró Atic Code, se volvió atrás…),
+    /// lo que el celular tenía ya no calza. Solo cambia junto con `reset`.
+    pub epoch: String,
+    /// 1 en el que trae `reset` y uno más en cada parche. Un salto es un parche perdido: el
+    /// celular vuelve a pedir mirar y llega todo de nuevo.
+    pub rev: u64,
+    /// Parte de cero: bota lo que hubiera de esa conversación.
+    #[serde(default)]
+    pub reset: bool,
+    /// Partes nuevas, o que reemplazan a la que tenía esa clave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<KeyedEntry>,
+    /// Lo que creció de una parte que ya estaba (el texto que va escribiendo).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appends: Vec<TextAppend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<EntryKey>,
+    /// Hay más antes de lo primero que se mandó. Solo cuenta con `reset`.
+    #[serde(default)]
+    pub older: bool,
+    /// Los mensajes en cola; sin él, siguen los de antes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<Vec<QueuedPrompt>>,
+}
+
+/// Partes por página de [`ToDesktop::ChatHistory`].
+pub const MAX_CHAT_PAGE: usize = 200;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Topes de [`ToDesktop::ListCommands`] y [`ToPhone::Commands`].
 pub const MAX_COMMANDS: usize = 500;
 pub const MAX_COMMAND_NAME: usize = 128;
@@ -918,11 +1014,29 @@ pub mod feature {
     /// lo que se mira en vivo. Lo anuncia solo el celular (va en [`all`]); sin él, el PC
     /// no manda esas partes. No es [`NOTICES`], que son las notificaciones del celular.
     pub const ENTRY_NOTICES: &str = "entry_notices";
+    /// Operaciones de Atic Code con nombre ([`super::ToDesktop::CodeOp`],
+    /// [`super::ToPhone::CodeReply`], [`super::ToPhone::CodePush`]): git, organizar
+    /// conversaciones, uso… Va en los dos lados ([`all`]). Cuáles acepta el PC lo dice
+    /// aparte, una función `op:<nombre>` por cada una ([`super::op_feature`]): así una
+    /// operación nueva no cambia el protocolo y el celular no ofrece lo que ese PC no sabe.
+    pub const CODE_OPS: &str = "code_ops";
+    /// Lo que se mira en vivo llega por parches con clave ([`super::ToPhone::ChatPatch`])
+    /// y lo anterior se pide por páginas ([`super::ToDesktop::ChatHistory`]). En los dos
+    /// lados ([`all`]); sin ella, el PC manda [`super::ToPhone::AgentEntries`] como siempre.
+    pub const CHAT_PATCH: &str = "chat_patch";
+    /// Un archivo que se cortó sigue desde donde iba ([`super::FileHeader::key`],
+    /// `offset` en [`super::ToDesktop::FileAnswer`] y [`super::ToPhone::FileAnswer`]).
+    /// Pide además [`FILE_OFFER`]; en los dos lados ([`all`]).
+    pub const FILE_RESUME: &str = "file_resume";
+    /// El PC recibe adjuntos para un agente, de cualquier tipo y tamaño
+    /// ([`super::FileKind::Attachment`]). Solo la anuncia el PC (pide además [`FILES`] y
+    /// [`PROMPT`]): no va en [`all`].
+    pub const ATTACH_FILES: &str = "attach_files";
 
     /// Todo lo que sabe hacer este lado; SCREEN_CONTROL se anuncia solo habilitado.
     /// CAMERA, MIC y CURSOR_IN no van: salen solo prendidas a propósito en cada lado.
     pub fn all() -> Vec<String> {
-        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT, ACTIONS, COMMANDS, ENTRY_NOTICES].iter().map(|f| f.to_string()).collect()
+        [FILES, NOTICES, CALLS, PROMPT, WATCH, CONTROL, REMOTE, KEY_COMBOS, FIND, LINKS, PHOTO, ACCESS, AGENTS, SCREEN, SCREEN_OUT, SCREEN_CONTROL, TOUCH, SCREEN_CURSOR, SCREEN_REQUEST, PROJECTS, TOOLS, PROJECT_FILES, PROJECT_SEARCH, CONTROL_REQUEST, FILE_OFFER, LINK_RESULT, ACTIONS, COMMANDS, ENTRY_NOTICES, CODE_OPS, CHAT_PATCH, FILE_RESUME].iter().map(|f| f.to_string()).collect()
     }
 
     /// Lo que el celular puede pedir con [`super::ToDesktop::RequestAccess`]:
@@ -983,6 +1097,10 @@ pub enum FileKind {
     File,
     /// Una reunión: el audio o su transcripción; `meta` trae el JSON de la reunión.
     Meeting,
+    /// Un adjunto para un agente, solo a un PC con [`feature::ATTACH_FILES`]. El
+    /// [`FileHeader::id`] es el que después nombra `chat.prompt` o `chat.new` en
+    /// `attachments`. No es una descarga: no va a Descargas ni avisa.
+    Attachment,
 }
 
 /// Lo primero de una corriente de archivo; detrás vienen `size` bytes.
@@ -1005,6 +1123,20 @@ pub struct FileHeader {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "uniffi", uniffi(default = false))]
     pub offer: bool,
+    /// Qué contenido es, para seguir uno que se cortó ([`feature::FILE_RESUME`]): el mismo
+    /// texto mientras no cambie el archivo (sale de su ruta, tamaño y fecha). Solo
+    /// `[0-9a-f]`, hasta [`MAX_FILE_KEY`]; otra cosa se ignora ([`file_key_ok`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "uniffi", uniffi(default))]
+    pub key: Option<String>,
+}
+
+/// Tope de [`FileHeader::key`].
+pub const MAX_FILE_KEY: usize = 64;
+
+/// Si `key` sirve de [`FileHeader::key`]: termina en un nombre de archivo de quien recibe.
+pub fn file_key_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_FILE_KEY && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Tope de un archivo. Va por su propia corriente, sin pasar por la memoria.
@@ -1333,6 +1465,10 @@ pub enum ToDesktop {
         accept: bool,
         #[serde(default)]
         too_large: bool,
+        /// Cuántos bytes ya tiene quien recibe: el contenido parte ahí
+        /// ([`feature::FILE_RESUME`]). 0, desde el principio.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: u64,
     },
     /// Qué pasó con el enlace que el PC mandó a abrir ([`ToPhone::OpenUrl`]): se abrió,
     /// o el usuario del celular dijo que no ([`feature::LINK_RESULT`]).
@@ -1376,6 +1512,28 @@ pub enum ToDesktop {
         id: String,
         #[serde(default)]
         input: String,
+    },
+    /// Una operación de Atic Code; vuelve [`ToPhone::CodeReply`] con el mismo `req_id`
+    /// ([`feature::CODE_OPS`] y la función [`op_feature`] de `op`). `input` es un objeto
+    /// JSON como texto, hasta [`MAX_CODE_INPUT`]. Qué operaciones hay y qué lleva cada
+    /// una: `docs/CONTRATO_AGENTES_CELULAR.md`.
+    #[serde(rename_all = "camelCase")]
+    CodeOp {
+        req_id: String,
+        op: String,
+        #[serde(default)]
+        input: String,
+    },
+    /// Lo anterior a `before` en la conversación que se mira (sin `before`, lo último);
+    /// vuelve [`ToPhone::ChatPage`] ([`feature::CHAT_PATCH`]). Hasta [`MAX_CHAT_PAGE`].
+    #[serde(rename_all = "camelCase")]
+    ChatHistory {
+        agent_id: String,
+        req_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<EntryKey>,
+        #[serde(default)]
+        limit: u32,
     },
 }
 
@@ -1571,6 +1729,10 @@ pub enum ToPhone {
         accept: bool,
         #[serde(default)]
         too_large: bool,
+        /// Cuántos bytes ya tiene quien recibe: el contenido parte ahí
+        /// ([`feature::FILE_RESUME`]). 0, desde el principio.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: u64,
     },
     /// Respuesta a [`ToDesktop::ListActions`] ([`feature::ACTIONS`]).
     #[serde(rename_all = "camelCase")]
@@ -1600,6 +1762,40 @@ pub enum ToPhone {
         code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    /// Respuesta a [`ToDesktop::CodeOp`] ([`feature::CODE_OPS`]). Con `ok`, `result` es JSON
+    /// como texto (hasta [`MAX_CODE_RESULT`]; lo más grande se pide por páginas). Sin `ok`,
+    /// `code` es estable (`not_allowed`, `closed`…) y `message` ya viene en el idioma del PC.
+    #[serde(rename_all = "camelCase")]
+    CodeReply {
+        req_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Algo de Atic Code cambió en el PC sin que el celular lo pidiera
+    /// ([`feature::CODE_OPS`]). `payload` es JSON como texto; un `topic` desconocido se ignora.
+    CodePush { topic: String, payload: String },
+    /// Lo que cambió en la conversación que se mira ([`feature::CHAT_PATCH`]).
+    ChatPatch { patch: ChatPatch },
+    /// Respuesta a [`ToDesktop::ChatHistory`]: lo más viejo primero ([`feature::CHAT_PATCH`]).
+    #[serde(rename_all = "camelCase")]
+    ChatPage {
+        agent_id: String,
+        req_id: String,
+        /// El de [`ChatPatch::epoch`]: con otro, la página ya no calza y se bota.
+        epoch: String,
+        #[serde(default)]
+        entries: Vec<KeyedEntry>,
+        /// Queda más por pedir antes de lo que viene aquí.
+        #[serde(default)]
+        older: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -2054,7 +2250,7 @@ mod tests {
 
     #[test]
     fn el_encabezado_de_un_archivo_lo_entiende_un_equipo_viejo() {
-        let header = FileHeader { id: "f".into(), name: "a.txt".into(), mime: "text/plain".into(), size: 3, kind: FileKind::File, meta: None, offer: false };
+        let header = FileHeader { id: "f".into(), name: "a.txt".into(), mime: "text/plain".into(), size: 3, kind: FileKind::File, meta: None, offer: false, key: None };
         // Sin ofrecer, sale igual que antes: un equipo viejo no ve nada nuevo...
         assert_eq!(serde_json::to_string(&header).unwrap(), r#"{"id":"f","name":"a.txt","mime":"text/plain","size":3,"kind":"file","meta":null}"#);
         // ...y lo que manda uno viejo se lee sin ofrecimiento.
@@ -2067,20 +2263,20 @@ mod tests {
     #[tokio::test]
     async fn la_respuesta_a_un_archivo_y_el_resultado_de_un_enlace_van_y_vuelven() {
         for msg in [
-            ToDesktop::FileAnswer { id: "f".into(), accept: false, too_large: true },
+            ToDesktop::FileAnswer { id: "f".into(), accept: false, too_large: true, offset: 0 },
             ToDesktop::UrlResult { url: "https://atic.app".into(), opened: true },
         ] {
             let mut buf = Vec::new();
             write_frame(&mut buf, &msg).await.unwrap();
             assert_eq!(read_frame::<_, ToDesktop>(&mut buf.as_slice()).await.unwrap(), Some(msg));
         }
-        let msg = ToPhone::FileAnswer { id: "f".into(), accept: true, too_large: false };
+        let msg = ToPhone::FileAnswer { id: "f".into(), accept: true, too_large: false, offset: 0 };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
         assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
         // Sin `tooLarge` es un rechazo (o un sí) común.
         let bare: ToDesktop = serde_json::from_str(r#"{"type":"fileAnswer","id":"f","accept":false}"#).unwrap();
-        assert_eq!(bare, ToDesktop::FileAnswer { id: "f".into(), accept: false, too_large: false });
+        assert_eq!(bare, ToDesktop::FileAnswer { id: "f".into(), accept: false, too_large: false, offset: 0 });
         assert!(feature::all().iter().any(|f| f == feature::FILE_OFFER));
         assert!(feature::all().iter().any(|f| f == feature::LINK_RESULT));
     }
@@ -2331,6 +2527,25 @@ mod tests {
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
         assert_eq!(read_frame::<_, ToPhone>(&mut buf.as_slice()).await.unwrap(), Some(msg));
+    }
+
+    #[test]
+    fn lo_nuevo_de_archivos_y_parches_lo_entiende_un_equipo_viejo() {
+        // Sin nada que seguir, la respuesta sale igual que antes; una vieja se lee desde 0.
+        assert_eq!(
+            serde_json::to_string(&ToPhone::FileAnswer { id: "f".into(), accept: true, too_large: false, offset: 0 }).unwrap(),
+            r#"{"type":"fileAnswer","id":"f","accept":true,"tooLarge":false}"#
+        );
+        let old: ToDesktop = serde_json::from_str(r#"{"type":"fileAnswer","id":"f","accept":true}"#).unwrap();
+        assert_eq!(old, ToDesktop::FileAnswer { id: "f".into(), accept: true, too_large: false, offset: 0 });
+        assert!(file_key_ok("0a9f") && !file_key_ok("") && !file_key_ok("../a") && !file_key_ok("0A") && !file_key_ok(&"a".repeat(MAX_FILE_KEY + 1)));
+        assert!(op_name_ok("chat.queue.remove") && !op_name_ok("") && !op_name_ok("git status") && !op_name_ok("a/b"));
+        // Un parche con lo justo.
+        let patch: ChatPatch = serde_json::from_str(r#"{"agentId":"a","epoch":"e","rev":2,"appends":[{"key":{"seq":7},"text":"más"}]}"#).unwrap();
+        assert_eq!(patch.appends, vec![TextAppend { key: EntryKey { seq: 7, part: 0 }, text: "más".into() }]);
+        assert!(!patch.reset && patch.queued.is_none());
+        // Los adjuntos solo los anuncia el PC.
+        assert!(!feature::all().iter().any(|f| f == feature::ATTACH_FILES));
     }
 
     #[test]

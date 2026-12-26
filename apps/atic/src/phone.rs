@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::media::{Control, Media};
 
 mod chat_paths;
+pub mod ops;
 
 /// Lo que el celular le pide a la ventana de la pill.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +58,9 @@ pub enum CodeRequest {
     SetMode { session: String, mode: String },
     /// La respuesta a la solicitud `request` (permiso, pregunta o plan) de esa sesión.
     Reply { session: String, request: String, reply: crate::code::link::PhoneReply },
+    /// Una operación con nombre (`phone/ops`): se contesta con `ops::answered(ticket, …)`.
+    /// `open`: abrir Atic Code si está cerrada.
+    Op { ticket: u64, op: String, input: String, open: bool },
 }
 
 /// «Dirigir» desde el celular: el mensaje entra en el turno en curso en vez de esperar en
@@ -112,6 +116,12 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         feature::LINK_RESULT,
         // La lista completa de skills y comandos con «/» de un agente (`PhoneRequest::ListCommands`).
         feature::COMMANDS,
+        // Las operaciones con nombre (`phone/ops`); cuáles, van más abajo como `op:…`.
+        feature::CODE_OPS,
+        // La conversación por parches y su historial por páginas.
+        feature::CHAT_PATCH,
+        // Un archivo que se cortó sigue desde donde iba.
+        feature::FILE_RESUME,
     ];
     // Bajar archivos de los proyectos: apagado hasta que se prenda en Ajustes → Celular.
     if devices.files {
@@ -125,6 +135,8 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
     if devices.prompt {
         features.push(feature::PROMPT);
         features.push(STEER);
+        // Adjuntos de cualquier tipo para un agente (`ops::attachments`).
+        features.push(feature::ATTACH_FILES);
     }
     // La cámara y el micrófono del celular: apagados de fábrica, porque son
     // entrada en vivo a este PC (y el celular pide permiso en cada sesión).
@@ -155,7 +167,7 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         // Ver la pantalla del PC en el celular (y tocarla) es tan sensible como controlarlo.
         features.push(feature::SCREEN_OUT);
     }
-    features.into_iter().map(str::to_string).collect()
+    features.into_iter().map(str::to_string).chain(ops::features(devices)).collect()
 }
 
 /// Un aviso o la llamada del celular, como los muestra la bandeja del notch.
@@ -1562,6 +1574,13 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 running.desktop.send_commands(&device, req_id, commands);
             }
         }
+        // En tarea aparte: git o la ventana pueden tardar y el celular sigue pidiendo cosas.
+        PhoneRequest::CodeOp { req_id, op, input } => {
+            tokio::spawn(ops::serve(device, req_id, op, input));
+        }
+        PhoneRequest::ChatHistory { agent_id, req_id, before, limit } => {
+            tokio::spawn(send_history(device, agent_id, req_id, before, limit));
+        }
         // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
         // Como mucho `PHONE_ACTIONS_MAX` a la vez: un celular con un bucle no copa la pill.
         PhoneRequest::ListActions { req_id } => {
@@ -1634,6 +1653,15 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 }
             });
         }
+    }
+}
+
+/// Contesta lo anterior a `before` de la conversación `agent_id` (`feature::CHAT_PATCH`).
+async fn send_history(device: String, agent_id: String, req_id: String, before: Option<atic_sync::EntryKey>, limit: u32) {
+    // TODO(subagente B): leer la página de la misma fuente que los parches.
+    let _ = (before, limit);
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.send_chat_page(&device, agent_id, req_id, String::new(), Err(crate::i18n::t("pill.phone.code.gone").into()));
     }
 }
 
@@ -2474,11 +2502,14 @@ pub fn copy_received(path: &std::path::Path) -> Result<(), String> {
 /// Una reunión (el audio y su transcripción llegan aparte, con el mismo `id`)
 /// va junta a Descargas/Atic/Reuniones/<fecha> <título>.
 fn receive_file(device: &str, header: FileHeader, path: PathBuf) {
+    if header.kind == FileKind::Attachment {
+        return ops::attachments::keep(device, &header, path);
+    }
     let Some(downloads) = crate::paths::home().map(|home| home.join("Downloads").join("Atic")) else {
         return;
     };
     let (dir, notice) = match header.kind {
-        FileKind::File => (downloads, crate::i18n::t("pill.phone.fromPhone")),
+        FileKind::File | FileKind::Attachment => (downloads, crate::i18n::t("pill.phone.fromPhone")),
         FileKind::Meeting => (downloads.join("Reuniones").join(meeting_folder(header.meta.as_deref())), crate::i18n::t("pill.phone.meetingFromPhone")),
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {

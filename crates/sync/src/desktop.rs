@@ -200,6 +200,12 @@ pub enum PhoneRequest {
     /// El celular pide los comandos con «/» y las skills de un agente; se contesta con
     /// [`Desktop::send_commands`] ([`feature::COMMANDS`]).
     ListCommands { agent_id: String, req_id: String },
+    /// Una operación de Atic Code que este PC anunció ([`crate::op_feature`]); se contesta
+    /// con [`Desktop::reply_op`]. `input` es JSON sin revisar.
+    CodeOp { req_id: String, op: String, input: String },
+    /// Lo anterior a `before` en la conversación que mira; se contesta con
+    /// [`Desktop::send_chat_page`] ([`feature::CHAT_PATCH`]). `limit` ya viene en su tope.
+    ChatHistory { agent_id: String, req_id: String, before: Option<crate::EntryKey>, limit: u32 },
 }
 
 /// Un archivo que quien hospeda aprobó para [`Desktop::answer_fetch_path`]: la ruta real
@@ -707,6 +713,58 @@ impl Desktop {
         self.send_if(device_id, feature::COMMANDS, ToPhone::Commands { req_id, commands: crate::clean_commands(commands) })
     }
 
+    /// Contesta [`PhoneRequest::CodeOp`]: el JSON del resultado, o el código y el mensaje de
+    /// por qué no. Uno que pasa [`crate::MAX_CODE_RESULT`] sale como `too_large`.
+    pub fn reply_op(&self, device_id: &str, req_id: String, result: std::result::Result<String, (String, String)>) -> bool {
+        let msg = match result {
+            Ok(body) if body.len() > crate::MAX_CODE_RESULT => ToPhone::CodeReply {
+                req_id,
+                ok: false,
+                result: None,
+                code: Some("too_large".into()),
+                message: Some("La respuesta es demasiado grande para el celular.".into()),
+            },
+            Ok(body) => ToPhone::CodeReply { req_id, ok: true, result: Some(body), code: None, message: None },
+            Err((code, message)) => ToPhone::CodeReply { req_id, ok: false, result: None, code: Some(code), message: Some(message) },
+        };
+        self.send_if(device_id, feature::CODE_OPS, msg)
+    }
+
+    /// Avisa a todos los celulares que entienden [`feature::CODE_OPS`] que algo cambió en
+    /// Atic Code. Devuelve a cuántos salió.
+    pub fn push_code(&self, topic: &str, payload: &str) -> usize {
+        if payload.len() > crate::MAX_CODE_RESULT {
+            return 0;
+        }
+        let phones: Vec<String> = self.shared.live.lock_or_recover().keys().map(|id| id.to_string()).collect();
+        phones
+            .iter()
+            .filter(|id| self.send_if(id, feature::CODE_OPS, ToPhone::CodePush { topic: topic.to_string(), payload: payload.to_string() }))
+            .count()
+    }
+
+    /// Lo que cambió en la conversación que mira ese celular ([`feature::CHAT_PATCH`]).
+    /// `false` si no lo entiende (va por [`Desktop::agent_entries`]) o si, ya recortado,
+    /// no cabe en un mensaje: quien hospeda lo parte en varios (`rev` seguidos).
+    pub fn send_chat_patch(&self, device_id: &str, patch: crate::ChatPatch) -> bool {
+        fit_patch(patch).is_some_and(|patch| self.send_if(device_id, feature::CHAT_PATCH, ToPhone::ChatPatch { patch }))
+    }
+
+    /// Contesta [`PhoneRequest::ChatHistory`]: `entries` de lo más viejo a lo más nuevo. Si
+    /// no caben todas, se van las más viejas y queda `older`.
+    pub fn send_chat_page(&self, device_id: &str, agent_id: String, req_id: String, epoch: String, page: std::result::Result<(Vec<crate::KeyedEntry>, bool), String>) -> bool {
+        let (entries, older, error) = match page {
+            Ok((entries, older)) => {
+                let total = entries.len();
+                let kept = cap_keyed(entries);
+                let cut = kept.len() < total;
+                (kept, older || cut, None)
+            }
+            Err(error) => (Vec::new(), false, Some(error)),
+        };
+        self.send_if(device_id, feature::CHAT_PATCH, ToPhone::ChatPage { agent_id, req_id, epoch, entries, older, error })
+    }
+
     /// Contesta [`PhoneRequest::FetchPath`] ([`feature::CHAT_FILES`]). `found` es el archivo que
     /// quien hospeda ya revisó (alcance, bloqueados, tope de tamaño) o por qué no. Con un
     /// archivo, sale [`ToPhone::FetchResult`] y después el contenido por su corriente con
@@ -737,7 +795,7 @@ impl Desktop {
         let answers = self.shared.both(&to, feature::FILE_OFFER).then(|| self.shared.file_answers.clone());
         tokio::spawn(async move {
             let meta = serde_json::json!({ "agentId": agent_id, "path": path }).to_string();
-            let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false };
+            let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false, key: None };
             let sent = send_to_phone(&conn, header, &file.path, answers).await;
             let error = sent.err().map(|e| format!("{e:#}"));
             let request = PhoneRequest::FileFetched { agent_id, rel_path: path, size: file.size, error };
@@ -849,7 +907,7 @@ impl Desktop {
         let conn = self.shared.live.lock_or_recover().get(&to).cloned().context("el celular no está conectado")?;
         let size = tokio::fs::metadata(path).await?.len();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let header = FileHeader { id: new_token(), name, mime, size, kind, meta, offer: false };
+        let header = FileHeader { id: new_token(), name, mime, size, kind, meta, offer: false, key: None };
         let answers = self.shared.both(&to, feature::FILE_OFFER).then(|| self.shared.file_answers.clone());
         send_to_phone(&conn, header, path, answers).await
     }
@@ -1271,7 +1329,7 @@ async fn receive_from_phone(mut stream: RecvStream, dir: &Path, offers: bool, li
             crate::files::refuse(&mut stream, false);
             bail!("archivo ofrecido con un id fuera de tope");
         }
-        answer(ToPhone::FileAnswer { id: header.id.clone(), accept: !too_large, too_large });
+        answer(ToPhone::FileAnswer { id: header.id.clone(), accept: !too_large, too_large, offset: 0 });
     }
     if too_large {
         crate::files::refuse(&mut stream, true);
@@ -1377,6 +1435,34 @@ fn tools_for(entries: Vec<crate::AgentEntry>, tools: bool) -> Vec<crate::AgentEn
             e
         })
         .collect()
+}
+
+/// Las partes con clave que caben en un mensaje, con los topes de [`cap_entries`]: si no
+/// caben todas quedan las últimas.
+fn cap_keyed(entries: Vec<crate::KeyedEntry>) -> Vec<crate::KeyedEntry> {
+    let keys: Vec<crate::EntryKey> = entries.iter().map(|e| e.key).collect();
+    let capped = cap_entries(tools_for(entries.into_iter().map(|e| e.entry).collect(), true));
+    let skip = keys.len() - capped.len();
+    keys.into_iter().skip(skip).zip(capped).map(|(key, entry)| crate::KeyedEntry { key, entry }).collect()
+}
+
+/// Un parche dentro de los topes de un mensaje. Con `reset`, lo más viejo que no cabe se
+/// quita y queda `older` (se pide por páginas); sin él, `None` si no cabe entero: perder una
+/// parte en silencio dejaría la conversación con un hueco.
+fn fit_patch(mut patch: crate::ChatPatch) -> Option<crate::ChatPatch> {
+    let appended: usize = patch.appends.iter().map(|a| a.text.len() + 32).sum();
+    if appended > MAX_OUTPUT_BYTES {
+        return None;
+    }
+    let total = patch.entries.len();
+    patch.entries = cap_keyed(patch.entries);
+    if patch.entries.len() < total {
+        if !patch.reset {
+            return None;
+        }
+        patch.older = true;
+    }
+    Some(patch)
 }
 
 const MAX_ENTRY_TEXT: usize = 32 * 1024;
@@ -1720,7 +1806,7 @@ async fn session(
                             let answers = shared.both(&device, feature::FILE_OFFER).then(|| shared.file_answers.clone());
                             tokio::spawn(async move {
                                 let meta = serde_json::json!({ "agentId": agent_id, "relPath": rel_path }).to_string();
-                                let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false };
+                                let header = FileHeader { id: req_id, name, mime, size: file.size, kind: FileKind::File, meta: Some(meta), offer: false, key: None };
                                 let sent = send_to_phone(&conn, header, &file.path, answers).await;
                                 let error = sent.err().map(|e| format!("{e:#}"));
                                 let request = PhoneRequest::FileFetched { agent_id, rel_path, size: file.size, error };
@@ -1773,8 +1859,8 @@ async fn session(
                         let _ = pending.notices.send((Some(device), ToPhone::FileMatches { agent_id, req_id, files, truncated }));
                     });
                 }
-                Some(ToDesktop::FileAnswer { id, accept, too_large }) if shared.enabled(feature::FILE_OFFER) => {
-                    shared.file_answers.deliver(&id, crate::files::FileAnswer { accept, too_large });
+                Some(ToDesktop::FileAnswer { id, accept, too_large, offset }) if shared.enabled(feature::FILE_OFFER) => {
+                    shared.file_answers.deliver(&id, crate::files::FileAnswer { accept, too_large, offset });
                 }
                 Some(ToDesktop::UrlResult { url, opened }) if shared.enabled(feature::LINK_RESULT) => {
                     if crate::is_web_url(&url) {
@@ -1795,6 +1881,30 @@ async fn session(
                 Some(ToDesktop::ListCommands { agent_id, req_id }) if shared.both(&device, feature::COMMANDS) => {
                     if !agent_id.is_empty() && agent_id.len() <= 128 && !req_id.is_empty() && req_id.len() <= 128 {
                         shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::ListCommands { agent_id, req_id } });
+                    }
+                }
+                Some(ToDesktop::CodeOp { req_id, op, input }) if shared.both(&device, feature::CODE_OPS) => {
+                    if req_id.is_empty() || req_id.len() > crate::MAX_CODE_REQ_ID {
+                        continue;
+                    }
+                    let bad = if !crate::op_name_ok(&op) || input.len() > crate::MAX_CODE_INPUT {
+                        Some(("bad_request", "El pedido del celular no se entiende."))
+                    } else if !shared.enabled(&crate::op_feature(&op)) {
+                        // El celular lo pidió con una lista vieja: recién se apagó aquí.
+                        Some(("not_allowed", "Este PC no permite eso desde el celular."))
+                    } else {
+                        None
+                    };
+                    if let Some((code, message)) = bad {
+                        write_frame(send, &ToPhone::CodeReply { req_id, ok: false, result: None, code: Some(code.into()), message: Some(message.into()) }).await?;
+                        continue;
+                    }
+                    shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::CodeOp { req_id, op, input } });
+                }
+                Some(ToDesktop::ChatHistory { agent_id, req_id, before, limit }) if shared.both(&device, feature::CHAT_PATCH) && shared.enabled(feature::WATCH) => {
+                    if !agent_id.is_empty() && agent_id.len() <= 128 && !req_id.is_empty() && req_id.len() <= crate::MAX_CODE_REQ_ID {
+                        let limit = if limit == 0 { crate::MAX_CHAT_PAGE as u32 } else { limit.min(crate::MAX_CHAT_PAGE as u32) };
+                        shared.emit(DesktopEvent::Phone { device_id: device.to_string(), request: PhoneRequest::ChatHistory { agent_id, req_id, before, limit } });
                     }
                 }
                 Some(ToDesktop::ListActions { req_id }) if shared.both(&device, feature::ACTIONS) => {

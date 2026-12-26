@@ -1,0 +1,105 @@
+# Contrato: Atic Code en el celular
+
+Cómo se hablan la pill (PC) y Atic Android para manejar los agentes. El transporte es
+`crates/sync` (iroh, JSON con marco); el celular lo usa por UniFFI (`crates/sync/ffi`).
+
+Reglas:
+
+- **Un equipo viejo sigue funcionando.** Un mensaje nuevo solo sale si el otro lado anunció su
+  función (`feature`). Los campos nuevos llevan `#[serde(default)]`.
+- **El PC manda.** Solo anuncia lo que está permitido en Ajustes → Celular. Lo que cambia algo
+  o le escribe a un agente pide `devices.prompt`; bajar archivos pide `devices.files`.
+- **Nunca salen** llaves, credenciales ni `.env` (`phone/chat_paths.rs`), tampoco dentro de una
+  diferencia. «Omitir permisos» (`bypassPermissions`) solo si el PC lo permite (`bypass_allowed`).
+  Los permisos de los agentes se aprueban en el celular con huella o PIN.
+- Textos para la persona, en el idioma del PC; el celular decide con `code`, nunca con el texto.
+
+## Operaciones (`code_ops`)
+
+`ToDesktop::CodeOp{reqId, op, input}` → `ToPhone::CodeReply{reqId, ok, result|code+message}`.
+`input` y `result` son JSON como texto (hasta 1 MB y 3 MB). Cada operación se anuncia como
+`op:<nombre>`: sin eso el celular no la ofrece y cae a lo de antes. `ToPhone::CodePush{topic,
+payload}` avisa cambios sin pedirlos.
+
+`agentId` es siempre el id con que el PC nombra la conversación (el de la tarjeta o el de una
+guardada). `projectId`, el de `Projects`.
+
+Códigos de error: `bad_request`, `not_found`, `not_allowed`, `closed` (Atic Code cerrada),
+`timeout`, `failed` (se intentó y falló; `message` dice qué), `conflict` (cambió mientras tanto),
+`too_large`.
+
+### Conversación (`phone/ops/chat.rs` + `code/phone_ops/chat.rs`)
+
+| Operación | Permiso | Entrada | Respuesta |
+| --- | --- | --- | --- |
+| `chat.prompt` | prompt | `{agentId, text, steer?, clientId, clipIds?, attachments?}` | `{state: "sent"\|"steered"\|"queued", queueId?}` |
+| `chat.queue.remove` | prompt | `{agentId, id}` | `{}` |
+| `chat.queue.edit` | prompt | `{agentId, id, text}` | `{}` |
+| `tool.output` | — | `{agentId, toolId, part: "detail"\|"diff", offset, limit}` | `{text, next: número\|null, total}` |
+
+- `clientId` lo pone el celular: repetirlo (un reintento) devuelve la misma respuesta y no manda
+  dos veces. El celular borra lo escrito recién con la respuesta `ok`.
+- `attachments`: ids de archivos mandados con `FileKind::Attachment` (abajo).
+- `offset`, `limit` y `next` en bytes de UTF-8, cortando en borde de carácter.
+
+### Conversaciones (`phone/ops/sessions.rs` + `code/phone_ops/sessions.rs`)
+
+| Operación | Permiso | Entrada | Respuesta |
+| --- | --- | --- | --- |
+| `sessions.marks` | — | `{}` | `{sessions: {<agentId>: {pinned, settled, snoozedUntilMs, title?}}}` (solo las que tienen algo) |
+| `sessions.update` | prompt | `{agentId, pinned?, settled?, snoozedUntilMs?, title?}` (0 quita el pospuesto; `title` vacío vuelve al automático) | la marca nueva de esa conversación |
+| `sessions.list` | — | `{projectId, query?, before?, limit?}` | `{sessions: [como ProjectSession], next: cursor\|null}` |
+| `chat.options` | — | `{agentId}` o `{projectId, agent?}` | `{agent, models: [{id, label, efforts?: [id]}], efforts: [{id, label}], modes: [{id, label, description?}], current: {model, effort, mode}}` |
+| `chat.new` | prompt | `{projectId, agent?, model?, effort?, mode?, text, attachments?, clipIds?, clientId}` | `{chatKey}` |
+| `chat.rewind.list` | — | `{agentId}` | `{points: [{id, text, atMs?}], files: bool}` (`files`: también puede devolver los archivos) |
+| `chat.rewind` | prompt | `{agentId, pointId, what: "conversation"\|"files"\|"both"}` | `{text}` (el mensaje de ese punto, para editarlo) |
+
+Aviso `sessions.marks`: el mismo cuerpo que la operación, entero, cuando cambia algo en el PC.
+
+### Git (`phone/ops/git.rs`, sin ventana)
+
+`repo` es el id que da `git.status` (no una ruta que el celular invente); las rutas son relativas
+al repo y se revisan (sin `..`, dentro del repo, no bloqueadas).
+
+| Operación | Permiso | Entrada | Respuesta |
+| --- | --- | --- | --- |
+| `git.status` | — | `{agentId}` | `{repos: [{id, name, branch, upstream?, ahead, behind, files: [{path, from?, status, section: "staged"\|"work"\|"untracked"\|"conflict", partial, added, removed, blocked}]}]}` |
+| `git.diff` | — | `{agentId, repo, path, staged, offset?, limit?}` | `{text, next, total, binary, blocked}` (diff unificado de git, sin color) |
+| `git.stage`, `git.unstage` | prompt | `{agentId, repo, paths}` | el `git.status` nuevo |
+| `git.discard` | prompt | `{agentId, repo, paths}` | el `git.status` nuevo |
+| `git.commit` | prompt | `{agentId, repo, message, all?}` (`all`: prepara todo antes) | `{hash, subject, status}` |
+| `git.push`, `git.pull` | prompt | `{agentId, repo}` | `{message, status}` |
+| `git.log` | — | `{agentId, repo, limit?}` | `{commits: [{hash, subject, author, atMs, pushed}]}` |
+
+Descartar y subir piden confirmación en el celular. Nunca `push --force`. Los errores van sin
+credenciales (`scrub` de `git_actions.rs`).
+
+### Uso (`phone/ops/usage.rs`)
+
+`usage.get` `{}` → `{providers: [{id, name, plan?, updatedMs?, windows: [{id, label, usedPercent,
+resetsAtMs?}]}]}`. Lo que el PC ya sabe: no sale a internet ni gasta cuota por pedirlo.
+
+## La conversación en vivo (`chat_patch`)
+
+Al mirar (`watch_agent`), en vez de `AgentEntries` llega `ChatPatch`:
+
+1. El primero trae `reset`, `rev: 1`, un `epoch`, las últimas partes, `older` y `queued`.
+2. Después, solo lo que cambió: `appends` (el texto que va escribiendo), `entries` (nuevas, o que
+   reemplazan a su clave), `removed` y `queued` si cambió la cola. `rev` sube de a uno.
+3. Si `rev` se salta, el celular vuelve a pedir mirar y recibe todo de nuevo.
+4. `EntryKey{seq, part}` ordena. `ChatHistory{before}` → `ChatPage` trae lo anterior, con el mismo
+   `epoch` (con otro, se bota).
+
+El resultado de una herramienta llega reemplazando la parte de su llamada (misma clave), no como
+una parte aparte.
+
+## Archivos (`file_resume`, `attach_files`)
+
+- **Sin tope.** Lo único que limita es el espacio libre de quien recibe, que se revisa con el
+  encabezado antes de aceptar.
+- **Seguir uno cortado:** `FileHeader.key` identifica el contenido (ruta, tamaño y fecha). Quien
+  recibe guarda lo que alcanzó en `.<key>.part` y contesta `FileAnswer{accept, offset}`; quien
+  manda parte en `offset`. Volver a pedir el mismo archivo sigue donde quedó.
+- **Cancelar:** `cancel_file(id)`. Si algo no termina de llegar: `FileReceiveFailed`.
+- **Adjuntos para un agente:** `send_file` con `FileKind::Attachment`; el id del envío es el que va
+  en `attachments`. En el PC quedan en `code-attachments/celular/<id>/` (`phone/ops/attachments.rs`).

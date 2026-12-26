@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atic_sync::{
     peer::{check_buzz, check_text, BuzzStep, PairedPeer, PeerEvent, Peers},
     phone::{LinkStatus, PairedDesktop, Phone, PhoneConfig, PhoneEvent, Target},
-    ActionInfo, SlashCommand, AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
+    ActionInfo, SlashCommand, ChatPatch, EntryKey, KeyedEntry, AgentAction, AgentCard, AgentEntry, CallAction, CallState, ChangedFile, Choice, ClipItem, CursorLeft, Decision, FileHeader, FileKind, FileMatch, InputEvent, MediaState,
     PcCommand, PcState, PhoneNotice, ProjectInfo, PromptImage,
 };
 use tokio::sync::mpsc::unbounded_channel;
@@ -232,6 +232,21 @@ pub enum CodeEvent {
     /// Respuesta a `list_commands` (mismo `req_id`): los comandos con «/» y las skills del
     /// agente, sin repetidos y sin la barra inicial en `name`.
     Commands { req_id: String, commands: Vec<SlashCommand> },
+    /// Respuesta a `code_op` (mismo `req_id`): `result` es JSON como texto; sin `ok`, `code`
+    /// es estable y `message` está listo para mostrar.
+    CodeReply { req_id: String, ok: bool, result: Option<String>, code: Option<String>, message: Option<String> },
+    /// Algo de Atic Code cambió en ese PC sin pedirlo (`payload` es JSON). Un `topic` que no
+    /// se conoce se ignora.
+    CodePush { topic: String, payload: String },
+    /// Lo que cambió en la conversación que se mira, de un PC con "chat_patch": llega en vez
+    /// de `on_agent_entries`. Si `patch.rev` se salta un número, hay que volver a mirar.
+    Patch { patch: ChatPatch },
+    /// Respuesta a `chat_history` (mismo `req_id`), de lo más viejo a lo más nuevo. Con otro
+    /// `epoch` que el de lo que se tiene, se bota.
+    Page { agent_id: String, req_id: String, epoch: String, entries: Vec<KeyedEntry>, older: bool, error: Option<String> },
+    /// Un archivo que venía de ese PC no terminó de llegar. Con `resumable`, pedirlo de nuevo
+    /// sigue desde `received`. `canceled`: se cortó con `cancel_file`.
+    FileReceiveFailed { id: String, name: String, received: u64, total: u64, resumable: bool, canceled: bool, reason: String },
 }
 
 #[uniffi::export(with_foreign)]
@@ -411,6 +426,33 @@ pub fn feature_chat_files() -> String {
 #[uniffi::export]
 pub fn feature_commands() -> String {
     atic_sync::feature::COMMANDS.to_string()
+}
+
+/// La función con que un PC anuncia que atiende la operación `op` de `code_op`: mírala en
+/// `features` antes de ofrecer el botón.
+#[uniffi::export]
+pub fn feature_code_op(op: String) -> String {
+    atic_sync::op_feature(&op)
+}
+
+/// La función con que un PC anuncia que manda la conversación por parches
+/// (`CodeEvent::Patch`) y contesta `chat_history`.
+#[uniffi::export]
+pub fn feature_chat_patch() -> String {
+    atic_sync::feature::CHAT_PATCH.to_string()
+}
+
+/// La función con que un PC anuncia que recibe adjuntos para un agente
+/// (`FileKind::Attachment` en `send_file`).
+#[uniffi::export]
+pub fn feature_attach_files() -> String {
+    atic_sync::feature::ATTACH_FILES.to_string()
+}
+
+/// La función con que un PC anuncia que un archivo que se cortó sigue desde donde iba.
+#[uniffi::export]
+pub fn feature_file_resume() -> String {
+    atic_sync::feature::FILE_RESUME.to_string()
 }
 
 /// La función con que este celular anuncia que entiende `EntryKind::Notice` y
@@ -752,6 +794,26 @@ impl AticPhone {
         self.phone.list_commands(&desktop_id, agent_id, req_id)
     }
 
+    /// Pide una operación de Atic Code; llega `CodeEvent::CodeReply` con el mismo `req_id`.
+    /// `input` es un objeto JSON como texto (hasta 1 MB). `false` si ese PC no la anuncia
+    /// (ver `feature_code_op`) o algo está fuera de tope.
+    pub fn code_op(&self, desktop_id: String, req_id: String, op: String, input: String) -> bool {
+        self.phone.code_op(&desktop_id, req_id, op, input)
+    }
+
+    /// Pide lo anterior a `before` en la conversación que se mira (`null`: lo último); llega
+    /// `CodeEvent::Page` con el mismo `req_id`. `limit` 0: el tope (200). `false` si ese PC no
+    /// anuncia "chat_patch".
+    pub fn chat_history(&self, desktop_id: String, agent_id: String, req_id: String, before: Option<EntryKey>, limit: u32) -> bool {
+        self.phone.chat_history(&desktop_id, agent_id, req_id, before, limit)
+    }
+
+    /// Corta un archivo que va o viene de ese PC (`id`: el de `send_file`, o el `req_id` con que
+    /// se pidió). Lo ya bajado se guarda y sigue al pedirlo de nuevo. `false` si no hay ninguno.
+    pub fn cancel_file(&self, desktop_id: String, id: String) -> bool {
+        self.phone.cancel_file(&desktop_id, &id)
+    }
+
     /// Baja un archivo del proyecto de un agente (una ruta de la última `Changes`, de un
     /// `ArtifactReady` o de un `FileMatches`). Vuelve `CodeEvent::FetchResult` y, si se pudo, el archivo por
     /// `on_file_received` con `header.id == req_id`. `false` si ese PC no lo permite
@@ -1068,6 +1130,17 @@ impl AticPhone {
                     }
                     PhoneEvent::CodeError { agent_id, reason } => listener.on_code(d, CodeEvent::CodeError { agent_id, reason }),
                     PhoneEvent::Commands { req_id, commands } => listener.on_code(d, CodeEvent::Commands { req_id, commands }),
+                    PhoneEvent::CodeReply { req_id, ok, result, code, message } => {
+                        listener.on_code(d, CodeEvent::CodeReply { req_id, ok, result, code, message })
+                    }
+                    PhoneEvent::CodePush { topic, payload } => listener.on_code(d, CodeEvent::CodePush { topic, payload }),
+                    PhoneEvent::ChatPatch { patch } => listener.on_code(d, CodeEvent::Patch { patch }),
+                    PhoneEvent::ChatPage { agent_id, req_id, epoch, entries, older, error } => {
+                        listener.on_code(d, CodeEvent::Page { agent_id, req_id, epoch, entries, older, error })
+                    }
+                    PhoneEvent::FileReceiveFailed { id, name, received, total, resumable, canceled, reason } => {
+                        listener.on_code(d, CodeEvent::FileReceiveFailed { id, name, received, total, resumable, canceled, reason })
+                    }
                     PhoneEvent::Actions { req_id, actions } => listener.on_actions(d, req_id, actions),
                     PhoneEvent::ActionResult { req_id, ok, result, code, message } => {
                         listener.on_action_result(d, req_id, ok, result, code, message)

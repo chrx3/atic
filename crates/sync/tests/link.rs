@@ -2016,3 +2016,59 @@ async fn archivos_por_ruta_comandos_y_avisos_del_agente() {
     phone.shutdown().await;
     desktop.shutdown().await;
 }
+
+/// Las operaciones con nombre, los avisos sueltos y la conversación por parches, de punta a
+/// punta: solo sale lo que el PC anunció, y lo que no permite vuelve con su código.
+#[tokio::test(flavor = "multi_thread")]
+async fn operaciones_y_parches_de_la_conversacion() {
+    use atic_sync::{desktop::PhoneRequest, feature, op_feature, AgentEntry, ChatPatch, EntryKey, EntryKind, KeyedEntry, MAX_CHAT_PAGE, MAX_CODE_RESULT};
+    let Linked { desktop, mut desk_events, phone, mut events, device, pc_inbox, .. } = linked_without(&[]).await;
+    let id = desktop.id();
+    let has = |e: &PhoneEvent, f: &str| matches!(e, PhoneEvent::Status(LinkStatus::Connected { features, .. }) if features.iter().any(|x| x == f));
+
+    // Sin `op:git.status` anunciada, ni sale.
+    assert!(!phone.code_op(&id, "o0".into(), "git.status".into(), "{}".into()));
+    let mut all = feature::all();
+    all.push(op_feature("git.status"));
+    desktop.enable(all, Some(pc_inbox));
+    next(&mut events, "operación prendida", |e| has(e, "op:git.status")).await;
+    assert!(!phone.code_op(&id, String::new(), "git.status".into(), "{}".into()));
+    assert!(!phone.code_op(&id, "o0".into(), "Git Status".into(), "{}".into()));
+
+    assert!(phone.code_op(&id, "o1".into(), "git.status".into(), r#"{"agentId":"a"}"#.into()));
+    let got = next(&mut desk_events, "operación", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::CodeOp { .. }, .. })).await;
+    assert_eq!(got, DesktopEvent::Phone { device_id: device.clone(), request: PhoneRequest::CodeOp { req_id: "o1".into(), op: "git.status".into(), input: r#"{"agentId":"a"}"#.into() } });
+    assert!(desktop.reply_op(&device, "o1".into(), Ok(r#"{"branch":"main"}"#.into())));
+    let got = next(&mut events, "respuesta", |e| matches!(e, PhoneEvent::CodeReply { .. })).await;
+    assert_eq!(got, PhoneEvent::CodeReply { req_id: "o1".into(), ok: true, result: Some(r#"{"branch":"main"}"#.into()), code: None, message: None });
+    // Una respuesta que no cabe avisa, no corta la sesión.
+    assert!(desktop.reply_op(&device, "o2".into(), Ok("x".repeat(MAX_CODE_RESULT + 1))));
+    let got = next(&mut events, "demasiado grande", |e| matches!(e, PhoneEvent::CodeReply { .. })).await;
+    assert!(matches!(got, PhoneEvent::CodeReply { ok: false, code: Some(code), .. } if code == "too_large"));
+    assert_eq!(desktop.push_code("sessions.marks", "{}"), 1);
+    let got = next(&mut events, "aviso suelto", |e| matches!(e, PhoneEvent::CodePush { .. })).await;
+    assert_eq!(got, PhoneEvent::CodePush { topic: "sessions.marks".into(), payload: "{}".into() });
+
+    // Un parche con más texto del que cabe: de cero pierde lo más viejo y lo dice; sin
+    // `reset` no sale, para no dejar un hueco.
+    let entry = |seq: u64, text: String| KeyedEntry { key: EntryKey { seq, part: 0 }, entry: AgentEntry { kind: EntryKind::Assistant, text, images: vec![], tool: None } };
+    let many: Vec<KeyedEntry> = (0..60).map(|seq| entry(seq, "a".repeat(32 * 1024))).collect();
+    let patch = ChatPatch { agent_id: "a".into(), epoch: "e1".into(), rev: 1, reset: true, entries: many.clone(), queued: Some(vec![]), ..Default::default() };
+    assert!(desktop.send_chat_patch(&device, patch.clone()));
+    let PhoneEvent::ChatPatch { patch: got } = next(&mut events, "parche", |e| matches!(e, PhoneEvent::ChatPatch { .. })).await else { unreachable!() };
+    assert!(got.older && got.entries.len() < 60);
+    assert_eq!(got.entries.last(), many.last());
+    assert!(!desktop.send_chat_patch(&device, ChatPatch { reset: false, rev: 2, ..patch }));
+
+    // Lo anterior, por páginas.
+    let before = got.entries.first().map(|e| e.key);
+    assert!(phone.chat_history(&id, "a".into(), "h1".into(), before, 0));
+    let got = next(&mut desk_events, "historial", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::ChatHistory { .. }, .. })).await;
+    assert_eq!(got, DesktopEvent::Phone { device_id: device.clone(), request: PhoneRequest::ChatHistory { agent_id: "a".into(), req_id: "h1".into(), before, limit: MAX_CHAT_PAGE as u32 } });
+    assert!(desktop.send_chat_page(&device, "a".into(), "h1".into(), "e1".into(), Ok((vec![entry(0, "hola".into())], false))));
+    let got = next(&mut events, "página", |e| matches!(e, PhoneEvent::ChatPage { .. })).await;
+    assert_eq!(got, PhoneEvent::ChatPage { agent_id: "a".into(), req_id: "h1".into(), epoch: "e1".into(), entries: vec![entry(0, "hola".into())], older: false, error: None });
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
