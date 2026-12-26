@@ -21,6 +21,8 @@ pub struct PhonePane {
     qr: Option<Arc<RenderImage>>,
     busy: bool,
     error: Option<SharedString>,
+    /// Se apretó el interruptor de la terminal y falta confirmarlo.
+    confirm_terminal: bool,
     /// Filtra la grilla de apps por nombre o paquete.
     search: Entity<TextInput>,
     _search_changed: Subscription,
@@ -49,7 +51,7 @@ pub fn phone_pane(cx: &mut App) -> Entity<PhonePane> {
         .detach();
         let search = cx.new(|cx| TextInput::new(t("pill.phone.appsSearch"), hsla(TEXT), hsla(MUTED), hsla(TEXT), cx));
         let _search_changed = cx.subscribe(&search, |_, _, _: &text_input::Changed, cx| cx.notify());
-        PhonePane { status: phone::status(), qr: None, busy: false, error: None, search, _search_changed }
+        PhonePane { status: phone::status(), qr: None, busy: false, error: None, confirm_terminal: false, search, _search_changed }
     })
 }
 
@@ -57,6 +59,15 @@ pub fn phone_pane(cx: &mut App) -> Entity<PhonePane> {
 const APP_TILE_W: f32 = 92.;
 const APP_TILE_H: f32 = 96.;
 const APP_ICON: f32 = 32.;
+
+/// «2 consolas abiertas desde el celular».
+pub(crate) fn open_terminals(count: usize) -> String {
+    if count == 1 {
+        t("pill.phone.terminalOpenOne").to_string()
+    } else {
+        tf("pill.phone.terminalsOpen", &[("count", &count)])
+    }
+}
 
 /// ¿La app calza con lo buscado? Por nombre o paquete, sin mayúsculas.
 fn app_matches(query: &str, package: &str, name: &str) -> bool {
@@ -349,6 +360,60 @@ impl Render for PhonePane {
             let (camera, mic) = (status.camera, status.mic);
             let cursor_in = status.cursor_in;
             let actions = status.actions;
+            let terminal = status.terminal;
+            // Prenderla pide leer qué se está dando y confirmarlo; apagarla, no.
+            let confirm = (self.confirm_terminal && !terminal).then(|| {
+                div()
+                    .px(px(16.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(div().type_style(type_scale::BODY_MEDIUM).text_color(hsla(TEXT)).child(t("pill.phone.terminalWarning")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(button(
+                                "phone-terminal-cancel".into(),
+                                t("settings.phone.cancel"),
+                                cx.listener(|pane, _: &ClickEvent, _, cx| {
+                                    pane.confirm_terminal = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button(
+                                "phone-terminal-allow".into(),
+                                t("pill.phone.terminalAllow"),
+                                cx.listener(|pane, _: &ClickEvent, _, cx| {
+                                    if let Err(error) = phone::set_terminal_access(true) {
+                                        pane.error = Some(error.into());
+                                    }
+                                    pane.confirm_terminal = false;
+                                    pane.status = phone::status();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            });
+            // Las que abrieron los celulares, para verlas y cortarlas desde aquí.
+            let open = (status.terminals > 0).then(|| {
+                row(
+                    open_terminals(status.terminals),
+                    t("pill.phone.terminalsHint"),
+                    button(
+                        "phone-terminals-close".into(),
+                        t("pill.phone.terminalsCloseAll"),
+                        cx.listener(|pane, _: &ClickEvent, _, cx| {
+                            phone::close_terminals();
+                            pane.status = phone::status();
+                            cx.notify();
+                        }),
+                    ),
+                )
+            });
             body = body
                 .child(heading(t("settings.phone.devices")))
                 .child(devices)
@@ -433,6 +498,29 @@ impl Render for PhonePane {
                                 }),
                             ),
                         ))
+                        // La terminal: apagada de fábrica y aparte de escribirle a los
+                        // agentes.
+                        .child(row(
+                            t("pill.phone.terminal"),
+                            t("pill.phone.terminalHint"),
+                            switch(
+                                "phone-terminal",
+                                terminal,
+                                cx.listener(move |pane, _: &ClickEvent, _, cx| {
+                                    if terminal {
+                                        if let Err(error) = phone::set_terminal_access(false) {
+                                            pane.error = Some(error.into());
+                                        }
+                                        pane.status = phone::status();
+                                    } else {
+                                        pane.confirm_terminal = !pane.confirm_terminal;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        .children(confirm)
+                        .children(open)
                         // La cámara y el micrófono del celular: apagados de
                         // fábrica. El celular pide permiso cada vez (no basta
                         // este interruptor). Apagarlos corta lo que llegue.

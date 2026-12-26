@@ -22,6 +22,7 @@ pub mod attachments;
 mod chat;
 mod git;
 mod sessions;
+pub mod terminal;
 mod usage;
 
 /// El barrido del notch avisa las marcas que cambiaron (`sessions.marks`).
@@ -34,6 +35,8 @@ pub enum Needs {
     Nothing,
     /// Cambia algo o le escribe a un agente: `devices.prompt`.
     Prompt,
+    /// Ejecuta lo que sea en este PC: `devices.terminal`, que no depende de `prompt`.
+    Terminal,
 }
 
 /// Una operación y su permiso.
@@ -86,12 +89,19 @@ pub fn parse<T: DeserializeOwned>(input: Value) -> Result<T, OpError> {
 }
 
 fn all() -> impl Iterator<Item = &'static OpSpec> {
-    [chat::OPS, git::OPS, sessions::OPS, usage::OPS].into_iter().flatten()
+    [chat::OPS, git::OPS, sessions::OPS, terminal::OPS, usage::OPS].into_iter().flatten()
 }
 
 /// Las `op:<nombre>` que este PC anuncia, según lo prendido.
 pub(super) fn features(devices: &Devices) -> Vec<String> {
-    all().filter(|(_, needs)| *needs == Needs::Nothing || devices.prompt).map(|(op, _)| atic_sync::op_feature(op)).collect()
+    all()
+        .filter(|(_, needs)| match needs {
+            Needs::Nothing => true,
+            Needs::Prompt => devices.prompt,
+            Needs::Terminal => devices.terminal,
+        })
+        .map(|(op, _)| atic_sync::op_feature(op))
+        .collect()
 }
 
 /// Atiende una operación y contesta. El crate ya revisó que este PC la anuncia.
@@ -109,6 +119,8 @@ pub(super) async fn serve(device: String, req_id: String, op: String, input: Str
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.reply_op(&device, req_id, result.map(|value| value.to_string()).map_err(|error| (error.code, error.message)));
     }
+    // Después de soltar `RUNNING`: los avisos lo vuelven a tomar.
+    terminal::replied(&device, &op);
 }
 
 async fn run(device: &str, op: &str, input: Value) -> OpResult {
@@ -119,6 +131,8 @@ async fn run(device: &str, op: &str, input: Value) -> OpResult {
         git::run(device, op, input).await
     } else if has(sessions::OPS) {
         sessions::run(device, op, input).await
+    } else if has(terminal::OPS) {
+        terminal::run(device, op, input).await
     } else if has(usage::OPS) {
         usage::run(device, op, input).await
     } else {
@@ -173,10 +187,20 @@ mod tests {
         assert_eq!(names.len(), unique.len(), "una operación está en dos módulos: {names:?}");
         assert!(names.iter().all(|op| atic_sync::op_name_ok(op)));
         let mut devices = Devices::default();
-        devices.prompt = false;
-        let locked = features(&devices);
-        assert!(all().filter(|(_, needs)| *needs == Needs::Prompt).all(|(op, _)| !locked.contains(&atic_sync::op_feature(op))));
-        devices.prompt = true;
+        // La terminal viene apagada de fábrica.
+        assert!(!devices.terminal);
+        let announced = |devices: &Devices, needs: Needs| {
+            let features = features(devices);
+            all().filter(|(_, n)| *n == needs).filter(|(op, _)| features.contains(&atic_sync::op_feature(op))).count()
+        };
+        let total = |needs: Needs| all().filter(|(_, n)| *n == needs).count();
+        for (prompt, terminal) in [(false, false), (true, false), (false, true), (true, true)] {
+            (devices.prompt, devices.terminal) = (prompt, terminal);
+            assert_eq!(announced(&devices, Needs::Nothing), total(Needs::Nothing));
+            assert_eq!(announced(&devices, Needs::Prompt), if prompt { total(Needs::Prompt) } else { 0 });
+            assert_eq!(announced(&devices, Needs::Terminal), if terminal { total(Needs::Terminal) } else { 0 });
+        }
         assert_eq!(features(&devices).len(), names.len());
+        assert_eq!(total(Needs::Terminal), terminal::OPS.len());
     }
 }
