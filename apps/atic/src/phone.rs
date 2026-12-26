@@ -431,6 +431,10 @@ struct Devices {
     /// por decisión D3 (el celular emparejado es de confianza).
     #[serde(default = "default_true")]
     actions: bool,
+    /// Abrir consolas de este PC desde el celular (`ops::terminal`): apagado de
+    /// fábrica y aparte de `prompt`, porque con ellas se ejecuta cualquier cosa.
+    #[serde(default)]
+    terminal: bool,
 }
 
 impl Default for Devices {
@@ -448,6 +452,7 @@ impl Default for Devices {
             mic: false,
             cursor_in: false,
             actions: true,
+            terminal: false,
         }
     }
 }
@@ -524,6 +529,10 @@ pub struct Status {
     pub files: bool,
     /// «Omitir permisos» desde el celular.
     pub bypass: bool,
+    /// Abrir consolas desde el celular.
+    pub terminal: bool,
+    /// Cuántas consolas del celular hay abiertas.
+    pub terminals: usize,
 }
 
 fn runtime() -> Option<&'static tokio::runtime::Runtime> {
@@ -592,6 +601,7 @@ fn salvage_devices(raw: &str) -> Devices {
         camera: flag("camera"),
         mic: flag("mic"),
         cursor_in: flag("cursor_in"),
+        terminal: flag("terminal"),
         // Dañado, solo si estaba prendido a la vista: no se vuelve a prender solo.
         actions: flag("actions"),
         ..Devices::default()
@@ -628,6 +638,8 @@ pub fn start(media: Media) -> Receiver<Command> {
 /// Al salir: corta el canal avisando, para que el celular muestre «sin
 /// conexión» ya y no recién cuando la conexión vence sola.
 pub fn stop() {
+    // Antes de irse: que no quede ningún programa de las consolas del celular.
+    ops::terminal::close_all_now();
     let Some(desktop) = RUNNING.lock_or_recover().take().map(|r| r.desktop) else { return };
     if let Some(rt) = runtime() {
         // El `timeout` (y soltar el canal) adentro del runtime: armado afuera, entra en pánico.
@@ -652,6 +664,8 @@ pub fn set_recording(started_ms: Option<i64>) {
 
 pub fn status() -> Status {
     let devices = load_devices();
+    // Antes de tomar `RUNNING`: las consolas lo toman para avisar, con las suyas tomadas.
+    let terminals = ops::terminal::count();
     let guard = RUNNING.lock_or_recover();
     let connected = guard.as_ref().map(|r| r.connected.clone()).unwrap_or_default();
     let can_screen = guard.as_ref().map_or_else(Vec::new, |running| {
@@ -712,6 +726,8 @@ pub fn status() -> Status {
         camera_live: crate::phone_camera::live_devices(),
         files: devices.files,
         bypass: devices.bypass,
+        terminal: devices.terminal,
+        terminals,
         devices: devices
             .devices
             .into_iter()
@@ -865,6 +881,26 @@ pub fn set_project_access(files: bool, bypass: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Prende o apaga abrir consolas desde el celular. Apagarlo cierra las que haya.
+pub fn set_terminal_access(on: bool) -> Result<(), String> {
+    let mut devices = load_devices();
+    devices.terminal = on;
+    save_devices(&devices)?;
+    // Guardado antes: una apertura que venga en camino ya no pasa.
+    if !on {
+        ops::terminal::close_all();
+    }
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    Ok(())
+}
+
+/// «Cerrar todas»: las consolas que abrieron los celulares.
+pub fn close_terminals() {
+    ops::terminal::close_all();
+}
+
 /// Si hay un celular conectado que recibe archivos.
 pub fn can_send_files() -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|running| !running.connected.is_empty())
@@ -991,6 +1027,7 @@ pub fn unpair(device_id: &str) -> Result<(), String> {
     // Su rectángulo en el lienzo de kvm sale con él.
     crate::computers::remove_phone_rect(device_id);
     crate::phone_cursor::forget(device_id);
+    ops::terminal::close_device(device_id);
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.revoke(device_id).map_err(|e| e.to_string())?;
     }
@@ -1094,6 +1131,7 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 // La clave vieja del mismo celular ya no entra: es la app de antes de reinstalar.
                 for old in replaced {
                     tracing::info!(equipo = %old, "celular: reemplazado por el mismo reinstalado");
+                    ops::terminal::close_device(&old);
                     if let Some(desktop) = &desktop {
                         let _ = desktop.revoke(&old);
                     }
@@ -1128,6 +1166,7 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 });
                 alerts_changed();
                 stop_watch(&device_id);
+                ops::terminal::disconnected(&device_id);
                 CAMERA_PENDING.lock_or_recover().remove(&device_id);
                 // Lo que sonaba en ese celular ya no se puede controlar.
                 if PHONE_MEDIA_DEVICE.lock_or_recover().as_deref() == Some(device_id.as_str()) {
