@@ -2385,6 +2385,7 @@ fn tool_progress(old: &atic_sync::AgentEntry, new: &atic_sync::AgentEntry) -> Op
 async fn watch_entries(device: String, agent_id: String, transcript: crate::agents::Transcript) {
     let mut transcript = Some(transcript);
     let mut first = true;
+    let mut secrets = HashSet::new();
     loop {
         if !first {
             tokio::time::sleep(WATCH_EVERY).await;
@@ -2392,7 +2393,7 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         let Some(mut current) = transcript.take() else {
             return;
         };
-        let Ok((back, entries)) = tokio::task::spawn_blocking(move || {
+        let Ok((back, mut entries)) = tokio::task::spawn_blocking(move || {
             // Al empezar, las últimas `CODE_WATCH_ENTRIES` (las conversaciones de Claude de
             // Atic Code vienen por aquí), con imágenes solo en las últimas `WATCH_ENTRIES`:
             // achicar las de toda la historia cada vez que se mira costaría.
@@ -2407,10 +2408,23 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         if !first && entries.is_empty() {
             continue;
         }
+        drop_secret_outputs(&mut entries, &mut secrets);
         if !send_entries(&device, &agent_id, entries, first) {
             return;
         }
         first = false;
+    }
+}
+
+/// La salida de una herramienta que toca un archivo con claves llega aparte de su llamada: se
+/// le saca antes de que reemplace el aviso en el celular (por parches ya va junta).
+fn drop_secret_outputs(entries: &mut [atic_sync::AgentEntry], secrets: &mut HashSet<String>) {
+    for tool in entries.iter_mut().filter_map(|entry| entry.tool.as_mut()) {
+        if tool.detail.as_deref() == Some(crate::agents::hidden()) {
+            secrets.insert(tool.id.clone());
+        } else if secrets.contains(&tool.id) {
+            tool.detail = None;
+        }
     }
 }
 
@@ -3737,6 +3751,19 @@ mod tests {
 
     fn chat(start: usize, entries: Vec<(usize, atic_sync::AgentEntry)>) -> crate::agents::ChatEntries {
         crate::agents::ChatEntries { start, entries: entries.into_iter().map(|(at, entry)| ((at, 0), entry)).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_un_celular_sin_parches_tampoco_le_llega_la_salida_de_un_archivo_con_claves() {
+        use atic_sync::ToolStatus;
+        let mut secrets = HashSet::new();
+        let mut first = vec![tool("t1", ToolStatus::Running, crate::agents::hidden()), tool("t2", ToolStatus::Running, "ls")];
+        drop_secret_outputs(&mut first, &mut secrets);
+        // El resultado llega en una lectura posterior.
+        let mut next = vec![tool("t1", ToolStatus::Done, "TOKEN=abc"), tool("t2", ToolStatus::Done, "a.rs")];
+        drop_secret_outputs(&mut next, &mut secrets);
+        assert_eq!(next[0].tool.as_ref().unwrap().detail, None);
+        assert_eq!(next[1].tool.as_ref().unwrap().detail.as_deref(), Some("a.rs"));
     }
 
     #[test]
