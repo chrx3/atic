@@ -19,7 +19,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use atic_sync::{
     desktop::{Desktop, DesktopConfig, DesktopEvent, PhoneRequest},
-    ActivityKind, AgentActivity, AgentCard, AgentStatus, Decision, PermissionAsk,
+    ActivityKind, AgentActivity, AgentCard, AgentEntry, AgentStatus, ChatPatch, Decision, EntryKey, EntryKind, KeyedEntry, PermissionAsk,
+    QueuedPrompt, TextAppend, ToolCall, ToolStatus,
 };
 use qrcode::{render::unicode::Dense1x2, QrCode};
 use tokio::sync::mpsc;
@@ -98,6 +99,72 @@ fn save_trusted(id: &str) {
     std::fs::write(state_dir().join("trusted"), ids.join("\n")).unwrap();
 }
 
+/// Las operaciones de Atic Code que este PC de mentira contesta.
+const OPS: [&str; 2] = ["git.status", "sessions.marks"];
+
+/// Todo lo de siempre, más las que solo anuncia un PC y las operaciones de arriba.
+fn features() -> Vec<String> {
+    let mut features = atic_sync::feature::all();
+    features.push(atic_sync::feature::ATTACH_FILES.into());
+    features.extend(OPS.iter().map(|op| atic_sync::op_feature(op)));
+    features
+}
+
+/// La respuesta de ejemplo a una operación, con la forma de `docs/CONTRATO_AGENTES_CELULAR.md`.
+fn op_result(op: &str) -> Option<&'static str> {
+    match op {
+        "git.status" => Some(
+            r#"{"repos":[{"id":"atic","name":"atic","branch":"dev","upstream":"origin/dev","ahead":2,"behind":0,"files":[
+                {"path":"crates/sync/src/files.rs","status":"M","section":"staged","partial":false,"added":120,"removed":14,"blocked":false},
+                {"path":"crates/sync/src/phone.rs","status":"M","section":"work","partial":true,"added":35,"removed":8,"blocked":false},
+                {"path":"docs/nota.md","status":"?","section":"untracked","partial":false,"added":12,"removed":0,"blocked":false},
+                {"path":".env","status":"?","section":"untracked","partial":false,"added":0,"removed":0,"blocked":true}]}]}"#,
+        ),
+        "sessions.marks" => Some(
+            r#"{"sessions":{"pc-claude":{"pinned":true,"settled":false,"snoozedUntilMs":0,"title":"Reanudar archivos"},
+                "pc-codex":{"pinned":false,"settled":true,"snoozedUntilMs":0}}}"#,
+        ),
+        _ => None,
+    }
+}
+
+/// Una conversación que se va escribiendo, por parches: primero todo (con una
+/// herramienta y algo en cola) y después los trozos.
+async fn chat(host: Arc<Desktop>, device: String, agent: String) {
+    let key = |seq| EntryKey { seq, part: 0 };
+    let entry = |seq, kind, text: &str, tool| KeyedEntry { key: key(seq), entry: AgentEntry { kind, text: text.into(), images: Vec::new(), tool } };
+    let tool = ToolCall {
+        id: "t1".into(),
+        verb: "Bash".into(),
+        target: "cargo test -p atic-sync".into(),
+        status: ToolStatus::Done,
+        detail: Some("test result: ok. 54 passed".into()),
+        diff: None,
+        truncated: false,
+    };
+    let mut patch = ChatPatch {
+        agent_id: agent.clone(),
+        epoch: "demo".into(),
+        rev: 1,
+        reset: true,
+        entries: vec![
+            entry(1, EntryKind::User, "Corre las pruebas de sync", None),
+            entry(2, EntryKind::Tool, "Corriendo las pruebas", Some(tool)),
+            entry(3, EntryKind::Assistant, "Pasaron todas.", None),
+        ],
+        queued: Some(vec![QueuedPrompt { id: "q1".into(), text: "Y después sube la rama".into(), attachments: 0 }]),
+        ..Default::default()
+    };
+    for i in 1..=20 {
+        if !host.send_chat_patch(&device, patch) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let text = format!(" Caso {i}: **ok**.");
+        patch = ChatPatch { agent_id: agent.clone(), epoch: "demo".into(), rev: i + 1, appends: vec![TextAppend { key: key(3), text }], ..Default::default() };
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -110,7 +177,7 @@ async fn main() -> anyhow::Result<()> {
         name: name(),
         trusted: trusted.clone(),
         // Todo lo nuevo prendido, para probar el celular entero.
-        features: atic_sync::feature::all(),
+        features: features(),
         inbox: Some(state_dir().join("entrada")),
     })
     .await?;
@@ -210,6 +277,11 @@ async fn main() -> anyhow::Result<()> {
                         println!("→ Mirar: {agent_id:?}");
                         if let Some(agent) = agent_id {
                             let host = host.clone();
+                            // Un celular que entiende parches la recibe así; uno viejo, por líneas.
+                            if host.phone_features(&device_id).iter().any(|f| f == atic_sync::feature::CHAT_PATCH) {
+                                tokio::spawn(chat(host, device_id.clone(), agent));
+                                continue;
+                            }
                             tokio::spawn(async move {
                                 host.agent_output(&device_id, agent.clone(), vec![format!("$ cargo test ({agent})")], true);
                                 for i in 1..=20 {
@@ -269,7 +341,8 @@ async fn main() -> anyhow::Result<()> {
                     }
                     PhoneRequest::CodeOp { req_id, op, input } => {
                         println!("→ Pide {op} {input} ({req_id})");
-                        host.reply_op(&device_id, req_id, Err(("failed".into(), "El PC de prueba no hace eso.".into())));
+                        let result = op_result(&op).map(str::to_string).ok_or_else(|| ("failed".into(), "El PC de prueba no hace eso.".into()));
+                        host.reply_op(&device_id, req_id, result);
                     }
                     PhoneRequest::ChatHistory { agent_id, req_id, .. } => {
                         println!("→ Pide el historial de {agent_id} ({req_id})");
