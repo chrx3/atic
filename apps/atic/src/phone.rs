@@ -1832,8 +1832,12 @@ pub fn reply_projects(device: String, found: crate::code::link::PhoneProjects) {
                 })
                 .collect::<Vec<_>>();
             // Se suman: con un reemplazo, las que salieron en `sessions.list` (más atrás que
-            // esta lista) dejaban de poder abrirse.
-            SAVED.lock_or_recover().extend(saved);
+            // esta lista) dejaban de poder abrirse. Las de un proyecto que ya no está sí salen.
+            let here: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            let mut known = SAVED.lock_or_recover();
+            known.retain(|_, s| here.contains(s.workspace.to_string().as_str()));
+            known.extend(saved);
+            drop(known);
             projects
         })
         .await

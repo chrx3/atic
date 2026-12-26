@@ -52,7 +52,7 @@ Códigos de error: `bad_request`, `not_found`, `not_allowed`, `closed` (Atic Cod
 | `chat.options` | — | `{agentId}` o `{projectId, agent?}` | `{agent, models: [{id, label, efforts?: [id]}], efforts: [{id, label}], modes: [{id, label, description?}], current: {model, effort, mode}}` |
 | `chat.new` | prompt | `{projectId, agent?, model?, effort?, mode?, text, attachments?, clipIds?, clientId}` | `{chatKey}` |
 | `chat.rewind.list` | — | `{agentId}` | `{points: [{id, text, atMs?}], files: bool}` (`files`: también puede devolver los archivos) |
-| `chat.rewind` | prompt | `{agentId, pointId, what: "conversation"\|"files"\|"both"}` | `{text}` (el mensaje de ese punto, para editarlo) |
+| `chat.rewind` | prompt | `{agentId, pointId, what: "conversation"\|"files"\|"both"}` | `{text, agentId?, chatKey?, projectId?, newChat?}`: `text` es el mensaje de ese punto, para editarlo. Con `conversation` o `both` la conversación sigue en una rama nueva: el celular se cambia a `agentId` (la original queda como estaba). Si era el primer mensaje no hay rama: viene `newChat: true` con su `projectId` y se parte con `chat.new` |
 
 Aviso `sessions.marks`: el mismo cuerpo que la operación, entero, cuando cambia algo en el PC.
 
