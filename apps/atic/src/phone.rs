@@ -1831,7 +1831,9 @@ pub fn reply_projects(device: String, found: crate::code::link::PhoneProjects) {
                         .collect(),
                 })
                 .collect::<Vec<_>>();
-            *SAVED.lock_or_recover() = saved;
+            // Se suman: con un reemplazo, las que salieron en `sessions.list` (más atrás que
+            // esta lista) dejaban de poder abrirse.
+            SAVED.lock_or_recover().extend(saved);
             projects
         })
         .await
@@ -3180,6 +3182,8 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
         })
         .collect();
     *AGENTS.lock_or_recover() = Some(cards);
+    // Las marcas de Atic Code: si cambiaron, se avisa (`sessions.marks`).
+    ops::marks_tick();
 }
 
 /// Una solicitud de una conversación de Atic Code como la contesta el celular.

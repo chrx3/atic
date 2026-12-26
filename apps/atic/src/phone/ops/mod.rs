@@ -24,6 +24,9 @@ mod git;
 mod sessions;
 mod usage;
 
+/// El barrido del notch avisa las marcas que cambiaron (`sessions.marks`).
+pub use sessions::marks_tick;
+
 /// Qué hay que tener prendido en Ajustes → Celular para que una operación exista.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Needs {
