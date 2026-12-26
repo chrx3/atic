@@ -1,6 +1,42 @@
 {
   "versions": [
     {
+      "version": "0.10.5",
+      "date": "2026-12-26",
+      "items": [
+        {
+          "kind": "new",
+          "es": "Desde el celular lees la conversación completa con tus agentes, editas los mensajes en cola y ves enteras las salidas largas",
+          "en": "From your phone you can read the whole conversation with your agents, edit queued messages and see long outputs in full"
+        },
+        {
+          "kind": "new",
+          "es": "Baja al celular archivos de tus proyectos de cualquier tamaño y adjúntales cualquier archivo a tus agentes; si se corta una descarga, sigue donde quedó",
+          "en": "Download project files of any size to your phone and attach any file for your agents; an interrupted download picks up where it left off"
+        },
+        {
+          "kind": "new",
+          "es": "Revisa desde el celular qué cambió en el código y haz commit, push y pull",
+          "en": "Review what changed in your code from your phone, then commit, push and pull"
+        },
+        {
+          "kind": "new",
+          "es": "Fija, pospón, renombra y busca conversaciones desde el celular, y en las de Claude vuelve a un mensaje anterior sin perder la original",
+          "en": "Pin, snooze, rename and search conversations from your phone, and in Claude ones go back to an earlier message without losing the original"
+        },
+        {
+          "kind": "new",
+          "es": "Abre una terminal de tu PC en el celular; viene apagada y se permite en Ajustes → Celular",
+          "en": "Open a terminal on your PC from your phone; it’s off by default and you allow it in Settings → Phone"
+        },
+        {
+          "kind": "improved",
+          "es": "El celular recibe solo lo que cambia en la conversación y gasta menos datos",
+          "en": "Your phone only receives what changes in the conversation, so it uses less data"
+        }
+      ]
+    },
+    {
       "version": "0.10.4",
       "date": "2026-12-24",
       "items": [

@@ -4807,6 +4807,12 @@ impl Pill {
                     None => done(Err(crate::i18n::t("pill.phone.code.noChat").to_string())),
                 }
             }
+            phone::CodeRequest::Op { ticket, op, input, open } => {
+                if open {
+                    self.open_code_behind(cx);
+                }
+                link::op_from_phone(cx, &op, input, open, Box::new(move |result| phone::ops::answered(ticket, result)));
+            }
         }
     }
 
@@ -9154,12 +9160,12 @@ fn main() {
         return;
     }
     // Tras `restart::now`, la nueva espera a que la vieja suelte el candado.
-    // La copia aislada no toma el candado: si lo tuviera, la pill de verdad no podría abrirse.
-    let Some(_instance) = isolated()
+    // La copia aislada y Atic Code sola no toman el candado: si lo tuvieran, la pill de
+    // verdad no podría abrirse (macOS reabre Atic Code al iniciar sesión, antes que la pill).
+    let Some(_instance) = (!single_instance::takes_pill_lock(isolated(), alone))
         .then(single_instance::Guard::none)
         .or_else(single_instance::acquire)
         .or_else(restart::acquire_after_restart)
-        .or_else(|| alone.then_some(single_instance::Guard::none()))
     else {
         tracing::info!("ya hay una pill corriendo en esta sesión");
         // Abrirla otra vez (menú Inicio) abre Atic, como en Tauri. No cuando

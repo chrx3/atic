@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::media::{Control, Media};
 
 mod chat_paths;
+pub mod ops;
+mod watch;
 
 /// Lo que el celular le pide a la ventana de la pill.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +59,9 @@ pub enum CodeRequest {
     SetMode { session: String, mode: String },
     /// La respuesta a la solicitud `request` (permiso, pregunta o plan) de esa sesión.
     Reply { session: String, request: String, reply: crate::code::link::PhoneReply },
+    /// Una operación con nombre (`phone/ops`): se contesta con `ops::answered(ticket, …)`.
+    /// `open`: abrir Atic Code si está cerrada.
+    Op { ticket: u64, op: String, input: String, open: bool },
 }
 
 /// «Dirigir» desde el celular: el mensaje entra en el turno en curso en vez de esperar en
@@ -112,6 +117,12 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         feature::LINK_RESULT,
         // La lista completa de skills y comandos con «/» de un agente (`PhoneRequest::ListCommands`).
         feature::COMMANDS,
+        // Las operaciones con nombre (`phone/ops`); cuáles, van más abajo como `op:…`.
+        feature::CODE_OPS,
+        // La conversación por parches y su historial por páginas.
+        feature::CHAT_PATCH,
+        // Un archivo que se cortó sigue desde donde iba.
+        feature::FILE_RESUME,
     ];
     // Bajar archivos de los proyectos: apagado hasta que se prenda en Ajustes → Celular.
     if devices.files {
@@ -119,12 +130,14 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         // Buscar cualquier archivo del proyecto para bajarlo (mismo permiso que bajarlos).
         features.push(feature::PROJECT_SEARCH);
         // Imágenes y archivos que el agente nombró en la conversación, aunque estén fuera
-        // del proyecto (`chat_paths`): mismo permiso, con lista de bloqueo y tope de tamaño.
+        // del proyecto (`chat_paths`): mismo permiso, con lista de bloqueo.
         features.push(feature::CHAT_FILES);
     }
     if devices.prompt {
         features.push(feature::PROMPT);
         features.push(STEER);
+        // Adjuntos de cualquier tipo para un agente (`ops::attachments`).
+        features.push(feature::ATTACH_FILES);
     }
     // La cámara y el micrófono del celular: apagados de fábrica, porque son
     // entrada en vivo a este PC (y el celular pide permiso en cada sesión).
@@ -155,7 +168,7 @@ fn enabled_features(devices: &Devices) -> Vec<String> {
         // Ver la pantalla del PC en el celular (y tocarla) es tan sensible como controlarlo.
         features.push(feature::SCREEN_OUT);
     }
-    features.into_iter().map(str::to_string).collect()
+    features.into_iter().map(str::to_string).chain(ops::features(devices)).collect()
 }
 
 /// Un aviso o la llamada del celular, como los muestra la bandeja del notch.
@@ -418,6 +431,10 @@ struct Devices {
     /// por decisión D3 (el celular emparejado es de confianza).
     #[serde(default = "default_true")]
     actions: bool,
+    /// Abrir consolas de este PC desde el celular (`ops::terminal`): apagado de
+    /// fábrica y aparte de `prompt`, porque con ellas se ejecuta cualquier cosa.
+    #[serde(default)]
+    terminal: bool,
 }
 
 impl Default for Devices {
@@ -435,6 +452,7 @@ impl Default for Devices {
             mic: false,
             cursor_in: false,
             actions: true,
+            terminal: false,
         }
     }
 }
@@ -511,6 +529,10 @@ pub struct Status {
     pub files: bool,
     /// «Omitir permisos» desde el celular.
     pub bypass: bool,
+    /// Abrir consolas desde el celular.
+    pub terminal: bool,
+    /// Cuántas consolas del celular hay abiertas.
+    pub terminals: usize,
 }
 
 fn runtime() -> Option<&'static tokio::runtime::Runtime> {
@@ -579,6 +601,7 @@ fn salvage_devices(raw: &str) -> Devices {
         camera: flag("camera"),
         mic: flag("mic"),
         cursor_in: flag("cursor_in"),
+        terminal: flag("terminal"),
         // Dañado, solo si estaba prendido a la vista: no se vuelve a prender solo.
         actions: flag("actions"),
         ..Devices::default()
@@ -615,6 +638,8 @@ pub fn start(media: Media) -> Receiver<Command> {
 /// Al salir: corta el canal avisando, para que el celular muestre «sin
 /// conexión» ya y no recién cuando la conexión vence sola.
 pub fn stop() {
+    // Antes de irse: que no quede ningún programa de las consolas del celular.
+    ops::terminal::close_all_now();
     let Some(desktop) = RUNNING.lock_or_recover().take().map(|r| r.desktop) else { return };
     if let Some(rt) = runtime() {
         // El `timeout` (y soltar el canal) adentro del runtime: armado afuera, entra en pánico.
@@ -639,6 +664,8 @@ pub fn set_recording(started_ms: Option<i64>) {
 
 pub fn status() -> Status {
     let devices = load_devices();
+    // Antes de tomar `RUNNING`: las consolas lo toman para avisar, con las suyas tomadas.
+    let terminals = ops::terminal::count();
     let guard = RUNNING.lock_or_recover();
     let connected = guard.as_ref().map(|r| r.connected.clone()).unwrap_or_default();
     let can_screen = guard.as_ref().map_or_else(Vec::new, |running| {
@@ -699,6 +726,8 @@ pub fn status() -> Status {
         camera_live: crate::phone_camera::live_devices(),
         files: devices.files,
         bypass: devices.bypass,
+        terminal: devices.terminal,
+        terminals,
         devices: devices
             .devices
             .into_iter()
@@ -852,6 +881,26 @@ pub fn set_project_access(files: bool, bypass: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Prende o apaga abrir consolas desde el celular. Apagarlo cierra las que haya.
+pub fn set_terminal_access(on: bool) -> Result<(), String> {
+    let mut devices = load_devices();
+    devices.terminal = on;
+    save_devices(&devices)?;
+    // Guardado antes: una apertura que venga en camino ya no pasa.
+    if !on {
+        ops::terminal::close_all();
+    }
+    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
+        running.desktop.enable(enabled_features(&devices), data_file("phone-inbox"));
+    }
+    Ok(())
+}
+
+/// «Cerrar todas»: las consolas que abrieron los celulares.
+pub fn close_terminals() {
+    ops::terminal::close_all();
+}
+
 /// Si hay un celular conectado que recibe archivos.
 pub fn can_send_files() -> bool {
     RUNNING.lock_or_recover().as_ref().is_some_and(|running| !running.connected.is_empty())
@@ -978,6 +1027,7 @@ pub fn unpair(device_id: &str) -> Result<(), String> {
     // Su rectángulo en el lienzo de kvm sale con él.
     crate::computers::remove_phone_rect(device_id);
     crate::phone_cursor::forget(device_id);
+    ops::terminal::close_device(device_id);
     if let Some(running) = RUNNING.lock_or_recover().as_ref() {
         running.desktop.revoke(device_id).map_err(|e| e.to_string())?;
     }
@@ -1081,6 +1131,7 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 // La clave vieja del mismo celular ya no entra: es la app de antes de reinstalar.
                 for old in replaced {
                     tracing::info!(equipo = %old, "celular: reemplazado por el mismo reinstalado");
+                    ops::terminal::close_device(&old);
                     if let Some(desktop) = &desktop {
                         let _ = desktop.revoke(&old);
                     }
@@ -1115,6 +1166,7 @@ async fn handle_events(mut events: tokio::sync::mpsc::UnboundedReceiver<DesktopE
                 });
                 alerts_changed();
                 stop_watch(&device_id);
+                ops::terminal::disconnected(&device_id);
                 CAMERA_PENDING.lock_or_recover().remove(&device_id);
                 // Lo que sonaba en ese celular ya no se puede controlar.
                 if PHONE_MEDIA_DEVICE.lock_or_recover().as_deref() == Some(device_id.as_str()) {
@@ -1562,6 +1614,13 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 running.desktop.send_commands(&device, req_id, commands);
             }
         }
+        // En tarea aparte: git o la ventana pueden tardar y el celular sigue pidiendo cosas.
+        PhoneRequest::CodeOp { req_id, op, input } => {
+            tokio::spawn(ops::serve(device, req_id, op, input));
+        }
+        PhoneRequest::ChatHistory { agent_id, req_id, before, limit } => {
+            tokio::spawn(watch::history(device, agent_id, req_id, before, limit));
+        }
         // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
         // Como mucho `PHONE_ACTIONS_MAX` a la vez: un celular con un bucle no copa la pill.
         PhoneRequest::ListActions { req_id } => {
@@ -1756,7 +1815,7 @@ fn code_command(device: String, request: CodeRequest) {
 
 /// Se puede poner a Claude en «Omitir permisos» desde el celular: se prendió en
 /// Ajustes → Celular o el PC ya está en ese modo.
-fn bypass_allowed() -> bool {
+pub(crate) fn bypass_allowed() -> bool {
     load_devices().bypass
         || AGENTS.lock_or_recover().as_ref().is_some_and(|cards| cards.iter().any(|c| c.chat && c.permission_mode.as_deref() == Some("bypassPermissions") && !c.subagent))
 }
@@ -1803,7 +1862,13 @@ pub fn reply_projects(device: String, found: crate::code::link::PhoneProjects) {
                         .collect(),
                 })
                 .collect::<Vec<_>>();
-            *SAVED.lock_or_recover() = saved;
+            // Se suman: con un reemplazo, las que salieron en `sessions.list` (más atrás que
+            // esta lista) dejaban de poder abrirse. Las de un proyecto que ya no está sí salen.
+            let here: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            let mut known = SAVED.lock_or_recover();
+            known.retain(|_, s| here.contains(s.workspace.to_string().as_str()));
+            known.extend(saved);
+            drop(known);
             projects
         })
         .await
@@ -1855,7 +1920,6 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
     let (branch, entries) = crate::code::git::changes_in(root).unwrap_or_default();
     let mut files: Vec<ChangedFile> = entries
         .into_iter()
-        .take(atic_sync::MAX_CHANGED_FILES)
         .map(|(rel, status, added, removed)| {
             let path = root.join(&rel);
             let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
@@ -1873,7 +1937,9 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
         })
         .collect();
     let week = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
-    for artifact in atic_sync::project::find_artifacts(root, week, 50) {
+    let artifacts = atic_sync::project::find_artifacts(root, week, CHANGE_ARTIFACTS + 1);
+    let more_artifacts = artifacts.len() > CHANGE_ARTIFACTS;
+    for artifact in artifacts.into_iter().take(CHANGE_ARTIFACTS) {
         if files.iter().any(|f| f.rel_path == artifact.rel_path) {
             continue;
         }
@@ -1889,7 +1955,39 @@ fn project_changes(root: &std::path::Path) -> (Option<String>, Vec<ChangedFile>)
             ignored: true,
         });
     }
+    say_cut(&mut files, "", more_artifacts);
     (branch, files)
+}
+
+/// Cuántos artefactos recientes acompañan a los cambios.
+const CHANGE_ARTIFACTS: usize = 50;
+
+/// La lista viaja con un tope de entradas ([`atic_sync::MAX_CHANGED_FILES`]): si no cabe todo,
+/// la última lo dice. Va marcada como bloqueada, para que el celular no ofrezca bajarla.
+/// `more`: ya venía cortada de antes (no se sabe por cuántas).
+fn say_cut(files: &mut Vec<ChangedFile>, prefix: &str, more: bool) {
+    let fits = files.len() <= atic_sync::MAX_CHANGED_FILES;
+    if fits && !more {
+        return;
+    }
+    let room = atic_sync::MAX_CHANGED_FILES - 1;
+    let text = if fits {
+        crate::i18n::t("pill.phone.op.git.more").to_string()
+    } else {
+        crate::i18n::tf("pill.phone.op.git.moreFiles", &[("count", &(files.len() - room))])
+    };
+    files.truncate(room);
+    files.push(ChangedFile {
+        rel_path: format!("{prefix}{text}"),
+        status: String::new(),
+        added: 0,
+        removed: 0,
+        size: 0,
+        mime: "text/plain".into(),
+        binary: false,
+        ignored: false,
+        blocked: true,
+    });
 }
 
 /// Un archivo con un byte nulo al comienzo es binario (lo mismo que mira git).
@@ -1956,8 +2054,6 @@ const TREE_HIDDEN: &[&str] = &[".git"];
 /// `src/code/chat.rs` cuando vive en `apps/atic/src/code/chat.rs`). Un celular viejo
 /// no lo pide; un PC viejo lo toma por una carpeta que no existe y contesta un error.
 const TREE_FIND: &str = "?find=";
-/// Cuántos archivos con ese nombre se devuelven, como mucho (los más recientes).
-const TREE_FOUND: usize = 50;
 /// Cuántas entradas se recorren al buscar, como mucho (el tope del índice del panel Archivos).
 const TREE_WALK_MAX: usize = 60_000;
 
@@ -1975,7 +2071,8 @@ fn find_in_tree(root: &std::path::Path, name: &str) -> Vec<ChangedFile> {
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     let mut found: Vec<(std::time::SystemTime, ChangedFile)> = Vec::new();
-    for entry in walker.flatten().take(TREE_WALK_MAX) {
+    let mut walker = walker.flatten();
+    for entry in walker.by_ref().take(TREE_WALK_MAX) {
         if entry.file_name() != name || !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -1999,7 +2096,9 @@ fn find_in_tree(root: &std::path::Path, name: &str) -> Vec<ChangedFile> {
         ));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().take(TREE_FOUND).map(|(_, file)| file).collect()
+    let mut files: Vec<ChangedFile> = found.into_iter().map(|(_, file)| file).collect();
+    say_cut(&mut files, "", walker.next().is_some());
+    files
 }
 
 /// Lista una carpeta para el explorador del celular: su raíz y sus entradas (carpetas
@@ -2069,6 +2168,7 @@ fn list_tree(id: &str) -> Result<(PathBuf, Vec<ChangedFile>), String> {
         })
         .collect();
     entries.sort_by_key(|f| (f.mime != DIR_MIME, f.rel_path.to_lowercase()));
+    say_cut(&mut entries, &prefix, false);
     Ok((root, entries))
 }
 
@@ -2158,6 +2258,10 @@ fn agent_output(device: &str, agent_id: &str, lines: Vec<String>, reset: bool) -
 /// Manda al celular las últimas líneas de la sesión `agent_id` y después lo
 /// que va escribiendo, hasta que deja de mirar o se desconecta.
 async fn watch_agent(device: String, agent_id: String) {
+    // Uno que entiende parches recibe solo lo que cambia, venga de donde venga.
+    if watch::wanted(&device) {
+        return watch::run(device, agent_id).await;
+    }
     let id = agent_id.clone();
     let Ok(Some(mut transcript)) = tokio::task::spawn_blocking(move || crate::agents::Transcript::open(&id)).await else {
         // Sin registro en disco (OpenCode, Cursor, Grok…): lo que tiene Atic Code.
@@ -2361,6 +2465,7 @@ fn tool_progress(old: &atic_sync::AgentEntry, new: &atic_sync::AgentEntry) -> Op
 async fn watch_entries(device: String, agent_id: String, transcript: crate::agents::Transcript) {
     let mut transcript = Some(transcript);
     let mut first = true;
+    let mut secrets = HashSet::new();
     loop {
         if !first {
             tokio::time::sleep(WATCH_EVERY).await;
@@ -2368,7 +2473,7 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         let Some(mut current) = transcript.take() else {
             return;
         };
-        let Ok((back, entries)) = tokio::task::spawn_blocking(move || {
+        let Ok((back, mut entries)) = tokio::task::spawn_blocking(move || {
             // Al empezar, las últimas `CODE_WATCH_ENTRIES` (las conversaciones de Claude de
             // Atic Code vienen por aquí), con imágenes solo en las últimas `WATCH_ENTRIES`:
             // achicar las de toda la historia cada vez que se mira costaría.
@@ -2383,10 +2488,23 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         if !first && entries.is_empty() {
             continue;
         }
+        drop_secret_outputs(&mut entries, &mut secrets);
         if !send_entries(&device, &agent_id, entries, first) {
             return;
         }
         first = false;
+    }
+}
+
+/// La salida de una herramienta que toca un archivo con claves llega aparte de su llamada: se
+/// le saca antes de que reemplace el aviso en el celular (por parches ya va junta).
+fn drop_secret_outputs(entries: &mut [atic_sync::AgentEntry], secrets: &mut HashSet<String>) {
+    for tool in entries.iter_mut().filter_map(|entry| entry.tool.as_mut()) {
+        if tool.detail.as_deref() == Some(crate::agents::hidden()) {
+            secrets.insert(tool.id.clone());
+        } else if secrets.contains(&tool.id) {
+            tool.detail = None;
+        }
     }
 }
 
@@ -2474,11 +2592,14 @@ pub fn copy_received(path: &std::path::Path) -> Result<(), String> {
 /// Una reunión (el audio y su transcripción llegan aparte, con el mismo `id`)
 /// va junta a Descargas/Atic/Reuniones/<fecha> <título>.
 fn receive_file(device: &str, header: FileHeader, path: PathBuf) {
+    if header.kind == FileKind::Attachment {
+        return ops::attachments::keep(device, &header, path);
+    }
     let Some(downloads) = crate::paths::home().map(|home| home.join("Downloads").join("Atic")) else {
         return;
     };
     let (dir, notice) = match header.kind {
-        FileKind::File => (downloads, crate::i18n::t("pill.phone.fromPhone")),
+        FileKind::File | FileKind::Attachment => (downloads, crate::i18n::t("pill.phone.fromPhone")),
         FileKind::Meeting => (downloads.join("Reuniones").join(meeting_folder(header.meta.as_deref())), crate::i18n::t("pill.phone.meetingFromPhone")),
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {
@@ -3149,6 +3270,8 @@ pub fn set_agents(sessions: &[crate::agents::Session], waiting: &[crate::agent_p
         })
         .collect();
     *AGENTS.lock_or_recover() = Some(cards);
+    // Las marcas de Atic Code: si cambiaron, se avisa (`sessions.marks`).
+    ops::marks_tick();
 }
 
 /// Una solicitud de una conversación de Atic Code como la contesta el celular.
@@ -3163,6 +3286,11 @@ fn chat_asks(agent_id: &str, permission_id: &str) -> bool {
         .lock_or_recover()
         .as_ref()
         .is_some_and(|cards| cards.iter().any(|card| card.id == agent_id && card.chat && card.permission.as_ref().is_some_and(|p| p.id == permission_id)))
+}
+
+/// La tarjeta de esa sesión es una conversación abierta en Atic Code.
+fn is_chat(agent_id: &str) -> bool {
+    AGENTS.lock_or_recover().as_ref().is_some_and(|cards| cards.iter().any(|card| card.id == agent_id && card.chat))
 }
 
 /// Si esa tarjeta es la de un subagente delegado.
@@ -3366,6 +3494,22 @@ mod tests {
         assert!(find_in_tree(&root, "../mod.rs").is_empty());
         assert!(find_in_tree(&root, "..").is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn una_lista_cortada_lo_dice_en_la_ultima_entrada() {
+        let entry = |i: usize| ChangedFile { rel_path: format!("src/{i}"), status: String::new(), added: 0, removed: 0, size: 1, mime: "text/plain".into(), binary: false, ignored: false, blocked: false };
+        let max = atic_sync::MAX_CHANGED_FILES;
+        let mut files: Vec<ChangedFile> = (0..max + 10).map(entry).collect();
+        say_cut(&mut files, "src/", false);
+        assert_eq!(files.len(), max);
+        let last = files.last().unwrap();
+        assert!(last.blocked && last.rel_path.starts_with("src/…") && last.rel_path.contains("11"), "{}", last.rel_path);
+        let mut few = vec![entry(0)];
+        say_cut(&mut few, "", false);
+        assert_eq!(few.len(), 1);
+        say_cut(&mut few, "", true);
+        assert_eq!(few.len(), 2);
     }
 
     #[test]
@@ -3704,7 +3848,20 @@ mod tests {
     }
 
     fn chat(start: usize, entries: Vec<(usize, atic_sync::AgentEntry)>) -> crate::agents::ChatEntries {
-        crate::agents::ChatEntries { start, entries: entries.into_iter().map(|(at, entry)| ((at, 0), entry)).collect() }
+        crate::agents::ChatEntries { start, entries: entries.into_iter().map(|(at, entry)| ((at, 0), entry)).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_un_celular_sin_parches_tampoco_le_llega_la_salida_de_un_archivo_con_claves() {
+        use atic_sync::ToolStatus;
+        let mut secrets = HashSet::new();
+        let mut first = vec![tool("t1", ToolStatus::Running, crate::agents::hidden()), tool("t2", ToolStatus::Running, "ls")];
+        drop_secret_outputs(&mut first, &mut secrets);
+        // El resultado llega en una lectura posterior.
+        let mut next = vec![tool("t1", ToolStatus::Done, "TOKEN=abc"), tool("t2", ToolStatus::Done, "a.rs")];
+        drop_secret_outputs(&mut next, &mut secrets);
+        assert_eq!(next[0].tool.as_ref().unwrap().detail, None);
+        assert_eq!(next[1].tool.as_ref().unwrap().detail.as_deref(), Some("a.rs"));
     }
 
     #[test]

@@ -7,16 +7,15 @@
 //! es sensible: carpetas de llaves y credenciales, archivos `.env`, llaves, el llavero de
 //! Atic y lo que guarda en su carpeta de datos. Lo que dice la conversación puede venir de un
 //! texto ajeno (inyección de instrucciones): la lista de bloqueo manda sobre todo lo demás.
+//!
+//! No hay tope de tamaño: lo que se puede ver se baja entero (el único límite es el espacio
+//! libre de quien recibe).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use atic_core::MutexExt;
-
-/// Tope de una imagen y de cualquier otro archivo, en bytes.
-pub const MAX_IMAGE_BYTES: u64 = 20 << 20;
-pub const MAX_OTHER_BYTES: u64 = 4 << 20;
 
 /// Cuántas rutas nombradas se recuerdan por agente, y de cuántos agentes.
 const MAX_MENTIONS: usize = 2000;
@@ -32,8 +31,6 @@ pub enum Refusal {
     NotFound,
     Blocked,
     OutOfScope,
-    /// El tope que pasó, en bytes.
-    TooBig(u64),
 }
 
 impl Refusal {
@@ -44,7 +41,6 @@ impl Refusal {
             Refusal::BadPath | Refusal::NotFound => crate::i18n::t("pill.phone.path.notFound").to_string(),
             Refusal::Blocked => crate::i18n::t("pill.phone.path.blocked").to_string(),
             Refusal::OutOfScope => crate::i18n::t("pill.phone.path.outOfScope").to_string(),
-            Refusal::TooBig(limit) => crate::i18n::tf("pill.phone.path.tooBig", &[("mb", &(limit >> 20))]),
         }
     }
 }
@@ -92,11 +88,6 @@ pub fn check(env: &Env, raw: &str, root: Option<&Path>, mentioned: impl Fn(&str)
     let in_root = root.and_then(|root| std::fs::canonicalize(root).ok()).is_some_and(|root| real.starts_with(root));
     if !in_root && !mentioned(&mention_key(&wanted)) {
         return Err(Refusal::OutOfScope);
-    }
-    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let limit = if atic_sync::project::mime_for(&name).starts_with("image/") { MAX_IMAGE_BYTES } else { MAX_OTHER_BYTES };
-    if meta.len() > limit {
-        return Err(Refusal::TooBig(limit));
     }
     Ok(Approved { path: real, size: meta.len() })
 }
@@ -467,19 +458,16 @@ mod tests {
     }
 
     #[test]
-    fn el_tope_es_de_20_mb_para_imagenes_y_4_mb_para_lo_demas() {
-        let f = fixture("tope");
-        write(&f.root.join("grande.png"), MAX_IMAGE_BYTES as usize);
-        write(&f.root.join("enorme.png"), MAX_IMAGE_BYTES as usize + 1);
-        write(&f.root.join("notas.txt"), MAX_OTHER_BYTES as usize);
-        write(&f.root.join("log.txt"), MAX_OTHER_BYTES as usize + 1);
-        write(&f.root.join("video.mp4"), MAX_OTHER_BYTES as usize + 1);
-        assert!(check(&f.env, "grande.png", Some(&f.root), nobody).is_ok());
-        assert_eq!(check(&f.env, "enorme.png", Some(&f.root), nobody), Err(Refusal::TooBig(MAX_IMAGE_BYTES)));
-        assert!(check(&f.env, "notas.txt", Some(&f.root), nobody).is_ok());
-        assert_eq!(check(&f.env, "log.txt", Some(&f.root), nobody), Err(Refusal::TooBig(MAX_OTHER_BYTES)));
-        assert_eq!(check(&f.env, "video.mp4", Some(&f.root), nobody), Err(Refusal::TooBig(MAX_OTHER_BYTES)));
-        assert!(Refusal::TooBig(MAX_OTHER_BYTES).reason().contains('4'));
+    fn un_archivo_grande_se_entrega_entero() {
+        let f = fixture("grande");
+        // Más que los topes de antes (20 MB una imagen, 4 MB lo demás), sin escribirlos.
+        for name in ["grande.png", "video.mp4", "log.txt"] {
+            std::fs::File::create(f.root.join(name)).unwrap().set_len(300 << 20).unwrap();
+            assert_eq!(check(&f.env, name, Some(&f.root), nobody).unwrap().size, 300 << 20, "{name}");
+        }
+        // Grande no lo vuelve compartible.
+        std::fs::File::create(f.root.join("enorme.key")).unwrap().set_len(300 << 20).unwrap();
+        assert_eq!(check(&f.env, "enorme.key", Some(&f.root), nobody), Err(Refusal::Blocked));
     }
 
     #[test]

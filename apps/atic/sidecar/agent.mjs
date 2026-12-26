@@ -43,6 +43,7 @@ import {
   getSessionInfo,
   renameSession,
   deleteSession,
+  forkSession,
 } from "@anthropic-ai/claude-agent-sdk";
 import readline from "node:readline";
 import { codexSessionMessages, deleteCodexSession, listCodexSessions } from "./codex-history.mjs";
@@ -1183,6 +1184,9 @@ const methods = {
     return info ? { ...info, aiTitle, ...(typeof configDir === "string" && configDir ? { configDir } : null) } : info;
   },
   renameSession: ({ sessionId, title, dir, configDir }) => withConfigDir(configDir, () => renameSession(sessionId, title, { dir })),
+  // Volver atrás desde el celular: la rama se guarda al tiro, con su id (el PC la abre con
+  // `resumeSessionAt`, pero ahí el id llega recién con el primer mensaje).
+  forkSession: ({ sessionId, upToMessageId, dir, title, configDir }) => withConfigDir(configDir, () => forkSession(sessionId, { dir, upToMessageId, title })),
   sessionSettings: ({ sessionId, dir, configDir }) => lastSettings(join(projectDir(dir, configDir), `${sessionId}.jsonl`)),
   claudeInfo: () => claudeInfo(),
   claudeUpdate: () => claudeUpdate(),

@@ -32,6 +32,8 @@ const QR_BLOCK_H: f32 = QR + 16.0;
 const SWITCH_ROW_H: f32 = 40.0;
 const APPS_H: f32 = 34.0;
 const ERROR_H: f32 = 24.0;
+/// El aviso que se lee antes de permitir la terminal, con sus dos botones.
+const CONFIRM_TERMINAL_H: f32 = 108.0;
 /// «Desvincular» pide un segundo clic: vale este rato.
 const CONFIRM_FOR: Duration = Duration::from_secs(4);
 /// Lo que vale el código del QR (`Desktop::pairing_ticket`).
@@ -76,6 +78,8 @@ pub struct PhoneSetup {
     error: Option<SharedString>,
     /// El celular al que se le apretó «Desvincular» una vez, y cuándo.
     confirm: Option<(String, Instant)>,
+    /// Se apretó el interruptor de la terminal y falta confirmarlo.
+    confirm_terminal: bool,
     /// A la vista en el panel: solo entonces se lee el estado cada segundo.
     visible: bool,
     /// Cuándo se mostró el QR: cuenta lo que le queda y, vencido, ofrece otro.
@@ -107,7 +111,7 @@ impl PhoneSetup {
             }
         })
         .detach();
-        Self { status: phone::status(), qr: None, busy: false, error: None, confirm: None, visible: false, qr_at: None, renaming: None }
+        Self { status: phone::status(), qr: None, busy: false, error: None, confirm: None, confirm_terminal: false, visible: false, qr_at: None, renaming: None }
     }
 
     fn take_status(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -135,6 +139,7 @@ impl PhoneSetup {
             self.visible = visible;
             if visible {
                 self.error = None;
+                self.confirm_terminal = false;
                 self.status = phone::status();
             }
             cx.notify();
@@ -173,7 +178,13 @@ impl PhoneSetup {
             h += QR_BLOCK_H;
         }
         if !s.devices.is_empty() {
-            h += HEADER_H + 5.0 * SWITCH_ROW_H;
+            h += HEADER_H + 6.0 * SWITCH_ROW_H;
+            if self.confirm_terminal && !s.terminal {
+                h += CONFIRM_TERMINAL_H;
+            }
+            if s.terminals > 0 {
+                h += ROW_H;
+            }
             if !s.apps.is_empty() {
                 h += HEADER_H + APPS_H;
             }
@@ -623,15 +634,25 @@ impl Render for PhoneSetup {
         if !status.devices.is_empty() {
             // --- Lo que se permite desde el celular --------------------------
             let (clipboard, prompt, control, files, bypass) = (status.clipboard, status.prompt, status.control, status.files, status.bypass);
-            type Flip = fn(&mut PhoneSetup, (bool, bool, bool, bool, bool), &mut Context<PhoneSetup>);
-            let rows: [(&'static str, &'static str, &'static str, bool, Flip); 5] = [
+            let terminal = status.terminal;
+            type Flip = fn(&mut PhoneSetup, (bool, bool, bool, bool, bool, bool), &mut Context<PhoneSetup>);
+            let rows: [(&'static str, &'static str, &'static str, bool, Flip); 6] = [
                 ("icons/clipboard.svg", t("settings.phone.clipboard"), t("settings.phone.clipboardHint"), clipboard, |s, v, cx| s.set_result(phone::set_clipboard(!v.0), cx)),
                 ("icons/square-terminal.svg", t("pill.phone.prompt"), t("pill.phone.promptHint"), prompt, |s, v, cx| s.set_result(phone::set_allowed(!v.1, v.2), cx)),
                 ("icons/sliders.svg", t("pill.phone.control"), t("pill.phone.controlHint"), control, |s, v, cx| s.set_result(phone::set_allowed(v.1, !v.2), cx)),
                 ("icons/download.svg", t("pill.phone.files"), t("pill.phone.filesHint"), files, |s, v, cx| s.set_result(phone::set_project_access(!v.3, v.4), cx)),
                 ("icons/lock.svg", t("pill.phone.bypass"), t("pill.phone.bypassHint"), bypass, |s, v, cx| s.set_result(phone::set_project_access(v.3, !v.4), cx)),
+                // La última: debajo de ella sale su confirmación.
+                ("icons/square-terminal.svg", t("pill.phone.terminal"), t("pill.phone.terminalHint"), terminal, |s, v, cx| {
+                    if v.5 {
+                        s.set_result(phone::set_terminal_access(false), cx)
+                    } else {
+                        s.confirm_terminal = !s.confirm_terminal;
+                        cx.notify();
+                    }
+                }),
             ];
-            let values = (clipboard, prompt, control, files, bypass);
+            let values = (clipboard, prompt, control, files, bypass, terminal);
             body = body.child(header(t("pill.phone.allow"), None, c));
             for (i, (icon, label, hint, on, flip)) in rows.into_iter().enumerate() {
                 body = body.child(
@@ -661,6 +682,75 @@ impl Render for PhoneSetup {
                         )
                         .child(switch(on, c))
                         .hover_bg(("phone-setup-allow-fx", i), c.text.opacity(0.0), c.text.opacity(0.06)),
+                );
+            }
+
+            if self.confirm_terminal && !terminal {
+                body = body.child(
+                    div()
+                        .h(px(CONFIRM_TERMINAL_H))
+                        .flex_none()
+                        .mx(px(SIDE_PAD))
+                        .px(px(8.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(div().line_clamp(5).text_size(px(11.)).text_color(c.text).child(t("pill.phone.terminalWarning")))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .child(chip(
+                                    "phone-setup-terminal-cancel",
+                                    None,
+                                    t("settings.phone.cancel"),
+                                    false,
+                                    false,
+                                    c,
+                                    cx.listener(|setup, _: &ClickEvent, _, cx| {
+                                        setup.confirm_terminal = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(chip(
+                                    "phone-setup-terminal-allow",
+                                    None,
+                                    t("pill.phone.terminalAllow"),
+                                    false,
+                                    true,
+                                    c,
+                                    cx.listener(|setup, _: &ClickEvent, _, cx| {
+                                        setup.confirm_terminal = false;
+                                        setup.set_result(phone::set_terminal_access(true), cx);
+                                    }),
+                                )),
+                        ),
+                );
+            }
+            if status.terminals > 0 {
+                body = body.child(
+                    div()
+                        .h(px(ROW_H))
+                        .flex_none()
+                        .mx(px(SIDE_PAD))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(crate::phone_settings::open_terminals(status.terminals)))
+                        .child(chip(
+                            "phone-setup-terminals-close",
+                            None,
+                            t("pill.phone.terminalsCloseAll"),
+                            false,
+                            true,
+                            c,
+                            cx.listener(|setup, _: &ClickEvent, _, cx| {
+                                phone::close_terminals();
+                                setup.refresh(cx);
+                            }),
+                        )),
                 );
             }
 

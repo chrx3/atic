@@ -55,6 +55,8 @@ struct Shared {
     /// Milisegundos desde `epoch` de la última salida (para «trabajando»).
     last_output: AtomicU64,
     exited: AtomicBool,
+    /// Con qué código salió el programa (128 + la señal si lo mataron).
+    exit_code: std::sync::Mutex<Option<i32>>,
     epoch: Instant,
     title: std::sync::Mutex<Option<String>>,
     /// A quién avisar de que hay salida nueva. Cambia si se cierra la ventana
@@ -97,7 +99,18 @@ impl EventListener for Listener {
                     *slot = None;
                 }
             }
-            Event::ChildExit(_) | Event::Exit => {
+            Event::ChildExit(status) => {
+                #[cfg(unix)]
+                let code = status.code().or_else(|| std::os::unix::process::ExitStatusExt::signal(&status).map(|signal| 128 + signal));
+                #[cfg(not(unix))]
+                let code = status.code();
+                if let Ok(mut slot) = self.shared.exit_code.lock() {
+                    *slot = code;
+                }
+                self.shared.exited.store(true, Ordering::Relaxed);
+                self.shared.notify();
+            }
+            Event::Exit => {
                 self.shared.exited.store(true, Ordering::Relaxed);
                 self.shared.notify();
             }
@@ -111,6 +124,8 @@ pub struct Console {
     sender: EventLoopSender,
     shared: Arc<Shared>,
     pub size: GridSize,
+    /// El proceso del PTY (el shell, líder de su sesión en Unix).
+    pid: u32,
 }
 
 /// Qué ejecutar: el programa y sus argumentos, y dónde.
@@ -149,6 +164,7 @@ impl Console {
             dirty: AtomicBool::new(true),
             last_output: AtomicU64::new(0),
             exited: AtomicBool::new(false),
+            exit_code: std::sync::Mutex::new(None),
             epoch: Instant::now(),
             title: std::sync::Mutex::new(None),
             wake: std::sync::Mutex::new(wake),
@@ -179,6 +195,10 @@ impl Console {
         };
         let window = window_size(size, cell);
         let pty = tty::new(&options, window, 0)?;
+        #[cfg(unix)]
+        let pid = pty.child().id();
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |pid| pid.get());
         let config = Config {
             scrolling_history: 5000,
             ..Config::default()
@@ -194,7 +214,17 @@ impl Console {
             sender,
             shared,
             size,
+            pid,
         })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// El código con que salió, si ya salió y el sistema lo dijo.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.shared.exit_code.lock().ok().and_then(|slot| *slot)
     }
 
     pub fn writer(&self) -> Writer {
@@ -804,6 +834,7 @@ mod tests {
             dirty: AtomicBool::new(true),
             last_output: AtomicU64::new(0),
             exited: AtomicBool::new(false),
+            exit_code: std::sync::Mutex::new(None),
             epoch: Instant::now(),
             title: std::sync::Mutex::new(None),
             wake: std::sync::Mutex::new(wake),

@@ -5,6 +5,12 @@
 //! lo crea es el dueño; si ya existía, hay otra pill corriendo. El sistema lo
 //! suelta solo cuando el proceso termina, aunque sea por un pánico.
 
+/// El candado es de la pill de verdad: ni la copia aislada ni Atic Code sola lo toman,
+/// aunque esté libre. Con él, la pill que se abre después se cierra creyendo que ya hay otra.
+pub fn takes_pill_lock(isolated: bool, alone: bool) -> bool {
+    !isolated && !alone
+}
+
 /// Mientras viva, esta es la pill de la sesión.
 pub struct Guard {
     #[cfg(windows)]
@@ -120,6 +126,18 @@ impl Drop for Guard {
             // SAFETY: el handle es nuestro y se cierra una sola vez.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn atic_code_sola_no_le_quita_el_candado_a_la_pill() {
+        assert!(takes_pill_lock(false, false), "la pill sí");
+        assert!(!takes_pill_lock(false, true), "Atic Code sola");
+        assert!(!takes_pill_lock(true, false), "la copia aislada");
     }
 }
 
