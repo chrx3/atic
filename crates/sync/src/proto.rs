@@ -1140,7 +1140,7 @@ pub fn file_key_ok(key: &str) -> bool {
 }
 
 /// Tope de un archivo. Va por su propia corriente, sin pasar por la memoria.
-pub const MAX_FILE_BYTES: u64 = 2 << 30;
+pub const MAX_FILE_BYTES: u64 = 1 << 40;
 
 /// El nombre de un archivo recibido, sin carpetas ni caracteres raros: lo
 /// manda el otro lado y no puede escribir fuera de la carpeta de entrada.

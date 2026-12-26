@@ -54,7 +54,29 @@ async fn next<T: std::fmt::Debug>(rx: &mut UnboundedReceiver<T>, what: &str, pic
     found.unwrap_or_else(|_| panic!("no llegó: {what}"))
 }
 
+/// Cada PC y cada celular de prueba abren decenas de sockets y archivos, y las
+/// pruebas corren juntas: con el límite de 256 que macOS le da a lo que lanza una
+/// app, la suite se queda sin descriptores y falla donde le toque (un archivo que
+/// no se puede abrir corta el envío). Se sube el límite blando de este proceso.
+fn raise_fd_limit() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `limit` es del tamaño que estas llamadas llenan y leen.
+            unsafe {
+                let mut limit = std::mem::zeroed::<libc::rlimit>();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+                    limit.rlim_cur = limit.rlim_cur.max(4096).min(limit.rlim_max);
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                }
+            }
+        });
+    }
+}
+
 async fn desktop(trusted: Vec<String>, key: [u8; 32]) -> (Desktop, UnboundedReceiver<DesktopEvent>) {
+    raise_fd_limit();
     Desktop::start(DesktopConfig { secret_key: key, name: "PC de prueba".into(), trusted, features: vec![], inbox: None })
         .await
         .unwrap()
@@ -1019,6 +1041,9 @@ struct Linked {
     device: String,
     pc_inbox: std::path::PathBuf,
     phone_inbox: std::path::PathBuf,
+    /// Para volver a conectar el mismo celular.
+    paired: atic_sync::phone::PairedDesktop,
+    tx: tokio::sync::mpsc::UnboundedSender<PhoneEvent>,
 }
 
 /// Un PC con todo prendido menos lo de `off`, y un celular pareado con él.
@@ -1030,11 +1055,14 @@ async fn linked_without(off: &[&str]) -> Linked {
     let config = PhoneConfig { secret_key: generate_secret_key(), device_name: "Celular".into(), inbox: Some(phone_inbox.clone()), install_id: None };
     let phone = Phone::start(config).await.unwrap();
     let (tx, mut events) = unbounded_channel();
-    phone.connect(Target::from_ticket(&desktop.pairing_ticket().await).unwrap(), tx);
+    phone.connect(Target::from_ticket(&desktop.pairing_ticket().await).unwrap(), tx.clone());
     let device = approve(&desktop, &mut desk_events).await;
+    let PhoneEvent::Paired(paired) = next(&mut events, "pareo", |e| matches!(e, PhoneEvent::Paired(_))).await else {
+        unreachable!()
+    };
     next(&mut events, "conectado", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { .. }))).await;
     next(&mut desk_events, "conectado en el PC", |e| matches!(e, DesktopEvent::Connected { .. })).await;
-    Linked { desktop, desk_events, phone, events, device, pc_inbox, phone_inbox }
+    Linked { desktop, desk_events, phone, events, device, pc_inbox, phone_inbox, paired, tx }
 }
 
 /// Espera a que ese PC vea (o deje de ver) que puede manejar el celular.
@@ -1117,7 +1145,7 @@ async fn un_archivo_no_pedido_se_ofrece_antes_de_mandarlo() {
 #[tokio::test(flavor = "multi_thread")]
 async fn un_archivo_ofrecido_que_pasa_el_tope_no_viaja() {
     use atic_sync::{FileKind, SendRefused};
-    let Linked { desktop, mut desk_events, phone, mut events, device, pc_inbox, phone_inbox } = linked_without(&[]).await;
+    let Linked { desktop, mut desk_events, phone, mut events, device, pc_inbox, phone_inbox, .. } = linked_without(&[]).await;
     let id = desktop.id();
     let (file, _) = sample_file("grande", 200_000);
 
@@ -2071,4 +2099,358 @@ async fn operaciones_y_parches_de_la_conversacion() {
 
     phone.shutdown().await;
     desktop.shutdown().await;
+}
+
+/// Los archivos a medias de `dir`, con lo que llevan.
+fn partials(dir: &std::path::Path) -> Vec<u64> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .collect()
+}
+
+/// Lo que hace falta que haya llegado para cortar a la mitad.
+const HALF: u64 = 2 << 20;
+/// Bastante más que lo que puede ir en vuelo: no alcanza a terminar antes del corte.
+const BIG: u32 = 48 << 20;
+
+/// El mismo celular se vuelve a conectar al PC.
+async fn reconnect(l: &mut Linked) {
+    l.phone.connect(Target::Known(l.paired.clone()), l.tx.clone());
+    next(&mut l.events, "conectado de nuevo", |e| matches!(e, PhoneEvent::Status(LinkStatus::Connected { .. }))).await;
+    next(&mut l.desk_events, "conectado de nuevo en el PC", |e| matches!(e, DesktopEvent::Connected { .. })).await;
+}
+
+/// El PC manda `file` y el celular lo acepta; corre `during` cuando ya llegó la mitad
+/// ([`HALF`]). Devuelve cómo terminó para el PC y el id del envío.
+async fn push_and_interrupt(l: &mut Linked, file: &std::path::Path, during: impl FnOnce(&Phone, &str)) -> (anyhow::Result<()>, String) {
+    let id = l.desktop.id();
+    let Linked { desktop, phone, events, device, .. } = l;
+    tokio::join!(desktop.send_file(device, file, "application/octet-stream".into(), atic_sync::FileKind::File, None), async {
+        let header = offered(events).await;
+        assert!(phone.answer_file(&id, &header.id, true));
+        next(events, "a medias", |e| matches!(e, PhoneEvent::FileReceiving { received, .. } if *received >= HALF)).await;
+        during(phone, &header.id);
+        header.id
+    })
+}
+
+/// El PC manda `file` entero; devuelve desde qué byte siguió y dónde quedó.
+async fn push_again(l: &mut Linked, file: &std::path::Path) -> (u64, std::path::PathBuf) {
+    let id = l.desktop.id();
+    let Linked { desktop, phone, events, device, .. } = l;
+    let (sent, done) = tokio::join!(desktop.send_file(device, file, "application/octet-stream".into(), atic_sync::FileKind::File, None), async {
+        let header = offered(events).await;
+        assert!(phone.answer_file(&id, &header.id, true));
+        let PhoneEvent::FileReceiving { received: from, .. } = next(events, "avance", |e| matches!(e, PhoneEvent::FileReceiving { .. })).await else {
+            unreachable!()
+        };
+        let PhoneEvent::FileReceived { path, .. } = next(events, "entero", |e| matches!(e, PhoneEvent::FileReceived { .. })).await else {
+            unreachable!()
+        };
+        (from, path)
+    });
+    sent.unwrap();
+    done
+}
+
+struct Cut {
+    received: u64,
+    resumable: bool,
+    canceled: bool,
+}
+
+async fn cut_download(events: &mut UnboundedReceiver<PhoneEvent>) -> Cut {
+    let PhoneEvent::FileReceiveFailed { received, total, resumable, canceled, .. } =
+        next(events, "bajada cortada", |e| matches!(e, PhoneEvent::FileReceiveFailed { .. })).await
+    else {
+        unreachable!()
+    };
+    // Cancelado antes de que el PC conteste, el total todavía no se sabe (0).
+    assert!(received < total || (received, total) == (0, 0), "{received} de {total}");
+    Cut { received, resumable, canceled }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn una_bajada_cortada_sigue_donde_iba() {
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let (file, bytes) = sample_file("bajada", BIG);
+    let (sent, _) = push_and_interrupt(&mut l, &file, |phone, _| phone.disconnect(&id)).await;
+    assert!(sent.is_err());
+    let cut = cut_download(&mut l.events).await;
+    assert!(cut.resumable && !cut.canceled && cut.received >= HALF);
+    assert_eq!(partials(&l.phone_inbox), [cut.received]);
+
+    reconnect(&mut l).await;
+    let (from, path) = push_again(&mut l, &file).await;
+    assert_eq!(from, cut.received);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    // El parcial pasó a ser el archivo.
+    assert_eq!((files_in(&l.phone_inbox), path.file_name().unwrap().to_str().unwrap()), (1, "informe.bin"));
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn un_envio_cortado_sigue_donde_iba() {
+    use atic_sync::{desktop::PhoneRequest, FileKind};
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let (file, bytes) = sample_file("envio", BIG);
+    let send = |phone: &Phone| phone.send_file(&id, &file, "informe.bin".into(), "application/octet-stream".into(), FileKind::File, None);
+    let first = send(&l.phone).unwrap();
+    wait_partial(&l.pc_inbox, HALF).await;
+    l.phone.disconnect(&id);
+    next(&mut l.events, "envío cortado", |e| matches!(e, PhoneEvent::FileFailed { id, .. } if *id == first)).await;
+
+    reconnect(&mut l).await;
+    let kept = partials(&l.pc_inbox);
+    assert!(kept.len() == 1 && kept[0] >= HALF && kept[0] < u64::from(BIG), "{kept:?}");
+    let second = send(&l.phone).unwrap();
+    let PhoneEvent::FileProgress { sent: from, .. } = next(&mut l.events, "avance", |e| matches!(e, PhoneEvent::FileProgress { id, .. } if *id == second)).await else {
+        unreachable!()
+    };
+    assert!(from >= kept[0], "{from} < {}", kept[0]);
+    let DesktopEvent::Phone { request: PhoneRequest::File { path, .. }, .. } =
+        next(&mut l.desk_events, "archivo en el PC", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::File { .. }, .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    assert_eq!(files_in(&l.pc_inbox), 1);
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+/// Espera a que haya un parcial de al menos `len` bytes en `dir`.
+async fn wait_partial(dir: &std::path::Path, len: u64) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !partials(dir).iter().any(|have| *have >= len) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("no llegó nada");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn con_un_equipo_sin_reanudar_lo_cortado_se_bota() {
+    let mut l = linked_without(&[atic_sync::feature::FILE_RESUME]).await;
+    let id = l.desktop.id();
+    let (file, bytes) = sample_file("sin-reanudar", BIG);
+    let (sent, _) = push_and_interrupt(&mut l, &file, |phone, _| phone.disconnect(&id)).await;
+    assert!(sent.is_err());
+    let cut = cut_download(&mut l.events).await;
+    assert!(!cut.resumable && !cut.canceled);
+    assert_eq!(files_in(&l.phone_inbox), 0);
+
+    reconnect(&mut l).await;
+    let (from, path) = push_again(&mut l, &file).await;
+    assert_eq!(from, 0);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn si_el_archivo_cambio_se_parte_de_cero() {
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let (file, _) = sample_file("cambiado", BIG);
+    push_and_interrupt(&mut l, &file, |phone, _| phone.disconnect(&id)).await.0.unwrap_err();
+    cut_download(&mut l.events).await;
+    // Mismo nombre y tamaño, otro contenido: solo la fecha lo delata.
+    let other: Vec<u8> = (0..BIG).map(|i| (i % 13) as u8).collect();
+    std::fs::write(&file, &other).unwrap();
+
+    reconnect(&mut l).await;
+    let (from, path) = push_again(&mut l, &file).await;
+    assert_eq!(from, 0);
+    assert!(std::fs::read(&path).unwrap() == other);
+    // Lo de la versión anterior queda hasta que se venza.
+    assert_eq!(partials(&l.phone_inbox).len(), 1);
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn se_cancela_una_bajada_y_un_envio() {
+    use atic_sync::FileKind;
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let (file, bytes) = sample_file("cancelado", BIG);
+    assert!(!l.phone.cancel_file(&id, "no-existe"));
+
+    let (sent, _) = push_and_interrupt(&mut l, &file, |phone, file_id| assert!(phone.cancel_file(&id, file_id))).await;
+    let error = format!("{:#}", sent.unwrap_err());
+    assert!(error.contains("canceló"), "{error}");
+    let cut = cut_download(&mut l.events).await;
+    assert!(cut.canceled && cut.resumable);
+    // La sesión sigue y, al pedirlo otra vez, parte de lo que ya estaba.
+    let (from, path) = push_again(&mut l, &file).await;
+    assert_eq!(from, cut.received);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+
+    let sending = l.phone.send_file(&id, &file, "informe.bin".into(), "application/octet-stream".into(), FileKind::File, None).unwrap();
+    wait_partial(&l.pc_inbox, HALF).await;
+    assert!(l.phone.cancel_file(&id, &sending));
+    let PhoneEvent::FileFailed { reason, .. } = next(&mut l.events, "envío cancelado", |e| matches!(e, PhoneEvent::FileFailed { id, .. } if *id == sending)).await else {
+        unreachable!()
+    };
+    assert_eq!(reason, "Envío cancelado.");
+    // Ya terminado, no hay qué cancelar.
+    assert!(!l.phone.cancel_file(&id, &sending));
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn se_cancela_lo_pedido_que_todavia_no_llega() {
+    let Linked { desktop, mut desk_events, phone, mut events, device, phone_inbox, .. } = linked_without(&[]).await;
+    let id = desktop.id();
+    let root = temp_dir("proyecto");
+    std::fs::write(root.join("nota.txt"), b"hola").unwrap();
+    assert!(desktop.send_changes(&device, "a".into(), &root, None, vec![changed("nota.txt", 4)]));
+    next(&mut events, "cambios", |e| matches!(e, PhoneEvent::Changes { .. })).await;
+    assert!(phone.fetch_file(&id, "a".into(), "nota.txt".into(), "r1".into()));
+    assert!(phone.cancel_file(&id, "r1"));
+    assert!(!phone.cancel_file(&id, "r1"));
+    assert!(cut_download(&mut events).await.canceled);
+    // El PC lo manda igual (ya iba en camino) y el celular no lo recibe.
+    next(&mut desk_events, "el PC lo sabe", |e| {
+        matches!(e, DesktopEvent::Phone { request: atic_sync::desktop::PhoneRequest::FileFetched { error: Some(_), .. }, .. })
+    })
+    .await;
+    assert_eq!(files_in(&phone_inbox), 0);
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+fn changed(rel_path: &str, size: u64) -> atic_sync::ChangedFile {
+    atic_sync::ChangedFile {
+        rel_path: rel_path.into(),
+        status: "M".into(),
+        added: 1,
+        removed: 0,
+        size,
+        mime: "text/plain".into(),
+        binary: false,
+        ignored: false,
+        blocked: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lo_ofrecido_se_conserva_al_reconectar() {
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let root = temp_dir("proyecto");
+    std::fs::write(root.join("nota.txt"), b"hola").unwrap();
+    std::fs::write(root.join("otra.txt"), b"no se mostro").unwrap();
+    assert!(l.desktop.send_changes(&l.device, "a".into(), &root, None, vec![changed("nota.txt", 4)]));
+    next(&mut l.events, "cambios", |e| matches!(e, PhoneEvent::Changes { .. })).await;
+    l.phone.disconnect(&id);
+    next(&mut l.desk_events, "se fue", |e| matches!(e, DesktopEvent::Disconnected { .. })).await;
+
+    reconnect(&mut l).await;
+    assert!(l.phone.fetch_file(&id, "a".into(), "nota.txt".into(), "r1".into()));
+    next(&mut l.events, "llega sin recargar la lista", |e| matches!(e, PhoneEvent::FileReceived { header, .. } if header.id == "r1")).await;
+    // Y no puede ver más que antes.
+    assert!(l.phone.fetch_file(&id, "a".into(), "otra.txt".into(), "r2".into()));
+    next(&mut l.events, "lo que no se mostró, no", |e| matches!(e, PhoneEvent::FetchResult { req_id, ok: false, .. } if req_id == "r2")).await;
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn un_envio_a_un_pc_que_no_contesta_ofrecimientos_tambien_se_cancela() {
+    let Linked { desktop, phone, mut events, pc_inbox, .. } = linked_without(&[atic_sync::feature::FILE_OFFER]).await;
+    let id = desktop.id();
+    let (file, _) = sample_file("de-corrido", BIG);
+    let sending = phone.send_file(&id, &file, "informe.bin".into(), String::new(), atic_sync::FileKind::File, None).unwrap();
+    wait_partial(&pc_inbox, HALF).await;
+    assert!(phone.cancel_file(&id, &sending));
+    next(&mut events, "envío cancelado", |e| matches!(e, PhoneEvent::FileFailed { id, .. } if *id == sending)).await;
+    // Sin reanudar, del otro lado no queda nada.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while files_in(&pc_inbox) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("quedó el archivo a medias");
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+/// Un archivo disperso: ocupa casi nada pero dice pesar el tope de Atic, más que lo
+/// que le queda libre a cualquier disco donde esto corra.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sin_espacio_no_viaja_nada() {
+    use atic_sync::{FileKind, SendRefused};
+    let Linked { desktop, phone, mut events, device, pc_inbox, phone_inbox, .. } = linked_without(&[]).await;
+    let id = desktop.id();
+    let file = temp_dir("enorme").join("enorme.bin");
+    std::fs::File::create(&file).unwrap().set_len(atic_sync::MAX_FILE_BYTES).unwrap();
+
+    let sent = desktop.send_file(&device, &file, "application/octet-stream".into(), FileKind::File, None).await;
+    assert_eq!(refused(sent), SendRefused::TooLarge);
+    let sending = phone.send_file(&id, &file, "enorme.bin".into(), "application/octet-stream".into(), FileKind::File, None).unwrap();
+    let PhoneEvent::FileFailed { reason, .. } = next(&mut events, "no cabe en el PC", |e| matches!(e, PhoneEvent::FileFailed { id, .. } if *id == sending)).await else {
+        unreachable!()
+    };
+    assert!(reason.contains("demasiado grande"), "{reason}");
+    assert_eq!((files_in(&pc_inbox), files_in(&phone_inbox)), (0, 0));
+    std::fs::remove_file(&file).unwrap();
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn las_respuestas_no_se_pierden_aunque_se_junten() {
+    let Linked { desktop, phone, mut events, device, .. } = linked_without(&[]).await;
+    // Una grande que se demora en salir y, detrás, muchas más que las que antes se
+    // guardaban (128) antes de empezar a botarlas.
+    assert!(desktop.reply_op(&device, "grande".into(), Ok("x".repeat(atic_sync::MAX_CODE_RESULT))));
+    for i in 0..600 {
+        assert!(desktop.reply_op(&device, format!("o{i}"), Ok("{}".into())));
+    }
+    for want in std::iter::once("grande".to_string()).chain((0..600).map(|i| format!("o{i}"))) {
+        let PhoneEvent::CodeReply { req_id, ok, .. } = next(&mut events, &want, |e| matches!(e, PhoneEvent::CodeReply { .. })).await else {
+            unreachable!()
+        };
+        assert_eq!((req_id, ok), (want, true));
+    }
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}
+
+/// Cuánto rinde mandar un archivo grande en este equipo, para ajustar el tamaño de
+/// los trozos y las ventanas de QUIC: `cargo test -p atic-sync --test link mide_ -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "es una medición, no una prueba"]
+async fn mide_el_envio_de_un_archivo_grande() {
+    use atic_sync::{desktop::PhoneRequest, FileKind};
+    const LEN: u32 = 512 << 20;
+    let mut l = linked_without(&[]).await;
+    let id = l.desktop.id();
+    let (file, _) = sample_file("medida", LEN);
+    let mib = f64::from(LEN >> 20);
+    let start = std::time::Instant::now();
+    push_again(&mut l, &file).await;
+    println!("PC → celular: {:.0} MB/s", mib / start.elapsed().as_secs_f64());
+    let start = std::time::Instant::now();
+    l.phone.send_file(&id, &file, "medida.bin".into(), String::new(), FileKind::File, None).unwrap();
+    next(&mut l.desk_events, "archivo", |e| matches!(e, DesktopEvent::Phone { request: PhoneRequest::File { .. }, .. })).await;
+    println!("celular → PC: {:.0} MB/s", mib / start.elapsed().as_secs_f64());
+    let _ = std::fs::remove_dir_all(&l.pc_inbox);
+    let _ = std::fs::remove_dir_all(&l.phone_inbox);
+    let _ = std::fs::remove_file(&file);
+    l.phone.shutdown().await;
+    l.desktop.shutdown().await;
 }

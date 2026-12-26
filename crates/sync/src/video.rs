@@ -268,7 +268,7 @@ impl Wire {
 /// PC, que no sabe el ALPN antes de aceptar, en todo su endpoint (también el de `atic-kvm`,
 /// que sirve la pantalla a otros computadores).
 pub fn video_transport() -> QuicTransportConfig {
-    QuicTransportConfig::builder().congestion_controller_factory(Arc::new(crate::congestion::VideoCongestionConfig)).build()
+    crate::files::transport_builder().congestion_controller_factory(Arc::new(crate::congestion::VideoCongestionConfig)).build()
 }
 
 /// El celular abre la conexión de video ofreciendo v2 y v1 (un PC viejo elige v1), con
