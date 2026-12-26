@@ -54,7 +54,29 @@ async fn next<T: std::fmt::Debug>(rx: &mut UnboundedReceiver<T>, what: &str, pic
     found.unwrap_or_else(|_| panic!("no llegó: {what}"))
 }
 
+/// Cada PC y cada celular de prueba abren decenas de sockets y archivos, y las
+/// pruebas corren juntas: con el límite de 256 que macOS le da a lo que lanza una
+/// app, la suite se queda sin descriptores y falla donde le toque (un archivo que
+/// no se puede abrir corta el envío). Se sube el límite blando de este proceso.
+fn raise_fd_limit() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `limit` es del tamaño que estas llamadas llenan y leen.
+            unsafe {
+                let mut limit = std::mem::zeroed::<libc::rlimit>();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+                    limit.rlim_cur = limit.rlim_cur.max(4096).min(limit.rlim_max);
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                }
+            }
+        });
+    }
+}
+
 async fn desktop(trusted: Vec<String>, key: [u8; 32]) -> (Desktop, UnboundedReceiver<DesktopEvent>) {
+    raise_fd_limit();
     Desktop::start(DesktopConfig { secret_key: key, name: "PC de prueba".into(), trusted, features: vec![], inbox: None })
         .await
         .unwrap()
