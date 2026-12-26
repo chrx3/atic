@@ -5,8 +5,7 @@
 //! El celular manda solo una ruta relativa. Acá se resuelve contra la raíz del
 //! proyecto y se rechaza todo lo que pueda salir de ella o tocar algo sensible:
 //! `..`, rutas absolutas, unidades y UNC, symlinks que apuntan afuera, lo que no
-//! es un archivo regular, la lista de bloqueo (`.env`, llaves, `.git/`…) y lo que
-//! pasa el tope de tamaño.
+//! es un archivo regular y la lista de bloqueo (`.env`, llaves, `.git/`…).
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

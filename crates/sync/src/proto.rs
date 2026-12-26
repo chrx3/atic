@@ -1493,8 +1493,7 @@ pub enum ToDesktop {
     /// Baja un archivo por su ruta en el PC, fuera del proyecto si hace falta: la ruta
     /// de una imagen o un archivo que el agente nombró en la conversación. El PC solo lo
     /// entrega si está en la carpeta de ese agente o el agente lo mencionó en lo que le
-    /// mandó al celular, y nunca si es sensible (llaves, credenciales, `.env`…); también
-    /// pone tope de tamaño (20 MB una imagen, 4 MB lo demás). Vuelve
+    /// mandó al celular, y nunca si es sensible (llaves, credenciales, `.env`…). Vuelve
     /// [`ToPhone::FetchResult`] y, si se puede, el archivo por su corriente con
     /// [`FileHeader::id`] igual a `req_id` ([`feature::CHAT_FILES`] y [`feature::FILES`]).
     #[serde(rename_all = "camelCase")]

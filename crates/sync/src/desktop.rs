@@ -200,7 +200,7 @@ pub enum PhoneRequest {
     RunAction { req_id: String, id: String, input: String },
     /// El celular pide un archivo por su ruta en el PC, fuera del proyecto si hace falta.
     /// Quien hospeda decide si la ruta vale (la carpeta del agente o algo que el agente
-    /// nombró, nada sensible, con tope de tamaño) y contesta con
+    /// nombró, nada sensible) y contesta con
     /// [`Desktop::answer_fetch_path`] ([`feature::CHAT_FILES`]).
     FetchPath { agent_id: String, path: String, req_id: String },
     /// El celular pide los comandos con «/» y las skills de un agente; se contesta con
@@ -804,7 +804,7 @@ impl Desktop {
     }
 
     /// Contesta [`PhoneRequest::FetchPath`] ([`feature::CHAT_FILES`]). `found` es el archivo que
-    /// quien hospeda ya revisó (alcance, bloqueados, tope de tamaño) o por qué no. Con un
+    /// quien hospeda ya revisó (alcance, bloqueados) o por qué no. Con un
     /// archivo, sale [`ToPhone::FetchResult`] y después el contenido por su corriente con
     /// `req_id` de id, y al terminar avisa [`PhoneRequest::FileFetched`] (con `path` como
     /// `rel_path`). Hay que llamarla dentro del runtime de tokio de este [`Desktop`].

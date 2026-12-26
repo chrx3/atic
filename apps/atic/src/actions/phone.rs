@@ -374,7 +374,7 @@ fn send_file(input: Value, _: &Requester) -> Result<Value, String> {
         return Err(format!("«{}» no es un archivo (es una carpeta u otra cosa): manda la ruta de un archivo.", path.display()));
     }
     if meta.len() > atic_sync::MAX_FILE_BYTES {
-        return Err("El archivo es demasiado grande para mandarlo al celular (el tope de Atic es 2 GiB).".to_string());
+        return Err("El archivo es demasiado grande para mandarlo al celular.".to_string());
     }
     let targets = resolver_todos(&input, Some(feature::FILES), "recibir archivos")?;
     let mut recipients = Vec::new();
