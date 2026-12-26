@@ -42,24 +42,11 @@ pub enum Section {
 impl FileChange {
     /// Dos en conflicto (`UU`/`AA`/`DD`/`AU`/`UA`/`DU`/`UD`).
     pub fn is_conflict(&self) -> bool {
-        matches!(
-            (self.staged, self.worktree),
-            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
-        )
+        section_of(self.staged, self.worktree) == Section::Conflict
     }
 
     pub fn section(&self) -> Section {
-        if self.is_conflict() {
-            Section::Conflict
-        } else if (self.staged, self.worktree) == ('?', '?') {
-            Section::Untracked
-        } else if self.worktree == ' ' {
-            // Todo lo suyo está preparado. Con algo sin preparar (`MM`) va en «Cambios»,
-            // donde se puede preparar lo que falta.
-            Section::Staged
-        } else {
-            Section::Work
-        }
+        section_of(self.staged, self.worktree)
     }
 
     /// «viejo → nuevo» en renombres; si no, el nombre.
@@ -68,6 +55,32 @@ impl FileChange {
             Some(from) => format!("{from} → {}", self.name),
             None => self.name.clone(),
         }
+    }
+}
+
+/// En qué sección cae un par de columnas `XY` de git (la regla del panel y la del celular).
+pub(crate) fn section_of(staged: char, worktree: char) -> Section {
+    if matches!((staged, worktree), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')) {
+        Section::Conflict
+    } else if (staged, worktree) == ('?', '?') {
+        Section::Untracked
+    } else if worktree == ' ' {
+        // Todo lo suyo está preparado. Con algo sin preparar (`MM`) va en «Cambios»,
+        // donde se puede preparar lo que falta.
+        Section::Staged
+    } else {
+        Section::Work
+    }
+}
+
+/// La letra de estado que se muestra, a partir de las dos columnas.
+pub(crate) fn letter_of(x: u8, y: u8) -> char {
+    match (x, y) {
+        (b'?', _) => 'N',
+        (b'A', _) => 'A',
+        (b'D', _) | (_, b'D') => 'D',
+        (b'R', _) | (b'C', _) => 'R',
+        _ => 'M',
     }
 }
 
@@ -196,7 +209,7 @@ fn repo(root: &Path) -> Repo {
 /// `(por subir, por bajar)` contra el remoto (`@{u}...HEAD`): la izquierda son
 /// los del remoto que faltan aquí y la derecha los de aquí que faltan allá.
 /// Sin remoto, `None` (y el panel no muestra las flechas).
-fn upstream_counts(root: &Path) -> Option<(usize, usize)> {
+pub(crate) fn upstream_counts(root: &Path) -> Option<(usize, usize)> {
     let out = run(root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"]).ok()?;
     let text = String::from_utf8_lossy(&out);
     let mut parts = text.split_whitespace();
@@ -265,13 +278,7 @@ fn parse_status(raw: &[u8]) -> Vec<RawEntry> {
         } else {
             None
         };
-        let status = match (x, y) {
-            (b'?', _) => 'N',
-            (b'A', _) => 'A',
-            (b'D', _) | (_, b'D') => 'D',
-            (b'R', _) | (b'C', _) => 'R',
-            _ => 'M',
-        };
+        let status = letter_of(x, y);
         out.push(RawEntry { rel: path, status, staged: x as char, worktree: y as char, from });
     }
     out
@@ -279,7 +286,7 @@ fn parse_status(raw: &[u8]) -> Vec<RawEntry> {
 
 /// `git diff --numstat -z`: `sumadas\tquitadas\truta\0`; en un renombre la
 /// ruta va vacía y siguen la vieja y la nueva. Los binarios traen `-`.
-fn parse_numstat(raw: &[u8]) -> HashMap<String, (usize, usize)> {
+pub(crate) fn parse_numstat(raw: &[u8]) -> HashMap<String, (usize, usize)> {
     let mut out = HashMap::new();
     let mut parts = raw.split(|b| *b == 0);
     while let Some(entry) = parts.next() {
@@ -299,7 +306,7 @@ fn parse_numstat(raw: &[u8]) -> HashMap<String, (usize, usize)> {
     out
 }
 
-fn count_lines(path: &Path) -> usize {
+pub(crate) fn count_lines(path: &Path) -> usize {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_COUNT_BYTES => std::fs::read(path)
             .ok()
