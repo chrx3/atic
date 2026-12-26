@@ -1,3 +1,4 @@
+# Prueba del ciclo de comprobación.
 [workspace]
 resolver = "2"
 members = [
