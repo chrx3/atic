@@ -28,6 +28,7 @@ use crate::media::{Control, Media};
 
 mod chat_paths;
 pub mod ops;
+mod watch;
 
 /// Lo que el celular le pide a la ventana de la pill.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1579,7 +1580,7 @@ async fn handle_request(device: String, request: PhoneRequest) {
             tokio::spawn(ops::serve(device, req_id, op, input));
         }
         PhoneRequest::ChatHistory { agent_id, req_id, before, limit } => {
-            tokio::spawn(send_history(device, agent_id, req_id, before, limit));
+            tokio::spawn(watch::history(device, agent_id, req_id, before, limit));
         }
         // En tarea aparte para no bloquear el bucle del celular mientras corren acciones lentas.
         // Como mucho `PHONE_ACTIONS_MAX` a la vez: un celular con un bucle no copa la pill.
@@ -1653,15 +1654,6 @@ async fn handle_request(device: String, request: PhoneRequest) {
                 }
             });
         }
-    }
-}
-
-/// Contesta lo anterior a `before` de la conversación `agent_id` (`feature::CHAT_PATCH`).
-async fn send_history(device: String, agent_id: String, req_id: String, before: Option<atic_sync::EntryKey>, limit: u32) {
-    // TODO(subagente B): leer la página de la misma fuente que los parches.
-    let _ = (before, limit);
-    if let Some(running) = RUNNING.lock_or_recover().as_ref() {
-        running.desktop.send_chat_page(&device, agent_id, req_id, String::new(), Err(crate::i18n::t("pill.phone.code.gone").into()));
     }
 }
 
@@ -2227,6 +2219,10 @@ fn agent_output(device: &str, agent_id: &str, lines: Vec<String>, reset: bool) -
 /// Manda al celular las últimas líneas de la sesión `agent_id` y después lo
 /// que va escribiendo, hasta que deja de mirar o se desconecta.
 async fn watch_agent(device: String, agent_id: String) {
+    // Uno que entiende parches recibe solo lo que cambia, venga de donde venga.
+    if watch::wanted(&device) {
+        return watch::run(device, agent_id).await;
+    }
     let id = agent_id.clone();
     let Ok(Some(mut transcript)) = tokio::task::spawn_blocking(move || crate::agents::Transcript::open(&id)).await else {
         // Sin registro en disco (OpenCode, Cursor, Grok…): lo que tiene Atic Code.
@@ -2430,6 +2426,7 @@ fn tool_progress(old: &atic_sync::AgentEntry, new: &atic_sync::AgentEntry) -> Op
 async fn watch_entries(device: String, agent_id: String, transcript: crate::agents::Transcript) {
     let mut transcript = Some(transcript);
     let mut first = true;
+    let mut secrets = HashSet::new();
     loop {
         if !first {
             tokio::time::sleep(WATCH_EVERY).await;
@@ -2437,7 +2434,7 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         let Some(mut current) = transcript.take() else {
             return;
         };
-        let Ok((back, entries)) = tokio::task::spawn_blocking(move || {
+        let Ok((back, mut entries)) = tokio::task::spawn_blocking(move || {
             // Al empezar, las últimas `CODE_WATCH_ENTRIES` (las conversaciones de Claude de
             // Atic Code vienen por aquí), con imágenes solo en las últimas `WATCH_ENTRIES`:
             // achicar las de toda la historia cada vez que se mira costaría.
@@ -2452,10 +2449,23 @@ async fn watch_entries(device: String, agent_id: String, transcript: crate::agen
         if !first && entries.is_empty() {
             continue;
         }
+        drop_secret_outputs(&mut entries, &mut secrets);
         if !send_entries(&device, &agent_id, entries, first) {
             return;
         }
         first = false;
+    }
+}
+
+/// La salida de una herramienta que toca un archivo con claves llega aparte de su llamada: se
+/// le saca antes de que reemplace el aviso en el celular (por parches ya va junta).
+fn drop_secret_outputs(entries: &mut [atic_sync::AgentEntry], secrets: &mut HashSet<String>) {
+    for tool in entries.iter_mut().filter_map(|entry| entry.tool.as_mut()) {
+        if tool.detail.as_deref() == Some(crate::agents::hidden()) {
+            secrets.insert(tool.id.clone());
+        } else if secrets.contains(&tool.id) {
+            tool.detail = None;
+        }
     }
 }
 
@@ -3239,6 +3249,11 @@ fn chat_asks(agent_id: &str, permission_id: &str) -> bool {
         .is_some_and(|cards| cards.iter().any(|card| card.id == agent_id && card.chat && card.permission.as_ref().is_some_and(|p| p.id == permission_id)))
 }
 
+/// La tarjeta de esa sesión es una conversación abierta en Atic Code.
+fn is_chat(agent_id: &str) -> bool {
+    AGENTS.lock_or_recover().as_ref().is_some_and(|cards| cards.iter().any(|card| card.id == agent_id && card.chat))
+}
+
 /// Si esa tarjeta es la de un subagente delegado.
 fn is_subagent(agent_id: &str) -> bool {
     AGENTS.lock_or_recover().as_ref().is_some_and(|cards| cards.iter().any(|card| card.id == agent_id && card.subagent))
@@ -3794,7 +3809,20 @@ mod tests {
     }
 
     fn chat(start: usize, entries: Vec<(usize, atic_sync::AgentEntry)>) -> crate::agents::ChatEntries {
-        crate::agents::ChatEntries { start, entries: entries.into_iter().map(|(at, entry)| ((at, 0), entry)).collect() }
+        crate::agents::ChatEntries { start, entries: entries.into_iter().map(|(at, entry)| ((at, 0), entry)).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_un_celular_sin_parches_tampoco_le_llega_la_salida_de_un_archivo_con_claves() {
+        use atic_sync::ToolStatus;
+        let mut secrets = HashSet::new();
+        let mut first = vec![tool("t1", ToolStatus::Running, crate::agents::hidden()), tool("t2", ToolStatus::Running, "ls")];
+        drop_secret_outputs(&mut first, &mut secrets);
+        // El resultado llega en una lectura posterior.
+        let mut next = vec![tool("t1", ToolStatus::Done, "TOKEN=abc"), tool("t2", ToolStatus::Done, "a.rs")];
+        drop_secret_outputs(&mut next, &mut secrets);
+        assert_eq!(next[0].tool.as_ref().unwrap().detail, None);
+        assert_eq!(next[1].tool.as_ref().unwrap().detail.as_deref(), Some("a.rs"));
     }
 
     #[test]

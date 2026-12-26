@@ -655,7 +655,9 @@ fn tool_activity(block: &Value) -> String {
             crate::i18n::t("pill.agentsList.verb.running"),
             field("command").map(|command| {
                 let first = command.lines().next().unwrap_or(command);
-                short(&first.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+                // Si toca un archivo con claves, solo el programa: el resto puede traerlas.
+                let words = if names_secret_file(command) { 1 } else { 2 };
+                short(&first.split_whitespace().take(words).collect::<Vec<_>>().join(" "))
             }),
         ),
         "Task" | "Agent" => with(crate::i18n::t("pill.agentsList.verb.delegating"), field("description").map(short)),
@@ -877,6 +879,174 @@ impl Transcript {
     }
 }
 
+// --- El registro para los parches del celular ---------------------------------
+
+/// El registro en disco de una sesión, para los parches y el historial del celular
+/// (`phone/watch.rs`): a diferencia de `Transcript`, cada línea dice dónde empieza, y ese
+/// desplazamiento es la clave de sus partes. Se lee de a tramos: hay registros de cientos de MB.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    path: PathBuf,
+    codex: bool,
+}
+
+/// Las líneas enteras de un tramo, con dónde empieza cada una.
+pub struct RecordChunk {
+    pub lines: Vec<(u64, Value)>,
+    /// Dónde empieza la primera línea entera (el final del tramo si no hay ninguna).
+    pub start: u64,
+    /// Dónde termina la última.
+    pub end: u64,
+}
+
+impl Record {
+    pub fn open(id: &str) -> Option<Self> {
+        let (path, codex) = find_transcript(id)?;
+        Some(Self { path, codex })
+    }
+
+    /// El de un archivo suelto, para las pruebas.
+    #[cfg(test)]
+    pub fn at(path: PathBuf, codex: bool) -> Self {
+        Self { path, codex }
+    }
+
+    pub fn len(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// El nombre del archivo: distingue un registro de otro.
+    pub fn name(&self) -> String {
+        self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Las partes de una línea, sin lo que no escribió nadie: los mensajes internos y el
+    /// resumen que deja una compactación, que en su lugar va como aviso.
+    pub fn entries(&self, v: &Value, images: bool) -> Vec<atic_sync::AgentEntry> {
+        if self.codex {
+            return codex_entries(v);
+        }
+        let flag = |key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+        if flag("isMeta") || flag("isCompactSummary") {
+            return Vec::new();
+        }
+        if v.get("type").and_then(Value::as_str) == Some("system") && v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+            return vec![entry(atic_sync::EntryKind::Notice, crate::i18n::t("pill.code.view.compacted").to_string())];
+        }
+        claude_entries(v, images)
+    }
+
+    /// Las líneas enteras entre `from` y `to`. `from` en medio de una línea salta su resto, que
+    /// se lee con el tramo de antes.
+    pub fn chunk(&self, from: u64, to: u64) -> Option<RecordChunk> {
+        let mut file = File::open(&self.path).ok()?;
+        // Un byte antes: si es un salto, la línea que empieza en `from` está entera.
+        let begin = from.saturating_sub(1);
+        file.seek(SeekFrom::Start(begin)).ok()?;
+        let mut buf = Vec::new();
+        file.take(to.saturating_sub(begin)).read_to_end(&mut buf).ok()?;
+        let start = if from == 0 {
+            0
+        } else {
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(at) => at + 1,
+                None => return Some(RecordChunk { lines: Vec::new(), start: to, end: to }),
+            }
+        };
+        let end = buf.iter().rposition(|b| *b == b'\n').map_or(start, |at| at + 1).max(start);
+        let mut lines = Vec::new();
+        let mut at = start;
+        for line in buf[start..end].split_inclusive(|b| *b == b'\n') {
+            if let Ok(value) = serde_json::from_slice::<Value>(line.trim_ascii_end()) {
+                lines.push((begin + at as u64, value));
+            }
+            at += line.len();
+        }
+        Some(RecordChunk { lines, start: begin + start as u64, end: begin + end as u64 })
+    }
+
+    /// La línea que empieza en `offset`.
+    pub fn line_at(&self, offset: u64) -> Option<Value> {
+        let mut reader = BufReader::new(File::open(&self.path).ok()?);
+        reader.seek(SeekFrom::Start(offset)).ok()?;
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).ok()?;
+        serde_json::from_slice(line.trim_ascii_end()).ok()
+    }
+
+    /// Recorre el registro línea por línea, con su desplazamiento, sin cargarlo entero, hasta
+    /// que `found` conteste algo. Con `needle`, solo se leen como JSON las que lo nombran.
+    fn scan<T>(&self, needle: Option<&str>, mut found: impl FnMut(u64, &Value) -> Option<T>) -> Option<T> {
+        let mut reader = BufReader::new(File::open(&self.path).ok()?);
+        let mut line = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line).ok()?;
+            if read == 0 {
+                return None;
+            }
+            let at = offset;
+            offset += read as u64;
+            if needle.is_some_and(|needle| !std::str::from_utf8(&line).is_ok_and(|text| text.contains(needle))) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(line.trim_ascii_end()) else {
+                continue;
+            };
+            if let Some(out) = found(at, &value) {
+                return Some(out);
+            }
+        }
+    }
+
+    /// Dónde está el mensaje `id`: el `uuid` de una línea o el id de una herramienta.
+    pub fn offset_of(&self, id: &str) -> Option<u64> {
+        self.scan(Some(id), |at, v| {
+            let blocks = v.pointer("/message/content").and_then(Value::as_array);
+            let named = v.get("uuid").and_then(Value::as_str) == Some(id)
+                || blocks.is_some_and(|blocks| blocks.iter().any(|b| b.get("id").and_then(Value::as_str) == Some(id)));
+            named.then_some(at)
+        })
+    }
+
+    /// Dónde empieza la primera línea que muestra algo.
+    pub fn first_entry_offset(&self) -> Option<u64> {
+        self.scan(None, |at, v| (!self.entries(v, false).is_empty()).then_some(at))
+    }
+
+    /// La herramienta `id` de Claude con su entrada, su diferencia y su salida completas. Las
+    /// de Codex no traen id.
+    pub fn tool(&self, id: &str) -> Option<atic_sync::ToolCall> {
+        if self.codex || id.is_empty() {
+            return None;
+        }
+        let mut call: Option<atic_sync::ToolCall> = None;
+        self.scan(Some(id), |_, v| {
+            let blocks = v.pointer("/message/content").and_then(Value::as_array)?;
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") if block.get("id").and_then(Value::as_str) == Some(id) => call = Some(tool_call(block)),
+                    Some("tool_result") if block.get("tool_use_id").and_then(Value::as_str) == Some(id) => {
+                        let result = tool_result(block).and_then(|entry| entry.tool);
+                        if let (Some(call), Some(result)) = (&mut call, result) {
+                            call.status = result.status;
+                            if call.detail.as_deref() != Some(hidden()) {
+                                call.detail = result.detail.or(call.detail.take());
+                            }
+                            // Con la salida ya no hay más que buscar.
+                            return Some(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        });
+        call
+    }
+}
+
 /// Las líneas completas de un tramo del registro.
 struct Lines {
     lines: Vec<String>,
@@ -937,7 +1107,7 @@ fn tool_call(block: &Value) -> atic_sync::ToolCall {
     let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let input = block.get("input").cloned().unwrap_or(Value::Null);
     let field = |key: &str| input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let target = ["file_path", "notebook_path", "path", "command", "pattern", "query", "url", "description"]
+    let mut target = ["file_path", "notebook_path", "path", "command", "pattern", "query", "url", "description"]
         .iter()
         .find_map(|key| field(key))
         .map(|t| t.lines().next().unwrap_or(t).to_string())
@@ -961,7 +1131,67 @@ fn tool_call(block: &Value) -> atic_sync::ToolCall {
         _ => (!input.is_null()).then(|| input.to_string()),
     };
     let id = block.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let secret = hides_secret(&name, &input);
+    let (mut detail, mut diff) = (detail, diff);
+    if secret {
+        // Ni la entrada, ni la diferencia, ni (al completarse) la salida salen del PC.
+        detail = Some(hidden().to_string());
+        diff = None;
+        if runs_commands(&name) {
+            // El comando también puede traer la clave escrita.
+            target = format!("{} …", target.split_whitespace().next().unwrap_or_default());
+        }
+    }
     atic_sync::ToolCall { id, verb: name, target, status: atic_sync::ToolStatus::Running, detail, diff, truncated: false }
+}
+
+/// Lo que va en el detalle de una herramienta que toca un archivo con claves.
+pub(crate) fn hidden() -> &'static str {
+    crate::i18n::t("pill.phone.op.chat.hidden")
+}
+
+fn runs_commands(name: &str) -> bool {
+    matches!(name, "Bash" | "PowerShell" | "shell" | "exec_command")
+}
+
+/// Si la herramienta toca un archivo que nunca sale del PC (`.env`, llaves, credenciales,
+/// como en los proyectos: `atic_sync::project::is_blocked`).
+fn hides_secret(name: &str, input: &Value) -> bool {
+    let field = |key: &str| input.get(key).and_then(Value::as_str);
+    if runs_commands(name) {
+        return field("command").is_some_and(names_secret_file);
+    }
+    ["file_path", "notebook_path", "path"].iter().any(|key| field(key).is_some_and(is_secret_path))
+}
+
+fn names_secret_file(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "\"'`=<>;|&()".contains(c)).any(is_secret_path)
+}
+
+fn is_secret_path(path: &str) -> bool {
+    // Sin letras («/», «..») no nombra ningún archivo.
+    if !path.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    let slashed = path.replace('\\', "/").to_ascii_lowercase();
+    // Las variables de entorno del código no son un archivo.
+    if ["process.env", "meta.env"].iter().any(|code| slashed.ends_with(code)) {
+        return false;
+    }
+    atic_sync::project::is_blocked(path) || slashed.ends_with(".env") || ["/.ssh/", "/.aws/", "/.gnupg/"].iter().any(|dir| slashed.contains(dir))
+}
+
+/// Las líneas de una búsqueda que vienen de un archivo con claves («.env:3:TOKEN=…») no salen.
+fn without_secret_lines(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| match line.split_once(':') {
+            // Solo lo que parece una ruta: «credentials: …» en una salida cualquiera no.
+            Some((path, _)) if !path.contains(' ') && path.contains(['/', '.']) && is_secret_path(path) => hidden(),
+            _ => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// El resultado de una herramienta (`tool_result`): completa la entrada de su
@@ -979,7 +1209,7 @@ fn tool_result(block: &Value) -> Option<atic_sync::AgentEntry> {
         verb: String::new(),
         target: String::new(),
         status: if failed { atic_sync::ToolStatus::Failed } else { atic_sync::ToolStatus::Done },
-        detail: Some(output.trim().to_string()).filter(|o| !o.is_empty()),
+        detail: Some(without_secret_lines(output.trim())).filter(|o| !o.is_empty()),
         diff: None,
         truncated: false,
     };
@@ -1160,6 +1390,24 @@ pub struct ChatEntries {
     /// Desde qué mensaje van las últimas; antes solo puede ir el primer pedido.
     pub start: usize,
     pub entries: Vec<(ChatKey, atic_sync::AgentEntry)>,
+    /// Desde aquí, lo que solo usa quien manda parches (`phone/watch.rs`); a un celular viejo
+    /// le llegan las partes de arriba, como siempre. Un `code-links.json` de una versión
+    /// anterior no lo trae.
+    ///
+    /// Las miniaturas de los mensajes del usuario, por su clave: aparte para que la
+    /// conversación por partes de un celular viejo no cambie.
+    #[serde(default)]
+    pub images: Vec<(ChatKey, Vec<atic_sync::EntryImage>)>,
+    /// Los mensajes que esperan a que termine el turno.
+    #[serde(default)]
+    pub queued: Vec<atic_sync::QueuedPrompt>,
+    /// El primer mensaje que también se puede ubicar en el registro (su `uuid` o el id de una
+    /// herramienta): con él se sigue hacia atrás en disco lo que la ventana no tiene cargado.
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// La sesión de Claude o el hilo de Codex, cuyo registro tiene lo anterior.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 /// Las últimas `keep` partes de la conversación y, si quedó fuera, el primer pedido
@@ -1184,8 +1432,82 @@ pub fn chat_entries(items: &[crate::code::chat::Item], keep: usize) -> ChatEntri
         .enumerate()
         .filter(|(_, item)| matches!(item, crate::code::chat::Item::User { .. }))
         .find_map(|(at, item)| chat_item_entries(item).into_iter().next().filter(|e| e.kind == atic_sync::EntryKind::User).map(|e| ((at, 0), e)));
-    let entries = first_prompt.into_iter().chain(tail).collect();
-    ChatEntries { start, entries }
+    let entries: Vec<_> = first_prompt.into_iter().chain(tail).collect();
+    let images = chat_images(items, &entries);
+    ChatEntries { start, entries, images, anchor: chat_anchor(items), ..Default::default() }
+}
+
+/// Las partes anteriores a `before` (con ella incluida, por si quien pide la tiene a medias) y
+/// hasta unas `limit`, para el historial del celular. `start` es el primer mensaje que entró.
+pub fn chat_page(items: &[crate::code::chat::Item], before: Option<ChatKey>, limit: usize) -> ChatEntries {
+    let mut entries: Vec<(ChatKey, atic_sync::AgentEntry)> = Vec::new();
+    let mut start = before.map_or(items.len(), |(item, _)| item.saturating_add(1).min(items.len()));
+    // Una de más: la del borde no cuenta, que ya la tiene quien pide.
+    while start > 0 && entries.len() <= limit {
+        start -= 1;
+        let mut parts: Vec<_> = chat_item_entries(&items[start])
+            .into_iter()
+            .enumerate()
+            .map(|(part, entry)| ((start, part), entry))
+            .filter(|(key, _)| before.is_none_or(|before| *key <= before))
+            .collect();
+        parts.append(&mut entries);
+        entries = parts;
+    }
+    let images = chat_images(items, &entries);
+    ChatEntries { start, entries, images, anchor: chat_anchor(items), ..Default::default() }
+}
+
+fn chat_anchor(items: &[crate::code::chat::Item]) -> Option<String> {
+    use crate::code::chat::Item;
+    items.iter().find_map(|item| match item {
+        Item::User { uuid, .. } => uuid.clone().filter(|id| !id.is_empty()),
+        Item::Tool(tool) => Some(tool.id.clone()).filter(|id| !id.is_empty()),
+        _ => None,
+    })
+}
+
+/// Las miniaturas que ya tiene la ventana de lo que pegó el usuario, para las partes `entries`.
+/// No se achica nada de nuevo: son las de la burbuja.
+fn chat_images(items: &[crate::code::chat::Item], entries: &[(ChatKey, atic_sync::AgentEntry)]) -> Vec<(ChatKey, Vec<atic_sync::EntryImage>)> {
+    entries
+        .iter()
+        .filter(|(key, entry)| key.1 == 0 && entry.kind == atic_sync::EntryKind::User)
+        .filter_map(|(key, _)| {
+            let Some(crate::code::chat::Item::User { images, .. }) = items.get(key.0) else {
+                return None;
+            };
+            let images: Vec<_> = images
+                .iter()
+                .filter_map(|image| {
+                    let mime = match image.format {
+                        gpui::ImageFormat::Png => "image/png",
+                        gpui::ImageFormat::Jpeg => "image/jpeg",
+                        gpui::ImageFormat::Gif => "image/gif",
+                        gpui::ImageFormat::Webp => "image/webp",
+                        _ => return None,
+                    };
+                    let (width, height) = crate::code::chat::image_size(image)?;
+                    Some(atic_sync::EntryImage { mime: mime.into(), data: image.bytes.clone(), width: width as u32, height: height as u32 })
+                })
+                .collect();
+            (!images.is_empty()).then_some((*key, images))
+        })
+        .collect()
+}
+
+/// Una herramienta de una conversación de Atic Code con todo su contenido, sin topes, para
+/// pedirla por páginas (`tool.output`).
+pub fn chat_tool_full(tool: &crate::code::chat::ToolCall) -> atic_sync::ToolCall {
+    let block = serde_json::json!({ "id": tool.id, "name": tool.name, "input": tool.input.clone().unwrap_or(Value::Null) });
+    let mut call = tool_call(&block);
+    if let Some(output) = &tool.result {
+        call.status = if tool.is_error { atic_sync::ToolStatus::Failed } else { atic_sync::ToolStatus::Done };
+        if !output.trim().is_empty() && call.detail.as_deref() != Some(hidden()) {
+            call.detail = Some(without_secret_lines(output.trim()));
+        }
+    }
+    call
 }
 
 /// Las partes de un mensaje de Atic Code, como las de `claude_entries`. Sin imágenes:
@@ -1252,17 +1574,22 @@ pub fn chat_activity(items: &[crate::code::chat::Item]) -> String {
 fn chat_tool_entry(tool: &crate::code::chat::ToolCall) -> atic_sync::AgentEntry {
     let block = serde_json::json!({ "id": tool.id, "name": tool.name, "input": tool.input.clone().unwrap_or(Value::Null) });
     let mut call = tool_call(&block);
+    let mut cut = false;
     if let Some(output) = &tool.result {
         call.status = if tool.is_error { atic_sync::ToolStatus::Failed } else { atic_sync::ToolStatus::Done };
         // Solo lo que cabe: el resto lo corta `cap` igual. Con 4 bytes de sobra (lo más
         // que ocupa un carácter): con +1, un corte en borde de carácter podía quedar justo
         // en el tope y `cap` no lo marcaba como cortado.
-        let output = head(output.trim(), atic_sync::MAX_TOOL_DETAIL + 4);
-        if !output.is_empty() {
-            call.detail = Some(output.to_string());
+        let whole = output.trim();
+        let output = head(whole, atic_sync::MAX_TOOL_DETAIL + 4);
+        if !output.is_empty() && call.detail.as_deref() != Some(hidden()) {
+            call.detail = Some(without_secret_lines(output));
+            cut = whole.len() > atic_sync::MAX_TOOL_DETAIL;
         }
     }
     call.cap();
+    // Sacar líneas pudo dejarla bajo el tope: sigue siendo un recorte.
+    call.truncated |= cut;
     atic_sync::AgentEntry { kind: atic_sync::EntryKind::Tool, text: tool_activity(&block), images: Vec::new(), tool: Some(call) }
 }
 
