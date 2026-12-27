@@ -233,7 +233,9 @@ async fn sin_ack_se_espera_y_despues_llega_como_quedo() {
     let bench = bench();
     let id = bench.open("c1").await;
     let _first = bench.watch(&id);
-    bench.run(&id, &mut 0, "i=0; while :; do i=$((i+1)); echo tic$i; sleep 0.02; done");
+    // Anota también en un archivo hasta dónde va, para no depender de lo rápido que sea el equipo.
+    bench.run(&id, &mut 0, "i=0; while :; do i=$((i+1)); echo tic$i; echo $i > va; sleep 0.02; done");
+    let reached = || std::fs::read_to_string(bench.dir.join("va")).ok().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
     until(|| bench.pushes().len() >= 31, || format!("{} avisos", bench.pushes().len())).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let held = bench.pushes();
@@ -243,6 +245,7 @@ async fn sin_ack_se_espera_y_despues_llega_como_quedo() {
         lines.iter().filter_map(|l| text_of(&l["runs"]).strip_prefix("tic")?.parse::<u32>().ok()).max().unwrap_or(0)
     };
     let before = held.iter().map(newest).max().unwrap();
+    until(|| reached() > before + 30, || format!("va en {}", reached())).await;
     bench.registry.ack(PHONE, &id, held.last().unwrap()["rev"].as_u64().unwrap()).unwrap();
     until(|| bench.pushes().len() > 31, || "tras el ack no llegó nada".into()).await;
     // Lo intermedio no se manda: lo primero que llega ya va mucho más adelante.
