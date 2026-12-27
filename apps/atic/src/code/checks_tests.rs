@@ -25,6 +25,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn repo(name: &str, checks: &str) -> (PathBuf, String) {
     let dir = folder(name);
     git(&dir, &["init", "-q"]);
+    // También para el git de `restore`, que no pasa por `git` de aquí.
+    git(&dir, &["config", "core.autocrlf", "false"]);
     std::fs::create_dir_all(dir.join(".atic")).unwrap();
     std::fs::write(dir.join(CHECKS_FILE), checks).unwrap();
     std::fs::write(dir.join("app.txt"), "uno\n").unwrap();

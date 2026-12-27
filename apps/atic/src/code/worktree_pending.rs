@@ -965,6 +965,7 @@ mod tests {
         gg(&dir, &["init"]);
         gg(&dir, &["config", "user.name", "Test"]);
         gg(&dir, &["config", "user.email", "test@localhost"]);
+        gg(&dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("base.txt"), "base\n").ok()?;
         gg(&dir, &["add", "-A"]);
         gg(&dir, &["commit", "-m", "base"]);

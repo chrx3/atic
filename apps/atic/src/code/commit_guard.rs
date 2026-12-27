@@ -369,7 +369,9 @@ mod tests {
     fn lo_que_el_hijo_ya_agrego_al_indice_tambien_se_frena() {
         let Some(c) = caso() else { return };
         poner(&c.wt, "node_modules/a/index.js", "a");
-        poner(&c.wt, "[raro]*.txt", "literal");
+        // Windows no deja usar «*» en un nombre.
+        let raro = if cfg!(windows) { "[raro].txt" } else { "[raro]*.txt" };
+        poner(&c.wt, raro, "literal");
         poner(&c.wt, "se-va.txt", "x");
         gg(&c.wt, &["add", "-A"]);
         // Agregado y borrado después: no debe romper el add.
@@ -377,7 +379,7 @@ mod tests {
         std::fs::remove_file(c.wt.join("base.txt")).unwrap();
         let guardado = commit_safe(&c.wt, "hijo").unwrap();
         assert_eq!(fuera(&guardado), ["node_modules"]);
-        assert_eq!(commiteados(&c.wt), ["[raro]*.txt", "base.txt"]);
+        assert_eq!(commiteados(&c.wt), [raro, "base.txt"]);
         assert!(c.wt.join("node_modules/a/index.js").is_file());
     }
 

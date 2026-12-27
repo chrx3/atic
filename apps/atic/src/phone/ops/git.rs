@@ -1164,7 +1164,9 @@ mod tests {
         let bare = f.base.join("origen.git");
         std::fs::create_dir_all(&bare).unwrap();
         run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
-        run_git(&f.root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        // Con el «\\?\» que pone Windows, git toma la ruta por un servidor.
+        let for_git = |path: &Path| path.to_str().unwrap().trim_start_matches(r"\\?\").to_string();
+        run_git(&f.root, &["remote", "add", "origin", &for_git(&bare)]);
         let pushed = f.call("git.push", json!({})).unwrap();
         assert!(!pushed["message"].as_str().unwrap().is_empty());
         assert_eq!(pushed["status"]["repos"][0]["upstream"], "origin/main");
@@ -1180,7 +1182,7 @@ mod tests {
         f.call("git.push", json!({})).unwrap();
         // Otro equipo sube algo: se trae avanzando.
         let clone = f.base.join("clon");
-        run_git(&f.base, &["clone", "-q", bare.to_str().unwrap(), clone.to_str().unwrap()]);
+        run_git(&f.base, &["clone", "-q", &for_git(&bare), &for_git(&clone)]);
         configure(&clone);
         write(&clone.join("de-alla.txt"), "2\n");
         run_git(&clone, &["add", "-A"]);

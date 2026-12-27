@@ -226,8 +226,8 @@ pub fn parse(text: &str) -> Result<AppFile, String> {
         })?;
     }
     if let Some(cwd) = &file.cwd {
-        let path = Path::new(cwd);
-        if path.is_absolute() || path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        // Solo carpetas: en Windows «/etc» y «C:x» no cuentan como absolutas y también se salen.
+        if !Path::new(cwd).components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
             return bad("`cwd` es una ruta relativa a la raíz del proyecto, sin «..»");
         }
     }
