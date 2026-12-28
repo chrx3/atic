@@ -304,7 +304,7 @@ debug-assertions = false
 # más chico. Sin `panic = "abort"`: un hilo que entra en pánico hoy muere
 # solo, y con abort se llevaría la pill entera.
 [profile.release]
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 # Sin la información de depuración de la biblioteca estándar: el ejecutable
 # baja varios MB y los pánicos siguen nombrando sus funciones.
