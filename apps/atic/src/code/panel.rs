@@ -101,7 +101,121 @@ pub(super) fn opened_by_item(before: Option<Side>, after: Option<Side>, was: boo
     }
 }
 
+/// Lo que queda a la vista al pasar a otra conversación: el archivo o el diff que ella
+/// tenía; si no tenía, el de la anterior no se queda (el panel se cierra si ese archivo lo
+/// abrió, o vuelve a Archivos o Cambios). Lo demás es de la ventana y sigue igual.
+pub(super) fn side_on_switch(now: Option<Side>, by_item: bool, remembered: Option<Side>) -> Option<Side> {
+    match (remembered, now) {
+        (Some(Side::File | Side::Diff), _) => remembered,
+        (_, Some(Side::File | Side::Diff)) if by_item => None,
+        (_, Some(Side::File)) => Some(Side::Files),
+        (_, Some(Side::Diff)) => Some(Side::Changes),
+        (_, now) => now,
+    }
+}
+
+/// Los archivos y el diff que una conversación tenía abiertos, mientras se ve otra.
+#[derive(Default)]
+pub(super) struct Items {
+    pub tabs: super::editor::Tabs,
+    pub doc: Option<super::Doc>,
+    active_file: Option<PathBuf>,
+    /// Si uno de ellos estaba a la vista.
+    side: Option<Side>,
+    by_item: bool,
+}
+
+/// De quién es lo que muestra el panel (`None`: el inicio) y lo guardado de las demás.
+#[derive(Default)]
+pub(super) struct Shelf {
+    pub owner: Option<String>,
+    pub items: std::collections::HashMap<Option<String>, Items>,
+}
+
+impl Shelf {
+    /// La conversación `old` sigue con la clave `new`.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        if self.owner.as_deref() == Some(old) {
+            self.owner = Some(new.to_string());
+        }
+        if let Some(mut items) = self.items.remove(&Some(old.to_string())) {
+            match self.items.get_mut(&Some(new.to_string())) {
+                Some(there) => there.tabs.files.append(&mut items.tabs.files),
+                None => {
+                    self.items.insert(Some(new.to_string()), items);
+                }
+            }
+        }
+    }
+
+    /// Se escribió desde el inicio: lo que había abierto ahí pasa a la conversación nueva.
+    pub fn adopt(&mut self, key: &str) {
+        if self.owner.is_none() {
+            self.owner = Some(key.to_string());
+        }
+    }
+}
+
 impl CodeView {
+    /// Si cambió la conversación activa, guarda los archivos y el diff de la anterior y pone
+    /// los de esta. Lo de una conversación cerrada se suelta, salvo lo que tenga cambios sin
+    /// guardar, que pasa a la que se ve.
+    pub(super) fn sync_panel_owner(&mut self, cx: &mut Context<Self>) {
+        if self.shelf.owner != self.active {
+            let side = self.side;
+            let left = Items {
+                tabs: std::mem::take(&mut self.tabs),
+                doc: self.doc.take(),
+                active_file: self.active_file.take(),
+                side: side.filter(|side| matches!(side, Side::File | Side::Diff)),
+                by_item: self.panel_by_item,
+            };
+            let owner = std::mem::replace(&mut self.shelf.owner, self.active.clone());
+            self.shelf.items.insert(owner, left);
+            let next = self.shelf.items.remove(&self.active).unwrap_or_default();
+            let want = side_on_switch(side, self.panel_by_item, next.side);
+            self.tabs = next.tabs;
+            self.doc = next.doc;
+            self.active_file = next.active_file;
+            if want != side {
+                self.set_side(want, cx);
+            }
+            if next.side.is_some() {
+                self.panel_by_item = next.by_item;
+            }
+        }
+        let gone: Vec<Option<String>> =
+            self.shelf.items.keys().filter(|key| key.as_ref().is_some_and(|key| !self.chats.iter().any(|c| &c.key == key))).cloned().collect();
+        for key in gone {
+            if let Some(items) = self.shelf.items.remove(&key) {
+                self.tabs.files.extend(items.tabs.files.into_iter().filter(|open| open.dirty(cx)));
+            }
+        }
+    }
+
+    /// Aplica `f` también a lo guardado de cada conversación que no se ve, como si fuera lo
+    /// del panel (cerrado, para que nada cambie a la vista).
+    pub(super) fn each_shelved(&mut self, cx: &mut Context<Self>, mut f: impl FnMut(&mut Self, &mut Context<Self>)) {
+        let keys: Vec<_> = self.shelf.items.keys().cloned().collect();
+        let side = self.side.take();
+        let by_item = self.panel_by_item;
+        for key in keys {
+            let Some(mut items) = self.shelf.items.remove(&key) else { continue };
+            self.swap_items(&mut items);
+            f(self, cx);
+            self.swap_items(&mut items);
+            self.shelf.items.insert(key, items);
+        }
+        self.side = side;
+        self.panel_by_item = by_item;
+    }
+
+    fn swap_items(&mut self, items: &mut Items) {
+        std::mem::swap(&mut self.tabs, &mut items.tabs);
+        std::mem::swap(&mut self.doc, &mut items.doc);
+        std::mem::swap(&mut self.active_file, &mut items.active_file);
+    }
+
     /// Con la terminal a la derecha, sus pestañas van en este panel.
     pub(super) fn terms_in_panel(&self, cx: &App) -> bool {
         self.terminals.read(cx).dock() == Dock::Right
@@ -160,6 +274,7 @@ impl CodeView {
 
     /// Una vez por cuadro, antes de dibujar (ver `synced`).
     pub(super) fn sync_panel(&mut self, cx: &mut Context<Self>) {
+        self.sync_panel_owner(cx);
         let term_shown_here = self.terms_in_panel(cx) && self.terminals.read(cx).shown();
         let side = synced(self.side, term_shown_here, self.doc.is_some(), self.tabs.showing());
         if side != self.side {
@@ -345,6 +460,35 @@ mod tests {
         // La única consola, sin nada más a la derecha: vuelve a Cambios.
         assert_eq!(neighbor(&[Key::Files, Key::Changes, Key::Term(7)], &Key::Term(7)), Some(Key::Changes));
         assert_eq!(neighbor(&keys, &Key::Term(9)), None);
+    }
+
+    #[test]
+    fn el_archivo_de_una_conversacion_no_se_queda_en_otra() {
+        // Lo abrió el archivo: el panel se cierra. Se llegó desde Archivos o Cambios: vuelve ahí.
+        assert_eq!(side_on_switch(Some(Side::File), true, None), None);
+        assert_eq!(side_on_switch(Some(Side::File), false, None), Some(Side::Files));
+        assert_eq!(side_on_switch(Some(Side::Diff), false, None), Some(Side::Changes));
+        // Al volver a la suya, vuelve el archivo.
+        assert_eq!(side_on_switch(None, false, Some(Side::File)), Some(Side::File));
+        assert_eq!(side_on_switch(Some(Side::File), true, Some(Side::Diff)), Some(Side::Diff));
+        // Archivos, Cambios y la terminal son de la ventana.
+        assert_eq!(side_on_switch(Some(Side::Term), true, None), Some(Side::Term));
+        assert_eq!(side_on_switch(Some(Side::Changes), false, None), Some(Side::Changes));
+        assert_eq!(side_on_switch(None, false, None), None);
+    }
+
+    #[test]
+    fn lo_guardado_sigue_a_la_clave_de_su_conversacion() {
+        let mut shelf = Shelf::default();
+        // Lo abierto en el inicio pasa a la conversación que se crea ahí, y solo a esa.
+        shelf.adopt("c1");
+        shelf.adopt("c2");
+        assert_eq!(shelf.owner.as_deref(), Some("c1"));
+        shelf.items.insert(Some("c2".into()), Items::default());
+        shelf.rename("c2", "c3");
+        shelf.rename("c1", "c4");
+        assert!(shelf.items.contains_key(&Some("c3".to_string())) && !shelf.items.contains_key(&Some("c2".to_string())));
+        assert_eq!(shelf.owner.as_deref(), Some("c4"));
     }
 
     #[test]

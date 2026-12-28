@@ -62,6 +62,13 @@ pub(super) struct Open {
     pub preview: bool,
 }
 
+impl Open {
+    /// Tiene cambios sin guardar.
+    pub fn dirty(&self, cx: &App) -> bool {
+        matches!(&self.body, Body::Editor(editor) if editor.read(cx).is_dirty())
+    }
+}
+
 /// Las pestañas de archivos abiertos y lo que depende de ellas.
 #[derive(Default)]
 pub(super) struct Tabs {
@@ -265,6 +272,7 @@ fn name_of(path: &Path) -> String {
 impl CodeView {
     /// Abre el archivo en una pestaña del editor (o pasa a la que ya lo tiene).
     pub(super) fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sync_panel_owner(cx);
         self.active_file = Some(path.clone());
         let index = match self.tabs.index_of(&path) {
             Some(index) => index,
@@ -325,16 +333,24 @@ impl CodeView {
     }
 
     pub(super) fn tab_dirty(&self, index: usize, cx: &App) -> bool {
-        matches!(self.tabs.files.get(index).map(|f| &f.body), Some(Body::Editor(e)) if e.read(cx).is_dirty())
+        self.tabs.files.get(index).is_some_and(|open| open.dirty(cx))
     }
 
-    /// Cuántas pestañas tienen cambios sin guardar.
+    /// Cuántas pestañas tienen cambios sin guardar, también las de otras conversaciones.
     pub(super) fn tabs_dirty(&self, cx: &App) -> usize {
-        (0..self.tabs.files.len()).filter(|index| self.tab_dirty(*index, cx)).count()
+        let shelved = self.shelf.items.values().flat_map(|items| &items.tabs.files);
+        self.tabs.files.iter().chain(shelved).filter(|open| open.dirty(cx)).count()
     }
 
-    /// Guarda todas las pestañas sucias; `false` si alguna falló.
+    /// Guarda todas las pestañas sucias, también las de otras conversaciones; `false` si
+    /// alguna falló.
     pub(super) fn save_all_dirty(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut saved = self.save_dirty(cx);
+        self.each_shelved(cx, |view, cx| saved &= view.save_dirty(cx));
+        saved
+    }
+
+    fn save_dirty(&mut self, cx: &mut Context<Self>) -> bool {
         let dirty: Vec<usize> = (0..self.tabs.files.len()).filter(|index| self.tab_dirty(*index, cx)).collect();
         dirty.iter().all(|index| self.save_tab(*index, cx))
     }
@@ -493,7 +509,8 @@ impl CodeView {
 
     /// Los colores del resaltado vienen del tema: se piden otra vez cuando cambia.
     pub(super) fn refresh_editor_colors(&mut self, cx: &mut Context<Self>) {
-        let editors: Vec<_> = self.tabs.editors().cloned().collect();
+        let shelved = self.shelf.items.values().flat_map(|items| items.tabs.editors());
+        let editors: Vec<_> = self.tabs.editors().chain(shelved).cloned().collect();
         for editor in editors {
             editor.update(cx, |editor, cx| editor.refresh_highlights(cx));
         }

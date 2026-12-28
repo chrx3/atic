@@ -453,6 +453,7 @@ impl CodeView {
                     Ok(dest) => {
                         self.explorer.retarget(&target, &dest);
                         self.retarget_tabs(&target, &dest);
+                        self.each_shelved(cx, |view, _| view.retarget_tabs(&target, &dest));
                         self.after_fs_change(cx);
                         self.file_cursor = Some(dest.clone());
                         let shown = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -471,11 +472,13 @@ impl CodeView {
                 match file_ops::remove_path(&target) {
                     Ok(Removed::Trashed) => {
                         self.close_tabs_under(&target, cx);
+                        self.each_shelved(cx, |view, cx| view.close_tabs_under(&target, cx));
                         self.after_fs_change(cx);
                         self.show_toast(t("pill.code.fileMenu.trashedNote").to_string(), cx);
                     }
                     Ok(Removed::Gone) => {
                         self.close_tabs_under(&target, cx);
+                        self.each_shelved(cx, |view, cx| view.close_tabs_under(&target, cx));
                         self.after_fs_change(cx);
                         self.show_toast(t("pill.code.fileMenu.deletedNote").to_string(), cx);
                     }

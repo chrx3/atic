@@ -1020,9 +1020,11 @@ pub struct CodeView {
     /// El panel lo abrió un archivo, una consola o el diff (no Archivos ni Cambios): al
     /// cerrar esa pestaña se cierra el panel, en vez de quedarse en Cambios.
     panel_by_item: bool,
+    /// El diff y los archivos abiertos (pestañas) de la conversación activa.
     doc: Option<Doc>,
-    /// Los archivos abiertos en el editor (pestañas).
     tabs: editor::Tabs,
+    /// Los de las demás, hasta que se vuelva a ellas (`panel::sync_panel_owner`).
+    shelf: panel::Shelf,
     /// El último archivo abierto: queda resaltado en el árbol.
     active_file: Option<PathBuf>,
     /// El cursor del teclado en el árbol de Archivos: se mueve con ↑↓ y se ve
@@ -1967,6 +1969,7 @@ impl CodeView {
             indexing: false,
             side: None,
             panel_by_item: false,
+            shelf: panel::Shelf::default(),
             doc: None,
             tabs: Default::default(),
             active_file: None,
@@ -2495,6 +2498,14 @@ impl CodeView {
                 }
                 // Claude editó archivos abiertos en el editor: se recargan o se avisa.
                 self.files_edited(&edited, cx);
+                if !edited.is_empty() {
+                    self.each_shelved(cx, |view, cx| {
+                        if let Some(doc) = view.doc.as_mut().filter(|doc| edited.iter().any(|path| same_path(path, &doc.path))) {
+                            doc.reload();
+                        }
+                        view.files_edited(&edited, cx);
+                    });
+                }
                 if event == "external" {
                     self.resync(&key, cx);
                 }
@@ -3137,6 +3148,7 @@ impl CodeView {
         if let Some(pane) = self.panes.pane_of(old.to_string()) {
             self.panes.put(pane, Some(new.to_string()));
         }
+        self.shelf.rename(old, new);
         self.drafts.rename(old, new, false);
         if let Some(state) = self.elsewhere.remove(old) {
             self.elsewhere.insert(new.to_string(), state);
@@ -3465,12 +3477,14 @@ impl CodeView {
 
     fn select_workspace(&mut self, id: u64, cx: &mut Context<Self>) {
         self.save_tree_state();
+        self.sync_panel_owner(cx);
         // Cambiar de proyecto en el inicio no borra lo escrito: se lleva al borrador nuevo.
         let hero_draft = self.active.is_none().then(|| (self.composer.read(cx).text().to_string(), self.attachments.clone()));
         self.workspaces.select(id);
         self.expand_first_open(id);
         if self.active_chat().is_some_and(|c| c.workspace != id) {
             self.active = None;
+            self.sync_panel_owner(cx);
         }
         self.sync_draft(cx);
         if let Some((text, attachments)) = hero_draft {
@@ -4052,6 +4066,7 @@ impl CodeView {
             self.workspaces.select(id);
         }
         self.active = Some(key.clone());
+        self.sync_panel_owner(cx);
         // Su borrador vuelve a la caja.
         self.sync_draft(cx);
         // La rama y los cambios pasan enseguida a los de esta conversación (o a nada, sin proyecto).
@@ -4946,6 +4961,7 @@ impl CodeView {
                     }
                     self.chats.push(chat);
                     self.active = Some(key.clone());
+                    self.shelf.adopt(&key);
                     key
                 } else {
                     if let Some(chat) = self.chats.iter().find(|c| c.workspace == LOOSE && c.items.is_empty() && c.session_id.is_none()) {
@@ -4963,6 +4979,7 @@ impl CodeView {
                         }
                         self.chats.push(chat);
                         self.active = Some(key.clone());
+                        self.shelf.adopt(&key);
                         key
                     }
                 }
@@ -7465,6 +7482,7 @@ impl CodeView {
             self.next_doc += 1;
             let doc = Doc::load(self.next_doc, &path, true);
             if doc.show_diff {
+                self.sync_panel_owner(cx);
                 self.doc = Some(doc);
                 self.set_side(Some(Side::Diff), cx);
                 self.active_file = Some(path);
