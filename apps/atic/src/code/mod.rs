@@ -1356,9 +1356,9 @@ pub struct CodeView {
     /// Dónde quedó la caja de texto en el último cuadro: en Expressive los
     /// menús se abren sobre ella, como en la referencia.
     composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// El alto de toda la zona de la caja (la caja y sus chips), para que los otros paneles
-    /// dejen su caja de mentira a la misma altura.
-    composer_area_h: Rc<Cell<f32>>,
+    /// Lo que queda bajo la caja (sus chips y el margen), para que los otros paneles dejen su
+    /// caja de mentira a la misma altura. Lo de arriba (avisos, cola) es solo del panel activo.
+    composer_foot_h: Rc<Cell<f32>>,
     /// Liquid Glass por piezas: el panel derecho sale de su botón de la
     /// cabecera. Los menús no: flotan sobre el hilo, y un vidrio bajo GPUI
     /// quedaría con el texto del hilo pintado encima.
@@ -2148,7 +2148,7 @@ impl CodeView {
             inbox: Default::default(),
             to_test: Default::default(),
             composer_bounds: Rc::new(Cell::new(None)),
-            composer_area_h: Rc::new(Cell::new(0.)),
+            composer_foot_h: Rc::new(Cell::new(0.)),
             side_morph: Default::default(),
             marks: marks::Marks::load(),
             last_esc: None,

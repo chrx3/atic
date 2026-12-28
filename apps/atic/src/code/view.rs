@@ -1944,8 +1944,9 @@ impl CodeView {
                 match chat.filter(|c| c.delegation.is_some()) {
                     Some(child) => el.child(self.subagent_composer(child, ctx.fit, cx)),
                     None => {
-                        let area = self.composer_area_h.clone();
-                        let measure = canvas(move |b, _, _| area.set(f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full();
+                        // Va después de la caja, así que `composer_bounds` ya es la de este cuadro.
+                        let (foot, card) = (self.composer_foot_h.clone(), self.composer_bounds.clone());
+                        let measure = canvas(move |b, _, _| foot.set(card.get().map_or(0., |card| f32::from(b.bottom() - card.bottom()).max(0.))), |_, _, _, _| {}).absolute().top_0().left_0().size_full();
                         el.child(crate::coach::anchor("code.composer", self.composer_box(chat.is_some_and(|c| c.busy), false, ctx.fit, ctx.pane, window, cx).relative().child(measure)))
                     }
                 }
@@ -2264,9 +2265,9 @@ impl CodeView {
         };
         let _ = window;
         // La caja de este panel: al enfocarlo, la caja de verdad pasa aquí. Ocupa lo mismo que
-        // la de verdad (la caja arriba y el lugar de sus chips abajo), así los paneles no
-        // cambian de alto al pasar de uno a otro.
-        let area_h = self.composer_area_h.get();
+        // la de verdad (la caja y el lugar de sus chips abajo), así quedan alineadas. Los avisos
+        // y la cola del panel activo no cuentan: aquí dejaban un hueco bajo la caja.
+        let foot_h = self.composer_foot_h.get();
         // El alto de la caja vacía: lo que se escribe en el panel activo la hace crecer, y la
         // de este panel no tiene por qué crecer con ella.
         let card_now = self.composer_bounds.get().map_or(0., |b| f32::from(b.size.height));
@@ -2277,7 +2278,6 @@ impl CodeView {
             }
             if rest.get() > 0. { rest.get() } else { card_now }
         });
-        let area_h = if card_now > card_h { area_h - (card_now - card_h) } else { area_h };
         let side = match ctx.fit {
             Fit::Wide => 32.,
             Fit::Narrow => 20.,
@@ -2288,7 +2288,7 @@ impl CodeView {
             .px(px(18.))
             .flex()
             .flex_none()
-            .map(|el| if area_h > 0. && card_h > 0. { el.w_full().h(px(card_h)).items_start().pt(px(16.)) } else { el.mx(px(16.)).mb(px(14.)).h(px(52.)).items_center() })
+            .map(|el| if foot_h > 0. && card_h > 0. { el.w_full().h(px(card_h)).items_start().pt(px(16.)) } else { el.mx(px(16.)).mb(px(14.)).h(px(52.)).items_center() })
             .overflow_hidden()
             .rounded(px(if expressive() { 28. } else { r_card() }))
             .bg(t.control)
@@ -2324,7 +2324,7 @@ impl CodeView {
             }))
             .child(header)
             .child(div().id(("pane-thread", pane)).flex_1().min_h(px(0.)).child(body))
-            .child(if area_h > 0. && card_h > 0. { div().flex_none().h(px(area_h)).px(px(side)).child(reply).into_any_element() } else { reply.into_any_element() })
+            .child(if foot_h > 0. && card_h > 0. { div().flex_none().pb(px(foot_h)).px(px(side)).child(reply).into_any_element() } else { reply.into_any_element() })
             .into_any_element()
     }
 
